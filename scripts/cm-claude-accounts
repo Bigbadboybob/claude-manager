@@ -1554,7 +1554,10 @@ def near_switch_point(state: dict, reading: dict, now: float, interval: float | 
     if any(value >= threshold_for(limit, config) - USAGE_RISK_MARGIN_PERCENT
            for limit, value in projected):
         return True
+    measured_keys = {(limit.get("kind"), limit.get("scope"), limit.get("group"))
+                     for limit, _ in projected}
     return any((limit.get("resets_at") is None or limit["resets_at"] > now)
+               and (limit.get("kind"), limit.get("scope"), limit.get("group")) not in measured_keys
                and (value := conservative_projection(limit, horizon)) is not None
                and value >= threshold_for(limit, config) - USAGE_RISK_MARGIN_PERCENT
                for limit in reading.get("limits") or [])
