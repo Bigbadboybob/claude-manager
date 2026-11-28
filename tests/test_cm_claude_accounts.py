@@ -1713,6 +1713,35 @@ class PoolTests(HubHarness):
                     lend = accounts.pool_lend(h, "laptop", export, h.reports(), now)
                 self.assertEqual(bool(lend), expected)
 
+    def test_hub_failed_poll_uses_a_distinct_measured_burn_rate(self):
+        self.prepare_projection_pool()
+        now = int(time.time())
+        export = host_export("laptop", active="alice", saved=["alice"],
+                             alice=(30 * 60, ("session", None, 80, 5 * 3600, True)))
+        export.update(last_switch_at=now - 3 * 3600,
+                      poll={"at": now, "ok": False,
+                            "reason": "usage requests are rate limited (HTTP 429)"})
+        reading = export["accounts"]["alice-uuid-0000"]["reading"]
+        reset = reading["limits"][0]["resets_at"]
+        with accounts.Hub(self.hub_paths) as h:
+            db = accounts.usage_hub_db(h)
+            db.execute("DELETE FROM limit_readings WHERE engine='claude' AND account=? AND source_host=?",
+                       ("alice@example.com", "laptop"))
+            db.execute("INSERT INTO limit_readings VALUES(?,?,?,?,?,?,?)",
+                       ("claude", "alice@example.com", "five_hour", 79, reset,
+                        reading["at"] - 10 * 60, "laptop"))
+            db.commit()
+            # 1% in ten minutes is a slow burn: the age-aware projection stays
+            # below 98%, so the host remains on its current account.
+            self.assertIsNone(accounts.pool_lend(h, "laptop", export, h.reports(), now))
+            db.execute("UPDATE limit_readings SET percent=? WHERE engine='claude' AND account=? "
+                       "AND source_host=? AND limit_kind=?",
+                       (70, "alice@example.com", "laptop", "five_hour"))
+            db.commit()
+            # 10% in ten minutes is the measured 60%/h burn that must still
+            # trigger a lend after a failed poll.
+            self.assertIsNotNone(accounts.pool_lend(h, "laptop", export, h.reports(), now))
+
     def test_pending_copy_eviction_can_lend_a_replacement(self):
         self.prepare_projection_pool()
         now = int(time.time())
@@ -4175,6 +4204,25 @@ class UsageDashboardTests(unittest.TestCase):
             self.assertIn('suspected past due', result['reason'])
             export['auto_switches_24h'] = accounts.POOL_MAX_SWITCHES_PER_DAY
             self.assertIsNone(accounts.pool_lend(hub, 'cm-sessions', export, {}, self.now))
+
+    def test_billing_suspect_needs_a_long_gap_after_an_old_switch(self):
+        def export(switch_age, reading_age):
+            return {'active': 'active-uuid-0000',
+                    'last_switch_at': self.now - switch_age,
+                    'poll': {'at': self.now - 60, 'ok': False,
+                             'reason': 'HTTP 429 rate limited'},
+                    'accounts': {'active-uuid-0000': {
+                        'reading': {'at': self.now - reading_age, 'limits': []}}}}
+
+        # A fresh switch keeps the existing 20-minute guard.
+        self.assertTrue(accounts.billing_host_suspect(
+            export(30 * 60, 21 * 60), self.now)[0])
+        # Long after a switch, one 429 and a 30-minute-old reading are not
+        # enough to imply the host is stuck in the backoff loop.
+        self.assertFalse(accounts.billing_host_suspect(
+            export(3 * 3600, 30 * 60), self.now)[0])
+        self.assertTrue(accounts.billing_host_suspect(
+            export(3 * 3600, 46 * 60), self.now)[0])
 
 
 if __name__ == "__main__":

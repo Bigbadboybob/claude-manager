@@ -1419,6 +1419,16 @@ USAGE_RISK_MARGIN_PERCENT = 2.0
 DEFAULT_BURN_RATE_PER_HOUR = {"session": 60.0, "weekly": 15.0}
 RATE_LIMIT_SIGNAL_LOOKBACK_SECONDS = 15 * 60
 MAX_FAILED_PROJECTION_SECONDS = 2 * 3600
+# A single 429 shortly after a switch can be the first reading of a newly
+# active account.  Long after a switch, require enough silence to imply the
+# host has retried through the 15 -> 30 minute backoff.
+BILLING_SUSPECT_FRESH_SWITCH_SECONDS = 2 * 3600
+BILLING_SUSPECT_MIN_GAP_SECONDS = 20 * 60
+BILLING_SUSPECT_LONG_GAP_SECONDS = 45 * 60
+# A measured burn is useful only when the two readings are close enough to be
+# the same reset window, and far enough apart to avoid timestamp noise.
+MEASURED_BURN_MAX_AGE_SECONDS = 60 * 60
+MEASURED_BURN_MIN_INTERVAL_SECONDS = 5 * 60
 
 
 def conservative_projection(limit: dict, horizon: float) -> float | None:
@@ -1461,11 +1471,13 @@ def usage_threshold_config(state: dict, uuid: str | None = None,
 
 def projected_usage(reading: dict | None, previous: dict | None, config: dict,
                     now: float, horizon: float = 900,
-                    extrapolate: bool = False) -> list[tuple[dict, float]]:
+                    extrapolate: bool = False,
+                    include_below_threshold: bool = False) -> list[tuple[dict, float]]:
     if not isinstance(reading, dict) or not isinstance(previous, dict):
         return []
     return projected_limits(reading, previous, config, now, horizon=horizon,
-                            extrapolate=extrapolate)
+                            extrapolate=extrapolate,
+                            include_below_threshold=include_below_threshold)
 
 
 def usage_risk_limits(reading: dict | None, previous: dict | None, config: dict,
@@ -1483,7 +1495,8 @@ def usage_risk_limits(reading: dict | None, previous: dict | None, config: dict,
         return limit.get("kind"), limit.get("scope"), limit.get("group")
     out_keys = {key(limit) for limit in out}
     projected = projected_usage(reading, previous, config, now, horizon=horizon,
-                                extrapolate=failed)
+                                extrapolate=failed,
+                                include_below_threshold=failed)
     projected_keys = {(l.get("kind"), l.get("scope"), l.get("group")) for l, _ in projected}
     if failed:
         for limit in limits:
@@ -3246,7 +3259,8 @@ def borrowed_copy_over_cap(hub: Hub, host: str, export: dict,
 
 
 def projected_limits(reading: dict, previous: dict, config: dict, now: float,
-                     horizon: float = 900, extrapolate: bool = False) -> list[tuple[dict, float]]:
+                     horizon: float = 900, extrapolate: bool = False,
+                     include_below_threshold: bool = False) -> list[tuple[dict, float]]:
     """Project one observed reading interval ahead, only within a known reset window."""
     at, old_at = reading.get("at"), previous.get("at")
     if not (isinstance(at, (int, float)) and isinstance(old_at, (int, float))
@@ -3273,7 +3287,7 @@ def projected_limits(reading: dict, previous: dict, config: dict, now: float,
         if not extrapolate:
             lookahead = min(lookahead, at - old_at)
         projected = percent + (percent - old_percent) * lookahead / (at - old_at)
-        if projected >= threshold_for(limit, config):
+        if include_below_threshold or projected >= threshold_for(limit, config):
             result.append((limit, projected))
     return result
 
@@ -3312,8 +3326,66 @@ def host_rate_limit_signal(export: dict, now: float) -> bool:
             and 0 <= now - signal_at <= RATE_LIMIT_SIGNAL_LOOKBACK_SECONDS)
 
 
+def hub_distinct_previous_reading(hub: Hub, host: str, export: dict,
+                                  reading: dict | None) -> dict | None:
+    """Recover the last distinct Claude reading for an active host/account.
+
+    Check-ins carry the same cached reading while usage polls are failing, so
+    the previous report cannot provide a burn-rate interval.  The hub's
+    usage database keeps the raw readings with their source host; use a prior
+    timestamp for each current limit and only keep samples in a useful
+    five-minute-to-one-hour interval.
+    """
+    if not isinstance(reading, dict) or not isinstance(reading.get("at"), (int, float)):
+        return None
+    active = export.get("active")
+    info = (export.get("accounts") or {}).get(active) or {}
+    account = info.get("email") if isinstance(info, dict) else None
+    if not isinstance(host, str) or not isinstance(account, str):
+        return None
+    db_path = hub.dir / "usage.db"
+    if not db_path.exists():
+        return None
+    current_at = reading["at"]
+    rows = []
+    db = None
+    try:
+        db = sqlite3.connect(db_path, timeout=2)
+        for limit in reading.get("limits") or []:
+            if not isinstance(limit, dict) or not isinstance(limit.get("kind"), str):
+                continue
+            db_kind = usage_kind(limit)
+            row = db.execute(
+                "SELECT percent,resets_at,at FROM limit_readings "
+                "WHERE engine='claude' AND account=? AND source_host=? AND limit_kind=? AND at<? "
+                "ORDER BY at DESC LIMIT 1",
+                (account, host, db_kind, current_at)).fetchone()
+            if row:
+                rows.append((limit, row))
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return None
+    finally:
+        if db is not None:
+            db.close()
+    if not rows:
+        return None
+    prior_at = rows[0][1][2]
+    gap = current_at - prior_at
+    if not (MEASURED_BURN_MIN_INTERVAL_SECONDS <= gap <= MEASURED_BURN_MAX_AGE_SECONDS):
+        return None
+    limits = []
+    for limit, (percent, resets_at, at) in rows:
+        # A reading is a single usage snapshot.  Do not combine limits from
+        # different timestamps, since that would invent a burn rate.
+        if at != prior_at or not isinstance(percent, (int, float)):
+            continue
+        limits.append({**limit, "percent": percent, "resets_at": resets_at})
+    return {"at": prior_at, "limits": limits} if limits else None
+
+
 def usage_failure_limits(export: dict, previous: dict | None, config: dict,
-                         now: float) -> list[dict]:
+                         now: float, hub: Hub | None = None,
+                         host: str | None = None) -> list[dict]:
     """Hub-side equivalent of the host's failed-poll switch guard."""
     active = export.get("active")
     info = (export.get("accounts") or {}).get(active) or {}
@@ -3321,6 +3393,10 @@ def usage_failure_limits(export: dict, previous: dict | None, config: dict,
     old = (((previous or {}).get("accounts") or {}).get(active) or {}).get("reading") \
         if (previous or {}).get("active") == active else None
     failed = (export.get("poll") or {}).get("ok") is False
+    if failed and hub is not None and isinstance(host, str):
+        measured = hub_distinct_previous_reading(hub, host, export, reading)
+        if measured is not None:
+            old = measured
     limits = (usage_risk_limits(
                   reading, old, config, now,
                   horizon=failed_projection_horizon(reading, now, USAGE_INTERVAL_SECONDS),
@@ -3351,7 +3427,12 @@ def billing_host_suspect(export, now):
     reading = info.get('reading') if isinstance(info, dict) else None
     reading_at = reading.get('at') if isinstance(reading, dict) else None
     latest = max(v for v in (reading_at, switch_at) if isinstance(v, (int, float)))
-    if now - latest < 20 * 60:
+    gap = now - latest
+    switch_age = now - switch_at
+    minimum_gap = (BILLING_SUSPECT_MIN_GAP_SECONDS
+                   if switch_age <= BILLING_SUSPECT_FRESH_SWITCH_SECONDS
+                   else BILLING_SUSPECT_LONG_GAP_SECONDS)
+    if gap < minimum_gap:
         return False, ''
     age = int((now - latest) // 60)
     return True, f'usage poll 429 for {age} min'
@@ -3425,7 +3506,9 @@ def pool_lend(hub: Hub, host: str, export: dict, reports: dict[str, dict], now: 
         old_reading = (((previous or {}).get("accounts") or {}).get(active) or {}).get("reading") or {} \
             if (previous or {}).get("active") == active else {}
         over = over_threshold(reading.get("limits") or [], config, now, for_switch=True) if active else []
-        failure_over = usage_failure_limits(export, previous, config, now) if active else []
+        failure_over = (usage_failure_limits(export, previous, config, now,
+                                              hub=hub, host=host)
+                        if active else [])
         for limit in failure_over:
             if all(limit.get("kind") != old.get("kind") or limit.get("scope") != old.get("scope")
                    or limit.get("group") != old.get("group") for old in over):
