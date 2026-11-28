@@ -1414,7 +1414,9 @@ DEFAULT_NOTIFY = Path.home() / ".cm/bin/cm-notify"
 # The timer runs every 2 min (hub check-ins); usage is read at most this often.
 USAGE_INTERVAL_SECONDS = 9 * 60
 NEAR_LIMIT_PERCENT = 95
-NEAR_LIMIT_INTERVAL_SECONDS = 170  # every other 2-min timer run: ~0.7% at 10%/h
+# Just under the 2-minute check-in timer, so every timer run polls once the
+# next two-poll projection is close to the switch point.
+NEAR_LIMIT_INTERVAL_SECONDS = 110
 USAGE_RISK_MARGIN_PERCENT = 2.0
 DEFAULT_BURN_RATE_PER_HOUR = {"session": 60.0, "weekly": 15.0}
 RATE_LIMIT_SIGNAL_LOOKBACK_SECONDS = 15 * 60
@@ -1534,8 +1536,9 @@ def usage_risk_limits(reading: dict | None, previous: dict | None, config: dict,
 
 def near_switch_point(state: dict, reading: dict, now: float, interval: float | None = None,
                       accounts: dict[str, dict] | None = None) -> bool:
-    """Poll quickly when the current reading or burn-rate projection is near."""
+    """Poll quickly when the current reading or next two-poll projection is near."""
     interval = usage_interval_seconds(state) if interval is None else interval
+    horizon = 2 * interval
     uuid = state.get("active")
     config = usage_threshold_config(state, uuid, accounts)
     previous = (state.get("usage_previous") or {}).get(uuid)
@@ -1546,10 +1549,13 @@ def near_switch_point(state: dict, reading: dict, now: float, interval: float | 
             continue
         if limit.get("percent", 0) >= threshold - USAGE_RISK_MARGIN_PERCENT:
             return True
-    if projected_usage(reading, previous, config, now, horizon=interval):
+    projected = projected_usage(reading, previous, config, now, horizon=horizon,
+                                extrapolate=True, include_below_threshold=True)
+    if any(value >= threshold_for(limit, config) - USAGE_RISK_MARGIN_PERCENT
+           for limit, value in projected):
         return True
     return any((limit.get("resets_at") is None or limit["resets_at"] > now)
-               and (value := conservative_projection(limit, interval)) is not None
+               and (value := conservative_projection(limit, horizon)) is not None
                and value >= threshold_for(limit, config) - USAGE_RISK_MARGIN_PERCENT
                for limit in reading.get("limits") or [])
 

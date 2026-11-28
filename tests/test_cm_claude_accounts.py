@@ -2911,6 +2911,37 @@ class UsageIntervalTests(HubHarness):
                  "config": {"thresholds": {"session": 98, "weekly": 98}}}
         self.assertTrue(accounts.near_switch_point(state, reading, now, 540))
 
+    def test_near_switch_point_looks_two_intervals_ahead(self):
+        now = int(time.time())
+        config = {"thresholds": {"session": 98, "weekly": 98}}
+
+        def state_for(kind, percent, previous_percent=None, spacing=600):
+            reading = {"at": now,
+                       "limits": accounts.parse_limits(
+                           usage((kind, None, percent, 5 * 3600 if kind == "session" else 5 * 86400, True)))}
+            previous = None
+            if previous_percent is not None:
+                previous = {"at": now - spacing,
+                            "limits": accounts.parse_limits(
+                                usage((kind, None, previous_percent,
+                                       5 * 3600 if kind == "session" else 5 * 86400, True)))}
+                reading["limits"][0]["resets_at"] = previous["limits"][0]["resets_at"]
+            return {"active": "alice-uuid-0000", "config": config,
+                    "usage": {"alice-uuid-0000": reading},
+                    "usage_previous": {"alice-uuid-0000": previous} if previous else {}}, reading
+
+        # 10 points in 10.5 minutes is about 57%/h.  Two 9-minute intervals
+        # project 79% to about 96%, inside the two-point safety margin.
+        state, reading = state_for("session", 79, 69, spacing=630)
+        self.assertTrue(accounts.near_switch_point(state, reading, now, 9 * 60))
+        state, reading = state_for("session", 60)
+        self.assertFalse(accounts.near_switch_point(state, reading, now, 9 * 60))
+        state, reading = state_for("weekly_all", 90)
+        self.assertFalse(accounts.near_switch_point(state, reading, now, 9 * 60))
+        state, reading = state_for("weekly_all", 92)
+        self.assertTrue(accounts.near_switch_point(state, reading, now, 9 * 60))
+        self.assertLess(accounts.NEAR_LIMIT_INTERVAL_SECONDS, 2 * 60)
+
     def test_usage_is_read_at_most_once_per_interval_while_check_ins_continue(self):
         with mock.patch.object(accounts, "USAGE_INTERVAL_SECONDS", 9 * 60):
             self.poll()
@@ -2928,7 +2959,7 @@ class UsageIntervalTests(HubHarness):
             _, fresh = self.poll()
             self.assertNotIn("cached", fresh)
             state = self.state()
-            state["usage"]["alice-uuid-0000"]["at"] -= 70  # alice is at 95%: re-read after 170 s
+            state["usage"]["alice-uuid-0000"]["at"] -= 70  # alice is at 95%: still cached within 110 s
             state.setdefault("config", {})["thresholds"] = {"weekly": 99}  # 95% is below the switch point
             self.paths.state.write_text(json.dumps(state))
             _, cached = self.poll()
