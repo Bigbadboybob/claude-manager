@@ -2410,7 +2410,7 @@ def hub_exchange(paths: Paths, state: dict, out) -> dict | None:
     return reply
 
 
-POOL_RETURN_AFTER_SECONDS = 30 * 60
+POOL_RETURN_AFTER_SECONDS = 5 * 60  # Owner 11-30: 30 min blocked swaps; 5 min covers in-flight requests
 
 
 def pool_on(state: dict) -> bool:

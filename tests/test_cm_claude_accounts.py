@@ -2437,7 +2437,7 @@ class LendCopyTests(HubHarness):
             h.save()
         self.assertEqual(self.poll()[0], 0)
         self.assertEqual(self.live_email(), "bob@example.com")
-        # The old login normally becomes a spare after 30 minutes. The hub
+        # The old login normally becomes a spare after 5 minutes. The hub
         # must leave it on this host so it can be used for eviction later.
         self.age_last_switch(3600)
         state = self.state()
