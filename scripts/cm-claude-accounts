@@ -1395,6 +1395,18 @@ def persist_state(paths: Paths, state: dict) -> None:
     atomic_write(paths.state, state, indent=2)
 
 
+def set_active_account(state: dict, uuid: str | None) -> bool:
+    """Set the active login and discard usage backoff from another login."""
+    if state.get("active") == uuid:
+        return False
+    state["active"] = uuid
+    poll = state.get("poll")
+    if isinstance(poll, dict):
+        poll.pop("backoff_until", None)
+        poll.pop("rate_limited", None)
+    return True
+
+
 # --- usage -------------------------------------------------------------------
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -4167,7 +4179,7 @@ def cmd_capture(paths: Paths, state: dict, out) -> int:
     with lock:
         profile = read_profile(paths)
         record = save_login(paths, accounts, uuid, login, profile)
-        state["active"] = uuid
+        set_active_account(state, uuid)
         persist_state(paths, state)
     record_history(state, "capture", account=uuid, identified_by=how)
     print(f"captured {label(record)}; active", file=out)
@@ -4358,7 +4370,7 @@ def poll_usage(paths: Paths, state: dict, accounts: dict[str, dict], out, alert,
         record_history(state, "poll-saved-login", account=uuid, identified_by=how)
     if uuid != state.get("active"):
         record_history(state, "external-login", account=uuid)
-        state["active"] = uuid
+        set_active_account(state, uuid)
     record = accounts[uuid]
     reading = (state.get("usage") or {}).get(uuid)
     interval = usage_interval_seconds(state)
@@ -4694,7 +4706,7 @@ def cmd_poll(paths: Paths, state: dict, out, notify_command: str) -> int:
         # Logged out (or never logged in): still check in, so an assignment
         # or a pool lend can give this host its login.
         print("no login here yet; checking in for an assignment", file=out)
-        state["active"] = None
+        set_active_account(state, None)
         code, limits = 0, None
     mode = effective_mode(state)
     if limits is not None and state.get("active") in accounts:
@@ -4731,7 +4743,7 @@ def cmd_switch(paths: Paths, state: dict, target_name: str, out) -> int:
             save_login(paths, accounts, current, login, read_profile(paths))
             if current != state.get("active"):
                 record_history(state, "external-login", account=current, identified_by=how)
-        state["active"] = current
+        set_active_account(state, current)
         record = accounts[target]
         if current != target:
             expires = record["claudeAiOauth"].get("refreshTokenExpiresAt")
@@ -4746,7 +4758,7 @@ def cmd_switch(paths: Paths, state: dict, target_name: str, out) -> int:
             write_in_place(paths.credentials, creds)
             # The file now holds the target's tokens: record that before
             # anything else can fail, or the next refresh is misattributed.
-            state["active"] = target
+            set_active_account(state, target)
             state.pop("rate_limit_signal_at", None)
             state.pop("rate_limit_signal_account", None)
             record_history(state, "switch", account=target, previous=current, identified_by=how)

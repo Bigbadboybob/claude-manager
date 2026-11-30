@@ -757,6 +757,37 @@ class PollTests(PollHarness):
         self.assertEqual(self.poll()[0], 0)
         self.assertEqual(self.state()["poll"], {"at": mock.ANY, "ok": True, "account": "alice-uuid-0000"})
 
+    def test_switch_clears_old_account_rate_limit_backoff_before_polling(self):
+        self.capture_two()  # bob is active
+        state = self.state()
+        state["poll"] = {"at": int(time.time()), "ok": False, "skipped": True,
+                          "reason": "usage requests are rate limited (HTTP 429)",
+                          "rate_limited": 4, "backoff_until": int(time.time()) + 2 * 3600}
+        self.paths.state.write_text(json.dumps(state))
+        self.usage["sk-ant-oat-ACCESS-alice"] = WEEKLY_ONLY
+        self.assertEqual(self.run_cli("switch", "alice@example.com")[0], 0)
+        self.assertNotIn("backoff_until", self.state()["poll"])
+        self.assertNotIn("rate_limited", self.state()["poll"])
+        self.usage_calls.clear()
+        self.assertEqual(self.poll()[0], 0)
+        self.assertEqual(self.usage_calls, ["sk-ant-oat-ACCESS-alice"])
+
+    def test_rate_limit_backoff_still_holds_without_an_account_switch(self):
+        self.do_login("alice")
+        self.run_cli("capture")
+        state = self.state()
+        state["poll"] = {"at": int(time.time()), "ok": False, "skipped": True,
+                          "reason": "usage requests are rate limited (HTTP 429)",
+                          "rate_limited": 4, "backoff_until": int(time.time()) + 2 * 3600}
+        self.paths.state.write_text(json.dumps(state))
+        self.usage[self.live_token()] = WEEKLY_ONLY
+        self.usage_calls.clear()
+        code, text = self.poll()
+        self.assertEqual(code, 0)
+        self.assertIn("backing off", text)
+        self.assertEqual(self.usage_calls, [])
+        self.assertEqual(self.state()["poll"]["rate_limited"], 4)
+
     def expire_backoff(self):
         state = self.state()
         state["poll"]["backoff_until"] = int(time.time()) - 1
@@ -1562,8 +1593,11 @@ class PoolTests(HubHarness):
         state.setdefault("poll", {})["backoff_until"] = int(time.time()) + 900
         self.paths.state.write_text(json.dumps(state))
         self.do_login("carol")  # someone runs /login on the host
+        self.usage["sk-ant-oat-ACCESS-carol"] = WEEKLY_ONLY
+        self.usage_calls.clear()
         code, text = self.poll()
-        self.assertIn("backing off", text)
+        self.assertNotIn("backing off", text)
+        self.assertEqual(self.usage_calls, ["sk-ant-oat-ACCESS-carol"])
         self.assertEqual(self.state()["active"], "carol-uuid-0000")
 
     def candidates(self):
