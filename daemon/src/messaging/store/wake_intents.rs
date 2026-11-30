@@ -128,7 +128,7 @@ impl ConversationWake<'_> {
                     return;
                 }
                 if e.position > rule.wake_since.unwrap_or(rule.since) || !rule.wake {
-                    wake = rule.wake;
+                    wake = rule.wake || rule.wake_inherit_default && default_wake;
                 }
             }
         }

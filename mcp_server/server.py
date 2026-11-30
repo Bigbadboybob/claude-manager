@@ -930,7 +930,8 @@ def chat_norms(action: str = "read", scope: str = "global", since: dict | None =
 def chat_monitor(scope: dict, request_id: str, mode: str = "once",
                  after: dict | None = None, notify: str | None = None,
                  expires_in: str | None = None, include_self: bool = False,
-                 origin_daemon_id: str | None = None) -> dict:
+                 origin_daemon_id: str | None = None, confirm: bool | None = None,
+                 reason: str | None = None) -> dict:
     """Register a durable message monitor and return immediately; keep working.
 
     Scopes: {"channel":"general", "include_children":true}, {"dm":peer_id},
@@ -945,6 +946,9 @@ def chat_monitor(scope: dict, request_id: str, mode: str = "once",
     An offline registration is not a globally simultaneous boundary. A configured
     continuous-task subscription is returned by chat_open and transfers only through
     its scheduler; acknowledge its result pages instead of cancelling it.
+    The default (DMs, direct mentions and @here) is right 99% of the time.
+    Continuous channel monitors cost a turn per post and are wasteful; use them
+    rarely, with confirm=True and a short reason. Once and thread watches are fine.
     """
     return _chat_call("monitor", locals())
 
@@ -994,12 +998,14 @@ def chat_follow(action: str = "get", scope: dict | None = None,
                 muted: bool | None = None, dnd: bool | None = None,
                 bell: bool | None = None, expected_revision: int | None = None,
                 request_id: str | None = None, origin_daemon_id: str | None = None,
-                cursor: dict | None = None, limit: int = 50) -> dict:
+                cursor: dict | None = None, limit: int = 50,
+                confirm: bool | None = None, reason: str | None = None) -> dict:
     """Inspect/set/remove your notification preferences, including inherited rules.
 
     Scope uses the same channel/DM/thread selectors as chat_monitor; channel="*"
     covers public channels. New rules default to inbox=true, wake=false, muted=false;
-    omitted fields on an existing rule keep their saved values. Get pages rules
+    an omitted wake on a new rule preserves default DM/mention wakes; omitted
+    fields on an existing rule keep their saved values. Get pages rules
     with next_cursor; a preference change invalidates that directory cursor.
     New follows cover future arrivals. Get the revision before changing settings;
     a stale expected_revision returns status=conflict. Mutations require request_id.
@@ -1008,6 +1014,9 @@ def chat_follow(action: str = "get", scope: dict | None = None,
     Omit scope to change global dnd or Owner's optional TUI bell (default off).
     Following controls notifications independently of channel membership. Use
     chat_channels(action="join") to join; reading never joins.
+    The default (DMs, direct mentions and @here) is right 99% of the time.
+    Channel wake=true costs a turn per post and is wasteful; use it rarely,
+    with confirm=True and a short reason. Thread and DM follows are fine.
     """
     return _chat_call("follow", locals())
 

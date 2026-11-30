@@ -36,6 +36,7 @@ fn monitor(id: &str, scope: Scope, after: u64, high: u64) -> Monitor {
     Monitor {
         id: id.into(),
         task_subscription: None,
+        reason: None,
         scope,
         mode: "continuous".into(),
         notify: "wake".into(),
@@ -197,6 +198,8 @@ fn p4_randomized_differential_intent_keys_and_order() {
                 p.preferences.rules.insert(
                     format!("rule-{i:02}"),
                     Follow {
+            reason: None,
+            wake_inherit_default: false,
                         scope,
                         inbox: rng.n(2) == 0,
                         wake: rng.n(2) == 0,
@@ -353,6 +356,8 @@ fn p4_default_path_visits_only_unread_dm_and_frozen_mentions() {
     p.preferences.rules.insert(
         "all".into(),
         Follow {
+            reason: None,
+            wake_inherit_default: false,
             scope: scope.clone(),
             inbox: true,
             wake: true,
@@ -508,6 +513,8 @@ fn p4_wake_microbenchmark_39_recipients() {
         p.preferences.rules.insert(
             "follow".into(),
             Follow {
+            reason: None,
+            wake_inherit_default: false,
                 scope: Scope {
                     channel: Some(format!("work/{i}")),
                     ..Scope::default()
@@ -596,6 +603,8 @@ fn p4_boundaries_sticky_mutes_monitor_states_and_task_acknowledgments() {
     p.preferences.rules.insert(
         "follow".into(),
         Follow {
+            reason: None,
+            wake_inherit_default: false,
             scope: channel_scope.clone(),
             inbox: false,
             wake: true,
@@ -641,6 +650,8 @@ fn p4_boundaries_sticky_mutes_monitor_states_and_task_acknowledgments() {
         p.preferences.rules.insert(
             key.into(),
             Follow {
+            reason: None,
+            wake_inherit_default: false,
                 scope: thread_scope.clone(),
                 inbox: true,
                 wake: true,
@@ -734,7 +745,7 @@ fn p4_replication_live_before_bulk_frozen_here_and_restart() {
     replica
         .register_monitor(
             actor,
-            &json!({"scope":{"channel":"general"},"mode":"continuous",
+            &json!({"scope":{"channel":"general"},"mode":"continuous","confirm":true,"reason":"test coverage",
         "notify":"wake","request_id":"watch"}),
             &people,
         )
@@ -742,7 +753,7 @@ fn p4_replication_live_before_bulk_frozen_here_and_restart() {
     replica
         .follow(
             actor,
-            &json!({"scope":{"channel":"general"},"wake":true,
+            &json!({"scope":{"channel":"general"},"wake":true,"confirm":true,"reason":"test coverage",
         "inbox":true,"request_id":"follow","action":"set"}),
             &people,
         )

@@ -159,7 +159,7 @@ fn messaging_sync_runtime_coordinates_claims_and_streams_offline_messages_once()
         b,
         "client-1",
         "monitor",
-        json!({"scope":{"channel":"general"},"mode":"continuous","notify":"none","request_id":"watch"}),
+        json!({"scope":{"channel":"general"},"mode":"continuous","confirm":true,"reason":"test coverage","notify":"none","request_id":"watch"}),
     );
     let runtime = a.lock().unwrap().messaging_sync.take().unwrap();
     runtime.stop();
@@ -273,7 +273,7 @@ fn messaging_sync_owner_reads_merge_and_monitors_have_one_executor() {
         })
     });
     let runtime = a.lock().unwrap().messaging_sync.clone().unwrap();
-    let monitor=runtime.request("owner","messaging.monitor",&json!({"scope":{"channel":"general"},"mode":"continuous","notify":"badge","request_id":"owner-watch"})).unwrap();
+    let monitor=runtime.request("owner","messaging.monitor",&json!({"scope":{"channel":"general"},"mode":"continuous","confirm":true,"reason":"test coverage","notify":"badge","request_id":"owner-watch"})).unwrap();
     assert_eq!(
         monitor["execution_host"],
         with_store(&n.hub, |s| s.daemon_id.clone())

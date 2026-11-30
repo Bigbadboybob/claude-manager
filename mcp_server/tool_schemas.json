@@ -173,6 +173,9 @@
     "bell": {
      "type": "boolean"
     },
+    "confirm": {
+     "type": "boolean"
+    },
     "cursor": {
      "type": "object"
     },
@@ -194,6 +197,9 @@
     "origin_daemon_id": {
      "type": "string"
     },
+    "reason": {
+     "type": "string"
+    },
     "request_id": {
      "type": "string"
     },
@@ -211,6 +217,9 @@
     "after": {
      "type": "object"
     },
+    "confirm": {
+     "type": "boolean"
+    },
     "expires_in": {
      "type": "string"
     },
@@ -224,6 +233,9 @@
      "type": "string"
     },
     "origin_daemon_id": {
+     "type": "string"
+    },
+    "reason": {
      "type": "string"
     },
     "request_id": {

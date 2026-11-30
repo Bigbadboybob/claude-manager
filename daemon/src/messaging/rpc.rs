@@ -1271,7 +1271,7 @@ mod tests {
             &state,
             "b",
             "monitor",
-            json!({"scope":{"channel":"general"},"mode":"continuous","request_id":"watch"}),
+            json!({"scope":{"channel":"general"},"mode":"continuous","confirm":true,"reason":"test coverage","request_id":"watch"}),
         )
         .unwrap();
         call(
@@ -1557,7 +1557,7 @@ mod tests {
             threads.push(std::thread::spawn(move ||{barrier.wait();call(&state,"a","send",json!({"channel":"general","name":"Race Builder","body":format!("message {n}"),"request_id":format!("message-{n}")})).unwrap();}));
         }
         barrier.wait();
-        let monitor=call(&state,"b","monitor",json!({"scope":{"channel":"general"},"mode":"continuous","after":after,"request_id":"watch"})).unwrap();
+        let monitor=call(&state,"b","monitor",json!({"scope":{"channel":"general"},"mode":"continuous","confirm":true,"reason":"test coverage","after":after,"request_id":"watch"})).unwrap();
         for thread in threads {
             thread.join().unwrap();
         }

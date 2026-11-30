@@ -2309,7 +2309,7 @@ mod tests {
     fn offline_messages_and_monitors_survive_receipt_loss_and_origin_restart() {
         let mut p = pair();
         let reader = &p.people[1];
-        p.replica.register_monitor(&reader.id,&json!({"scope":{"channel":"general"},"mode":"continuous","notify":"none","request_id":"watch"}),&p.people).unwrap();
+        p.replica.register_monitor(&reader.id,&json!({"scope":{"channel":"general"},"mode":"continuous","confirm":true,"reason":"test coverage","notify":"none","request_id":"watch"}),&p.people).unwrap();
         let request = json!({"channel":"general","body":"Saved offline","request_id":"offline"});
         let sent = p
             .replica

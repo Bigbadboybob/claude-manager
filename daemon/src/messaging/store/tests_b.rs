@@ -19,6 +19,70 @@ fn post(s: &mut Store, p: &Person, target: Value, key: &str, people: &[Person]) 
 }
 
 #[test]
+fn channel_wake_guardrail_defaults_and_daily_reminder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = Store::open(tmp.path()).unwrap();
+    let a = person(&s, "a");
+    let b = person(&s, "b");
+    let people = vec![a.clone(), b.clone()];
+    s.enroll_participants(&people).unwrap();
+    post(&mut s, &a, json!({"channel":"general"}), "ordinary-new", &people);
+    assert!(s.wake_intents_for_session("b").is_empty());
+    s.channel_action(&b.id, &json!({"action":"join","path":"general","request_id":"join-b"}), &people).unwrap();
+    post(&mut s, &a, json!({"channel":"general"}), "ordinary-joined", &people);
+    assert!(s.wake_intents_for_session("b").is_empty());
+    post(&mut s, &a, json!({"channel":"general","mentions":[b.id]}), "mention", &people);
+    post(&mut s, &a, json!({"channel":"general","mention_here":true}), "here", &people);
+    post(&mut s, &a, json!({"dm":b.id}), "dm", &people);
+    assert_eq!(s.wake_intents_for_session("b").len(), 3);
+    s.mark_read(&b.id, &json!({"channel":"general"}), &people).unwrap();
+    s.mark_read(&b.id, &json!({"dm":a.id}), &people).unwrap();
+    s.follow(&b.id, &json!({"action":"set","scope":{"channel":"general"},"request_id":"quiet"}), &people).unwrap();
+    post(&mut s, &a, json!({"channel":"general"}), "ordinary-followed", &people);
+    assert!(s.wake_intents_for_session("b").is_empty());
+    post(&mut s, &a, json!({"channel":"general","mentions":[b.id]}), "mention-followed", &people);
+    assert_eq!(s.wake_intents_for_session("b").len(), 1);
+    let unconfirmed = json!({"action":"set","scope":{"channel":"general"},"wake":true,"expected_revision":1,"request_id":"loud"});
+    assert_eq!(s.follow(&b.id, &unconfirmed, &people).unwrap_err().code, "confirmation_required");
+    let mut wildcard = unconfirmed.clone();
+    wildcard["scope"] = json!({"channel":"*"});
+    assert_eq!(s.follow(&b.id, &wildcard, &people).unwrap_err().code, "confirmation_required");
+    let mut confirmed = unconfirmed.clone();
+    confirmed["confirm"] = json!(true);
+    confirmed["reason"] = json!("incident triage");
+    s.follow(&b.id, &confirmed, &people).unwrap();
+    let monitor = json!({"scope":{"channel":"general"},"mode":"continuous","request_id":"monitor"});
+    assert_eq!(s.register_monitor(&b.id, &monitor, &people).unwrap_err().code, "confirmation_required");
+    assert!(s.register_monitor(&b.id, &json!({"scope":{"channel":"general"},"mode":"once","request_id":"one-answer"}), &people).is_ok());
+    assert!(s.register_monitor(&b.id, &json!({"scope":{"dm":a.id},"mode":"continuous","request_id":"dm-monitor"}), &people).is_ok());
+    let mut monitor_confirmed = monitor;
+    monitor_confirmed["confirm"] = json!(true);
+    monitor_confirmed["reason"] = json!("tracking incident");
+    let m = s.register_monitor(&b.id, &monitor_confirmed, &people).unwrap();
+    assert_eq!(m["reason"], "tracking incident");
+    s.remind_channel_wakes(tmp.path(), "b", 100_000).unwrap();
+    let notice = crate::notifications::snapshot(tmp.path(), "b").unwrap().0;
+    assert_eq!(notice.len(), 1);
+    let text = notice[0]["text"].as_str().unwrap();
+    assert!(text.contains("incident triage") && text.contains("tracking incident") && text.contains("chat_follow") && text.contains("chat_monitors"));
+    s.remind_channel_wakes(tmp.path(), "b", 186_399).unwrap();
+    assert_eq!(crate::notifications::snapshot(tmp.path(), "b").unwrap().0.len(), 1);
+    drop(s);
+    let mut s = Store::open(tmp.path()).unwrap();
+    s.remind_channel_wakes(tmp.path(), "b", 186_400).unwrap();
+    assert_eq!(crate::notifications::snapshot(tmp.path(), "b").unwrap().0.len(), 2);
+    let mut personal = s.personal_state(&b.id);
+    personal.preferences.rules.clear();
+    let saved = personal.monitors.get_mut(m["id"].as_str().unwrap()).unwrap();
+    saved.task_subscription = Some("scheduler-owned".into());
+    s.save_personal(personal).unwrap();
+    s.remind_channel_wakes(tmp.path(), "b", 300_000).unwrap();
+    s.remind_channel_wakes(tmp.path(), "owner", 300_000).unwrap();
+    assert_eq!(crate::notifications::snapshot(tmp.path(), "b").unwrap().0.len(), 2);
+    assert!(crate::notifications::snapshot(tmp.path(), "owner").unwrap().0.is_empty());
+}
+
+#[test]
 fn monitor_badges_skip_unrelated_unread_backlog() {
     use super::watches::MONITOR_COUNT_VISITS;
     let tmp = tempfile::tempdir().unwrap();
@@ -29,7 +93,7 @@ fn monitor_badges_skip_unrelated_unread_backlog() {
     for i in 0..40 {
         post(&mut s, &a, json!({"dm":b.id}), &format!("backlog-{i}"), &people);
     }
-    let m = s.register_monitor(&b.id, &json!({"scope":{"channel":"general"},"mode":"continuous","request_id":"watch"}), &people).unwrap();
+    let m = s.register_monitor(&b.id, &json!({"scope":{"channel":"general"},"mode":"continuous","confirm":true,"reason":"test coverage","request_id":"watch"}), &people).unwrap();
     assert_eq!(m["unacknowledged"], 0);
     MONITOR_COUNT_VISITS.with(|n| n.set(0));
     assert_eq!(s.monitor_status(&b.id)["unacknowledged"], 0);
@@ -128,7 +192,7 @@ fn monitor_status_recent_expiries_keep_order_limit_and_horizon() {
     let tmp = tempfile::tempdir().unwrap();
     let mut s = Store::open(tmp.path()).unwrap();
     let m = s.register_monitor("owner", &json!({
-        "scope":{"channel":"general"},"mode":"continuous","request_id":"template"
+        "scope":{"channel":"general"},"mode":"continuous","confirm":true,"reason":"test coverage","request_id":"template"
     }), &[]).unwrap();
     let mut state = s.personal_state("owner");
     let template = state.monitors.remove(m["id"].as_str().unwrap()).unwrap();
@@ -302,7 +366,7 @@ fn messaging_follows_are_quiet_by_default_start_now_and_hard_mute_monitors() {
     let b = person(&s, "b");
     let people = vec![a.clone(), b.clone()];
     post(&mut s, &a, json!({"channel":"general"}), "old", &people);
-    let follow = json!({"action":"set","scope":{"channel":"general"},"inbox":true,"wake":true,"request_id":"follow"});
+    let follow = json!({"action":"set","scope":{"channel":"general"},"inbox":true,"wake":true,"confirm":true,"reason":"test coverage","request_id":"follow"});
     s.follow(&b.id, &follow, &people).unwrap();
     s.follow("owner", &follow, &people).unwrap();
     post(&mut s, &a, json!({"channel":"general"}), "new", &people);

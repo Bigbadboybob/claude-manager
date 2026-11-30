@@ -18,6 +18,7 @@ pub(super) struct Personal {
     pub monitor_receipts: BTreeSet<String>,
     pub monitors: BTreeMap<String, super::watches::Monitor>,
     pub preferences: super::preferences::Preferences,
+    pub channel_wake_reminder_at: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -227,6 +228,7 @@ impl Personal {
             monitor_receipts: &'a BTreeSet<String>,
             monitors: MonitorUpdates<'a>,
             preferences: &'a super::preferences::Preferences,
+            channel_wake_reminder_at: u64,
         }
         // Exhaustive destructuring makes any new Personal field a compile-time
         // obligation here, rather than silently dropping it from checkpoints.
@@ -244,6 +246,7 @@ impl Personal {
             monitor_receipts,
             monitors,
             preferences,
+            channel_wake_reminder_at,
         } = self;
         Checkpoint {
             actor,
@@ -259,6 +262,7 @@ impl Personal {
             monitor_receipts,
             monitors: MonitorUpdates { monitors, updates },
             preferences,
+            channel_wake_reminder_at: *channel_wake_reminder_at,
         }
     }
 

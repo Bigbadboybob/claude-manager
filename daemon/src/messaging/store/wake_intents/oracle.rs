@@ -80,6 +80,7 @@ impl Store {
         let mention = mention_recipients(v).contains(&actor);
         let mut inbox = dm || mention;
         let mut wake = actor != "owner" && inbox;
+        let default_wake = wake;
         let mut muted = false;
         if let Some(state) = self.personal.get(actor) {
             let prefs = &state.preferences;
@@ -109,7 +110,7 @@ impl Store {
                     inbox = rule.inbox;
                 }
                 if event.position > rule.wake_since.unwrap_or(rule.since) || !rule.wake {
-                    wake = rule.wake;
+                    wake = rule.wake || rule.wake_inherit_default && default_wake;
                 }
             }
         }

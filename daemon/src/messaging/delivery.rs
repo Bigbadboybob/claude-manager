@@ -572,6 +572,9 @@ pub fn tick(state: &Arc<Mutex<DaemonState>>) {
             if store.degraded.is_some() { return; }
             let mut authority = super::task_authority::View::new(store);
             let store = &mut *authority;
+            if let Err(e) = store.remind_channel_wakes(&root, &uid, crate::continuous::task::now_unix()) {
+                eprintln!("cm messaging: channel wake reminder for {uid}: {e}");
+            }
             let ids = store.wake_intents_for_session(&uid);
             let queue = match reconcile_intents(&root, store, &uid, &ids) {
                 Ok(queue) => queue,

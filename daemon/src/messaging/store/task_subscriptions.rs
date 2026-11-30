@@ -153,6 +153,7 @@ impl Store {
             let mut monitor = Monitor {
                 id: monitor_id.clone(),
                 task_subscription: Some(next.id.clone()),
+                reason: None,
                 scope: Scope {
                     conversation: Some(next.channel_id.clone()),
                     ..Scope::default()

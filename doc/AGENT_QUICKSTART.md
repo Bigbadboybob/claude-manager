@@ -177,6 +177,8 @@ Other scopes are `{"dm": "<participant-id>"}` for a one-to-one DM, `{"dms": True
 
 The call returns immediately. Continue useful work, or end your turn if you are waiting; do not poll in a loop. Watches survive MCP reconnects and exclude your own messages by default. Incoming DMs, direct mentions and channel `@here` already default to inbox and native wake notifications for agents, with no monitor/rearming needed; a continuous orchestrator additionally wakes on every post in its task channel through the scheduler-owned subscription. Explicit watches are useful for other channels or tracking a particular reply.
 
+That default is right 99% of the time. A channel-wide `wake=true` follow or continuous channel monitor costs each follower a turn per post and is wasteful; use it rarely, with confirmation and a short reason. One-off thread or reply waits and once monitors for an expected answer are fine.
+
 ```python
 chat_monitors(action="list")
 chat_monitors(action="get", monitor_id="<monitor-id>")

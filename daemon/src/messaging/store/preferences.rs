@@ -15,7 +15,13 @@ pub(super) struct Follow {
     pub scope: Scope,
     pub inbox: bool,
     pub wake: bool,
+    // An omitted wake on a new rule adds inbox coverage without muting the
+    // built-in DM/mention wakes. Legacy rules retain their previous semantics.
+    #[serde(default)]
+    pub wake_inherit_default: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
     pub since: u64,
     #[serde(default)]
     pub hub_since: Option<u64>,
@@ -45,6 +51,35 @@ impl Scope {
 }
 
 impl Store {
+    /// Publish at most one native reminder per local agent per 24 hours.
+    pub fn remind_channel_wakes(&mut self, cm_root: &Path, uid: &str, now: u64) -> Result<()> {
+        let actor = format!("agent:{}:{uid}", self.daemon_id);
+        let Some(personal) = self.personal.get(&actor) else { return Ok(()); };
+        if personal.channel_wake_reminder_at != 0 && now.saturating_sub(personal.channel_wake_reminder_at) < 86_400 {
+            return Ok(());
+        }
+        let mut lines = Vec::new();
+        for rule in personal.preferences.rules.values().filter(|r| r.wake && r.scope.channel.is_some() && r.scope.thread.is_none()) {
+            let scope = format!("{{\"channel\": {}, \"include_children\": {}}}", json!(rule.scope.channel), if rule.scope.include_children { "True" } else { "False" });
+            lines.push(format!("Follow {scope}, reason: {}; revert: chat_follow(action=\"remove\", scope={scope}, expected_revision=chat_follow(action=\"get\")[\"revision\"], request_id=\"<new-id>\")", rule.reason.as_deref().unwrap_or("legacy rule; no reason recorded")));
+        }
+        for monitor in personal.monitors.values().filter(|m| m.task_subscription.is_none() && m.state == "active" && m.mode == "continuous" && m.scope.channel.is_some() && m.scope.thread.is_none()) {
+            lines.push(format!("Monitor {} (channel {}), reason: {}; revert: chat_monitors(action=\"cancel\", monitor_id={}, request_id=\"<new-id>\")", monitor.id, monitor.scope.channel.as_deref().unwrap_or(""), monitor.reason.as_deref().unwrap_or("legacy rule; no reason recorded"), json!(monitor.id)));
+        }
+        if lines.is_empty() { return Ok(()); }
+        // The prior checkpoint identifies this interval, so a crash after
+        // publication but before saving the new timestamp cannot duplicate it.
+        let interval = personal.channel_wake_reminder_at;
+        let id = format!("chat-policy-reminder:{interval}");
+        let marker = format!("[cm-chat-policy {interval}]");
+        let text = format!("{marker} Channel-wide watches cost a turn per post. Switch back to the default unless a specific reason still applies:\n{}", lines.join("\n"));
+        crate::notifications::publish(cm_root, uid, &id, "chat-policy", &text, &marker)
+            .map_err(|e| err("notification_failed", e.to_string()))?;
+        let mut updated = self.personal_state(&actor);
+        updated.channel_wake_reminder_at = now;
+        self.save_personal(updated)
+    }
+
     pub(super) fn preference_for_event(
         &self,
         actor: &str,
@@ -58,6 +93,7 @@ impl Store {
         let mention = mention_recipients(v).contains(&actor);
         let mut inbox = dm || mention;
         let mut wake = actor != "owner" && inbox;
+        let default_wake = wake;
         let mut muted = false;
         if let Some(state) = self.personal.get(actor) {
             let prefs = &state.preferences;
@@ -87,7 +123,7 @@ impl Store {
                     inbox = rule.inbox;
                 }
                 if event.position > rule.wake_since.unwrap_or(rule.since) || !rule.wake {
-                    wake = rule.wake;
+                    wake = rule.wake || rule.wake_inherit_default && default_wake;
                 }
             }
         }
@@ -156,7 +192,7 @@ impl Store {
         if scope.is_some() {
             for rule in &rules {
                 inbox = rule.inbox;
-                wake = rule.wake;
+                wake = rule.wake || rule.wake_inherit_default && direct && actor != "owner";
                 muted |= rule.muted;
             }
         }
@@ -242,9 +278,17 @@ impl Store {
                 let wake = p["wake"]
                     .as_bool()
                     .unwrap_or(previous.map(|r| r.wake).unwrap_or(false));
+                let wake_inherit_default = if p["wake"].is_boolean() { false } else {
+                    previous.map(|r| r.wake_inherit_default).unwrap_or(true)
+                };
                 let muted = p["muted"]
                     .as_bool()
                     .unwrap_or(previous.map(|r| r.muted).unwrap_or(false));
+                let reason = if scope.channel.is_some() && scope.thread.is_none() && p["wake"] == true {
+                    Some(super::watches::confirmed_channel_reason(p)?)
+                } else if wake {
+                    previous.and_then(|r| r.reason.clone())
+                } else { None };
                 let since = previous
                     .filter(|r| r.inbox && inbox)
                     .map(|r| r.since)
@@ -261,7 +305,9 @@ impl Store {
                         scope: scope.clone(),
                         inbox,
                         wake,
+                        wake_inherit_default,
                         muted,
+                        reason,
                         since,
                         hub_since: None,
                         wake_since,

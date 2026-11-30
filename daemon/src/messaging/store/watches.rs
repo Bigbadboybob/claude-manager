@@ -22,6 +22,8 @@ pub(super) struct Monitor {
     pub id: String,
     #[serde(default)]
     pub task_subscription: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
     pub scope: Scope,
     pub mode: String,
     pub notify: String,
@@ -35,6 +37,14 @@ pub(super) struct Monitor {
     pub hits: u64,
     pub acknowledged: u64,
     pub closing_fence: Option<u64>,
+}
+
+pub(super) fn confirmed_channel_reason(p: &Value) -> Result<String> {
+    let reason = p["reason"].as_str().map(str::trim).unwrap_or("");
+    if p["confirm"] != true || reason.is_empty() || reason.chars().count() > 200 || reason.contains(['\n', '\r']) {
+        return Err(err("confirmation_required", "Waking on every channel post wastes a turn per follower per post. To proceed, pass confirm=true and a short reason (1–200 characters, one line)."));
+    }
+    Ok(reason.to_owned())
 }
 
 impl Store {
@@ -322,7 +332,7 @@ impl Store {
             .strip_prefix(&format!("agent:{}:", self.daemon_id))
             .map(|uid| super::super::delivery::monitor_status(&self.root, uid, &m.id))
             .unwrap_or_else(|| json!({"passive":true}));
-        json!({"id":m.id,"monitor_id":m.id,"delivery":delivery,"scope":m.scope,"mode":m.mode,"notify":m.notify,"include_self":m.include_self,"state":m.state,"created_at":m.created_at,"expires_at":m.expires_at,"hits":m.hits,"unacknowledged":unseen,"start":self.position_token(m.start),"scanned":self.position_token(m.scanned)})
+        json!({"id":m.id,"monitor_id":m.id,"delivery":delivery,"scope":m.scope,"mode":m.mode,"notify":m.notify,"reason":m.reason,"include_self":m.include_self,"state":m.state,"created_at":m.created_at,"expires_at":m.expires_at,"hits":m.hits,"unacknowledged":unseen,"start":self.position_token(m.start),"scanned":self.position_token(m.scanned)})
     }
 
     pub fn register_monitor(&mut self, actor: &str, p: &Value, people: &[Person]) -> Result<Value> {
@@ -349,6 +359,9 @@ impl Store {
         if !["once", "continuous"].contains(&mode) {
             return Err(err("invalid_params", "mode must be once or continuous"));
         }
+        let reason = if scope.channel.is_some() && scope.thread.is_none() && mode == "continuous" {
+            Some(confirmed_channel_reason(p)?)
+        } else { None };
         let notify =
             p["notify"]
                 .as_str()
@@ -383,6 +396,7 @@ impl Store {
         let mut monitor = Monitor {
             id: uuid(),
             task_subscription: None,
+            reason,
             scope,
             mode: mode.into(),
             notify: notify.into(),

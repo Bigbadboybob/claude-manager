@@ -284,6 +284,17 @@ class MessagingToolsTests(unittest.TestCase):
             server.chat_norms(action="read", limit_chars=5)
             self.assertNotIn("ack_revision", call.call_args.args[1])
 
+    def test_channel_policy_confirmation_is_forwarded(self):
+        with patch.object(control_client, "call", return_value={}) as call:
+            server.chat_monitor({"channel": "general"}, "watch", mode="continuous",
+                                confirm=True, reason="incident")
+            self.assertTrue(call.call_args.args[1]["confirm"])
+            self.assertEqual(call.call_args.args[1]["reason"], "incident")
+            server.chat_follow(action="set", scope={"channel": "*"}, wake=True,
+                               confirm=True, reason="incident", request_id="follow")
+            self.assertTrue(call.call_args.args[1]["confirm"])
+            self.assertEqual(call.call_args.args[1]["reason"], "incident")
+
     def test_group_dm_recipients_pass_through_without_losing_retry_identity(self):
         with patch.object(control_client, "call", return_value={}) as call:
             for fn, kwargs in [(server.chat_open, {}), (server.chat_read, {}),
