@@ -3126,8 +3126,13 @@ def pool_candidates(hub: Hub, host: str, reports: dict[str, dict], now: float) -
     leftover = host in leftover_hosts
     readings = {**load_json(hub.dir / "readings.json"), **hub_readings(reports)}
     emails = hub_emails(reports)
-    running = {(r.get("export") or {}).get("active") for h, r in reports.items()
-               if h not in (host, POOL) and now - r.get("at", 0) <= HUB_REPORT_FRESH_SECONDS}
+    # A host running on an account's lend copy uses a separate login, so the
+    # primary stays lendable (11-30: F on bender7's copy blocked cm-sessions).
+    copies = hub.copies()
+    running = {active for h, r in reports.items()
+               if h not in (host, POOL) and now - r.get("at", 0) <= HUB_REPORT_FRESH_SECONDS
+               and (active := (r.get("export") or {}).get("active"))
+               and (copies.get(active) or {}).get("borrower") != h}
     leftover_room = float(policy.get("leftover_room", DEFAULT_LEFTOVER_ROOM))
     min_lend_room = float(policy.get("min_lend_room", DEFAULT_MIN_LEND_ROOM))
     billing_cache = billing_cache_load(hub)

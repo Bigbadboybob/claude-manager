@@ -1491,6 +1491,19 @@ class PoolTests(HubHarness):
             cands = accounts.pool_candidates(h, "laptop", h.reports(), time.time())
         self.assertEqual([c[1] for c in cands], ["carol-uuid-0000"])
 
+    def test_a_host_on_a_lend_copy_leaves_the_primary_lendable(self):
+        self.set_reading("bob", ("weekly_all", None, 10, 86400, True), hub="cm-manager", host_name="laptop")
+        self.set_reading("carol", ("weekly_all", None, 10, 86400, True), hub="cm-manager", host_name="laptop")
+        self.poll()
+        self.poll()  # bob and carol in the pool
+        self.other_host({**host_export("cm-sessions", active="bob", saved=["bob"]), "last_switch_at": 0})
+        with accounts.Hub(self.hub_paths) as h:
+            cands = accounts.pool_candidates(h, "laptop", h.reports(), time.time())
+            self.assertNotIn("bob-uuid-0000", [c[1] for c in cands])  # running on the primary
+            h.save_copies({"bob-uuid-0000": {"borrower": "cm-sessions", "fingerprint": "0" * 32}})
+            cands = accounts.pool_candidates(h, "laptop", h.reports(), time.time())
+        self.assertIn("bob-uuid-0000", [c[1] for c in cands])  # running on its lend copy
+
     def test_a_logged_out_host_with_saved_accounts_still_takes_its_pin(self):
         self.poll()
         creds = self.live()
