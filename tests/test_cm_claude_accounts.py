@@ -4141,6 +4141,69 @@ class UsageDashboardTests(unittest.TestCase):
             self.assertEqual(len(reset_calls), 1)  # explicit refresh bypasses the six-hour sweep interval
         self.assertIsNone(json.loads(out.getvalue())['accounts'][0]['error'])
 
+    def test_reset_sweep_refreshes_host_owned_and_lend_copy_logins(self):
+        records = []
+        for name, location in (("owned", "host"), ("copy", "copy")):
+            record = {'claudeAiOauth': login(name), 'oauthAccount': profile(name)}
+            if location == "host":
+                accounts.init_store(self.hub_paths)
+                accounts.save_account(self.hub_paths, record)
+            else:
+                with accounts.Hub(self.hub_paths) as hub:
+                    hub.copy_path(record['oauthAccount']['accountUuid']).parent.mkdir(parents=True, exist_ok=True)
+                    accounts.atomic_write(hub.copy_path(record['oauthAccount']['accountUuid']), record)
+                    copies = hub.copies()
+                    copies[record['oauthAccount']['accountUuid']] = {'borrower': None}
+                    hub.save_copies(copies)
+            records.append(record)
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(
+            {'cedar_ember': {'grants': []}}).encode()
+        with mock.patch.object(accounts, '_reset_cli_ua', 'claude-cli/test'), \
+             mock.patch.object(accounts.urllib.request, 'urlopen', return_value=response) as network:
+            self.assertEqual(accounts.refresh_reset_grants(self.hub_paths, force=True), 2)
+        self.assertEqual(network.call_count, 2)
+        for record in records:
+            request = next(call.args[0] for call in network.call_args_list
+                           if call.args[0].get_header('Authorization') ==
+                           'Bearer ' + record['claudeAiOauth']['accessToken'])
+            self.assertEqual(request.full_url, accounts.RESET_URL)
+        cache = accounts.load_json(self.hub_paths.store / 'hub' / 'reset-grants.json')
+        text = json.dumps(cache)
+        for record in records:
+            self.assertNotIn(record['claudeAiOauth']['accessToken'], text)
+
+    def test_usage_snapshot_marks_old_reset_counts_unknown(self):
+        self.checkin(self.export)
+        with accounts.Hub(self.hub_paths) as hub:
+            accounts.atomic_write(hub.dir / 'reset-grants.json', {'alice': {
+                'email': 'alice@example.com', 'resets': [{'type': 'claude_full', 'count': 2,
+                'expires_at': self.now + 86400, 'as_of': self.now - 7 * 3600, 'usable_now': True}],
+                'as_of': self.now - 7 * 3600, 'attempted_at': self.now - 7 * 3600}})
+            account = accounts.usage_snapshot(hub, self.now, self.hour, 'hour')['accounts'][0]
+        self.assertIsNone(account['resets'])
+
+    def test_usage_open_starts_one_bounded_refresh_for_stale_counts(self):
+        self.checkin(self.export)
+        record = {'claudeAiOauth': login('alice'), 'oauthAccount': profile('alice')}
+        record['oauthAccount']['accountUuid'] = 'alice'
+        accounts.init_store(self.hub_paths)
+        accounts.save_account(self.hub_paths, record)
+        with accounts.Hub(self.hub_paths) as hub:
+            accounts.atomic_write(hub.dir / 'reset-grants.json', {'alice': {
+                'email': 'alice@example.com', 'resets': [{'type': 'claude_full', 'count': 1,
+                'expires_at': self.now + 86400, 'as_of': self.now - 11 * 60}],
+                'as_of': self.now - 11 * 60, 'attempted_at': self.now - 11 * 60}})
+        with mock.patch.object(accounts.subprocess, 'Popen') as spawn, \
+             mock.patch.object(accounts, 'launch_reset_sweep', side_effect=_original_launch_reset_sweep) as launch:
+            out = io.StringIO()
+            self.assertEqual(accounts.main(['hub', 'usage', '--json'], paths=self.hub_paths, out=out), 0)
+            self.assertIn('accounts', json.loads(out.getvalue()))
+            out = io.StringIO()
+            self.assertEqual(accounts.main(['hub', 'usage', '--json'], paths=self.hub_paths, out=out), 0)
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(launch.call_count, 2)
+
     def test_reset_cli_user_agent_falls_back_and_caches(self):
         for result in (FileNotFoundError(), accounts.subprocess.TimeoutExpired(['claude'], 2),
                        mock.Mock(stdout=''), mock.Mock(stdout='invalid')):

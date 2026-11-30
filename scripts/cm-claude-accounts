@@ -552,12 +552,21 @@ def usage_snapshot_accounts(hub, now):
             limits.append(dict(kind=kind, percent=limit.get('percent'),
                 resets_at=usage_epoch(limit.get('resets_at')), read_at=usage_epoch(reading.get('at')),
                 window_minutes=window, switch_at=float(threshold_for(limit, config))))
-        cached = reset_cache.get(uuid) or {}
+        cached = reset_cache.get(uuid)
+        if not isinstance(cached, dict):
+            cached = {}
+        as_of = cached.get('as_of')
+        resets = cached.get('resets') if isinstance(cached.get('resets'), list) else None
+        if not isinstance(as_of, (int, float)) and resets:
+            ages = [r.get('as_of') for r in resets
+                    if isinstance(r, dict) and isinstance(r.get('as_of'), (int, float))]
+            as_of = max(ages, default=None)
+        if not isinstance(as_of, (int, float)) or now - as_of >= RESET_SNAPSHOT_UNKNOWN_AFTER:
+            resets = None
         accounts.append(dict(engine='claude', email=info['email'], alias=None, status=None,
             billing=info.get('billing'),
             pool_host=None, active_on=info['active_on'], reserved_for=info['reserved_for'], room=info['room'],
-            reservation_note=info.get('reservation_note'), limits=limits,
-            resets=cached.get('resets') if isinstance(cached.get('resets'), list) else None,
+            reservation_note=info.get('reservation_note'), limits=limits, resets=resets,
             projection=None, _switch_on_scoped=config.get('switch_on_scoped', True)))
     codex_groups = {}
     for host, report in hub.reports().items():
@@ -845,8 +854,12 @@ def hub_plans(hub, now):
 # --- reset credit cache ------------------------------------------------------
 
 RESET_SWEEP_INTERVAL = 6 * 3600
+RESET_SNAPSHOT_REFRESH_AFTER = 10 * 60
+RESET_SNAPSHOT_UNKNOWN_AFTER = 6 * 3600
+RESET_SWEEP_LAUNCH_COOLDOWN = 60
 RESET_REQUEST_TIMEOUT = 5.0
 RESET_SWEEP_BUDGET = 15.0
+RESET_SWEEP_MARKER = 'reset-sweep-launch.json'
 _reset_cli_ua = None
 RESET_URL = 'https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1'
 BILLING_URL = 'https://api.anthropic.com/v1/messages?beta=true'
@@ -1042,6 +1055,67 @@ def reset_grants_parse(usage, now):
     return list(result.values())
 
 
+def reset_grant_records(hub, paths):
+    """Return refreshable logins without rotating any credentials.
+
+    A Claude account can be host-owned rather than in the pool.  Available
+    lend copies are another source when the pool has no primary record.
+    """
+    records = {}
+    for account, record in hub.pool().items():
+        records[account] = record
+    try:
+        for account, record in load_accounts(paths).items():
+            records.setdefault(account, record)
+    except (OSError, ValueError, KeyError, AccountError):
+        pass
+    copy_dir = hub.pool_dir / 'copies'
+    paths_by_account = {account: hub.copy_path(account) for account in hub.copies()}
+    if copy_dir.is_dir():
+        paths_by_account.update({path.stem: path for path in copy_dir.glob('*.json')})
+    for account, path in paths_by_account.items():
+        if account in records or not path.exists():
+            continue
+        try:
+            record = load_json(path)
+        except (OSError, ValueError, AccountError):
+            continue
+        if valid_login_record(record):
+            records[account] = record
+    return records
+
+
+def reset_grants_need_refresh(hub, paths, accounts, now):
+    """Whether a visible, refreshable Claude account has stale grant data."""
+    records = reset_grant_records(hub, paths)
+    cache = load_json(hub.dir / 'reset-grants.json')
+    by_email = {info.get('email'): uuid for uuid, info in hub_status_view(hub, now)['accounts'].items()}
+    for account in accounts:
+        if account.get('engine') != 'claude':
+            continue
+        email = account.get('email')
+        uuid = by_email.get(email)
+        if uuid not in records:
+            continue
+        entry = cache.get(uuid)
+        if not isinstance(entry, dict):
+            return True
+        as_of = entry.get('as_of')
+        if not isinstance(as_of, (int, float)) and isinstance(entry.get('resets'), list):
+            ages = [r.get('as_of') for r in entry['resets']
+                    if isinstance(r, dict) and isinstance(r.get('as_of'), (int, float))]
+            as_of = max(ages, default=None)
+        attempted = entry.get('attempted_at')
+        latest = max((v for v in (as_of, attempted) if isinstance(v, (int, float))), default=None)
+        if latest is not None and now - latest < RESET_SNAPSHOT_REFRESH_AFTER:
+            continue
+        if isinstance(attempted, (int, float)) and isinstance(as_of, (int, float)) \
+                and attempted > as_of and now - attempted < RESET_SWEEP_INTERVAL:
+            continue
+        return True
+    return False
+
+
 def _refresh_reset_grants(paths, force=False, account_uuid=None, limit=2, budget=RESET_SWEEP_BUDGET):
     """Read pool grants outside the hub lock. Failures retain the last result."""
     start = time.monotonic()
@@ -1053,7 +1127,7 @@ def _refresh_reset_grants(paths, force=False, account_uuid=None, limit=2, budget
             pass  # Tier caching is best-effort and never affects a sweep.
         cache = load_json(hub.dir / 'reset-grants.json')
         now = time.time()
-        for account, record in sorted(hub.pool().items()):
+        for account, record in sorted(reset_grant_records(hub, paths).items()):
             if account_uuid is not None and account != account_uuid:
                 continue
             oauth = record.get('claudeAiOauth') or {}
@@ -1133,18 +1207,31 @@ def refresh_reset_grants(paths, force=False, account_uuid=None, limit=2, budget=
         return 0  # A busy or unavailable hub never interferes with switching.
 
 
-def launch_reset_sweep(paths):
+def launch_reset_sweep(paths, force=False):
     """Detach a bounded worker; check-ins never wait for a network request."""
     try:
         directory = paths.store / 'hub' / 'pool'
         if not any(any(d.glob('*.json')) for d in (directory, directory / 'lent', directory / 'copies',
                                                     directory / 'renewing', paths.accounts)):
             return
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), 'hub', 'resets',
-                          '--refresh', '--due-only'], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         close_fds=True, start_new_session=True)
-    except (OSError, ValueError):
+        with Hub(paths, lock_timeout=0.25) as hub:
+            marker = hub.dir / RESET_SWEEP_MARKER
+            now = time.time()
+            current = load_json(marker)
+            started = current.get('started_at') if isinstance(current, dict) else None
+            if isinstance(started, (int, float)) and now - started < RESET_SWEEP_LAUNCH_COOLDOWN:
+                return
+            atomic_write(marker, {'started_at': int(now)})
+            try:
+                argv = [sys.executable, os.path.abspath(__file__), 'hub', 'resets', '--refresh']
+                if not force:
+                    argv.append('--due-only')
+                subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 close_fds=True, start_new_session=True)
+            except (OSError, ValueError):
+                marker.unlink(missing_ok=True)
+    except (OSError, TimeoutError, ValueError):
         pass
 
 
@@ -3910,6 +3997,9 @@ def cmd_hub(paths: Paths, args, out) -> int:
         since = args.since if args.since is not None else int(now) - 7 * 86400
         with Hub(paths, read_only=True) as hub:
             account_snapshot = usage_snapshot_accounts(hub, now)
+            refresh_resets = reset_grants_need_refresh(hub, paths, account_snapshot, now)
+        if refresh_resets:
+            launch_reset_sweep(paths, force=True)
         # SQLite scans and JSON serialization do not hold the hub check-in lock.
         json.dump(usage_snapshot(hub, now, since, args.granularity, account_snapshot), out)
         out.write("\n")
