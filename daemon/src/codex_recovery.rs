@@ -377,6 +377,24 @@ mod tests {
     }
 
     #[test]
+    fn capacity_error_session_forks() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, writes) = fixture(d.path());
+        target.uid = "capacity-red".into();
+        target.agent.detail.error_kind = Some("serverOverloaded".into());
+        target.input.test_agent_state().lock().unwrap().inputs.relay.as_mut().unwrap()
+            .error_kind = Some("serverOverloaded".into());
+        target.fanout.push("\x1b[2J\x1b[H■ Selected model is at capacity\r\n› Ask Codex to do anything\x1b[2;3H".as_bytes());
+        step(target).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while writes.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let got: Vec<u8> = writes.lock().unwrap().iter().flat_map(|(_, b)| b.clone()).collect();
+        assert_eq!(got, b"/fork\x1b[13u");
+    }
+
+    #[test]
     fn exact_legacy_error_forks_once_and_survives_duplicate_ticks() {
         let d = tempfile::tempdir().unwrap();
         let (target, writes) = fixture(d.path());
