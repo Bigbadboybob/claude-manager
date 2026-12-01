@@ -30,15 +30,15 @@ out of each other's checkouts; share a checkout only when you mean to.
 Pick the model too. Every spawn names one: the `model=` you pass, else the
 task's default (`metadata.models`, inherited by subtasks), else the compatible
 work-rule model, else the host's
-`[models]` engine default (Claude `claude-opus-5-5`, Codex `gpt-6.1-terra`, the best performance per dollar).
-**Default to Codex Terra; Claude for leads and open design**
-(Owner, 2026-11-10, staffing policy v11). Before staffing anything, ask
+`[models]` engine default (Claude `claude-opus-5-5`, Codex `gpt-6.1-sol` on CM hosts since 2026-12-01; the built-in fallback is `gpt-6.1-terra`).
+**Default to Codex Sol; Opus for leads**
+(Owner, 2026-12-01, staffing policy v13). Before staffing anything, ask
 whether Codex can do it; usually it can:
 
-- **Codex Terra** (`type="codex", model="gpt-6.1-terra"`, the default engine
+- **Codex Sol** (`type="codex", model="gpt-6.1-sol"`, the default engine
   and the `coding` / `math` / `metric` work rules): implementation, tests,
   refactors, debugging, investigations, metrics, math checks and reviews.
-  For work that writes code, start a Codex Terra worker rather than a
+  For work that writes code, start a Codex Sol worker rather than a
   Claude `Agent` subagent.
 - **Codex Luna** (`type="codex", model="gpt-6-luna"`, or `work_kind="busywork"`
   / `"fanout"`): simple work and wide fan-outs. That means mechanical edits,
@@ -50,12 +50,12 @@ whether Codex can do it; usually it can:
   intelligence or attention to detail. Never use Fable.
 - **Full CM Claude sessions**: for leads and coordinators, open-ended design
   or architecture (the `design` / `architecture` rules), and Owner-facing
-  judgment calls. Opus by default (`claude-opus-5-5`, the host default). Use Sonnet (`model="claude-sonnet-5-5"`) only for a session whose
+  judgment calls. Opus by default, and always Opus for leads (`claude-opus-5-5`, the host default). Use Sonnet (`model="claude-sonnet-5-5"`) only for a session whose
   work is plainly simple or routine.
 **Leaders are always Claude** (Owner, 2026-11-21). A session that leads,
 coordinates or manages other sessions runs on Claude (Opus or Fable). Codex
 may own a path (section 13) only when it will not manage or lead other
-sessions. Codex Terra takes leaves that have a written spec and an
+sessions. Codex Sol takes leaves that have a written spec and an
 acceptance test; Codex Luna takes chores.
 
 Set a task default with `create_subtask(model=...)` so a whole subtree
@@ -374,7 +374,7 @@ reservation rule, a retry, a time helper):
   conflicts, chat volume and compose work faster than they add throughput.
 - **Staff by role, not by default:** path owners, integration and "why
   doesn't it run" debugging on a strong Claude model; leaves with a written
-  spec and an acceptance test on Codex Terra; chores on Codex Luna.
+  spec and an acceptance test on Codex Sol; chores on Codex Luna.
 
 ### 13.2 Hot-file leases
 
