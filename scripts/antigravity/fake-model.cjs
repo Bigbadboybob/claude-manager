@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const evidence = process.env.AGY_SMOKE_EVIDENCE;
 if (!evidence) throw Error('AGY_SMOKE_EVIDENCE is required');
+const requestLog = path.join(evidence, 'model-requests.jsonl');
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', chunk => { body += chunk; });
@@ -14,6 +15,9 @@ const server = http.createServer((req, res) => {
     const last = contents.at(-1) || {};
     const declarations = (request.tools || []).flatMap(t => t.functionDeclarations || []);
     const responses = contents.flatMap(c => c.parts || []).filter(p => p.functionResponse);
+    fs.appendFileSync(requestLog, JSON.stringify({url:req.url, contents:contents.length,
+      tools:(request.tools||[]).flatMap(t=>(t.functionDeclarations||[]).map(f=>f.name)),
+      hasFunctionResponse:responses.length>0, last:JSON.stringify(last).slice(0,600)})+'\n');
     // Only retain the fake tool result, never request headers or environment.
     for (const response of responses) {
       fs.appendFileSync(path.join(evidence, 'tool-results.jsonl'), JSON.stringify(response) + '\n');
@@ -25,7 +29,12 @@ const server = http.createServer((req, res) => {
     let part = {text:'CM offline smoke complete'};
     if (!JSON.stringify(last).includes('functionResponse')) {
       const eager = declarations.find(f => /mcp.*claude.manager.*ping/.test(f.name));
-      part = eager ? {functionCall:{name:eager.name,args:{}}}
+      // agy 1.5.21 exposes eager CM tools with a required UI-only
+      // `toolSummary` parameter. Sending `{}` makes agy reject the call
+      // before it reaches the MCP server (the runtime lane timeout). Keep
+      // this fake provider aligned with that schema; the underlying stub
+      // still receives a zero-argument ping.
+      part = eager ? {functionCall:{name:eager.name,args:{toolSummary:'ping'}}}
         : {functionCall:{name:'call_mcp_tool',args:{ServerName:'claude-manager',ToolName:'ping',Arguments:{}}}};
     }
     const output = {candidates:[{content:{role:'model',parts:[part]},finishReason:'STOP',index:0}],

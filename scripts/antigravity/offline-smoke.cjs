@@ -119,6 +119,19 @@ async function teardown(){
     const log=path.join(logs,uid,'cli.log');
     if(fs.existsSync(log))fs.copyFileSync(log,path.join(evidence,uid+'.cli.log'));
   }
+  // Keep enough redacted diagnostic evidence to distinguish model transport,
+  // trust/UI and MCP launcher failures on a lane retry. Never copy OAuth or
+  // CLI-local CSRF values into the one retained runtime log.
+  const redact = text => text.replace(/(oauth|csrf|token|api[_-]?key|authorization|secret)[^\n]*/ig,'$1=<redacted>');
+  const append = (label, file, max=12000) => { try { const body=fs.readFileSync(file,'utf8'); fs.appendFileSync(path.join(evidence,'runtime-diagnostics.log'),`\n=== ${label} ===\n${redact(body.slice(-max))}\n`); } catch {} };
+  append('model requests', path.join(evidence,'model-requests.jsonl'));
+  append('fake model stdout log', path.join(evidence,'fake-model.log'));
+  append('daemon log', path.join(evidence,'daemon.log'));
+  for(const file of fs.readdirSync(evidence).filter(name=>/\.pty$/.test(name))) append(`pty ${file}`,path.join(evidence,file),16000);
+  for(const uid of fs.existsSync(logs)?fs.readdirSync(logs):[]){ if(/^ts-[a-f0-9]+-[a-f0-9]+$/.test(uid)) append(`agy cli ${uid}`,path.join(logs,uid,'cli.log'),16000); }
+  append('mcp launcher',path.join(home,'.cm/mcp/launcher.sh'),16000);
+  append('mcp config',path.join(home,'.gemini/config/mcp_config.json'),16000);
+  append('hooks config',path.join(home,'.gemini/config/hooks.json'),16000);
   fs.rmSync(scratch,{recursive:true,force:true});
   console.log('SMOKE_PASSED='+passed+'\nSMOKE_FAILED='+failed);
 }

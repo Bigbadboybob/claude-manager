@@ -1,0 +1,163 @@
+//! Opt-in, offline harness regressions. Run only via cm-test-isolated with
+//! CM_AGY_NODE and (for the PTY test) CM_AGY_REAL_BINARY set explicitly.
+#![cfg(target_os = "linux")]
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+fn wait_file(path: &std::path::Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            if !text.is_empty() {
+                return text;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no evidence at {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+fn fake_model(dir: &std::path::Path) -> (ChildGuard, String) {
+    let node = std::env::var("CM_AGY_NODE").expect("explicit Node path required");
+    let child = Command::new(node)
+        .arg(repo().join("scripts/antigravity/fake-model.cjs"))
+        .env_clear()
+        .env("AGY_SMOKE_EVIDENCE", dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let guard = ChildGuard(child);
+    let port = wait_file(&dir.join("model-port"));
+    (guard, format!("http://127.0.0.1:{port}"))
+}
+
+#[test]
+#[ignore = "explicit Node binary; run via cm-test-isolated"]
+fn eager_ping_arguments_satisfy_the_agy_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_model, url) = fake_model(dir.path());
+    // agy 1.5.21 adds this required UI summary to an eager MCP tool,
+    // even though the underlying MCP ping takes no arguments.
+    let request = json!({"contents":[{"role":"user","parts":[{"text":"CALLMCP"}]}],
+        "tools":[{"functionDeclarations":[{"name":"mcp_claude-manager_ping",
+            "parameters":{"type":"object","properties":{"toolSummary":{"type":"string"}},"required":["toolSummary"]}}]}]});
+    let mut response = ureq::post(format!(
+        "{url}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+    ))
+    .send_json(request.clone())
+    .unwrap();
+    let text = response.body_mut().read_to_string().unwrap();
+    let answer: Value = serde_json::from_str(text.trim().strip_prefix("data: ").unwrap()).unwrap();
+    let call = &answer["candidates"][0]["content"]["parts"][0]["functionCall"];
+    assert_eq!(call["name"], "mcp_claude-manager_ping");
+    for required in request["tools"][0]["functionDeclarations"][0]["parameters"]["required"]
+        .as_array()
+        .unwrap()
+    {
+        let key = required.as_str().unwrap();
+        assert!(
+            call["args"][key].as_str().is_some_and(|s| !s.is_empty()),
+            "invalid eager call: missing {key}: {call}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "explicit official agy + Node; run via cm-test-isolated, no Python"]
+fn official_agy_calls_eager_node_mcp_ping() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    let node = std::env::var("CM_AGY_NODE").expect("explicit Node path required");
+    let agy = std::env::var("CM_AGY_REAL_BINARY").expect("explicit pinned agy required");
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    fs::create_dir_all(home.join(".gemini/antigravity-cli/cache")).unwrap();
+    fs::write(
+        home.join(".gemini/antigravity-cli/settings.json"),
+        r#"{"modelProvider":"gemini"}"#,
+    )
+    .unwrap();
+    fs::write(home.join(".gemini/antigravity-cli/cache/onboarding.json"), r#"{"onboardingComplete":true,"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":true}"#).unwrap();
+    let stub = dir.path().join("mcp.cjs");
+    fs::write(&stub, include_str!("fixtures/antigravity_mcp_stub.cjs")).unwrap();
+    fs::write(home.join(".gemini/config/mcp_config.json"), serde_json::to_vec(&json!({"mcpServers":{"claude-manager":{
+        "command":node,"args":[stub],"env":{"CM_AGENT_ENGINE":"antigravity"},"tools":{"ping":{"eager":true}}}}})).unwrap()).unwrap();
+    let (_model, url) = fake_model(dir.path());
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 40,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut cmd = CommandBuilder::new(agy);
+    cmd.env_clear();
+    cmd.env("HOME", &home);
+    cmd.env("TMPDIR", dir.path());
+    cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("LANG", "C.UTF-8");
+    cmd.env("GEMINI_API_KEY", "fake-offline-key");
+    cmd.env("GOOGLE_GEMINI_BASE_URL", &url);
+    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    cmd.env("CM_TUI_SESSION_ID", "ts-node-stub-1");
+    cmd.env("AGY_SMOKE_EVIDENCE", dir.path());
+    cmd.cwd(dir.path());
+    cmd.args([
+        "--model",
+        "gemini-4-neon",
+        "--effort",
+        "xhigh",
+        "--dangerously-skip-permissions",
+        "--settings",
+    ]);
+    cmd.arg(json!({"trustedWorkspaces":[dir.path()],"useG1Credits":false,"artifactReviewPolicy":"always-proceed","enableTerminalSandbox":false}).to_string());
+    cmd.args(["-i", "CALLMCP: ping and return own uid"]);
+    let mut child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let drain = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let passed = loop {
+        let result = fs::read_to_string(dir.path().join("tool-results.jsonl")).unwrap_or_default();
+        if result.contains("ts-node-stub-1") && result.contains("pong") {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(pair.master);
+    let _ = drain.join();
+    let result = fs::read_to_string(dir.path().join("tool-results.jsonl")).unwrap_or_default();
+    assert!(passed, "official eager MCP ping failed: {result}");
+    assert!(fs::read_to_string(dir.path().join("mcp-launcher.log"))
+        .unwrap()
+        .contains("tools/call"));
+}
