@@ -413,6 +413,9 @@ pub struct DaemonConfig {
     /// limit clears. Set false and reload config to disable new attempts.
     #[serde(default = "default_claude_limit_recovery")]
     pub claude_limit_recovery: bool,
+    /// Bounded native Codex /fork recovery; applies on the next ticker pass.
+    #[serde(default)]
+    pub codex_recovery: crate::codex_recovery::Config,
     /// Press Escape (never an option) on Claude's usage-limit menu after a
     /// grace, so sessions do not park on it. Independent of
     /// `claude_limit_recovery`, which alone decides whether a session is
@@ -636,6 +639,7 @@ impl Default for DaemonConfig {
         Self {
             session_scope: SessionScope::default(),
             claude_limit_recovery: true,
+            codex_recovery: Default::default(),
             claude_limit_menu_clear: default_claude_limit_menu_clear(),
             memory: MemoryConfig::default(),
             s4_min_write: false,
@@ -952,6 +956,7 @@ mode = "ssh-trust"
         let original = DaemonConfig {
             session_scope: SessionScope::TaskTree,
             claude_limit_recovery: true,
+            codex_recovery: Default::default(),
             claude_limit_menu_clear: false,
             memory: MemoryConfig::default(),
             s4_min_write: true,

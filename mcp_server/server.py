@@ -3452,6 +3452,7 @@ _OUTCOME_FIELDS = (
     "agent_state",
     "pty_idle",
     "startup_failure",
+    "codex_recovery",
 )
 
 
