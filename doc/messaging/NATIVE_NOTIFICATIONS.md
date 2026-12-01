@@ -399,6 +399,39 @@ conversation. Use a fresh Codex session when the new plugin is still absent.
 
 ### Conversation identity and recovery
 
+The daemon's `codex_recovery` path also recovers an ordinary Codex session at a
+failed relay boundary after `serverOverloaded`, or the exact rendered capacity
+refusal immediately above an empty, ready composer on older relays. It keeps
+the operator-input guard and rotation/handoff holds. Workflow participants and
+continuous sessions remain excluded: their schedulers own recovery and holds.
+
+```toml
+[codex_recovery]
+enabled = true
+max_attempts = 3
+backoff_secs = [60, 180, 600]
+```
+
+Capacity attempts wait 1, 3, then 10 minutes from the respective failed turn.
+`max_attempts` is clamped to 1–3; config reload applies to new admissions.
+Each attempt persists its count before native `/fork`, verifies the new
+transcript's `forked_from_id`, then queues one durable native continue notice
+explaining the provider capacity refusal and retained conversation. Only a
+later failed turn after a verified fork can spend another attempt. A later
+successful completed turn rearms the episode; forks, reconnects, new failures
+and daemon restarts do not reset it. Existing lost-continuation recovery keeps
+its immediate, single-attempt policy.
+
+After the final fork fails again, CM raises one self-scoped Owner alert through
+the same durable queue as `notify_user`, naming the session label, uid, error
+and attempt count. A fork that has not bound within 30 seconds stops and alerts
+early with its actual count: an uncertain command is never replayed. A pending
+Owner alert is preserved; recovery escalation waits for that alert to clear.
+The receipt retains the delivered alert ID, so acknowledgment and restart do
+not re-alert the same episode. Attempts and phases are logged; `read_last_turn`
+and `read_session_output` expose `codex_recovery.phase` and `.attempts` from the
+durable receipt. This path does not restart or replace the session process.
+
 Successful durable `thread/start`, `thread/resume`, and `thread/fork` replies track
 the foreground conversation. Ephemeral title jobs and subagent threads are
 excluded. The daemon validates that the reported publisher is in the session's

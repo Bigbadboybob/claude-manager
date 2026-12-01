@@ -3490,6 +3490,9 @@ pub fn resolve_authorized_session(
                 && session.continuous_task_id.is_none() && !session.last_exit.kernel_set()
                 && !state.restarting && !state.draining && state.config.claude_limit_recovery
                 && !crate::rotation::in_progress(&p.session_uid) && !crate::handoff::in_progress(&p.session_uid),
+            "codex_recovery": if session.session_type == "codex" {
+                state.daemon_sessions_path.as_deref().and_then(|base| crate::codex_recovery::status(base, &p.session_uid))
+            } else { None },
             "idle": idle,
             "pty_idle": pty_idle,
             "agent_state": agent_state,
@@ -24786,6 +24789,7 @@ mod tests {
             s.config = crate::config::DaemonConfig {
                 session_scope: crate::config::SessionScope::TaskTree,
                 claude_limit_recovery: true,
+                codex_recovery: Default::default(),
                 claude_limit_menu_clear: true,
                 memory: Default::default(),
                 s4_min_write: false,

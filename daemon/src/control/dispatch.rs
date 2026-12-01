@@ -11880,6 +11880,7 @@ mod tests {
             st.config = crate::config::DaemonConfig {
                 session_scope: crate::config::SessionScope::TaskTree,
                 claude_limit_recovery: true,
+                codex_recovery: Default::default(),
                 claude_limit_menu_clear: true,
                 memory: Default::default(),
                 s4_min_write: false,
@@ -12020,6 +12021,7 @@ mod tests {
         st.config = crate::config::DaemonConfig {
             session_scope: crate::config::SessionScope::TaskTree,
             claude_limit_recovery: true,
+            codex_recovery: Default::default(),
             claude_limit_menu_clear: true,
                 memory: Default::default(),
             s4_min_write: false,
