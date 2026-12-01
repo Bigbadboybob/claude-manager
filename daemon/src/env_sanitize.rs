@@ -56,12 +56,18 @@ const LEAKED_SESSION_VARS: &[&str] = &[
 /// Remove every leaked session-identity var from this process's
 /// environment. Returns the names that were actually present (for the
 /// startup log), so a daemon launched from a clean shell logs nothing.
-pub fn scrub_inherited_session_env() -> Vec<&'static str> {
+pub fn scrub_inherited_session_env() -> Vec<String> {
     let mut scrubbed = Vec::new();
     for name in LEAKED_SESSION_VARS {
         if std::env::var_os(name).is_some() {
             std::env::remove_var(name);
-            scrubbed.push(*name);
+            scrubbed.push((*name).to_string());
+        }
+    }
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("ANTIGRAVITY_") {
+            std::env::remove_var(&name);
+            scrubbed.push(name.to_string_lossy().into_owned());
         }
     }
     scrubbed
@@ -76,16 +82,18 @@ mod tests {
     #[test]
     fn scrubs_only_present_identity_vars_and_reports_them() {
         std::env::set_var("CLAUDE_CODE_SESSION_ID", "64b95f94-dead-beef");
+        std::env::set_var("ANTIGRAVITY_UNKNOWN_FUTURE_SESSION_MARKER", "fake");
         std::env::set_var("CLAUDE_CODE_CHILD_SESSION", "1");
         std::env::remove_var("CLAUDE_CODE_MESSAGING_SOCKET");
 
         let scrubbed = scrub_inherited_session_env();
 
-        assert!(scrubbed.contains(&"CLAUDE_CODE_SESSION_ID"));
-        assert!(scrubbed.contains(&"CLAUDE_CODE_CHILD_SESSION"));
-        assert!(!scrubbed.contains(&"CLAUDE_CODE_MESSAGING_SOCKET"));
+        assert!(scrubbed.iter().any(|n| n == "CLAUDE_CODE_SESSION_ID"));
+        assert!(scrubbed.iter().any(|n| n == "CLAUDE_CODE_CHILD_SESSION"));
+        assert!(!scrubbed.iter().any(|n| n == "CLAUDE_CODE_MESSAGING_SOCKET"));
         assert!(std::env::var_os("CLAUDE_CODE_SESSION_ID").is_none());
         assert!(std::env::var_os("CLAUDE_CODE_CHILD_SESSION").is_none());
+        assert!(std::env::var_os("ANTIGRAVITY_UNKNOWN_FUTURE_SESSION_MARKER").is_none());
 
         // Idempotent: a second scrub finds nothing.
         assert!(scrub_inherited_session_env().is_empty());

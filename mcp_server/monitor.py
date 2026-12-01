@@ -387,7 +387,11 @@ def _edge_passed(baseline: dict, engine: str, tpath: str | None,
 
 
 def _parser_for(engine: str):
-    return transcripts_codex if engine == "codex" else transcripts_claude
+    if engine == "codex":
+        return transcripts_codex
+    if engine in {"claude", "claude-code"}:
+        return transcripts_claude
+    raise ValueError(f"{engine} transcript reading/monitoring is not supported in slice 1")
 
 
 def _read_all_messages(engine: str, path: str, generation: int):

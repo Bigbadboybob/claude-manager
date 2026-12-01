@@ -1458,6 +1458,11 @@ pub struct DaemonSession {
 /// extension-less value so the manifest records "no transcript yet"
 /// honestly rather than guessing.
 pub fn transcript_id_from_path(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if p.file_name()?.to_str()? == "transcript_full.jsonl" {
+        let id = p.parent()?.parent()?.parent()?.file_name()?.to_str()?;
+        return crate::antigravity::transcript_path(id).filter(|expected| expected.as_path() == p).map(|_| id.to_string());
+    }
     let stem = std::path::Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())?;

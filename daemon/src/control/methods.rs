@@ -45,6 +45,9 @@ use crate::control::protocol::{Caller, ErrorCode};
 use crate::session::{DaemonExitStatus, PendingSession, SpawnParams};
 use crate::state::DaemonState;
 
+#[path = "antigravity_reports.rs"]
+mod antigravity_reports;
+
 /// Standard-padded base64. Matches `control::stream`'s encoding so
 /// `read_session_output` bytes decode the same way TUI-side as
 /// streamed attach bytes.
@@ -697,7 +700,12 @@ fn start_session_with_origin(
     // documented format" so a typo / off-by-one bug surfaces
     // loudly. Format: `ts-<hex>-<hex>` (see
     // `tui/src/app.rs::new_session_uid`).
-    if !is_valid_session_type(&p.session_type) {
+    if p.session_type == "antigravity" {
+        let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
+        crate::antigravity::require_enabled(&config).map_err(|e| (ErrorCode::InvalidParams, e))?;
+        if !local_mcp_spawn { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("raw/picker launch; use start_session(type=antigravity)"))); }
+    }
+    if p.session_type != "antigravity" && !is_valid_session_type(&p.session_type) {
         return Err((
             ErrorCode::InvalidParams,
             format!(
@@ -2026,6 +2034,7 @@ pub fn interrupt_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value, ca
             return_auth_error_if_denied_with_state(decision, caller, uid, Some(&state))?;
         }
         let session = state.sessions.get(uid).ok_or((ErrorCode::NotFound, "session not found".into()))?;
+        if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("interrupt"))); }
         if !matches!(session.session_type.as_str(), "codex" | "claude-code") || session.last_exit.kernel_set() {
             return Err((ErrorCode::Conflict, "interrupt requires a live agent session".into()));
         }
@@ -2306,6 +2315,7 @@ pub fn send_input(
                 format!("session '{}' not in daemon registry", p.session_uid),
             )
         })?;
+        if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("send_input"))); }
         if p.expected_pid.is_some_and(|pid| session.pid as i64 != pid || session.holder_incarnation != p.expected_incarnation) {
             return Err((ErrorCode::Conflict, "session incarnation changed".into()));
         }
@@ -3096,6 +3106,8 @@ pub fn list_sessions(
             "label": session.title,
             "name_revision": state.messaging_names.get(uid).map(|n|n.revision),
             "type": session.session_type,
+            "transcript_path": session.transcript_path,
+            "transcript_id": session.transcript_path.as_deref().and_then(crate::session::transcript_id_from_path),
             "kind": if session.session_type == "bash" { "shell" } else { "agent" },
             "model": session.model,
             "model_source": session.model_source,
@@ -3568,6 +3580,9 @@ pub fn session_agent_report(
     if params.to_string().len() > 256 * 1024 {
         return Err((ErrorCode::InvalidParams, "agent report exceeds 256 KiB".into()));
     }
+    if params.get("kind").and_then(Value::as_str) == Some("antigravity_hook") {
+        return antigravity_reports::agent_report(state_arc, params, caller_uid);
+    }
     let p: SessionAgentReportParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("session.agent_report params: {e}")))?;
     if caller_uid.is_some_and(|uid| uid != p.session_uid) {
@@ -3694,6 +3709,7 @@ pub fn session_turn_ended(
             format!("session '{}' not in daemon registry", p.session_uid),
         )
     })?;
+    if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("turn control"))); }
     if session.session_type == "claude-code" {
         let applied = session.agent_state.lock().unwrap_or_else(|p| p.into_inner()).apply(
                 crate::agent_state::Report::Hook {
@@ -3765,6 +3781,7 @@ fn same_conversation_moved(current: Option<&str>, reported: &str) -> bool {
 
 fn rebind_reported_transcript(state: &mut DaemonState, session_uid: &str, reported: Option<&str>) {
     let Some(session) = state.sessions.get(session_uid) else { return; };
+    if session.session_type == "antigravity" { return; } // only the validated agy report may bind
     // fix-stale-resume: refresh the recorded resume key from the hook's
     // report. Unlike `session.set_transcript_path` (Operator-only, because
     // the TUI is authoritative for path conventions) this is a SELF-report
@@ -4157,6 +4174,7 @@ pub fn set_workflow_context(
             }));
         }
     };
+    if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("workflow binding"))); }
     crate::continuous::adoption::session_available(&p.uid)?;
     if session.continuous_task_id.is_some() && p.workflow_run_id.is_some() {
         return Err((ErrorCode::Conflict, "session belongs to a continuous task".into()));
@@ -4311,7 +4329,9 @@ fn engine_str(session_type: &str) -> &'static str {
     match session_type {
         "codex" => "codex",
         "bash" => "bash",
-        _ => "claude-code",
+        "antigravity" => "antigravity",
+        "claude" | "claude-code" => "claude-code",
+        _ => "unknown",
     }
 }
 
@@ -7024,7 +7044,8 @@ fn capture_outgoing_last_message(
         .and_then(|ws| ws.worktree_path.clone())?;
     let engine = match ctx.session_type.as_str() {
         "codex" => crate::workflow::toml_schema::Engine::Codex,
-        _ => crate::workflow::toml_schema::Engine::ClaudeCode,
+        "claude" | "claude-code" => crate::workflow::toml_schema::Engine::ClaudeCode,
+        _ => return None,
     };
     crate::workflow::transcript::last_message(&engine, &worktree, sid)
 }
@@ -10326,19 +10347,24 @@ fn start_agent_with_context(
             .snapshot.clone();
         snapshot
     };
-    let mut selection = staffing.policy.select(
+    let mut selection = if params.get("type").and_then(Value::as_str) == Some("antigravity") {
+        let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
+        crate::antigravity::require_enabled(&config).map_err(|e| (ErrorCode::InvalidParams, e))?;
+        if operator_launch.is_some() || p.work_kind.is_some() { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("staffing/operator launch"))); }
+        crate::staffing::Decision { engine: "antigravity".into(), rule_model: None, note: None }
+    } else { staffing.policy.select(
         params.get("type").and_then(Value::as_str),
         p.model.as_deref().filter(|s| !s.trim().is_empty()),
         p.work_kind.as_deref(), chrono::Utc::now(),
-    ).map_err(|e| (ErrorCode::InvalidParams, e))?;
-    p.type_ = selection.engine;
+    ).map_err(|e| (ErrorCode::InvalidParams, e))? };
+    p.type_ = selection.engine.clone();
     // H3: drain gate FIRST — while the operator is draining for a
     // restart, minting new sessions is exactly what must not happen
     // (they'd be killed moments later, possibly before first turn).
     refuse_if_draining(state_arc, "mcp_start_session")?;
     // Type validation BEFORE the caller lookup so a bogus type
     // surfaces InvalidParams without needing a live caller.
-    if !is_valid_session_type(&p.type_) {
+    if p.type_ != "antigravity" && !is_valid_session_type(&p.type_) {
         return Err((
             ErrorCode::InvalidParams,
             format!(
@@ -10744,7 +10770,7 @@ fn start_agent_with_context(
     // child the CALLER's own task prompt would re-execute the parent's
     // task. Auto-delivery is for the propose-then-launch flow, where
     // the caller names the task it wants run.
-    let autodelivery_eligible = matches!(p.type_.as_str(), "claude-code" | "codex");
+    let autodelivery_eligible = matches!(p.type_.as_str(), "claude-code" | "codex" | "antigravity");
     let (effective_prompt, prompt_source): (Option<String>, &'static str) = match caller_prompt {
         Some(text) => (Some(text), "caller"),
         None => match p.task_id.as_deref().filter(|_| autodelivery_eligible) {
@@ -10914,7 +10940,13 @@ fn start_agent_with_context(
         let p = st.config.mcp_server_path.clone();
         if p.trim().is_empty() { None } else { Some(p) }
     };
-    let (program, argv_tail, pinned_session_id) = crate::mcp_config::build_args(
+    let (program, argv_tail, pinned_session_id) = if p.type_ == "antigravity" {
+        let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
+        crate::antigravity::launch(&config, &session_uid, &working_dir,
+            resolved_model.as_ref().map(|(m, _)| m.as_str()).unwrap_or(crate::antigravity::MODEL),
+            resolved_effort.as_ref().map(|(e, _)| e.as_str()).unwrap_or(crate::antigravity::EFFORT),
+            configured_mcp_server_path.as_deref()).map_err(|e| (ErrorCode::InvalidParams, e))?
+    } else { crate::mcp_config::build_args(
         &p.type_,
         &session_uid,
         None,
@@ -10923,7 +10955,7 @@ fn start_agent_with_context(
         resolved_model.as_ref().map(|(m, _)| m.as_str()),
         resolved_effort.as_ref().map(|(e, _)| e.as_str()),
     )
-    .map_err(|e| (ErrorCode::Internal, format!("build_args: {}", e)))?;
+    .map_err(|e| (ErrorCode::Internal, format!("build_args: {}", e)))? };
 
     // Sub-2b-3 review-fix #1: wrap argv with systemd-run when
     // the caller carries a cap. Mirrors the TUI's
@@ -10952,7 +10984,8 @@ fn start_agent_with_context(
 
     // Build env: daemon-injected pins plus nothing else (no workflow meta —
     // mcp_start_session agents aren't workflow participants).
-    let env_map = crate::mcp_config::build_env(&session_uid, None);
+    let mut env_map = crate::mcp_config::build_env(&session_uid, None);
+    if p.type_ == "antigravity" { crate::antigravity::add_env(&mut env_map); }
     let env_obj: serde_json::Map<String, Value> = env_map
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
@@ -11062,7 +11095,7 @@ fn start_agent_with_context(
                         // bash is a real shell — `\n` is the correct submit.
                         let is_tui_agent = matches!(
                             s.session_type.as_str(),
-                            "codex" | "claude-code"
+                            "codex" | "claude-code" | "antigravity"
                         );
                         (s.input_handle(), s.fanout.clone(), is_tui_agent)
                     })
@@ -11562,6 +11595,7 @@ fn compose_daemon_spawn_params_launch(
     model: &Resolved,
     effort: &Resolved,
 ) -> MethodResult {
+    if engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("picker/resume/fork launch"))); }
     // P-2: prefer the daemon's configured `mcp_server_path` so the
     // written MCP config points at the server on the daemon's host.
     let configured_mcp_server_path: Option<String> = {
@@ -12470,6 +12504,7 @@ fn compose_restore_params_launch(
     task_models: Option<&TaskModelCache>,
     fork: bool,
 ) -> MethodResult {
+    if e.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("resume/revive/restore"))); }
     crate::continuous::retirement::ensure_open(&e.uid).map_err(|err| (ErrorCode::Conflict, err.to_string()))?;
     let mut continuous = TaskDefaults::default();
     if let Some(id) = &e.continuous_task_id {
@@ -14700,6 +14735,7 @@ pub fn report_done(
                 ),
             )
         })?;
+        if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("report_done"))); }
         if session.session_type == "bash" {
             return Err((ErrorCode::InvalidParams,
                 "agent_only: report_done requires an agent; bash is a shell, whose commands complete by exiting".into()));
@@ -17055,6 +17091,7 @@ pub fn create_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value) -> Me
             format!("invalid session uid '{}' (expected ts-<hex>-<hex>)", p.uid),
         ));
     }
+    if p.engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("picker launch"))); }
     if !is_valid_session_type(&p.engine) {
         return Err((
             ErrorCode::InvalidParams,
@@ -17262,6 +17299,7 @@ pub fn snapshot_control(state: &Arc<Mutex<DaemonState>>, params: &Value) -> Meth
         let engine = match session.session_type.as_str() {
             "claude-code" => crate::workflow::toml_schema::Engine::ClaudeCode,
             "codex" => crate::workflow::toml_schema::Engine::Codex,
+            "antigravity" => return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("snapshots"))),
             _ => {
                 return Err((
                     ErrorCode::InvalidParams,
@@ -17317,6 +17355,7 @@ pub fn list_workspace_transcripts(state: &Arc<Mutex<DaemonState>>, params: &Valu
         .get("engine")
         .and_then(Value::as_str)
         .ok_or((ErrorCode::InvalidParams, "engine required".into()))?;
+    if engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("transcript picker"))); }
     let worktree = {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         st.workspaces
@@ -17355,6 +17394,7 @@ pub fn add_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value) -> Metho
             format!("invalid session uid '{}' (expected ts-<hex>-<hex>)", p.uid),
         ));
     }
+    if p.engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("picker/resume launch"))); }
     if !is_valid_session_type(&p.engine) {
         return Err((
             ErrorCode::InvalidParams,
@@ -19473,6 +19513,7 @@ fn resolve_fork_source(state: &DaemonState, uid: &str) -> Result<ForkSource, (Er
                 format!("session '{}' is not known to this daemon", uid),
             ));
         };
+    if engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("fork"))); }
     if !matches!(engine.as_str(), "claude-code" | "codex") {
         return Err((
             ErrorCode::InvalidParams,
@@ -21463,6 +21504,9 @@ pub fn filed_task_defaults(
 ) -> Result<(Option<Value>, Option<Value>), (ErrorCode, String)> {
     let invalid = |e: String| (ErrorCode::InvalidParams, e);
     let model_engine = model_engine.map(str::trim).filter(|e| !e.is_empty());
+    if model_engine == Some("antigravity") {
+        return Err(invalid(crate::antigravity::unsupported("task defaults")));
+    }
     let model = model.filter(|m| !m.trim().is_empty());
     let effort = effort.filter(|e| !e.trim().is_empty());
     let (slot, models) = match model {
@@ -24809,6 +24853,7 @@ mod tests {
                 notify_command: None,
                 codex_inline_scrollback: true,
                 models: Default::default(),
+                antigravity: Default::default(),
             };
             Arc::new(Mutex::new(s))
         };
@@ -27391,6 +27436,7 @@ while True:
     }
 
     include!("adoption_tests.rs");
+    include!("antigravity_tests.rs");
 
     fn make_state_arc() -> Arc<Mutex<DaemonState>> {
         Arc::new(Mutex::new(DaemonState::new()))

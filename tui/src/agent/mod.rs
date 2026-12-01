@@ -133,13 +133,13 @@ pub trait Agent: Send + Sync {
 }
 
 /// Pick the right `Agent` for a session's `session_type` string ("claude"
-/// or "codex"). Anything else (notably "bash") returns the Claude impl;
-/// callers must not invoke trait methods on bash sessions — they have no
-/// transcript to parse.
-pub fn agent_for(session_type: &str) -> &'static dyn Agent {
+/// or "codex"). Shells and unsupported engines have no strategy; callers
+/// surface a refusal instead of parsing their files as Claude transcripts.
+pub fn agent_for(session_type: &str) -> Option<&'static dyn Agent> {
     match session_type {
-        "codex" => &CodexAgent,
-        _ => &ClaudeCodeAgent,
+        "codex" => Some(&CodexAgent),
+        "claude" | "claude-code" => Some(&ClaudeCodeAgent),
+        _ => None, // antigravity transcript/control support arrives in slice 2
     }
 }
 

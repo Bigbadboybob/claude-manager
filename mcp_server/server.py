@@ -63,10 +63,10 @@ from mcp_server.transcripts.types import Role
 from mcp_server.transcripts import stream as transcript_stream
 from mcp_server.monitor import (
     last_assistant_message,
-    _last_assistant,
+    _last_assistant as _last_assistant,
     _monitor_sessions,
     _parser_for,
-    _read_all_messages,
+    _read_all_messages as _read_all_messages,
     _READ_ALL_LIMIT,
     _session_status,
     engine_state,
@@ -96,7 +96,7 @@ async def _lifespan(_server):
         if not os.environ.get("CM_TUI_SESSION_ID"):
             return
         if ((_server.channel or os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"))
-                and os.environ.get("CM_AGENT_ENGINE") != "codex"):
+                and os.environ.get("CM_AGENT_ENGINE") not in {"codex", "antigravity"}):
             from mcp_server.native_claude import run
             started["bridge"] = asyncio.create_task(
                 run(_server.channel), name="cm-native-notifications")
@@ -2546,7 +2546,8 @@ async def start_session(
     that no worker was created.
 
     Args:
-        type: "claude-code", "codex", or "bash". Omit for the cached Owner
+        type: "claude-code", "codex", "bash", or host-opt-in "antigravity"
+            (fresh launches only; no wait or monitor support yet). Omit for the cached Owner
             staffing policy (ping().staffing); an explicit type or model wins.
             work_kind may be math, design, architecture, metric, coding, fanout or busywork.
             Model order: explicit model, task default, matching rule, host default.
@@ -2747,6 +2748,8 @@ async def start_session(
           subtask and its fresh checkout, whatever `wait` is.
 
     """
+    if type == "antigravity" and (wait or schema is not None or hire or poc_of):
+        return {"error": "invalid_params", "message": "antigravity waits, schema and org setup are not supported in slice 1"}
     if type == "bash" and schema is not None:
         return shell_refusal("start_session(schema=...)")
     if not label.strip():
@@ -2919,6 +2922,8 @@ async def start_session(
 
     if not wait:
         spawn_uid = spawn.get("session_uid") if isinstance(spawn, dict) else None
+        if type == "antigravity" and notify_on_done and delivered_a_prompt:
+            spawn["monitor"] = {"error": "unsupported_engine", "message": "antigravity monitoring is not supported in slice 1"}
         if (
             notify_on_done
             and spawn_uid
@@ -2926,7 +2931,7 @@ async def start_session(
             # will run and finish, so it deserves the same wake-me-up
             # monitor a caller-supplied prompt gets.
             and delivered_a_prompt
-            and type != "bash"
+            and type not in {"bash", "antigravity"}
         ):
             try:
                 spawn["monitor"] = async_monitor.register_monitor(
@@ -5488,6 +5493,8 @@ def _infer_model_engine(model: str) -> str | None:
     """The engine a model id obviously belongs to (mirrors the daemon's
     ``models::infer_engine`` family rules), else None."""
     lower = model.strip().lower()
+    if lower.startswith("gemini-"):
+        return "antigravity"
     words = re.split(r"[-./:@]", lower)
     first = words[0] if words else ""
     if lower.startswith("claude") or first in ("opus", "sonnet", "haiku", "fable"):
@@ -5505,6 +5512,8 @@ def _task_model_slot(model: str, model_engine: str | None) -> tuple[str | None, 
     engine the model id names."""
     slots = {"claude-code": "claude", "claude": "claude", "codex": "codex"}
     inferred = _infer_model_engine(model)
+    if inferred == "antigravity" or model_engine == "antigravity":
+        return None, "antigravity task model defaults are not supported in slice 1"
     if model_engine:
         slot = slots.get(model_engine.strip())
         if slot is None:

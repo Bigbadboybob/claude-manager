@@ -60,6 +60,9 @@ pub struct ModelConfig {
     pub claude: String,
     /// Default for codex sessions.
     pub codex: String,
+    pub antigravity: String,
+    pub antigravity_choices: Vec<String>,
+    pub antigravity_effort: String,
     /// Presets offered for claude sessions.
     pub claude_choices: Vec<String>,
     /// Presets offered for codex sessions.
@@ -75,6 +78,9 @@ impl Default for ModelConfig {
         Self {
             claude: DEFAULT_CLAUDE_MODEL.into(),
             codex: DEFAULT_CODEX_MODEL.into(),
+            antigravity: crate::antigravity::MODEL.into(),
+            antigravity_choices: vec![crate::antigravity::MODEL.into()],
+            antigravity_effort: crate::antigravity::EFFORT.into(),
             claude_choices: vec![
                 DEFAULT_CLAUDE_MODEL.into(),
                 "claude-sonnet-5-5".into(),
@@ -107,6 +113,9 @@ impl ModelConfig {
                 validate_model(value).map_err(|e| format!("{key}: {e}"))?;
             }
         }
+        validate_model(&self.antigravity)?;
+        for model in &self.antigravity_choices { validate_model(model)?; }
+        validate_effort("antigravity", &self.antigravity_effort)?;
         validate_effort("claude", &self.claude_effort).map_err(|e| format!("models.claude_effort: {e}"))?;
         validate_effort("codex", &self.codex_effort).map_err(|e| format!("models.codex_effort: {e}"))?;
         Ok(())
@@ -116,7 +125,9 @@ impl ModelConfig {
     pub fn effort_for(&self, engine: &str) -> Option<&str> {
         match engine_key(engine)? {
             "claude" => Some(self.claude_effort.as_str()),
-            _ => Some(self.codex_effort.as_str()),
+            "codex" => Some(self.codex_effort.as_str()),
+            "antigravity" => Some(self.antigravity_effort.as_str()),
+            _ => None,
         }
     }
 
@@ -124,7 +135,9 @@ impl ModelConfig {
     pub fn default_for(&self, engine: &str) -> Option<&str> {
         match engine_key(engine)? {
             "claude" => Some(self.claude.as_str()),
-            _ => Some(self.codex.as_str()),
+            "codex" => Some(self.codex.as_str()),
+            "antigravity" => Some(self.antigravity.as_str()),
+            _ => None,
         }
     }
 
@@ -132,7 +145,9 @@ impl ModelConfig {
     pub fn choices_for(&self, engine: &str) -> Vec<String> {
         let (default, list) = match engine_key(engine) {
             Some("claude") => (&self.claude, &self.claude_choices),
-            Some(_) => (&self.codex, &self.codex_choices),
+            Some("codex") => (&self.codex, &self.codex_choices),
+            Some("antigravity") => (&self.antigravity, &self.antigravity_choices),
+            Some(_) => return Vec::new(),
             None => return Vec::new(),
         };
         let mut out = vec![default.clone()];
@@ -202,7 +217,7 @@ pub fn validate_effort(engine: &str, effort: &str) -> Result<String, String> {
 /// Codex takes it as a config override; the value is TOML-quoted.
 pub fn effort_args(engine: &str, effort: &str) -> Vec<String> {
     match engine_key(engine) {
-        Some("claude") => vec!["--effort".into(), effort.into()],
+        Some("claude" | "antigravity") => vec!["--effort".into(), effort.into()],
         Some(_) => vec!["-c".into(), format!("model_reasoning_effort=\"{effort}\"")],
         None => Vec::new(),
     }
@@ -213,7 +228,7 @@ pub fn effort_args(engine: &str, effort: &str) -> Vec<String> {
 /// override after a `-c` / `--config` for codex (quoted or bare).
 pub fn argv_effort(engine: &str, argv: &[String]) -> Option<String> {
     match engine_key(engine)? {
-        "claude" => argv.iter().enumerate().find_map(|(i, a)| {
+        "claude" | "antigravity" => argv.iter().enumerate().find_map(|(i, a)| {
             if a == "--effort" {
                 argv.get(i + 1).cloned()
             } else {
@@ -322,6 +337,7 @@ pub fn engine_key(engine: &str) -> Option<&'static str> {
     match engine.trim() {
         "claude-code" | "claude" => Some("claude"),
         "codex" => Some("codex"),
+        "antigravity" => Some("antigravity"),
         _ => None,
     }
 }
@@ -359,7 +375,7 @@ pub fn validate_model(model: &str) -> Result<String, String> {
 /// The argv words that select `model` for `engine` (empty for bash).
 pub fn model_args(engine: &str, model: &str) -> Vec<String> {
     match engine_key(engine) {
-        Some("claude") => vec!["--model".into(), model.into()],
+        Some("claude" | "antigravity") => vec!["--model".into(), model.into()],
         Some(_) => vec!["-m".into(), model.into()],
         None => Vec::new(),
     }
@@ -371,7 +387,7 @@ pub fn model_args(engine: &str, model: &str) -> Vec<String> {
 /// the pair is looked for anywhere in it.
 pub fn argv_model<'a>(engine: &str, argv: &'a [String]) -> Option<&'a str> {
     let flags: &[&str] = match engine_key(engine)? {
-        "claude" => &["--model"],
+        "claude" | "antigravity" => &["--model"],
         _ => &["-m", "--model"],
     };
     argv.iter().enumerate().find_map(|(i, a)| {
@@ -474,6 +490,7 @@ pub fn infer_engine(model: &str) -> Option<&'static str> {
         return Some("codex");
     }
     let lower = m.to_ascii_lowercase();
+    if lower.starts_with("gemini-") { return Some("antigravity"); }
     let first = lower.split(['-', '.', '/', ':', '@']).next().unwrap_or("");
     if lower.starts_with("claude") || ["opus", "sonnet", "haiku", "fable"].contains(&first) {
         return Some("claude");
@@ -509,6 +526,9 @@ pub fn check_engine(engine: &str, model: &str) -> Result<(), String> {
 /// can't place needs `model_engine`.
 pub fn task_model_slot(model: &str, model_engine: Option<&str>) -> Result<(&'static str, String), String> {
     let model = validate_model(model)?;
+    if model_engine.is_some_and(|e| e.trim() == "antigravity") || infer_engine(&model) == Some("antigravity") {
+        return Err(crate::antigravity::unsupported("task model defaults"));
+    }
     match model_engine.map(str::trim).filter(|e| !e.is_empty()) {
         Some(e) => {
             let slot = engine_key(e).ok_or_else(|| format!("model_engine must be \"claude\" or \"codex\", not '{e}'"))?;
@@ -654,6 +674,7 @@ pub fn session_transcript(
     }
     let id = transcript_id.map(str::trim).filter(|id| !id.is_empty())?;
     match engine_key(engine)? {
+        "antigravity" => None, // resume and transcript parsing arrive in later slices
         "claude" => crate::transcript_detect::claude_transcript_path(worktree?, id).filter(|p| p.is_file()),
         _ => {
             let uuid = crate::session::codex_rollout_uuid_from_stem(id).unwrap_or_else(|| id.to_string());

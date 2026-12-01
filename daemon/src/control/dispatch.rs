@@ -11902,6 +11902,7 @@ mod tests {
                 notify_command: None,
                 codex_inline_scrollback: true,
                 models: Default::default(),
+                antigravity: Default::default(),
             };
         }
         let resp = dispatch_request(
@@ -12042,6 +12043,7 @@ mod tests {
             notify_command: None,
             codex_inline_scrollback: true,
             models: Default::default(),
+                antigravity: Default::default(),
         };
     }
 

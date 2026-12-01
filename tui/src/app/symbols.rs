@@ -26,6 +26,7 @@ pub(crate) fn engine_name(session_type: &str) -> &str {
     match session_type {
         "claude" | "claude-code" => "claude",
         "bash" => "shell",
+        "antigravity" => "agy",
         other => other,
     }
 }

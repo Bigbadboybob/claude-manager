@@ -551,7 +551,9 @@ fn engine_str(session_type: &str) -> &'static str {
     match session_type {
         "codex" => "codex",
         "bash" => "bash",
-        _ => "claude-code",
+        "antigravity" => "antigravity",
+        "claude" | "claude-code" => "claude-code",
+        _ => "unknown",
     }
 }
 
@@ -559,7 +561,7 @@ fn resolve_live_path(ws: &Workspace, ts: &TerminalSession) -> Option<String> {
     if ts.session_type == "bash" { return None; }
     let sid = ts.transcript_id.as_deref()?;
     let wt = ws.worktree_path.as_deref()?;
-    let agent = agent::agent_for(&ts.session_type);
+    let agent = agent::agent_for(&ts.session_type)?;
     let ctx = agent::AgentCtx {
         ts,
         worktree_path: wt,
@@ -839,7 +841,7 @@ pub fn send_input(app: &mut App, caller_uid: &str, params: &Value) -> MethodResu
             .map_err(|e| (ErrorCode::Internal, format!("shell input: {e}")))?;
         return Ok(json!({"ok": true, "kind": "shell", "submitted": true}));
     }
-    let agent = agent::agent_for(&session_type);
+    let agent = agent::agent_for(&session_type).ok_or((ErrorCode::InvalidParams, format!("{session_type} prompt control is not supported in slice 1")))?;
     let wt = app.workspaces[wi]
         .worktree_path
         .clone()

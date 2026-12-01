@@ -122,6 +122,8 @@ pub enum Decision {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
+    /// Third engines cannot participate until their workflow slice.
+    UnsupportedEngine,
     /// Run is paused. Pollers skip paused runs until resumed.
     Paused,
     /// Run has no active role (transient state during start/stop).
@@ -343,11 +345,13 @@ fn codex_session_id_from_path(path: &Path) -> Option<String> {
 pub fn resolve_existing_sid(session_type: &str, transcript_path: &str) -> Option<String> {
     if session_type == "codex" {
         codex_session_id_from_path(Path::new(transcript_path))
-    } else {
+    } else if matches!(session_type, "claude" | "claude-code") {
         Path::new(transcript_path)
             .file_stem()
             .and_then(|s| s.to_str())
             .map(str::to_string)
+    } else {
+        None
     }
 }
 
@@ -884,7 +888,7 @@ impl WorkflowPoller {
                     for role in workflow.roles.keys() {
                         let st = resolve_role_session_type(&state, &run, role)
                             .unwrap_or_else(|| "claude-code".to_string());
-                        role_engines.insert(role.clone(), engine_for_session_type(&st));
+                        role_engines.insert(role.clone(), engine_for_session_type(&st)?);
                     }
                     Some(Work {
                         run_id: run.run_id.clone(),
@@ -1064,7 +1068,9 @@ impl WorkflowPoller {
             .get(active)
             .map(|s| s.as_str())
             .unwrap_or("claude-code");
-        let engine = engine_for_session_type(session_type);
+        let Some(engine) = engine_for_session_type(session_type) else {
+            return Decision::Skip { run_id: snap.run_id.clone(), reason: SkipReason::UnsupportedEngine };
+        };
         // F1: read baseline from the most recent history entry
         // for the active role — matches the former TUI controller's
         // use of `active_assistant_start_count()`. Pre-fix the daemon
@@ -1199,7 +1205,10 @@ impl WorkflowPoller {
                 .get(role)
                 .map(|s| s.as_str())
                 .unwrap_or("claude-code");
-            role_engines.insert(role.clone(), engine_for_session_type(st));
+            let Some(engine) = engine_for_session_type(st) else {
+                return Decision::Skip { run_id: snap.run_id.clone(), reason: SkipReason::UnsupportedEngine };
+            };
+            role_engines.insert(role.clone(), engine);
         }
         let resolver = DaemonWorkflowResolver {
             run: &snap.run,
@@ -1688,12 +1697,12 @@ pub fn resolve_role_session_type(
 
 /// Map a `TerminalSession.session_type` string to an `Engine`.
 /// Mirrors `tui/src/app.rs::engine_for_session_type` exactly — the
-/// parity test pins this. Default is ClaudeCode for any unknown
-/// value (matches the TUI's permissive default).
-fn engine_for_session_type(session_type: &str) -> Engine {
+/// parity test pins this. Unsupported engines cannot participate.
+fn engine_for_session_type(session_type: &str) -> Option<Engine> {
     match session_type {
-        "codex" => Engine::Codex,
-        _ => Engine::ClaudeCode,
+        "codex" => Some(Engine::Codex),
+        "claude" | "claude-code" => Some(Engine::ClaudeCode),
+        _ => None,
     }
 }
 

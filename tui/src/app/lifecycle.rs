@@ -1672,7 +1672,7 @@ impl App {
         let Some(wt) = ws.worktree_path.as_deref() else {
             return;
         };
-        let agent = crate::agent::agent_for(&ts.session_type);
+        let Some(agent) = crate::agent::agent_for(&ts.session_type) else { return; };
         let ctx = crate::agent::AgentCtx { ts, worktree_path: wt };
         let Some(path) = agent.transcript_path(ctx) else {
             return;
@@ -2696,6 +2696,10 @@ impl App {
         };
         let Some(ws) = self.workspaces.get(wi) else { return };
         let Some(ts) = ws.sessions.get(si) else { return };
+        if ts.session_type == "antigravity" {
+            self.set_status_msg(&cm_daemon::antigravity::unsupported("restart/revive"));
+            return;
+        }
         if ts.workflow_run_id.is_some() {
             self.set_status_msg(
                 "Workflow participant — the workflow owns its lifecycle (A-U resumes the run)",
@@ -8578,6 +8582,21 @@ pub(crate) mod revive_session_tests {
             assert_eq!(revives.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(!app.workspaces[0].sessions[0].session.exited);
         }
+    }
+
+    /// Unsupported restarts must refuse before stopping the running engine.
+    #[test]
+    fn antigravity_restart_refuses_before_stopping_a_live_session() {
+        let uid = "ts-aaaaaaaaaaaaaa17-0";
+        let mut ts = dummy_ts(uid, false, cm_daemon::host_id::HostId::local());
+        ts.session_type = "antigravity".into();
+        ts.session.daemon_session_uid = Some(uid.into());
+        let mut app = app_with_session(ts);
+        app.revive_active_session();
+        assert!(status_text(&app).contains("antigravity restart/revive"));
+        assert!(!app.workspaces[0].sessions[0].session.exited);
+        assert!(!app.restart_in_flight(uid));
+        assert!(app.restart_suppressed_exit_uids.is_empty());
     }
 
     /// A restart that gives up after its exit was suppressed shows the row

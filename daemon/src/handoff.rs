@@ -103,6 +103,9 @@ pub struct Plan {
 /// Decide the kind of handoff for a session currently on
 /// `engine`/`model`/`effort`, refusing what cannot be handed off.
 pub fn plan(engine: &str, model: Option<&str>, effort: Option<&str>, req: &Request) -> Result<Plan, String> {
+    if engine == "antigravity" || req.to_engine.as_deref() == Some("antigravity") {
+        return Err(crate::antigravity::unsupported("handoff/rotation"));
+    }
     if engine == "bash" {
         return Err("shell sessions are never handed off".into());
     }

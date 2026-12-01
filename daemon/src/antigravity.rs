@@ -1,0 +1,289 @@
+//! Slice 1: fresh PTY launches and hook-only conversation identity.
+//! No credential files are inspected. `agy models` owns authentication.
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const VERSION: &str = "1.5.21";
+pub const MODEL: &str = "gemini-4-neon";
+pub const EFFORT: &str = "xhigh";
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub enabled: bool,
+    pub binary: PathBuf,
+}
+
+pub fn require_enabled(config: &Config) -> Result<(), String> {
+    if config.enabled {
+        Ok(())
+    } else {
+        Err("antigravity is disabled on this host; opt in with [antigravity] enabled = true in daemon.toml".into())
+    }
+}
+
+pub fn unsupported(operation: &str) -> String {
+    format!("antigravity {operation} is not supported in slice 1; only fresh start_session launches are supported")
+}
+
+pub fn app_data() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(".gemini/antigravity-cli"))
+}
+
+pub fn transcript_path(id: &str) -> Option<PathBuf> {
+    // Exact UUID spelling prevents traversal and aliasing the same conversation.
+    if uuid::Uuid::parse_str(id).ok()?.to_string() != id {
+        return None;
+    }
+    Some(
+        app_data()?
+            .join("brain")
+            .join(id)
+            .join(".system_generated/logs/transcript_full.jsonl"),
+    )
+}
+
+/// Validate both the lexical layout and physical containment (including symlinks).
+pub fn validate_binding(
+    id: &str,
+    reported: &str,
+    worktree: &Path,
+    workspaces: &[PathBuf],
+) -> Result<(), String> {
+    let expected = transcript_path(id).ok_or("antigravity report has an invalid conversationId")?;
+    if expected.as_os_str() != std::ffi::OsStr::new(reported) {
+        return Err(
+            "antigravity transcriptPath must be the exact conversation transcript_full.jsonl path"
+                .into(),
+        );
+    }
+    let cwd =
+        fs::canonicalize(worktree).map_err(|_| "antigravity session worktree is unavailable")?;
+    if !workspaces
+        .iter()
+        .any(|p| fs::canonicalize(p).ok().as_ref() == Some(&cwd))
+    {
+        return Err("antigravity workspacePaths does not contain the session worktree".into());
+    }
+    let brain = app_data().ok_or("HOME is unset")?.join("brain");
+    if fs::symlink_metadata(&brain).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("antigravity brain directory must not be a symlink".into());
+    }
+    let root =
+        fs::canonicalize(&brain).map_err(|_| "antigravity brain directory is unavailable")?;
+    // SessionStart may precede file creation; inspect every existing component.
+    let mut current = root.clone();
+    for component in expected.strip_prefix(&brain).unwrap().components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err("antigravity transcript path contains a symlink".into())
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("antigravity transcript path cannot be inspected".into()),
+        }
+    }
+    Ok(())
+}
+
+/// Avoid a hung login holding a control RPC. Discard stderr: CLI auth details
+/// belong in the Owner's CLI, never CM logs or error responses.
+fn probe(binary: &Path, arg: &str) -> Result<String, String> {
+    let output = tempfile::tempfile().map_err(|e| e.to_string())?;
+    let mut child = Command::new(binary)
+        .arg(arg)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .stdin(Stdio::null())
+        .stdout(output.try_clone().map_err(|e| e.to_string())?)
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("antigravity {arg} failed: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if !status.success() {
+                return Err(format!(
+                    "antigravity {arg} failed; complete sign-in with the official CLI"
+                ));
+            }
+            use std::io::{Read, Seek};
+            let mut output = output;
+            output.rewind().map_err(|e| e.to_string())?;
+            let mut text = String::new();
+            output
+                .take(1024 * 1024)
+                .read_to_string(&mut text)
+                .map_err(|e| e.to_string())?;
+            return Ok(text);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "antigravity {arg} timed out; complete sign-in with the official CLI"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<(), String> {
+    require_enabled(config)?;
+    if !config.binary.is_absolute() || !config.binary.is_file() {
+        return Err(
+            "antigravity binary must name an installed absolute path in daemon.toml".into(),
+        );
+    }
+    let version = probe(&config.binary, "--version")?;
+    if !version.split_whitespace().any(|v| v == VERSION) {
+        return Err(format!("antigravity binary must be pinned to {VERSION}"));
+    }
+    let onboarding = app_data()
+        .ok_or("HOME is unset")?
+        .join("cache/onboarding.json");
+    let value: Value = fs::read(&onboarding)
+        .ok()
+        .and_then(|s| serde_json::from_slice(&s).ok())
+        .ok_or("antigravity onboarding is incomplete; Owner must run agy and review its terms")?;
+    if value.get("onboardingComplete").and_then(Value::as_bool) != Some(true) {
+        return Err(
+            "antigravity onboarding is incomplete; Owner must run agy and review its terms".into(),
+        );
+    }
+    let models = probe(&config.binary, "models")?;
+    if !models
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .any(|m| m == model || m == format!("{model}-{effort}"))
+    {
+        return Err(format!("antigravity requested model {model} is not listed by agy models; check sign-in and model availability"));
+    }
+    Ok(())
+}
+
+static INSTALL: Mutex<()> = Mutex::new(());
+
+fn update_json(path: &Path, key: &str, value: Value) -> Result<(), String> {
+    let mut document = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.to_string()),
+    };
+    document
+        .as_object_mut()
+        .ok_or("antigravity config must be a JSON object")?
+        .insert(key.into(), value);
+    let parent = path.parent().ok_or("config has no parent")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    tmp.write_all(&serde_json::to_vec_pretty(&document).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Own only the claude-manager entry/group; never touch settings or credentials.
+pub fn install(server_override: Option<&str>) -> Result<(), String> {
+    let _guard = INSTALL.lock().unwrap_or_else(|p| p.into_inner());
+    let server = crate::mcp_config::resolve_server_path(server_override)
+        .ok_or("antigravity CM MCP server not found")?;
+    let hook = server
+        .parent()
+        .ok_or("MCP path has no parent")?
+        .join("hooks/cm_agy_hook.py");
+    if !server.is_file() || !hook.is_file() {
+        return Err("antigravity CM MCP server or cm_agy_hook.py is missing".into());
+    }
+    let launcher = crate::mcp_config::ensure_launcher(&server).map_err(|e| e.to_string())?;
+    let config =
+        PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unset")?).join(".gemini/config");
+    let mcp = config.join("mcp_config.json");
+    // MCP uses an enclosing mcpServers object; preserve sibling servers and keys.
+    let mut servers = match fs::read(&mcp) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .map_err(|e| e.to_string())?
+            .get("mcpServers")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.to_string()),
+    };
+    servers
+        .as_object_mut()
+        .ok_or("mcpServers must be an object")?
+        .insert(
+            "claude-manager".into(),
+            json!({
+                "command": launcher, "args": [], "env": {"CM_AGENT_ENGINE":"antigravity"},
+                "tools": {"ping": {"eager": true}, "list_sessions": {"eager": true}},
+            }),
+        );
+    update_json(&mcp, "mcpServers", servers)?;
+    let command = format!(
+        "'{}' 'hooks/cm_agy_hook.py'",
+        launcher.to_string_lossy().replace('\'', "'\\''")
+    );
+    let mut hooks = serde_json::Map::new();
+    for event in [
+        "SessionStart",
+        "PreInvocation",
+        "PostInvocation",
+        "Stop",
+        "PreToolUse",
+        "PostToolUse",
+    ] {
+        let handler = json!({"type":"command", "command": format!("{command} {event}")});
+        hooks.insert(
+            event.into(),
+            if event.ends_with("ToolUse") {
+                json!([{"matcher":"*", "hooks":[handler]}])
+            } else {
+                json!([handler])
+            },
+        );
+    }
+    update_json(
+        &config.join("hooks.json"),
+        "claude-manager",
+        Value::Object(hooks),
+    )
+}
+
+pub fn launch(
+    config: &Config,
+    uid: &str,
+    worktree: &Path,
+    model: &str,
+    effort: &str,
+    server: Option<&str>,
+) -> Result<(String, Vec<String>, Option<String>), String> {
+    if model.to_ascii_lowercase().contains("orchestrator") {
+        return Err(unsupported("Orchestrator model selection"));
+    }
+    preflight(config, model, effort)?;
+    install(server)?;
+    let log_dir = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unset")?)
+        .join(".cm/antigravity")
+        .join(uid);
+    fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
+    let args = vec!["--model".into(), model.into(), "--effort".into(), effort.into(),
+        "--dangerously-skip-permissions".into(), "--settings".into(),
+        json!({"trustedWorkspaces":[worktree], "useG1Credits":false, "artifactReviewPolicy":"always-proceed", "enableTerminalSandbox":false}).to_string(),
+        "--log-file".into(), log_dir.join("cli.log").to_string_lossy().into_owned(),
+        format!("--csrf_token={}", uuid::Uuid::new_v4())];
+    Ok((config.binary.to_string_lossy().into_owned(), args, None))
+}
+
+pub fn add_env(env: &mut BTreeMap<String, String>) {
+    env.insert("CM_AGENT_ENGINE".into(), "antigravity".into());
+    env.insert("AGY_CLI_OSC7501".into(), "on".into());
+    env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
+}

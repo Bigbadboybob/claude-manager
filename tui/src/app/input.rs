@@ -1352,6 +1352,7 @@ pub(crate) fn handle_new_terminal_session(
             InputOutcome::Consumed
         }
         (KeyCode::Char('j') | KeyCode::Down, 0) => {
+            if state.session_type == "antigravity" { return InputOutcome::Consumed; }
             *state.session_type = match state.session_type.as_str() {
                 "claude" => "codex".to_string(),
                 "codex" => "bash".to_string(),
@@ -1366,6 +1367,7 @@ pub(crate) fn handle_new_terminal_session(
             InputOutcome::Consumed
         }
         (KeyCode::Char('k') | KeyCode::Up, 0) => {
+            if state.session_type == "antigravity" { return InputOutcome::Consumed; }
             *state.session_type = match state.session_type.as_str() {
                 "claude" => "bash".to_string(),
                 "bash" => "codex".to_string(),
@@ -2584,7 +2586,7 @@ fn last_assistant_message_text(
     ts: &TerminalSession,
     worktree_path: &Path,
 ) -> Result<String, String> {
-    let agent = crate::agent::agent_for(&ts.session_type);
+    let agent = crate::agent::agent_for(&ts.session_type).ok_or_else(|| format!("{} transcript yank is not supported in slice 1", ts.session_type))?;
     let ctx = crate::agent::AgentCtx { ts, worktree_path };
     let (messages, _cursor) = agent
         .read_messages(ctx, None, usize::MAX)
@@ -2692,7 +2694,9 @@ impl App {
 
         // Resolve the transcript on disk via the agent strategy (walks
         // ~/.codex/sessions for codex; encoded-cwd join for claude).
-        let agent = agent::agent_for(&ts.session_type);
+        let Some(agent) = agent::agent_for(&ts.session_type) else {
+            reopen(self, "This engine does not support snapshots".into()); return;
+        };
         let ctx = agent::AgentCtx {
             ts,
             worktree_path: &source_cwd,

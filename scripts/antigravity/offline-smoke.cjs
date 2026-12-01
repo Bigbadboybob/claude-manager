@@ -1,0 +1,110 @@
+// Run only inside cm-test-isolated, on an authorized Python runtime lane.
+const fs = require('node:fs'), path = require('node:path'), net = require('node:net');
+const {spawn, execFileSync} = require('node:child_process');
+const assert = require('node:assert/strict');
+const repo = process.cwd();
+const scratch = fs.mkdtempSync('/tmp/cm-agy-smoke-');
+const evidence = path.join(process.env.CARGO_TARGET_DIR,'antigravity-smoke-evidence');
+fs.mkdirSync(evidence,{recursive:true});
+const home = path.join(scratch,'home'), work = path.join(scratch,'work');
+fs.mkdirSync(path.join(home,'.cm'),{recursive:true});
+fs.mkdirSync(path.join(home,'.gemini/antigravity-cli/cache'),{recursive:true});
+fs.mkdirSync(work);
+execFileSync('git',['init','-q',work]);
+fs.writeFileSync(path.join(home,'.gemini/antigravity-cli/settings.json'),JSON.stringify({modelProvider:'gemini'}));
+// Fixture applies only to the throwaway fake-key HOME. Production CM never accepts terms.
+fs.writeFileSync(path.join(home,'.gemini/antigravity-cli/cache/onboarding.json'),JSON.stringify({onboardingComplete:true,consumerOnboardingComplete:true,enterpriseOnboardingComplete:true}));
+const children = [], sockets = [];
+const wait = ms => new Promise(r => setTimeout(r,ms));
+async function until(fn, label, seconds=75) {
+  const deadline=Date.now()+seconds*1000;
+  while(Date.now()<deadline){ const value=await fn(); if(value)return value; await wait(100); }
+  throw Error('timed out: '+label);
+}
+function hasPong(value, uid){
+  if(typeof value==='string'){try{return hasPong(JSON.parse(value),uid);}catch{return false;}}
+  if(!value||typeof value!=='object')return false;
+  return (value.pong===true&&value.uid===uid)||Object.values(value).some(v=>hasPong(v,uid));
+}
+let serial=0;
+function frame(value){ const body=Buffer.from(JSON.stringify(value)), header=Buffer.alloc(4);header.writeUInt32BE(body.length);return Buffer.concat([header,body]); }
+function client(socketPath){
+  const socket=net.connect(socketPath), messages=[], waiting=[];
+  sockets.push(socket); let buffer=Buffer.alloc(0);
+  socket.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);while(buffer.length>=4&&buffer.length>=buffer.readUInt32BE(0)+4){const len=buffer.readUInt32BE(0);const message=JSON.parse(buffer.subarray(4,len+4));buffer=buffer.subarray(len+4);if(waiting.length)waiting.shift().resolve(message);else messages.push(message);}});
+  socket.on('error',error=>{for(const waiter of waiting.splice(0))waiter.reject(error);});
+  return {socket, next:()=>messages.length?Promise.resolve(messages.shift()):new Promise((resolve,reject)=>{const item={resolve:message=>{clearTimeout(timer);resolve(message);},reject};const timer=setTimeout(()=>{waiting.splice(waiting.indexOf(item),1);reject(Error('socket response timeout'));},10000);waiting.push(item);})};
+}
+const socketPath=path.join(home,'.cm/daemon.sock');
+const operator={token_id:'offline-smoke-operator'};
+async function rpc(method,params,caller=operator){
+  const c=client(socketPath);c.socket.write(frame({id:'smoke-'+(++serial),caller,method,params}));
+  try{return await c.next();}finally{c.socket.destroy();}
+}
+async function ok(method,params,caller){const response=await rpc(method,params,caller);assert.equal(response.ok,true,JSON.stringify(response));return response.result;}
+function launch(program,args,env,log){
+  const out=fs.openSync(path.join(evidence,log),'w');
+  const child=spawn(program,args,{env,stdio:['ignore',out,out],detached:true});fs.closeSync(out);children.push(child);return child;
+}
+(async()=>{
+  // No inherited credentials, CM identity, IPC variables or Google configuration.
+  const base={HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',TERM:'xterm-256color',AGY_SMOKE_EVIDENCE:evidence};
+  launch(process.execPath,[path.join(repo,'scripts/antigravity/fake-model.cjs')],base,'fake-model.log');
+  const port=await until(()=>{try{return fs.readFileSync(path.join(evidence,'model-port'),'utf8');}catch{return false;}},'fake-model port');
+  const config=path.join(home,'.cm/daemon.toml');
+  const configText=enabled=>`api_url = ""\napi_token = ""\nmcp_server_path = ${JSON.stringify(path.join(repo,'mcp_server/server.py'))}\nmcp_proxy = false\n[scheduler]\nenabled = false\n[antigravity]\nenabled = ${enabled}\nbinary = ${JSON.stringify(process.env.CM_AGY_BINARY)}\n`;
+  fs.writeFileSync(config,configText(false));
+  launch(path.join(process.env.CARGO_TARGET_DIR,'debug/cm-daemon'),[],{...base,
+    GEMINI_API_KEY:'fake-offline-key',GOOGLE_GEMINI_BASE_URL:'http://127.0.0.1:'+port,
+    AGY_CLI_DISABLE_AUTO_UPDATE:'true',CM_OPERATOR_TOKEN:operator.token_id,
+    CM_DAEMON_SOCKET:socketPath,CM_TUI_SOCKET:socketPath,CM_DAEMON_CONFIG:config},'daemon.log');
+  await until(()=>fs.existsSync(socketPath),'scratch daemon socket');
+  // Bootstrap a caller without a planning API, DB or pre-existing sessions.
+  await ok('start_session',{uid:'ts-aa-1',label:'smoke caller',session_type:'bash',argv:['/bin/sleep','240'],working_dir:work,worktree_path:work,workspace_id:'ws-smoke'});
+  const caller={session_uid:'ts-aa-1'};
+  const disabled=await rpc('mcp_start_session',{type:'antigravity',label:'disabled'},caller);
+  assert.equal(disabled.ok,false);assert.match(disabled.error.message,/antigravity is disabled/);
+  fs.writeFileSync(config,configText(true));await ok('daemon.reload_config',{});
+  const sessions=[];
+  for(const label of ['agy one','agy two']){
+    const launched=await ok('mcp_start_session',{type:'antigravity',label,prompt:'CALLMCP: call CM ping once and print the result'},caller);
+    sessions.push(launched.session_uid);
+    const ticket=await ok('session.attach',{uid:launched.session_uid});
+    const c=client(ticket.attach_addr);c.socket.write(frame({id:'attach-'+serial,caller:operator,method:'attach.open',params:{ticket:ticket.attach_ticket,cols:120,rows:40}}));
+    const response=await c.next();assert.equal(response.ok,true,JSON.stringify(response));
+    const ptyFile=path.join(evidence,launched.session_uid+'.pty');
+    // Drain attach output while agy runs, to verify the same transport the TUI uses.
+    (async()=>{while(!c.socket.destroyed){const message=await c.next();if(message.kind==='data')fs.appendFileSync(ptyFile,Buffer.from(message.payload.bytes,'base64'));}})().catch(()=>{});
+  }
+  const rows=await until(async()=>{
+    const rows=await ok('list_sessions',{},caller);
+    const mine=sessions.map(uid=>rows.find(row=>row.session_uid===uid));
+    return mine.every(row=>row&&row.transcript_path)?mine:false;
+  },'two hook-bound transcripts');
+  assert.notEqual(rows[0].transcript_path,rows[1].transcript_path);
+  for(const row of rows){
+    assert.equal(row.type,'antigravity');
+    assert.match(row.transcript_path,/brain\/[0-9a-f-]+\/\.system_generated\/logs\/transcript_full\.jsonl$/);
+    await until(()=>{try{return fs.readFileSync(path.join(evidence,'tool-results.jsonl'),'utf8').trim().split('\n').some(line=>hasPong(JSON.parse(line),row.session_uid));}catch{return false;}},'MCP ping uid '+row.session_uid);
+    await until(()=>{try{return fs.readFileSync(row.transcript_path,'utf8').includes('CM offline smoke complete');}catch{return false;}},'completed fake model turn');
+    await until(()=>fs.existsSync(path.join(evidence,row.session_uid+'.pty')),'attached PTY output');
+    const rendered=execFileSync(process.execPath,[path.join(repo,'scripts/antigravity/screen.cjs'),path.join(evidence,row.session_uid+'.pty'),'120','40'],{encoding:'utf8'});
+    assert.match(rendered,/CM offline smoke complete/);fs.writeFileSync(path.join(evidence,row.session_uid+'.screen.txt'),rendered);
+    const forged=await rpc('session.agent_report',{session_uid:row.session_uid,kind:'antigravity_hook',event:'Stop',payload:{conversationId:row.transcript_id,transcriptPath:'/tmp/forged.jsonl',workspacePaths:[work]}},{session_uid:row.session_uid});
+    assert.equal(forged.ok,false);assert.match(forged.error.message,/exact conversation/);
+  }
+  fs.writeFileSync(path.join(evidence,'sessions.json'),JSON.stringify(rows,null,2));
+  console.log('PASS: disabled spawn, fresh spawn, attach/render, real CM MCP ping uid, two distinct bound conversations, forged path refusal');
+})().catch(error=>{console.error(error.stack);process.exitCode=1;}).finally(async()=>{
+  for(const socket of sockets)socket.destroy();
+  // Ask the scratch daemon to close all sessions before its process group exits.
+  try{const rows=await ok('list_sessions',{include_shells:true});for(const row of rows)await rpc('kill_session',{session_uid:row.session_uid});}catch{}
+  for(const child of children.reverse()){try{process.kill(-child.pid,'SIGKILL');}catch{}}
+  const logs=path.join(home,'.cm/antigravity');
+  if(fs.existsSync(logs))for(const uid of fs.readdirSync(logs)){
+    if(!/^ts-[a-f0-9]+-[a-f0-9]+$/.test(uid))continue;
+    const log=path.join(logs,uid,'cli.log');
+    if(fs.existsSync(log))fs.copyFileSync(log,path.join(evidence,uid+'.cli.log'));
+  }
+  fs.rmSync(scratch,{recursive:true,force:true});
+});
