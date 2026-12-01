@@ -157,6 +157,25 @@ fn official_agy_calls_eager_node_mcp_ping() {
     let _ = drain.join();
     let result = fs::read_to_string(dir.path().join("tool-results.jsonl")).unwrap_or_default();
     assert!(passed, "official eager MCP ping failed: {result}");
+    assert!(
+        result.contains("Created At: ") && result.contains("Completed At: "),
+        "agy MCP wrapper missing: {result}"
+    );
+    // Exercise the runner's actual parser with the real wrapped tool result,
+    // rather than accepting a substring match that can hide parser failures.
+    let parsed = Command::new(&node)
+        .arg("--test")
+        .arg(repo().join("scripts/antigravity/offline-smoke-has-pong.test.cjs"))
+        .env_clear()
+        .env("CM_AGY_PONG_RESULTS", dir.path().join("tool-results.jsonl"))
+        .output()
+        .unwrap();
+    assert!(
+        parsed.status.success(),
+        "smoke parser refused real agy output:\n{}\n{}",
+        String::from_utf8_lossy(&parsed.stdout),
+        String::from_utf8_lossy(&parsed.stderr)
+    );
     assert!(fs::read_to_string(dir.path().join("mcp-launcher.log"))
         .unwrap()
         .contains("tools/call"));

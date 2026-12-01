@@ -90,6 +90,20 @@ CM_AGY_REAL_BINARY="$HOME/.local/share/antigravity-slice1/bin/1.5.21/agy" CARGO_
 This only runs --version and models against a fake-key HOME. The runtime
 MCP/terminal acceptance still runs on an authorized Python lane.
 
+The Node-only MCP regression runs the official pinned agy with eager ping,
+then feeds its real `Created At` / `Completed At` wrapped result through the
+same `hasPong` function as the smoke runner, including a wrong-uid refusal:
+
+```bash
+CM_AGY_NODE="$(command -v node)" CM_AGY_REAL_BINARY="$HOME/.local/share/antigravity-slice1/bin/1.5.21/agy" CARGO_TARGET_DIR="$HOME/.local/share/antigravity-slice1/target" CARGO_BUILD_JOBS=2 scripts/cm-test-isolated cargo test -p cm-daemon --test antigravity_fake_model -- --ignored --test-threads=1
+node --test scripts/antigravity/*.test.cjs
+```
+
+The stub returns ordinary MCP JSON text; agy itself adds the wrapper. The
+runner waits for owned process groups before removing scratch files, retries
+concurrent-write cleanup failures, and retains cleanup diagnostics in the
+single copied-back runtime log.
+
 ## Plain runtime lane sheet
 
 Coordinator: Swarm-Coord. A runtime attempt requires a fresh Compute-Manager/EP

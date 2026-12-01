@@ -13,7 +13,14 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$repo"
 mkdir "$stage/runtime" "$stage/evidence"
 chmod 700 "$stage/runtime"
-cleanup() { rm -rf -- "$stage/runtime"; }
+cleanup() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if rm -r -- "$stage/runtime" 2>/dev/null || [[ ! -e $stage/runtime ]]; then return 0; fi
+    sleep 0.2
+  done
+  printf 'cleanup diagnostic: runtime directory remains: %s\n' "$stage/runtime" >> "$stage/evidence/runtime-smoke.log"
+}
 trap cleanup EXIT
 allowed=$(awk -F: '/Cpus_allowed_list/ { gsub(/[ \t]/,"",$2); split($2,a,","); n=0; for(i in a){ split(a[i],b,"-"); n += (b[2] == "" ? 1 : b[2]-b[1]+1); } if(n<1 || n>2)exit 1; print $2; }' /proc/self/status) || { echo 'Run under taskset with at most two granted CPUs' >&2; exit 1; }
 printf 'STAGED_SHA=%s\nCPUS=%s\nSTART_UTC=%s\n' "$CM_AGY_EXPECT_SHA" "$allowed" "$(date -u +%FT%TZ)" | tee "$stage/evidence/runtime-smoke.log"
@@ -31,6 +38,9 @@ env -i HOME="$stage/runtime/home" XDG_RUNTIME_DIR="$stage/runtime" TMPDIR="$stag
   2>&1 | tee -a "$stage/evidence/runtime-smoke.log"
 rc=${PIPESTATUS[0]}
 set -e
+if [[ -f $stage/evidence/runtime-diagnostics.log ]]; then
+  cat "$stage/evidence/runtime-diagnostics.log" >> "$stage/evidence/runtime-smoke.log"
+fi
 if (( rc != 0 )); then
   for log in "$stage/evidence/daemon.log" "$stage/evidence/fake-model.log"; do
     if [[ -f $log ]]; then

@@ -2,6 +2,7 @@
 const fs = require('node:fs'), path = require('node:path'), net = require('node:net');
 const {spawn, execFileSync} = require('node:child_process');
 const assert = require('node:assert/strict');
+const {ownedProcesses, stopProcesses, removeScratch} = require('./smoke-cleanup.cjs');
 const repo = process.cwd();
 const scratch = fs.mkdtempSync(path.join(process.env.XDG_RUNTIME_DIR,'smoke-'));
 const evidence = process.env.CM_AGY_EVIDENCE;
@@ -24,7 +25,16 @@ async function until(fn, label, seconds=75) {
   throw Error('timed out: '+label);
 }
 function hasPong(value, uid){
-  if(typeof value==='string'){try{return hasPong(JSON.parse(value),uid);}catch{return false;}}
+  if(typeof value==='string'){
+    const text=value.trim();
+    try{return hasPong(JSON.parse(text),uid);}catch{}
+    // Real agy wraps an MCP result before returning it to the model. The
+    // timestamps are presentation-only; parse the JSON body and keep
+    // the own-uid comparison strict.
+    const wrapped=text.match(/^Created At:[^\r\n]*\r?\nCompleted At:[^\r\n]*\r?\n([\s\S]*)$/);
+    if(!wrapped)return false;
+    try{return hasPong(JSON.parse(wrapped[1].trim()),uid);}catch{return false;}
+  }
   if(!value||typeof value!=='object')return false;
   return (value.pong===true&&value.uid===uid)||Object.values(value).some(v=>hasPong(v,uid));
 }
@@ -109,10 +119,15 @@ function launch(program,args,env,log){
 let cleaning;
 function cleanup(){ return cleaning ||= teardown(); }
 async function teardown(){
+  const diagnostic = detail => {
+    console.error('cleanup diagnostic: '+detail);
+    try{fs.appendFileSync(path.join(evidence,'runtime-diagnostics.log'),'\n=== cleanup diagnostic ===\n'+detail+'\n');}catch{}
+  };
+  const owned = ownedProcesses(children);
   for(const socket of sockets)socket.destroy();
   // Ask the scratch daemon to close all sessions before its process group exits.
   try{const rows=await ok('list_sessions',{include_shells:true});for(const row of rows)await rpc('kill_session',{session_uid:row.session_uid});}catch{}
-  for(const child of children.reverse()){try{process.kill(-child.pid,'SIGKILL');}catch{}}
+  await stopProcesses(children, owned, diagnostic);
   const logs=path.join(home,'.cm/antigravity');
   if(fs.existsSync(logs))for(const uid of fs.readdirSync(logs)){
     if(!/^ts-[a-f0-9]+-[a-f0-9]+$/.test(uid))continue;
@@ -125,6 +140,7 @@ async function teardown(){
   const redact = text => text.replace(/(oauth|csrf|token|api[_-]?key|authorization|secret)[^\n]*/ig,'$1=<redacted>');
   const append = (label, file, max=12000) => { try { const body=fs.readFileSync(file,'utf8'); fs.appendFileSync(path.join(evidence,'runtime-diagnostics.log'),`\n=== ${label} ===\n${redact(body.slice(-max))}\n`); } catch {} };
   append('model requests', path.join(evidence,'model-requests.jsonl'));
+  append('MCP tool results', path.join(evidence,'tool-results.jsonl'),24000);
   append('fake model stdout log', path.join(evidence,'fake-model.log'));
   append('daemon log', path.join(evidence,'daemon.log'));
   for(const file of fs.readdirSync(evidence).filter(name=>/\.pty$/.test(name))) append(`pty ${file}`,path.join(evidence,file),16000);
@@ -132,7 +148,7 @@ async function teardown(){
   append('mcp launcher',path.join(home,'.cm/mcp/launcher.sh'),16000);
   append('mcp config',path.join(home,'.gemini/config/mcp_config.json'),16000);
   append('hooks config',path.join(home,'.gemini/config/hooks.json'),16000);
-  fs.rmSync(scratch,{recursive:true,force:true});
+  await removeScratch(scratch, diagnostic);
   console.log('SMOKE_PASSED='+passed+'\nSMOKE_FAILED='+failed);
 }
 for(const [signal,rc] of [['SIGTERM',143],['SIGINT',130]])process.once(signal,()=>{
