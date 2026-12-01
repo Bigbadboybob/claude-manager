@@ -36,12 +36,13 @@ import os
 import secrets
 import sys
 import time
-from pathlib import Path
 
 from mcp_server import control_client, monitor_state
 from mcp_server.session_kind import is_shell, shell_refusal
 from mcp_server.launch_confirmation import await_launch_confirmation
 from mcp_server.monitor import (
+    UnsupportedMonitorEngine,
+    monitor_admission,
     _monitor_sessions,
     baseline_for,
     engine_state,
@@ -147,6 +148,8 @@ def _capture_baseline(uid: str, *, until: str = "turn_end") -> tuple[dict | None
     state = resolved.get("state", "pending")
     idle = bool(resolved.get("idle", False))
     engine = resolved.get("engine", "claude-code")
+    if engine not in {"claude", "claude-code", "codex", "bash"}:
+        raise RegistrationError("unsupported_engine", f"{engine} session monitors/waits are not supported in slice 1")
     tpath = resolved.get("transcript_path")
     # A done report that predates the watch is the `already_idle` problem
     # in its `until="final"` form: firing on it would wake the caller with
@@ -244,6 +247,13 @@ def register_monitor(
         raise RegistrationError(
             "no_event_loop", "monitor registration requires a running loop"
         )
+
+    # This batch gate precedes baseline parsing, deduplication/cancellation,
+    # persistence and task creation, including final-mode registrations.
+    try:
+        monitor_admission(uids)
+    except UnsupportedMonitorEngine as exc:
+        raise RegistrationError("unsupported_engine", str(exc)) from exc
 
     baselines: dict[str, dict] = {}
     report_anchors: dict[str, float] = {}

@@ -26,6 +26,22 @@ from mcp_server.transcripts import stream as transcript_stream
 from mcp_server.transcripts.types import Role
 
 
+class UnsupportedMonitorEngine(ValueError):
+    """Admission refusal, before a watch or wait owns an obligation."""
+
+
+def monitor_admission(session_uids: list[str]) -> None:
+    for uid in dict.fromkeys(session_uids):
+        try:
+            resolved = control_client.call("resolve_authorized_session", {"session_uid": uid})
+        except control_client.ControlError:
+            # Preserve existing per-target authorization/eviction results.
+            continue
+        engine = resolved.get("engine", "claude-code")
+        if engine not in {"claude", "claude-code", "codex", "bash"}:
+            raise UnsupportedMonitorEngine(f"{engine} session monitors/waits are not supported in slice 1")
+
+
 def engine_state(resolved: dict) -> dict | None:
     """Authoritative engine state; explicit PTY/transcript fallbacks stay legacy."""
     if is_shell(resolved):
@@ -604,6 +620,12 @@ async def _monitor_sessions(
     uids = list(dict.fromkeys(session_uids or []))
     if not uids:
         return {"completed": [], "still_running": [], "timed_out": False}
+
+    try:
+        await asyncio.to_thread(monitor_admission, uids)
+    except UnsupportedMonitorEngine as exc:
+        return {"error": "unsupported_engine", "message": str(exc),
+                "completed": [], "still_running": uids, "timed_out": False}
 
     deadline = time.monotonic() + max(1.0, min(timeout_s, 86400.0))
     interval = max(0.5, min(poll_interval_s, 30.0))

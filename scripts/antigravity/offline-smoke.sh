@@ -2,45 +2,38 @@
 # Python runtime lane ONLY. Never run this on cm-sessions.
 set -euo pipefail
 [[ ${CM_AGY_RUNTIME_LANE:-0} = 1 ]] || { echo 'Set CM_AGY_RUNTIME_LANE=1 only on an authorized Python runtime lane.' >&2; exit 1; }
-: "${CM_AGY_BINARY:?Set CM_AGY_BINARY to the pinned, checksum-verified 1.5.21 agy binary}"
-[[ -x $CM_AGY_BINARY && $CM_AGY_BINARY = /* ]] || { echo 'CM_AGY_BINARY must be an executable absolute path' >&2; exit 1; }
-[[ -x .venv/bin/python ]] || { echo 'Prepare the repository .venv with mcp_server/requirements.txt on the lane first.' >&2; exit 1; }
-slice_root=$HOME/.local/share/antigravity-slice1
-mkdir -p "$slice_root/evidence"
-if [[ ! -f $slice_root/OWNER.md ]]; then
-  cat > "$slice_root/OWNER.md" <<'OWNER'
-session: AG-Slice1 runtime acceptance lane
-created: 2026-12-01
-purpose: isolated agy fake-model/CM runtime smoke
-keep: evidence/, bin/ (pinned CLI)
-delete-after: review PASS; lane-target/ removed automatically
-OWNER
-fi
-export CARGO_TARGET_DIR="$slice_root/lane-target"
-export CARGO_BUILD_JOBS=2
-[[ ! -e $CARGO_TARGET_DIR ]] || { echo 'lane-target already exists; leave it for its owner to inspect.' >&2; exit 1; }
-mkdir -p "$CARGO_TARGET_DIR"
-cat > "$CARGO_TARGET_DIR/OWNER.md" <<'OWNER'
-session: AG-Slice1 runtime target
-created: 2026-12-01
-purpose: disposable Cargo build for the isolated runtime smoke
-keep: nothing; evidence is copied to the parent before deletion
-delete-after: this invocation exits
-OWNER
-cleanup() {
-  if [[ -d $CARGO_TARGET_DIR/antigravity-smoke-evidence ]]; then
-    cp -a "$CARGO_TARGET_DIR/antigravity-smoke-evidence/." "$slice_root/evidence/"
-  fi
-  node - "$CARGO_TARGET_DIR" <<'JS'
-const fs = require('node:fs'), path = require('node:path');
-const target = process.argv[2];
-if (path.basename(target) !== 'lane-target' || !fs.readFileSync(path.join(target,'OWNER.md'),'utf8').includes('session: AG-Slice1 runtime target')) {
-  throw Error('refusing to delete a target without this invocation\'s ownership label');
-}
-fs.rmSync(target, {recursive:true});
-JS
-}
-# All sockets, config, logs, onboarding fixtures and conversations live in a
-# throwaway HOME. cm-test-isolated unshares networking; only loopback remains.
+: "${CM_AGY_STAGE:?Set CM_AGY_STAGE to the prepared absolute lane directory}"
+: "${CM_AGY_EXPECT_SHA:?Set CM_AGY_EXPECT_SHA to the full reviewed SHA}"
+stage=$(cd -- "$CM_AGY_STAGE" && pwd)
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+[[ $repo = "$stage/repo" && -f $stage/OWNER.md && $(cat "$stage/STAGED_SHA") = "$CM_AGY_EXPECT_SHA" ]] || { echo 'Stage does not match the reviewed archive SHA' >&2; exit 1; }
+[[ -x $stage/node/bin/node && -x $stage/bin/1.5.21/agy && -x $stage/target/debug/cm-daemon && -x $repo/.venv/bin/python ]] || { echo 'Run prepare-lane.sh before the offline command' >&2; exit 1; }
+cd "$repo"
+mkdir "$stage/runtime" "$stage/evidence"
+chmod 700 "$stage/runtime"
+cleanup() { rm -rf -- "$stage/runtime"; }
 trap cleanup EXIT
-scripts/cm-test-isolated bash -c 'set -euo pipefail; cargo build --workspace --offline --jobs 2; timeout 240s node scripts/antigravity/offline-smoke.cjs' 2>&1 | tee "$slice_root/evidence/runtime-smoke.log"
+allowed=$(awk -F: '/Cpus_allowed_list/ { gsub(/[ \t]/,"",$2); split($2,a,","); n=0; for(i in a){ split(a[i],b,"-"); n += (b[2] == "" ? 1 : b[2]-b[1]+1); } if(n<1 || n>2)exit 1; print $2; }' /proc/self/status) || { echo 'Run under taskset with at most two granted CPUs' >&2; exit 1; }
+printf 'STAGED_SHA=%s\nCPUS=%s\nSTART_UTC=%s\n' "$CM_AGY_EXPECT_SHA" "$allowed" "$(date -u +%FT%TZ)" | tee "$stage/evidence/runtime-smoke.log"
+set +e
+# Empty environment: no inherited CM/API/DB/auth settings. These commands do
+# no dependency installation or Cargo build. Only local fake-model HTTP is used.
+env -i HOME="$stage/runtime/home" XDG_RUNTIME_DIR="$stage/runtime" TMPDIR="$stage/runtime" \
+  PATH="$stage/node/bin:$repo/.venv/bin:/usr/bin:/bin" LANG=C.UTF-8 \
+  CM_DAEMON_SOCKET="$stage/runtime/python-tests.sock" \
+  CM_AGY_STAGE="$stage" CM_AGY_BINARY="$stage/bin/1.5.21/agy" \
+  CM_AGY_EVIDENCE="$stage/evidence" CARGO_TARGET_DIR="$stage/target" \
+  bash -c 'set -euo pipefail; mkdir -p "$HOME"; .venv/bin/python -m unittest discover -s tests -p test_antigravity_monitor_admission.py -v; timeout 240s node scripts/antigravity/offline-smoke.cjs' \
+  2>&1 | tee -a "$stage/evidence/runtime-smoke.log"
+rc=${PIPESTATUS[0]}
+set -e
+if (( rc != 0 )); then
+  for log in "$stage/evidence/daemon.log" "$stage/evidence/fake-model.log"; do
+    if [[ -f $log ]]; then
+      printf '\nLog tail: %s\n' "${log##*/}" | tee -a "$stage/evidence/runtime-smoke.log"
+      tail -n 35 "$log" | tee -a "$stage/evidence/runtime-smoke.log"
+    fi
+  done
+fi
+printf 'RC=%s\nEND_UTC=%s\n' "$rc" "$(date -u +%FT%TZ)" | tee -a "$stage/evidence/runtime-smoke.log"
+exit "$rc"

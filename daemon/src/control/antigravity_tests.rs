@@ -1,18 +1,141 @@
-// Included inside methods::tests: a deterministic PTY executable exercises CM
-// without Python or Google. The real fake-model/MCP smoke lives in scripts/antigravity.
-
-fn agy_fixture() -> (TempDir, Arc<Mutex<DaemonState>>) {
-    use std::os::unix::fs::PermissionsExt;
+// Rust-only launched process fixture. Successful identities come from the
+// child's real open descriptors and loopback API; reports traverse Unix IPC.
+struct AgyFixture {
+    worktree: TempDir,
+    state: Arc<Mutex<DaemonState>>,
+    previous_socket: Option<std::ffi::OsString>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for AgyFixture {
+    fn drop(&mut self) {
+        kill_all_sessions(&self.state);
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(server) = self.server.take() {
+            server.join().unwrap();
+        }
+        match self.previous_socket.take() {
+            Some(s) => std::env::set_var("CM_DAEMON_SOCKET", s),
+            None => std::env::remove_var("CM_DAEMON_SOCKET"),
+        }
+    }
+}
+impl AgyFixture {
+    fn launch(&self, label: &str) -> String {
+        mcp_start_session(
+            &self.state,
+            &json!({"type":"antigravity","label":label}),
+            Some("ts-aa-1"),
+        )
+        .unwrap()["session_uid"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    fn directory(&self, uid: &str) -> PathBuf {
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".cm/antigravity")
+            .join(uid)
+    }
+    fn id(&self, uid: &str, file: &str) -> String {
+        let path = self.directory(uid).join(file);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Ok(id) = std::fs::read_to_string(&path) {
+                if !id.is_empty() {
+                    return id;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture did not publish {}",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    fn command(&self, uid: &str, command: &str) {
+        std::fs::write(self.directory(uid).join("command"), command).unwrap();
+    }
+    fn request(
+        &self,
+        uid: &str,
+        report: &Value,
+        kind: &str,
+        barrier: Option<&std::path::Path>,
+    ) -> PathBuf {
+        let dir = self.directory(uid);
+        let name = uuid::Uuid::new_v4().to_string();
+        let request = dir.join(format!("{name}.request"));
+        let reply = dir.join(format!("{name}.reply"));
+        let frame = json!({"id":name,"caller":{"session_uid":uid},"method":"session.agent_report","params":report});
+        std::fs::write(&request, serde_json::to_vec(&frame).unwrap()).unwrap();
+        self.command(
+            uid,
+            &format!(
+                "{kind}|{}|{}|{}",
+                request.display(),
+                reply.display(),
+                barrier
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or("-".into())
+            ),
+        );
+        reply
+    }
+    fn reply(&self, path: &std::path::Path) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(bytes) = std::fs::read(path) {
+                return serde_json::from_slice(&bytes).unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no hook reply at {}",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    fn report(&self, uid: &str, report: &Value) -> Value {
+        let file = self.request(uid, report, "hook", None);
+        self.reply(&file)
+    }
+    fn rotate(&self, uid: &str) -> String {
+        let old = self.id(uid, "current-id");
+        self.command(uid, "rotate");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let id = self.id(uid, "current-id");
+            if id != old {
+                return id;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+fn agy_fixture() -> AgyFixture {
     let worktree = tempfile::tempdir().unwrap();
     run_git(worktree.path(), &["init", "-q"]);
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let binary = home.join("agy-test");
-    std::fs::write(&binary, "#!/bin/sh\ncase \"$1\" in\n--version) echo 1.5.21;;\nmodels) echo gemini-4-neon;;\n*) printf '\033[?2004h\033[>5uAGY test pane\\r\\n'; exec sleep 30;;\nesac\n").unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = std::process::Command::new("rustc")
+        .args(["--edition=2021"])
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/antigravity_agent.rs"))
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::copy(&binary, binary.with_extension("peer")).unwrap();
     let data = crate::antigravity::app_data().unwrap();
     std::fs::create_dir_all(data.join("cache")).unwrap();
     std::fs::create_dir_all(data.join("brain")).unwrap();
-    // Test-only onboarding fixture; CM production code must never create this.
     std::fs::write(
         data.join("cache/onboarding.json"),
         r#"{"onboardingComplete":true}"#,
@@ -20,223 +143,269 @@ fn agy_fixture() -> (TempDir, Arc<Mutex<DaemonState>>) {
     .unwrap();
     let state = state_with_workspace("ws-agy", &worktree);
     {
-        let mut st = state.lock().unwrap();
-        st.config.antigravity = crate::antigravity::Config {
+        let mut s = state.lock().unwrap();
+        s.config.antigravity = crate::antigravity::Config {
             enabled: true,
             binary,
         };
-        st.config.mcp_server_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        s.config.mcp_server_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../mcp_server/server.py")
             .to_string_lossy()
             .into_owned();
-        st.workspaces.get_mut("ws-agy").unwrap().main_repo_path =
+        s.workspaces.get_mut("ws-agy").unwrap().main_repo_path =
             Some(worktree.path().to_path_buf());
     }
+    let socket = home.join("hook.sock");
+    let previous_socket = std::env::var_os("CM_DAEMON_SOCKET");
+    std::env::set_var("CM_DAEMON_SOCKET", &socket);
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = stop.clone();
+    let shared = state.clone();
+    let server = std::thread::spawn(move || {
+        use std::os::fd::AsRawFd;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut credentials = unsafe { std::mem::zeroed::<libc::ucred>() };
+                let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                assert_eq!(
+                    unsafe {
+                        libc::getsockopt(
+                            stream.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_PEERCRED,
+                            (&mut credentials as *mut libc::ucred).cast(),
+                            &mut len,
+                        )
+                    },
+                    0
+                );
+                let req = crate::control::wire::read_request(&mut stream)
+                    .unwrap()
+                    .unwrap();
+                let response = crate::control::dispatch::dispatch_request_with_peer_pid(
+                    &shared,
+                    &req,
+                    Some(credentials.pid as u32),
+                )
+                .into_response();
+                crate::control::wire::write_response(&mut stream, &response).unwrap();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    });
     insert_session(&state, "ts-aa-1", "ws-agy");
-    (worktree, state)
+    AgyFixture {
+        worktree,
+        state,
+        previous_socket,
+        stop,
+        server: Some(server),
+    }
 }
-
 fn agy_report(uid: &str, cwd: &std::path::Path, id: &str) -> Value {
-    json!({"session_uid":uid, "kind":"antigravity_hook", "event":"SessionStart", "payload":{
-        "conversationId":id, "transcriptPath":crate::antigravity::transcript_path(id).unwrap(),
-        "workspacePaths":[cwd],
-    }})
+    json!({"session_uid":uid,"kind":"antigravity_hook","event":"SessionStart","payload":{
+        "conversationId":id,"transcriptPath":crate::antigravity::transcript_path(id).unwrap(),"workspacePaths":[cwd]}})
 }
-
 #[test]
 fn antigravity_off_by_default_refuses_before_spawning() {
     let state = make_state_arc();
     let error =
         mcp_start_session(&state, &json!({"type":"antigravity","label":"off"}), None).unwrap_err();
-    assert!(
-        error.1.contains("[antigravity] enabled = true"),
-        "{error:?}"
-    );
+    assert!(error.1.contains("[antigravity] enabled = true"));
     assert!(state.lock().unwrap().sessions.is_empty());
     let config: crate::config::DaemonConfig = toml::from_str("").unwrap();
     assert!(!config.antigravity.enabled);
 }
-
 #[test]
-fn antigravity_spawn_attaches_and_two_same_worktree_sessions_bind_distinct_ids() {
+fn antigravity_spawn_binds_only_process_owned_distinct_conversations() {
     with_temp_home(|| {
-        let (worktree, state) = agy_fixture();
-        let first = mcp_start_session(
-            &state,
-            &json!({"type":"antigravity","label":"one"}),
-            Some("ts-aa-1"),
-        )
-        .unwrap();
-        let second = mcp_start_session(
-            &state,
-            &json!({"type":"antigravity","label":"two"}),
-            Some("ts-aa-1"),
-        )
-        .unwrap();
-        let a = first["session_uid"].as_str().unwrap();
-        let b = second["session_uid"].as_str().unwrap();
-        let first_id = uuid::Uuid::new_v4().to_string();
-        let second_id = uuid::Uuid::new_v4().to_string();
-        assert_ne!(a, b);
-        for (uid, id) in [(a, &first_id), (b, &second_id)] {
-            let report = agy_report(uid, worktree.path(), id);
+        let fixture = agy_fixture();
+        let a = fixture.launch("one");
+        let b = fixture.launch("two");
+        let ai = fixture.id(&a, "current-id");
+        let bi = fixture.id(&b, "current-id");
+        assert_ne!(ai, bi);
+        for (uid, id) in [(&a, &ai), (&b, &bi)] {
+            let report = agy_report(uid, fixture.worktree.path(), id);
+            let accepted = fixture.report(uid, &report);
+            assert_eq!(accepted["ok"], true, "{accepted}");
+            let generation = fixture.state.lock().unwrap().sessions[uid].generation;
+            assert_eq!(fixture.report(uid, &report)["ok"], true);
             assert_eq!(
-                session_agent_report(&state, &report, Some(uid)).unwrap()["bound"],
-                true
-            );
-            let generation = state.lock().unwrap().sessions[uid].generation;
-            session_agent_report(&state, &report, Some(uid)).unwrap();
-            assert_eq!(
-                state.lock().unwrap().sessions[uid].generation,
-                generation,
-                "idempotent reports"
+                fixture.state.lock().unwrap().sessions[uid].generation,
+                generation
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {
-                let bytes = state.lock().unwrap().sessions[uid]
+                let bytes = fixture.state.lock().unwrap().sessions[uid]
                     .fanout
                     .snapshot_since(None)
                     .bytes;
-                if String::from_utf8_lossy(&bytes).contains("AGY test pane") {
+                if String::from_utf8_lossy(&bytes).contains("AGY owned fixture") {
                     break;
                 }
-                assert!(std::time::Instant::now() < deadline, "no PTY output");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no PTY output for attach"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            let s = fixture.state.lock().unwrap();
+            assert_eq!(
+                s.sessions[uid].transcript_path.as_deref(),
+                crate::antigravity::transcript_path(id).unwrap().to_str()
+            );
             let request = crate::control::protocol::Request {
-                id: "attach-agy".into(),
+                id: "attach".into(),
                 caller: Caller::operator("test"),
                 method: "session.attach".into(),
                 params: json!({"uid":uid}),
             };
-            let attached =
-                crate::control::dispatch::dispatch_request(&state, &request).into_response();
-            assert!(attached.ok, "{attached:?}");
-            assert!(attached.result.unwrap()["attach_ticket"].is_string());
+            drop(s);
+            assert!(
+                crate::control::dispatch::dispatch_request(&fixture.state, &request)
+                    .into_response()
+                    .ok
+            );
         }
-        let rows = list_sessions(&state, &json!({}), Some("ts-aa-1")).unwrap();
-        let rows = rows.as_array().unwrap();
-        for (uid, id) in [(a, &first_id), (b, &second_id)] {
-            let row = rows.iter().find(|row| row["session_uid"] == uid).unwrap();
+        let rows = list_sessions(&fixture.state, &json!({}), Some("ts-aa-1")).unwrap();
+        for (uid, id) in [(&a, &ai), (&b, &bi)] {
+            let row = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["session_uid"] == uid.as_str())
+                .unwrap();
             assert_eq!(row["type"], "antigravity");
+            assert_eq!(row["transcript_id"], id.as_str());
             assert_eq!(
                 row["transcript_path"],
                 json!(crate::antigravity::transcript_path(id).unwrap())
             );
-            assert_eq!(
-                crate::session::transcript_id_from_path(row["transcript_path"].as_str().unwrap())
-                    .as_deref(),
-                Some(id.as_str())
-            );
         }
-        let mut substitution = agy_report(a, worktree.path(), &first_id);
+        let mut substitution = agy_report(&a, fixture.worktree.path(), &ai);
         substitution["payload"]["modelName"] = json!("unexpected-model");
-        assert_eq!(
-            session_agent_report(&state, &substitution, Some(a))
-                .unwrap_err()
-                .0,
-            ErrorCode::Conflict
-        );
+        assert_eq!(fixture.report(&a, &substitution)["ok"], false);
         substitution["payload"]["modelName"] = json!("gemini-4-neon-xhigh");
-        session_agent_report(&state, &substitution, Some(a)).unwrap();
-        let mut duplicate = agy_report(b, worktree.path(), &first_id);
-        assert_eq!(
-            session_agent_report(&state, &duplicate, Some(b))
-                .unwrap_err()
-                .0,
-            ErrorCode::Conflict
-        );
-        duplicate["payload"]["transcriptPath"] = json!("/tmp/forged/transcript_full.jsonl");
-        assert_eq!(
-            session_agent_report(&state, &duplicate, Some(b))
-                .unwrap_err()
-                .0,
-            ErrorCode::InvalidParams
-        );
-        assert_eq!(
-            state.lock().unwrap().sessions[b].transcript_path,
-            Some(
-                crate::antigravity::transcript_path(&second_id)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            )
-        );
-        // Rebinding a later root conversation invalidates cursors once.
-        let newer_id = uuid::Uuid::new_v4().to_string();
-        let before = state.lock().unwrap().sessions[a].generation;
-        session_agent_report(&state, &agy_report(a, worktree.path(), &newer_id), Some(a)).unwrap();
-        assert_eq!(state.lock().unwrap().sessions[a].generation, before + 1);
-        kill_all_sessions(&state);
+        assert_eq!(fixture.report(&a, &substitution)["ok"], true);
+        let foreign = fixture.report(&a, &agy_report(&a, fixture.worktree.path(), &bi));
+        assert_eq!(foreign["ok"], false);
+        assert!(foreign["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not claimed"));
     });
 }
-
 #[test]
-fn antigravity_reports_refuse_forgery_symlinks_children_and_foreign_callers() {
+fn antigravity_reports_refuse_unclaimed_children_nested_processes_and_missing_peer() {
     with_temp_home(|| {
-        let (worktree, state) = agy_fixture();
-        state
-            .lock()
-            .unwrap()
-            .sessions
-            .get_mut("ts-aa-1")
-            .unwrap()
-            .session_type = "antigravity".into();
-        let id = uuid::Uuid::new_v4().to_string();
-        let valid = agy_report("ts-aa-1", worktree.path(), &id);
+        let fixture = agy_fixture();
+        let uid = fixture.launch("root");
+        let id = fixture.id(&uid, "current-id");
+        let valid = agy_report(&uid, fixture.worktree.path(), &id);
         assert_eq!(
-            session_agent_report(&state, &valid, Some("ts-bb-2"))
+            session_agent_report(&fixture.state, &valid, Some(&uid))
                 .unwrap_err()
                 .0,
             ErrorCode::Unauthorized
         );
+        let forged = uuid::Uuid::new_v4().to_string();
+        let denied = fixture.report(&uid, &agy_report(&uid, fixture.worktree.path(), &forged));
+        assert_eq!(denied["ok"], false);
+        assert!(denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not claimed"));
+        fixture.command(&uid, "child");
+        let child = fixture.id(&uid, "child-id");
+        let denied = fixture.report(&uid, &agy_report(&uid, fixture.worktree.path(), &child));
+        assert_eq!(denied["ok"], false);
+        assert!(denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("child"));
+        let path = fixture.request(&uid, &valid, "nested", None);
+        let denied = fixture.reply(&path);
+        assert_eq!(denied["ok"], false);
+        assert!(denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("nested"));
+        assert!(fixture.state.lock().unwrap().sessions[&uid]
+            .transcript_path
+            .is_none());
         for (field, bad) in [
             ("transcriptPath", json!("/tmp/forged.jsonl")),
             ("workspacePaths", json!(["/unrelated"])),
-            (
-                "rootConversationId",
-                json!(uuid::Uuid::new_v4().to_string()),
-            ),
-            ("agentId", json!("child")),
-            ("isSubagent", json!(true)),
-            ("conversationId", json!("../forged")),
         ] {
-            let mut report = valid.clone();
-            report["payload"][field] = bad;
-            assert_eq!(
-                session_agent_report(&state, &report, Some("ts-aa-1"))
-                    .unwrap_err()
-                    .0,
-                ErrorCode::InvalidParams,
-                "{field}"
-            );
+            let mut bad_report = valid.clone();
+            bad_report["payload"][field] = bad;
+            assert_eq!(fixture.report(&uid, &bad_report)["ok"], false);
         }
-        let foreign = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(
-            foreign.path(),
-            crate::antigravity::app_data()
-                .unwrap()
-                .join("brain")
-                .join(&id),
-        )
-        .unwrap();
-        assert_eq!(
-            session_agent_report(&state, &valid, Some("ts-aa-1"))
-                .unwrap_err()
-                .0,
-            ErrorCode::InvalidParams
-        );
-        assert!(state.lock().unwrap().sessions["ts-aa-1"]
-            .transcript_path
-            .is_none());
-        kill_all_sessions(&state);
+        assert_eq!(fixture.report(&uid, &valid)["ok"], true);
     });
 }
-
+#[test]
+fn antigravity_delayed_report_cannot_rollback_newer_binding_or_incarnation() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let uid = fixture.launch("ordered");
+        let a = fixture.id(&uid, "current-id");
+        let report_a = agy_report(&uid, fixture.worktree.path(), &a);
+        assert_eq!(fixture.report(&uid, &report_a)["ok"], true);
+        let barrier = fixture.directory(&uid).join("allow-old-hook");
+        let delayed = fixture.request(&uid, &report_a, "hook", Some(&barrier));
+        let peer = PathBuf::from(format!("{}.peer", delayed.display()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !peer.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let b = fixture.rotate(&uid);
+        let report_b = agy_report(&uid, fixture.worktree.path(), &b);
+        assert_eq!(fixture.report(&uid, &report_b)["ok"], true);
+        let generation = fixture.state.lock().unwrap().sessions[&uid].generation;
+        std::fs::write(barrier, "go").unwrap();
+        let stale = fixture.reply(&delayed);
+        assert_eq!(stale["ok"], false);
+        assert!(stale["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stale"));
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(state.sessions[&uid].generation, generation);
+        assert_eq!(
+            state.sessions[&uid].transcript_path.as_deref(),
+            crate::antigravity::transcript_path(&b).unwrap().to_str()
+        );
+        let order = state.sessions[&uid]
+            .agent_state
+            .lock()
+            .unwrap()
+            .antigravity_order
+            .clone()
+            .unwrap();
+        let mut different = order.root.clone();
+        different.session_start += 1;
+        assert!(!order.permits(&different, order.sequence + 1, &b));
+        let retained =
+            serde_json::to_string(&*state.sessions[&uid].agent_state.lock().unwrap()).unwrap();
+        let restored: crate::agent_state::StateCell = serde_json::from_str(&retained).unwrap();
+        assert_eq!(restored.antigravity_order.unwrap().conversation, b);
+    });
+}
 #[test]
 fn antigravity_preflight_and_installer_preserve_owner_choices() {
     with_temp_home(|| {
-        let (_worktree, state) = agy_fixture();
+        let fixture = agy_fixture();
+        let state = fixture.state.clone();
         let config = state.lock().unwrap().config.clone();
         let global = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gemini/config");
         std::fs::create_dir_all(&global).unwrap();
@@ -285,7 +454,8 @@ fn antigravity_preflight_and_installer_preserve_owner_choices() {
 #[test]
 fn antigravity_later_slices_are_refused_explicitly() {
     with_temp_home(|| {
-        let (_worktree, state) = agy_fixture();
+        let fixture = agy_fixture();
+        let state = fixture.state.clone();
         let entry = me("ts-aa-2", "antigravity");
         assert!(compose_restore_params_launch(
             &state,

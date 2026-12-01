@@ -788,6 +788,8 @@ pub struct Applied {
 pub type AgentStateCell = Arc<Mutex<StateCell>>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StateCell {
+    #[serde(default)]
+    pub antigravity_order: Option<crate::antigravity_provenance::Order>,
     pub child_start_time: Option<u64>,
     pub inputs: Inputs,
     epoch: Option<String>,
@@ -802,6 +804,7 @@ impl StateCell {
     pub fn new(now: f64, child_start_time: Option<u64>) -> Self {
         Self {
             child_start_time,
+            antigravity_order: None,
             inputs: Inputs {
                 spawned_at: now,
                 exited: false,

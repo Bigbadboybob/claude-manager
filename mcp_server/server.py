@@ -62,6 +62,8 @@ from mcp_server.transcripts.types import Role
 # in the tests — keep working unchanged.
 from mcp_server.transcripts import stream as transcript_stream
 from mcp_server.monitor import (
+    UnsupportedMonitorEngine,
+    monitor_admission,
     last_assistant_message,
     _last_assistant as _last_assistant,
     _monitor_sessions,
@@ -3992,6 +3994,10 @@ async def wait_for_session_idle(
 
     Raises ControlError on auth failure or unknown session_uid.
     """
+    try:
+        await asyncio.to_thread(monitor_admission, [session_uid])
+    except UnsupportedMonitorEngine as exc:
+        return {"error": "unsupported_engine", "message": str(exc), "completed": False, "timed_out": False}
     deadline = time.monotonic() + max(1.0, min(timeout_s, 86400.0))
     interval = max(0.5, min(poll_interval_s, 30.0))
     grace = max(1.0, min(pending_idle_grace_s, 60.0))
@@ -4285,6 +4291,9 @@ async def _await_reply(
 
     Returns {completed, timed_out, status, state, idle, last_message}. The
     caller frames it (adds `delivered` / `session_uid` / schema keys)."""
+    if engine not in {"claude", "claude-code", "codex", "bash"}:
+        return {"error": "unsupported_engine", "message": f"{engine} session waits are not supported in slice 1",
+                "completed": False, "timed_out": False, "last_message": None}
     cursor = anchor_cursor
     saw_new_assistant = False
     last_message: dict | None = None

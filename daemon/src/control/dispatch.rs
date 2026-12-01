@@ -828,7 +828,7 @@ pub fn dispatch_request_with_peer_pid(
                 Caller::Operator(_) => None,
                 Caller::Session(s) => Some(s.session_uid.as_str()),
             };
-            let response = match methods::session_agent_report(state, &req.params, caller_uid) {
+            let response = match methods::session_agent_report_with_peer_pid(state, &req.params, caller_uid, peer_pid) {
                 Ok(value) => Response::ok(req.id.clone(), value),
                 Err((code, message)) => Response::err(req.id.clone(), code, message),
             };

@@ -16,8 +16,9 @@ def main():
         payload = json.loads(sys.stdin.read(256 * 1024))
         if not isinstance(payload, dict):
             return
-        # Child hooks inherit CM identity. Preserve any explicit root/child
-        # markers for daemon validation; don't send prompt, error or tool text.
+        # CM uid and hook fields are routing hints only. The daemon authenticates
+        # this synchronous socket peer against the launched agy incarnation,
+        # its owned conversation descriptor and root metadata. No client clock.
         fields = ("conversationId", "transcriptPath", "workspacePaths", "modelName",
                   "rootConversationId", "agentId", "isSubagent")
         body = {key: payload[key] for key in fields if key in payload}

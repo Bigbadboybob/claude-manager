@@ -3577,11 +3577,17 @@ pub fn session_agent_report(
     params: &Value,
     caller_uid: Option<&str>,
 ) -> MethodResult {
+    session_agent_report_with_peer_pid(state_arc, params, caller_uid, None)
+}
+
+pub fn session_agent_report_with_peer_pid(
+    state_arc: &Arc<Mutex<DaemonState>>, params: &Value, caller_uid: Option<&str>, peer_pid: Option<u32>,
+) -> MethodResult {
     if params.to_string().len() > 256 * 1024 {
         return Err((ErrorCode::InvalidParams, "agent report exceeds 256 KiB".into()));
     }
     if params.get("kind").and_then(Value::as_str) == Some("antigravity_hook") {
-        return antigravity_reports::agent_report(state_arc, params, caller_uid);
+        return antigravity_reports::agent_report(state_arc, params, caller_uid, peer_pid);
     }
     let p: SessionAgentReportParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("session.agent_report params: {e}")))?;
