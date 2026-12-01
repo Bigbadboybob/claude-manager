@@ -6,9 +6,43 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
+
+/// Trusted at launch, before any cap wrapper is added. Config reloads only
+/// select future launches. Device/inode also authenticate an unlinked ELF.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Executable {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    script: bool,
+}
+impl Executable {
+    pub fn capture(binary: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let path =
+            fs::canonicalize(binary).map_err(|_| "antigravity launch executable is unavailable")?;
+        let mut file =
+            fs::File::open(&path).map_err(|_| "antigravity launch executable cannot be opened")?;
+        let meta = file
+            .metadata()
+            .map_err(|_| "antigravity executable identity is unavailable")?;
+        let mut head = [0; 2];
+        let script = file.read_exact(&mut head).is_ok() && head == *b"#!";
+        Ok(Self {
+            path,
+            device: meta.dev(),
+            inode: meta.ino(),
+            script,
+        })
+    }
+    fn matches(&self, path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|m| m.dev() == self.device && m.ino() == self.inode)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Root {
@@ -80,34 +114,26 @@ fn arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         }
     })
 }
-fn exe(pid: u32) -> Result<PathBuf, String> {
-    fs::read_link(format!("/proc/{pid}/exe"))
-        .map_err(|_| "antigravity process executable is unavailable".into())
-}
-fn program_matches(pid: u32, binary: &Path) -> bool {
-    let Ok(binary) = fs::canonicalize(binary) else {
-        return false;
-    };
-    if exe(pid).ok().as_ref() == Some(&binary) {
+fn program_matches(pid: u32, binary: &Executable) -> bool {
+    if binary.matches(Path::new(&format!("/proc/{pid}/exe"))) {
         return true;
     }
     // Test/development scripts are allowed binaries too. Authenticate the
     // configured script's exact path in its interpreter's argv.
-    fs::File::open(&binary).is_ok_and(|file| {
-        use std::io::Read;
-        let mut head = Vec::new();
-        file.take(2).read_to_end(&mut head).is_ok() && head == b"#!"
-    }) && argv(pid).is_ok_and(|args| {
-        args.get(1)
-            .is_some_and(|p| fs::canonicalize(p).ok().as_ref() == Some(&binary))
-    })
+    binary.script
+        && argv(pid).is_ok_and(|args| {
+            args.get(1).is_some_and(|p| {
+                fs::canonicalize(p).ok().as_ref() == Some(&binary.path)
+                    && binary.matches(Path::new(p))
+            })
+        })
 }
 
 pub fn authenticate(
     session_pid: u32,
     session_start: u64,
     holder_incarnation: Option<u64>,
-    binary: &Path,
+    binary: &Executable,
     uid: &str,
     peer_pid: Option<u32>,
 ) -> Result<Peer, String> {

@@ -7,7 +7,9 @@ set -euo pipefail
 stage=$(cd -- "$CM_AGY_STAGE" && pwd)
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 [[ $repo = "$stage/repo" && -f $stage/OWNER.md && $(cat "$stage/STAGED_SHA") = "$CM_AGY_EXPECT_SHA" ]] || { echo 'Stage does not match the reviewed archive SHA' >&2; exit 1; }
-[[ -x $stage/node/bin/node && -x $stage/bin/1.5.21/agy && -x $stage/target/debug/cm-daemon && -x $repo/.venv/bin/python ]] || { echo 'Run prepare-lane.sh before the offline command' >&2; exit 1; }
+[[ $HOME = "$stage/home" && $TMPDIR = "$stage/tmp" && $XDG_RUNTIME_DIR = "$stage/run" && $XDG_CACHE_HOME = "$stage/cache" && $XDG_CONFIG_HOME = "$stage/config" && $XDG_DATA_HOME = "$stage/data" ]] || { echo 'Invoke with the private HOME/temp/XDG environment from the lane sheet' >&2; exit 1; }
+[[ -x $stage/node/bin/node && -x $stage/bin/1.5.21/agy && -x $stage/bin/cm-daemon && -x $repo/.venv/bin/python ]] || { echo 'Run prepare-lane.sh before the offline command' >&2; exit 1; }
+(cd "$stage" && sha256sum -c payload.sha256 --ignore-missing)
 cd "$repo"
 mkdir "$stage/runtime" "$stage/evidence"
 chmod 700 "$stage/runtime"
@@ -19,10 +21,12 @@ set +e
 # Empty environment: no inherited CM/API/DB/auth settings. These commands do
 # no dependency installation or Cargo build. Only local fake-model HTTP is used.
 env -i HOME="$stage/runtime/home" XDG_RUNTIME_DIR="$stage/runtime" TMPDIR="$stage/runtime" \
+  XDG_CACHE_HOME="$stage/runtime/cache" XDG_CONFIG_HOME="$stage/runtime/config" XDG_DATA_HOME="$stage/runtime/data" \
+  PYTHONPYCACHEPREFIX="$stage/runtime/cache/pycache" \
   PATH="$stage/node/bin:$repo/.venv/bin:/usr/bin:/bin" LANG=C.UTF-8 \
   CM_DAEMON_SOCKET="$stage/runtime/python-tests.sock" \
   CM_AGY_STAGE="$stage" CM_AGY_BINARY="$stage/bin/1.5.21/agy" \
-  CM_AGY_EVIDENCE="$stage/evidence" CARGO_TARGET_DIR="$stage/target" \
+  CM_AGY_EVIDENCE="$stage/evidence" CM_AGY_CM_BINARY="$stage/bin/cm-daemon" \
   bash -c 'set -euo pipefail; mkdir -p "$HOME"; .venv/bin/python -m unittest discover -s tests -p test_antigravity_monitor_admission.py -v; timeout 240s node scripts/antigravity/offline-smoke.cjs' \
   2>&1 | tee -a "$stage/evidence/runtime-smoke.log"
 rc=${PIPESTATUS[0]}

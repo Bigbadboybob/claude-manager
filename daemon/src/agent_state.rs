@@ -790,6 +790,8 @@ pub type AgentStateCell = Arc<Mutex<StateCell>>;
 pub struct StateCell {
     #[serde(default)]
     pub antigravity_order: Option<crate::antigravity_provenance::Order>,
+    #[serde(default)]
+    pub antigravity_executable: Option<crate::antigravity_provenance::Executable>,
     pub child_start_time: Option<u64>,
     pub inputs: Inputs,
     epoch: Option<String>,
@@ -805,6 +807,7 @@ impl StateCell {
         Self {
             child_start_time,
             antigravity_order: None,
+            antigravity_executable: None,
             inputs: Inputs {
                 spawned_at: now,
                 exited: false,
@@ -1331,6 +1334,10 @@ pub fn snapshot(state: &DaemonState) -> BTreeMap<String, AgentState> {
 /// derived state or publication caches. Source observations retain freshness.
 #[derive(Serialize, Deserialize)]
 struct RestartRecord {
+    #[serde(default)]
+    antigravity_order: Option<crate::antigravity_provenance::Order>,
+    #[serde(default)]
+    antigravity_executable: Option<crate::antigravity_provenance::Executable>,
     child_start_time: Option<u64>,
     spawned_at: f64,
     state: State,
@@ -1366,6 +1373,8 @@ impl RestartRecord {
             r.background = Background::default();
         }
         Self {
+            antigravity_order: c.antigravity_order.clone(),
+            antigravity_executable: c.antigravity_executable.clone(),
             child_start_time: c.child_start_time,
             spawned_at: c.inputs.spawned_at,
             state: state.state,
@@ -1388,6 +1397,8 @@ impl RestartRecord {
         }
     }
     fn restore(self, cell: &mut StateCell, legacy: LegacyObs, now: f64) {
+        cell.antigravity_order = self.antigravity_order;
+        cell.antigravity_executable = self.antigravity_executable;
         cell.inputs = Inputs {
             spawned_at: self.spawned_at,
             exited: false,

@@ -52,6 +52,8 @@ function launch(program,args,env,log){
   // No inherited credentials, CM identity, IPC variables or Google configuration.
   const base={HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',TERM:'xterm-256color',
     XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR,TMPDIR:process.env.TMPDIR,
+    XDG_CACHE_HOME:process.env.XDG_CACHE_HOME,XDG_CONFIG_HOME:process.env.XDG_CONFIG_HOME,XDG_DATA_HOME:process.env.XDG_DATA_HOME,
+    PYTHONPYCACHEPREFIX:process.env.PYTHONPYCACHEPREFIX,
     // Fail external proxy-aware requests locally. The lane supplies any OS
     // egress restriction; this runner needs no namespace privileges.
     HTTP_PROXY:'http://127.0.0.1:9',HTTPS_PROXY:'http://127.0.0.1:9',ALL_PROXY:'http://127.0.0.1:9',
@@ -61,7 +63,7 @@ function launch(program,args,env,log){
   const config=path.join(home,'.cm/daemon.toml');
   const configText=enabled=>`api_url = ""\napi_token = ""\nmcp_server_path = ${JSON.stringify(path.join(repo,'mcp_server/server.py'))}\nmcp_proxy = false\n[scheduler]\nenabled = false\n[antigravity]\nenabled = ${enabled}\nbinary = ${JSON.stringify(process.env.CM_AGY_BINARY)}\n`;
   fs.writeFileSync(config,configText(false));
-  launch(path.join(process.env.CARGO_TARGET_DIR,'debug/cm-daemon'),[],{...base,
+  launch(process.env.CM_AGY_CM_BINARY,[],{...base,
     GEMINI_API_KEY:'fake-offline-key',GOOGLE_GEMINI_BASE_URL:'http://127.0.0.1:'+port,
     AGY_CLI_DISABLE_AUTO_UPDATE:'true',CM_OPERATOR_TOKEN:operator.token_id,
     CM_DAEMON_SOCKET:socketPath,CM_TUI_SOCKET:socketPath,CM_DAEMON_CONFIG:config},'daemon.log');

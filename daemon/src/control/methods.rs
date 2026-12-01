@@ -210,6 +210,9 @@ struct StartSessionParams {
     /// (e.g. `systemd-run --user --scope -- claude ...` for a
     /// memory-capped session) are baked in by the caller.
     argv: Vec<String>,
+    /// Internal fresh-agy funnel only; raw/picker agy spawns are refused.
+    #[serde(default)]
+    antigravity_executable: Option<crate::antigravity_provenance::Executable>,
     /// The model a claude / codex argv selects. Required for agents
     /// (see [`start_session_model`]) and recorded on the session so a
     /// revive, resume or restore reuses it. Must be absent for bash.
@@ -704,6 +707,7 @@ fn start_session_with_origin(
         let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
         crate::antigravity::require_enabled(&config).map_err(|e| (ErrorCode::InvalidParams, e))?;
         if !local_mcp_spawn { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("raw/picker launch; use start_session(type=antigravity)"))); }
+        if p.antigravity_executable.is_none() { return Err((ErrorCode::InvalidParams, "antigravity launch executable identity is required".into())); }
     }
     if p.session_type != "antigravity" && !is_valid_session_type(&p.session_type) {
         return Err((
@@ -1396,6 +1400,10 @@ fn start_session_with_origin(
     let mut session = pending
         .arm(Some(on_exit), pre_ack)
         .map_err(|e| (ErrorCode::Internal, format!("arm reaper: {}", e)))?;
+    if p.session_type == "antigravity" {
+        session.agent_state.lock().unwrap_or_else(|p| p.into_inner())
+            .antigravity_executable = p.antigravity_executable;
+    }
     if local_mcp_spawn && p.managed_by_uid.is_some() && p.workflow_run_id.is_none()
         && p.continuous_task_id.is_none() && matches!(p.session_type.as_str(), "codex" | "claude-code")
     {
@@ -10963,6 +10971,11 @@ fn start_agent_with_context(
     )
     .map_err(|e| (ErrorCode::Internal, format!("build_args: {}", e)))? };
 
+    let antigravity_executable = if p.type_ == "antigravity" {
+        Some(crate::antigravity_provenance::Executable::capture(std::path::Path::new(&program))
+            .map_err(|e| (ErrorCode::InvalidParams, e))?)
+    } else { None };
+
     // Sub-2b-3 review-fix #1: wrap argv with systemd-run when
     // the caller carries a cap. Mirrors the TUI's
     // `try_spawn_via_daemon` wrap (see
@@ -11002,6 +11015,9 @@ fn start_agent_with_context(
     // pipeline in one place (validation, two-phase spawn,
     // reaper, registry insert).
     let mut full_params = serde_json::Map::new();
+    if let Some(executable) = antigravity_executable {
+        full_params.insert("antigravity_executable".into(), serde_json::to_value(executable).unwrap());
+    }
     full_params.insert("uid".into(), Value::String(session_uid.clone()));
     full_params.insert("workspace_id".into(), Value::String(target_workspace_id.clone()));
     full_params.insert("label".into(), Value::String(p.label.clone()));

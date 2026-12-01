@@ -372,6 +372,32 @@ fn antigravity_delayed_report_cannot_rollback_newer_binding_or_incarnation() {
         let report_b = agy_report(&uid, fixture.worktree.path(), &b);
         assert_eq!(fixture.report(&uid, &report_b)["ok"], true);
         let generation = fixture.state.lock().unwrap().sessions[&uid].generation;
+        fixture.state.lock().unwrap().daemon_sessions_path =
+            Some(fixture.directory(&uid).join("daemon-sessions.json"));
+        crate::agent_state::save_checked(&fixture.state).unwrap();
+        {
+            let mut state = fixture.state.lock().unwrap();
+            let session = state.sessions.get_mut(&uid).unwrap();
+            // Adoption constructs a fresh cell from the surviving process.
+            // Exercise the real disk sidecar, not StateCell serde directly.
+            session.agent_state = crate::agent_state::StateCell::for_process(session.pid);
+            assert!(session
+                .agent_state
+                .lock()
+                .unwrap()
+                .antigravity_order
+                .is_none());
+            assert!(session
+                .agent_state
+                .lock()
+                .unwrap()
+                .antigravity_executable
+                .is_none());
+            assert!(crate::agent_state::restore(&state).unwrap() >= 1);
+            let cell = state.sessions[&uid].agent_state.lock().unwrap();
+            assert_eq!(cell.antigravity_order.as_ref().unwrap().conversation, b);
+            assert!(cell.antigravity_executable.is_some());
+        }
         std::fs::write(barrier, "go").unwrap();
         let stale = fixture.reply(&delayed);
         assert_eq!(stale["ok"], false);
@@ -395,10 +421,70 @@ fn antigravity_delayed_report_cannot_rollback_newer_binding_or_incarnation() {
         let mut different = order.root.clone();
         different.session_start += 1;
         assert!(!order.permits(&different, order.sequence + 1, &b));
-        let retained =
-            serde_json::to_string(&*state.sessions[&uid].agent_state.lock().unwrap()).unwrap();
-        let restored: crate::agent_state::StateCell = serde_json::from_str(&retained).unwrap();
-        assert_eq!(restored.antigravity_order.unwrap().conversation, b);
+    });
+}
+
+#[test]
+fn antigravity_config_reload_keeps_the_launched_executable_identity() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let uid = fixture.launch("binary A");
+        let id = fixture.id(&uid, "current-id");
+        let binary_a = fixture
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .antigravity
+            .binary
+            .clone();
+        let binary_b = binary_a.with_file_name("agy-reloaded");
+        std::fs::copy(&binary_a, &binary_b).unwrap();
+        let path = crate::config::default_config_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "[antigravity]\nenabled = true\nbinary = {}\n",
+                serde_json::to_string(&binary_b).unwrap()
+            ),
+        )
+        .unwrap();
+        reload_config(&fixture.state).unwrap();
+        assert_eq!(
+            fixture.state.lock().unwrap().config.antigravity.binary,
+            binary_b
+        );
+        // Reload precedes the first hook: identity must have been pinned by
+        // launch, not learned from a previous (possibly forged) report.
+        assert_eq!(
+            fixture.report(&uid, &agy_report(&uid, fixture.worktree.path(), &id))["ok"],
+            true
+        );
+    });
+}
+
+#[test]
+fn antigravity_old_restart_sidecar_defaults_to_no_unverified_launch_authority() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let uid = fixture.launch("legacy sidecar");
+        let path = fixture.directory(&uid).join("daemon-sessions.json");
+        fixture.state.lock().unwrap().daemon_sessions_path = Some(path.clone());
+        crate::agent_state::save_checked(&fixture.state).unwrap();
+        let sidecar = path.with_file_name("daemon-agent-state.json");
+        let mut value: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        let record = value["sessions"][&uid].as_object_mut().unwrap();
+        record.remove("antigravity_order");
+        record.remove("antigravity_executable");
+        std::fs::write(&sidecar, serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut state = fixture.state.lock().unwrap();
+        let session = state.sessions.get_mut(&uid).unwrap();
+        session.agent_state = crate::agent_state::StateCell::for_process(session.pid);
+        assert!(crate::agent_state::restore(&state).unwrap() >= 1);
+        let cell = state.sessions[&uid].agent_state.lock().unwrap();
+        assert!(cell.antigravity_order.is_none());
+        assert!(cell.antigravity_executable.is_none());
     });
 }
 #[test]

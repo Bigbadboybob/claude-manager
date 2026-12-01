@@ -38,10 +38,15 @@ Hook binding requires all of the following:
   closed. The CSRF flag is unrelated to the Google OAuth credential.
 - Monotonic kernel hook-process birth ticks within that launch. Delayed older
   reports cannot roll back a newer binding. Equal ticks permit only the same
-  UUID. The ordering record survives the brain checkpoint.
+  UUID. The order and launch executable identity are captured/restored by the real
+  `RestartRecord` sidecar. Device/inode identity is pinned before launch, so
+  reloading the configured binary affects future launches only.
 
 Missing child markers confer no authority. Real Google subagent behavior still
 needs a live check; unknown shapes fail closed.
+An older sidecar without a trusted launch executable restores with no hook
+authority; it needs a fresh supported spawn. Reloaded config cannot establish
+authority for an already running process.
 
 Startup restore attaches live daemon agy PTYs only. Dead or failed attaches
 preserve the manifest row and refuse spawning; they never become `/bin/bash`.
@@ -68,68 +73,94 @@ No local test uses the live daemon.
 
 ## Plain runtime lane sheet
 
-Coordinator: Swarm-Coord. Requires a fresh Compute-Manager/EP grant. Do not run
-this smoke on cm-sessions or reuse an expired grant. The exact full SHA is in
-the handoff DM. Staging pushes a `git archive` of that commit over SSH; there is
-no remote git fetch, GitHub host key, or remote GitHub credential requirement.
-`STAGED_SHA` records the archive's commit (the archive has no `.git` directory).
+Coordinator: Swarm-Coord. A runtime attempt requires a fresh Compute-Manager/EP
+grant. The full reviewed SHA is in the handoff DM. Build the runtime payload on
+cm-sessions before requesting the lane; the lane never invokes Cargo, rustc,
+cc or pkg-config and receives no target directory, toolchain or Cargo cache.
 
-Prerequisites still needed:
+Prerequisites:
 
-| Where | Prerequisites |
+| Where | Required |
 | --- | --- |
-| cm-sessions, transfer only | Exact commit in local Git; SSH access to the full granted alias; Bash, Git, curl, jq, tar, sha256sum; labelled `~/.local/share/antigravity-slice1/`; HTTPS access to nodejs.org during staging |
-| Lane, staging | Linux x86_64 with glibc >=2.28; writable stage and enough disk for a Cargo workspace build/cache; installed Rust/Cargo toolchain supporting Cargo.lock, C compiler/linker and pkg-config; Python >=3.10 and uv (searched in `~/.local/bin` and `~/.cargo/bin`); Bash, Git, curl, jq, tar/xz, sha256sum/sha512sum, timeout and taskset; HTTPS to the pinned Google archive, PyPI and Cargo registries during staging |
-| Lane, runtime | Prepared binaries/cache, repo `.venv`, bundled Node, `/proc` process/FD inspection, PTYs, Unix sockets, loopback TCP, process creation/termination and writable private runtime directory; granted two CPUs; no external service or login |
+| cm-sessions, build | Clean checkout at the full reviewed SHA; Bash, Git, working Rust/Cargo and C linker, bubblewrap for scripts/cm-test-isolated, cached Cargo.lock dependencies, strip, readelf, ldd, sed, sort, tar/gzip and sha256sum; labelled private artifact root |
+| cm-sessions, transfer | SSH to the full granted alias, curl, jq, awk, tar and GNU coreutils; HTTPS to nodejs.org during staging; the reviewed prebuilt bundle and its checksum |
+| Lane, staging | Linux x86_64, system runtime libraries compatible with the shipped binary (listed in RUNTIME_ABI.txt; built on Ubuntu glibc 2.39), system Python >=3.10, uv at /home/lucas/.local/bin/uv or on PATH, Bash, Git, curl, jq, awk, tar/gzip/xz, GNU coreutils (including env, sha256sum/sha512sum and timeout) and taskset; HTTPS to the pinned Google archive and PyPI during staging; writable private stage |
+| Lane, runtime | Prepared .venv and bundled cm-daemon/Node/agy; compatible dynamic runtime libraries; /proc process/FD inspection, PTYs, Unix sockets, loopback TCP, process creation/termination; two granted CPUs |
 
-Node does not need to be installed on the lane. `stage-lane.sh` downloads and
-checks the pinned Node 22.14.0 tarball on cm-sessions, ships it into the stage,
-and verifies it again before extraction. agy 1.5.21 is installed by the manifest
-installer inside the stage. All installs, venv, Cargo/uv caches, builds and
-runtime artifacts stay in the labelled stage. No bubblewrap, user namespaces,
-root access, planning database or real CM daemon socket is required.
+No lane-side GitHub access, Cargo, Rust compiler, C compiler, pkg-config,
+bubblewrap, user namespaces, root, Google login or real CM socket is needed.
+Node 22.14.0 is shipped as a checksum-pinned tarball. The official agy 1.5.21
+manifest installer runs inside the private stage without running agy install.
 
-Set `SHA` to the full reviewed commit from the handoff, then stage from
-cm-sessions (this performs no local compilation or Python execution):
+Set SHA to the full committed head from the handoff. On cm-sessions:
+
+```bash
+scripts/antigravity/build-bundle.sh "$SHA"
+```
+
+This uses CARGO_TARGET_DIR=$HOME/.local/share/antigravity-slice1/target and
+CARGO_BUILD_JOBS=2, and builds only cm-daemon through scripts/cm-test-isolated.
+The smoke uses the standalone daemon, so it needs no cm-holder or TUI binary.
+The bundle contains the exact git archive, prebuilt stripped binary,
+STAGED_SHA, runtime ABI record and payload.sha256. An outer archive sha256 is
+also recorded. Keep this small deliverable for the lane and delete the private
+build target after required checks. No Python runtime executes on cm-sessions.
+
+After a new grant, stage from cm-sessions:
 
 ```bash
 scripts/antigravity/stage-lane.sh f-devbox1-20261029.us-east4-b.prediction-market-scalper "$SHA" /home/lucas/.local/share/ag-slice1-lane 2,10
 ```
 
-Every staging build inherits `taskset -c 2,10` and uses two Cargo workers.
-Respect the rebooked staging deadline; stop and report if staging cannot finish.
-No Rust tests run during staging. Dependencies install here; runtime does no
-build or dependency download.
+Staging verifies the bundle locally and remotely, verifies its payload, and
+extracts the exact source archive. STAGED_SHA identifies the archive's commit;
+there is no remote git fetch. Every remote command, including bootstrap,
+transfer, agy extraction and uv venv/install, receives an empty inherited
+environment with HOME, TMPDIR, XDG_RUNTIME_DIR, XDG_CACHE_HOME, XDG_CONFIG_HOME,
+XDG_DATA_HOME and Python bytecode cache paths inside the stage. The uv binary
+and system Python are read from their existing installed locations; caches,
+venv, config and temporary writes go to the stage. Python installation accepts
+binary wheels only, so it cannot start a source build. Staging inherits taskset
+CPUs 2,10; it performs no build or Rust tests. Respect the granted staging
+cutoff and stop/report failures without changing code.
 
-ONE runtime command, on the lane, with `SHA` set to that same full commit:
+ONE runtime command on the lane (SHA is that same full commit):
 
 ```bash
-taskset -c 2,10 timeout --kill-after=15s 6m env CM_AGY_RUNTIME_LANE=1 CM_AGY_STAGE=/home/lucas/.local/share/ag-slice1-lane CM_AGY_EXPECT_SHA="$SHA" /home/lucas/.local/share/ag-slice1-lane/repo/scripts/antigravity/offline-smoke.sh
+taskset -c 2,10 timeout --kill-after=15s 6m env -i PATH=/usr/bin:/bin \
+  HOME=/home/lucas/.local/share/ag-slice1-lane/home \
+  TMPDIR=/home/lucas/.local/share/ag-slice1-lane/tmp \
+  XDG_RUNTIME_DIR=/home/lucas/.local/share/ag-slice1-lane/run \
+  XDG_CACHE_HOME=/home/lucas/.local/share/ag-slice1-lane/cache \
+  XDG_CONFIG_HOME=/home/lucas/.local/share/ag-slice1-lane/config \
+  XDG_DATA_HOME=/home/lucas/.local/share/ag-slice1-lane/data \
+  CM_AGY_RUNTIME_LANE=1 CM_AGY_STAGE=/home/lucas/.local/share/ag-slice1-lane CM_AGY_EXPECT_SHA="$SHA" \
+  /home/lucas/.local/share/ag-slice1-lane/repo/scripts/antigravity/offline-smoke.sh
 ```
 
-DB off: empty environment, empty planning API URL/token, scheduler disabled.
-Only two agy sessions run. The Node runtime has a 240-second timeout; the whole
-command has six minutes. The Python monitor admission regressions run first.
-The scratch daemon uses a fresh HOME, private CM_DAEMON_SOCKET and private
-XDG_RUNTIME_DIR. No Google credential files exist in that HOME.
+The runner verifies the prebuilt payload again. DB off: empty planning API
+URL/token, scheduler disabled and no inherited credentials. Python monitor
+regressions run first, then two agy sessions and one scratch daemon. The Node
+smoke times out after 240 seconds; the whole command has six minutes. Each
+process gets private HOME/temp/XDG paths. No Google credential files exist in
+that HOME. No dependencies download or build occurs during runtime.
 
-Runtime HTTP endpoints are loopback: fake Gemini provider and each CLI's local
-metadata service. Auto-update is disabled; external proxy-aware requests fail
-at a closed loopback proxy. This plain runner does not enforce a kernel network
-namespace/firewall. A grant requiring enforced external egress denial must
-provide it at the lane level. Do not describe this as OS network isolation.
+Only loopback HTTP endpoints are configured (fake Gemini and the CLI metadata
+API). Auto-update is disabled and external proxy-aware requests fail locally.
+The plain runner does not enforce a kernel network namespace/firewall; a grant
+requiring enforced egress denial supplies that policy at the lane level.
 
-The command checks disabled spawn, fresh spawn, attach/render, real CM MCP
-`ping` returning each session's uid, `list_sessions` transcript bindings,
-different same-worktree conversations and forged-path refusal. It logs individual
-PASS lines, SMOKE_PASSED/SMOKE_FAILED, rc and END_UTC. Python unittest counts are
-separate. On failure, report the result without changing code.
+The command verifies disabled spawn, spawn/attach/render, real CM MCP ping uid,
+bound list_sessions rows, different same-worktree UUIDs and forged paths. It
+logs individual PASS lines, SMOKE_PASSED/SMOKE_FAILED, SHA, affinity, rc and
+END_UTC. Python unittest counts are separate. Copy back ONLY
+ag-slice1-lane/evidence/runtime-smoke.log, then delete the entire remote stage
+including binaries, venv and caches. Keep the copied log through review.
 
-Copy only `ag-slice1-lane/evidence/runtime-smoke.log` back to
-`~/.local/share/antigravity-slice1/evidence/` before removing the entire remote
-stage. Scratch processes/HOME are cleaned on normal completion and timeout;
-the stage's target, venv, tools and caches are disposable. Retain the copied log
-through review. No lane has been rebooked or run by this portability change.
+The 17:39Z and 18:24Z staging attempts never reached a build or runtime. Their
+stages are removed. The follow-up metadata audit and uncertain paths left
+alone are recorded in AG-Slice1's handoff and private evidence; no broad cache
+cleanup is part of this sheet.
 
 ## Acceptance status
 
@@ -140,7 +171,7 @@ through review. No lane has been rebooked or run by this portability change.
 | Forged path, unclaimed UUID, unverified child/nested process | Verified here by daemon regressions; Google subagents need live check |
 | Disabled host switch | Verified here; included in runtime smoke |
 | Startup restore, later-slice refusals | Rust regressions verified here; Python monitor admission static checks here, runtime suite prepared |
-| Out-of-order report and incarnation | Verified here by delayed-hook regression and checkpoint roundtrip |
+| Out-of-order report and incarnation | Verified here by checked sidecar save → fresh adopted cell → restore → delayed-hook refusal |
 | Existing Rust suites / non-test workspace check | Exact latest counts and baseline dispositions in handoff/evidence |
 | Google-login Neon/modelName, settings and subagents | Needs Owner login |
 

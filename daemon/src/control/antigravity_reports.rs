@@ -102,11 +102,21 @@ pub(super) fn agent_report(
                 ErrorCode::Conflict,
                 "antigravity launch has no trusted process incarnation".into(),
             ))?;
+        let executable = session
+            .agent_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .antigravity_executable
+            .clone()
+            .ok_or((
+                ErrorCode::Conflict,
+                "antigravity launch has no trusted executable identity".into(),
+            ))?;
         (
             session.pid as u32,
             start,
             session.holder_incarnation,
-            state.config.antigravity.binary.clone(),
+            executable,
             worktree,
             session.agent_state.clone(),
         )
