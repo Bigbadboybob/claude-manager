@@ -8919,6 +8919,33 @@ fn spawn_agent_prompt_delivery(
         });
 }
 
+fn wait_for_antigravity_mcp(
+    state: &Arc<Mutex<DaemonState>>, uid: &str, timeout: std::time::Duration,
+) -> Result<(), &'static str> {
+    let snapshot = || {
+        let state = state.lock().unwrap_or_else(|p| p.into_inner());
+        let session = state.sessions.get(uid).ok_or("session_gone")?;
+        if session.last_exit.kernel_set() { return Err("session_gone"); }
+        if session.session_type != "antigravity" { return Ok(None); }
+        let cell = session.agent_state.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(Some((session.pid as u32, session.holder_incarnation,
+            cell.child_start_time.ok_or("antigravity_mcp_unverified_launch")?,
+            cell.antigravity_executable.clone().ok_or("antigravity_mcp_unverified_launch")?)))
+    };
+    let Some((pid, incarnation, start, binary)) = snapshot()? else { return Ok(()); };
+    let deadline = std::time::Instant::now()+timeout;
+    loop {
+        let Some((current_pid, current_incarnation, current_start, _)) = snapshot()? else { return Err("session_replaced_or_exited"); };
+        if (current_pid, current_incarnation, current_start) != (pid, incarnation, start) {
+            return Err("session_replaced_or_exited");
+        }
+        if crate::antigravity_provenance::launched_peer(pid, start, incarnation, &binary, uid)
+            .and_then(|peer| peer.cm_mcp_ready()).unwrap_or(false) { return Ok(()); }
+        if std::time::Instant::now() >= deadline { return Err("antigravity_cm_mcp_not_ready"); }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 fn spawn_initial_prompt_delivery(
     state: Arc<Mutex<DaemonState>>,
     handle: crate::session::InputHandle,
@@ -8965,18 +8992,26 @@ fn spawn_initial_prompt_delivery(
                     receipt.attempts = 1;
                     receipt.turn_seq_before = captured.as_ref().map(|(_, _, baseline)| baseline.turn_seq);
                 };
-                if !deliver_agent_body_inner(
+                let mut before_delivery = || match wait_for_antigravity_mcp(&state, &uid, std::time::Duration::from_secs(60)) {
+                    Ok(()) => true,
+                    Err(reason) => { delivery::finish(&ticket, Err(reason)); false }
+                };
+                if !deliver_agent_body_inner_with(
                     &handle,
                     &fanout,
                     &uid,
                     &body,
                     true,
+                    false,
                     "initial prompt",
                     None,
                     Some(&mut before_write),
                     Some(&mut launch),
+                    Some(&mut before_delivery),
                 ) {
-                    delivery::finish(&ticket, Err("write_failed_or_cancelled"));
+                    if ticket.lock().unwrap_or_else(|p| p.into_inner()).reason.is_none() {
+                        delivery::finish(&ticket, Err("write_failed_or_cancelled"));
+                    }
                     return;
                 }
                 let Some((pid, generation, baseline)) = captured else {
@@ -9256,7 +9291,7 @@ fn deliver_agent_body_guarded_with(
     notice: Option<&super::continuous_drain::NoticeBinding<'_>>,
     before_write: Option<&mut dyn FnMut()>,
 ) -> bool {
-    deliver_agent_body_inner_with(handle, fanout, session_uid, body_text, fresh_spawn, strict_ready, what, notice, before_write, None)
+    deliver_agent_body_inner_with(handle, fanout, session_uid, body_text, fresh_spawn, strict_ready, what, notice, before_write, None, None)
 }
 
 #[cfg(test)]
@@ -9265,6 +9300,7 @@ thread_local! {
     static TEST_BEFORE_INPUT_UNIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
 fn deliver_agent_body_inner(
     handle: &crate::session::InputHandle,
     fanout: &Arc<crate::session::PtyByteFanout>,
@@ -9273,7 +9309,7 @@ fn deliver_agent_body_inner(
     before_write: Option<&mut dyn FnMut()>,
     launch: Option<&mut super::prompt_delivery::LaunchWrite>,
 ) -> bool {
-    deliver_agent_body_inner_with(handle, fanout, session_uid, body_text, fresh_spawn, false, what, notice, before_write, launch)
+    deliver_agent_body_inner_with(handle, fanout, session_uid, body_text, fresh_spawn, false, what, notice, before_write, launch, None)
 }
 
 fn deliver_agent_body_inner_with(
@@ -9283,6 +9319,7 @@ fn deliver_agent_body_inner_with(
     notice: Option<&super::continuous_drain::NoticeBinding<'_>>,
     before_write: Option<&mut dyn FnMut()>,
     mut launch: Option<&mut super::prompt_delivery::LaunchWrite>,
+    mut before_delivery: Option<&mut dyn FnMut() -> bool>,
 ) -> bool {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Instant;
@@ -9389,6 +9426,10 @@ fn deliver_agent_body_inner_with(
         paint_bytes = bytes_seen.saturating_sub(paint_floor - AGENT_PAINT_MIN_BYTES);
         render_wait_ms = settle_started.elapsed().as_millis();
     }
+    // Readiness waits happen outside the writer/restart gate, after composer
+    // paint has settled and before any prompt byte is sent. Agy's composer can
+    // be usable while its per-process CM MCP registry is still pending.
+    if before_delivery.as_mut().is_some_and(|ready| !ready()) { return false; }
     await_operator_quiet(
         handle,
         session_uid,

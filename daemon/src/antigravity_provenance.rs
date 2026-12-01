@@ -199,6 +199,50 @@ pub fn authenticate(
     })
 }
 
+/// Find this launch's agy process before it has a conversation/hook. The
+/// existing executable, ancestry, birth-time, log and CSRF checks still apply;
+/// no client-reported pid or shared schema file can establish readiness.
+pub fn launched_peer(
+    session_pid: u32,
+    session_start: u64,
+    holder_incarnation: Option<u64>,
+    binary: &Executable,
+    uid: &str,
+) -> Result<Peer, String> {
+    let mut pending = vec![session_pid];
+    let mut seen = BTreeSet::new();
+    while let Some(pid) = pending.pop() {
+        if !seen.insert(pid) || seen.len() > 256 {
+            continue;
+        }
+        if program_matches(pid, binary) {
+            if let Ok(peer) = authenticate(
+                session_pid,
+                session_start,
+                holder_incarnation,
+                binary,
+                uid,
+                Some(pid),
+            ) {
+                return Ok(peer);
+            }
+        }
+        // systemd-run/cap wrappers can fork from any of their threads.
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+            for task in tasks.flatten() {
+                if let Ok(children) = fs::read_to_string(task.path().join("children")) {
+                    pending.extend(
+                        children
+                            .split_whitespace()
+                            .filter_map(|pid| pid.parse::<u32>().ok()),
+                    );
+                }
+            }
+        }
+    }
+    Err("launched antigravity root is not ready".into())
+}
+
 fn fds(pid: u32) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(format!("/proc/{pid}/fd"))
@@ -281,6 +325,44 @@ fn port(peer: &Peer) -> Result<u16, String> {
     Ok(port)
 }
 impl Peer {
+    /// Query the actual launched process, never the host's shared schema
+    /// cache. READY must include CM's core tools in this process's registry.
+    pub fn cm_mcp_ready(&self) -> Result<bool, String> {
+        let port = port(self)?;
+        let agent = ureq::Agent::new_with_config(
+            ureq::config::Config::builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_millis(500)))
+                .build(),
+        );
+        let mut response = agent.post(&format!(
+            "http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetMcpServerStates"
+        )).header("x-antigravity-csrf-token", &self.csrf).send_json(json!({}))
+            .map_err(|_| "antigravity MCP readiness query failed")?;
+        let value: Value = response
+            .body_mut()
+            .read_json()
+            .map_err(|_| "invalid antigravity MCP readiness response")?;
+        if !self.still_current() {
+            return Err("antigravity launch changed during readiness query".into());
+        }
+        let Some(states) = value["states"].as_array() else {
+            return Ok(false);
+        };
+        let cm: Vec<_> = states
+            .iter()
+            .filter(|state| state["spec"]["serverName"] == "claude-manager")
+            .collect();
+        if cm.len() != 1 || cm[0]["status"] != "MCP_SERVER_STATUS_READY" {
+            return Ok(false);
+        }
+        Ok(cm[0]["tools"].as_array().is_some_and(|tools| {
+            ["ping", "list_sessions"]
+                .iter()
+                .all(|name| tools.iter().any(|tool| tool["name"] == *name))
+        }))
+    }
+
     pub fn still_current(&self) -> bool {
         process(self.root.session_pid).is_ok_and(|p| p.1 == self.root.session_start)
             && process(self.root.pid).is_ok_and(|p| p.1 == self.root.start)

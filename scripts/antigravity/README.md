@@ -23,6 +23,16 @@ base model or its effort-qualified slug. Launch pins auto-approval, trusted
 workspace, AI-credit overage off, artifact review policy and terminal sandbox
 off. Google-login confirmation of those settings remains pending.
 
+Initial prompts wait for this launch's CM MCP registry after the composer is
+painted. CM authenticates the agy process and its loopback listener using the
+same executable/ancestry/birth-time/log/CLI-local CSRF checks as binding, then
+queries `GetMcpServerStates`. Exactly one `claude-manager` server must be
+`READY` with `ping` and `list_sessions` loaded. Another session's schema cache
+cannot release this gate. A 60-second readiness timeout leaves the prompt
+untyped and records `antigravity_cm_mcp_not_ready` in its delivery receipt.
+The wait occurs before acquiring the writer/restart gate. This prevents a
+first model turn with no CM tools while MCP initialization is still pending.
+
 ## Hook provenance and restore
 
 Hook binding requires all of the following:
@@ -103,6 +113,22 @@ The stub returns ordinary MCP JSON text; agy itself adds the wrapper. The
 runner waits for owned process groups before removing scratch files, retries
 concurrent-write cleanup failures, and retains cleanup diagnostics in the
 single copied-back runtime log.
+The real-agy suite also delays the stub's `tools/list`, waits on CM's actual
+per-process readiness query, and checks that the first generated turn contains
+the eager CM ping schema and returns the session's own uid.
+
+The attach capture regression drives CM's real Rust attach stream with an
+Antigravity-typed fake PTY that stays quiet for 11 seconds. It checks wire
+delivery separately from the smoke client's consumption and screen rendering:
+
+```bash
+CM_AGY_NODE="$(command -v node)" CARGO_TARGET_DIR="$HOME/.local/share/antigravity-slice1/target" CARGO_BUILD_JOBS=2 scripts/cm-test-isolated cargo test -p cm-daemon --test antigravity_attach_stream -- --ignored --nocapture --test-threads=1
+```
+
+Attach reads have no RPC idle deadline; EOF and errors end capture explicitly.
+The final rendered reply is polled from the captured PTY, allowing repaint to
+follow transcript persistence. Per-attach frame counts, bytes and errors are
+kept in the copied-back diagnostic log.
 
 ## Plain runtime lane sheet
 

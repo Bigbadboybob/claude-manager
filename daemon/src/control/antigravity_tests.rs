@@ -224,6 +224,125 @@ fn antigravity_off_by_default_refuses_before_spawning() {
 }
 
 #[test]
+fn antigravity_initial_prompts_wait_for_each_launches_loaded_cm_tools() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let mut uids = Vec::new();
+        for label in ["pending MCP A", "pending MCP B"] {
+            let launched = mcp_start_session(
+                &fixture.state,
+                &json!({"type":"antigravity","label":label,"prompt":"call CM ping"}),
+                Some("ts-aa-1"),
+            )
+            .unwrap();
+            uids.push(launched["session_uid"].as_str().unwrap().to_owned());
+        }
+        // Advance the real composer/paint gate, without completing MCP init.
+        for _ in 0..8 {
+            for uid in &uids {
+                fixture.command(uid, "paint");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let attempts = |uid: &str| {
+            let state = fixture.state.lock().unwrap();
+            let attempts = state.sessions[uid]
+                .prompt_delivery.as_ref().unwrap().lock().unwrap().attempts;
+            attempts
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !fixture.directory(&uids[0]).join("mcp-queried").exists() && attempts(&uids[0]) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "delivery never reached MCP/composer readiness"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            attempts(&uids[0]),
+            0,
+            "initial prompt was typed before this agy loaded CM tools"
+        );
+        assert_eq!(attempts(&uids[1]), 0);
+        // Shared HOME/worktree is not readiness: B becoming ready must not
+        // release A. Each launch's own authenticated API must supply the tools.
+        std::fs::write(fixture.directory(&uids[1]).join("mcp-ready"), "ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while attempts(&uids[1]) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ready launch never received its prompt"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            attempts(&uids[0]),
+            0,
+            "another launch's ready MCP state released A"
+        );
+        std::fs::write(fixture.directory(&uids[0]).join("mcp-ready"), "ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while attempts(&uids[0]) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ready launch never received its prompt"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+}
+
+#[test]
+fn antigravity_mcp_readiness_fails_closed_and_has_a_bounded_wait() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let uid = fixture.launch("readiness refusal");
+        fixture.id(&uid, "current-id");
+        let ready = json!({"spec":{"serverName":"claude-manager"},"status":"MCP_SERVER_STATUS_READY",
+            "tools":[{"name":"ping"},{"name":"list_sessions"}]});
+        let mut pending = ready.clone();
+        pending["status"] = json!("MCP_SERVER_STATUS_PENDING");
+        let mut incomplete = ready.clone();
+        incomplete["tools"] = json!([{"name":"ping"}]);
+        let mut unrelated = ready.clone();
+        unrelated["spec"]["serverName"] = json!("unrelated");
+        for states in [
+            json!([]),
+            json!([pending]),
+            json!([incomplete]),
+            json!([unrelated]),
+            json!([ready.clone(), ready.clone()]),
+        ] {
+            std::fs::write(
+                fixture.directory(&uid).join("mcp-state.json"),
+                json!({"states":states}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                wait_for_antigravity_mcp(
+                    &fixture.state,
+                    &uid,
+                    std::time::Duration::from_millis(150)
+                ),
+                Err("antigravity_cm_mcp_not_ready")
+            );
+            assert!(fixture.state.lock().unwrap().sessions[&uid]
+                .prompt_delivery
+                .is_none());
+        }
+        std::fs::write(
+            fixture.directory(&uid).join("mcp-state.json"),
+            json!({"states":[ready]}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            wait_for_antigravity_mcp(&fixture.state, &uid, std::time::Duration::from_secs(1))
+                .is_ok()
+        );
+    });
+}
+
+#[test]
 fn antigravity_enabled_rpc_spawn_accepts_the_real_models_empty_config_placeholder() {
     with_temp_home(|| {
         let fixture = agy_fixture();

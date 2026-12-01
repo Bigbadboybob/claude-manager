@@ -12,9 +12,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   } else if (request.method === 'initialize') {
     response.result = {protocolVersion:'2025-11-25', capabilities:{tools:{}}, serverInfo:{name:'CM offline stub',version:'1'}};
   } else if (request.method === 'tools/list') {
-    response.result = {tools:[{name:'ping',description:'Return own uid',inputSchema:{type:'object',properties:{}}}]};
+    response.result = {tools:['ping','list_sessions'].map(name=>({name,description:name,inputSchema:{type:'object',properties:{}}}))};
   } else if (request.method === 'tools/call') {
     response.result = {content:[{type:'text',text:JSON.stringify({pong:true,uid:process.env.CM_TUI_SESSION_ID})}]};
   }
-  process.stdout.write(JSON.stringify(response) + '\n');
+  setTimeout(()=>process.stdout.write(JSON.stringify(response) + '\n'),
+    request.method==='tools/list'?Number(process.env.CM_AGY_STUB_DELAY_MS||0):0);
 });

@@ -36,7 +36,7 @@ fn claim(home: &Path) -> (String, File) {
     let handle = File::create(data.join("presence").join(format!("{id}.lock"))).unwrap();
     (id, handle)
 }
-fn metadata(mut stream: TcpStream, roots: &[(String, String)]) {
+fn metadata(mut stream: TcpStream, roots: &[(String, String)], dir: &Path) {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -77,7 +77,18 @@ fn metadata(mut stream: TcpStream, roots: &[(String, String)]) {
         .find(|(i, _)| i == id)
         .map(|(_, root)| root.as_str())
         .unwrap_or("missing");
-    let body = format!("{{\"id\":\"{id}\",\"metadata\":{{\"rootConversationId\":\"{root}\"}}}}");
+    let body = if text.contains("/GetMcpServerStates") {
+        fs::write(dir.join("mcp-queried"), "yes").unwrap();
+        let status = if dir.join("mcp-ready").exists() {
+            "MCP_SERVER_STATUS_READY"
+        } else {
+            "MCP_SERVER_STATUS_PENDING"
+        };
+        fs::read_to_string(dir.join("mcp-state.json")).unwrap_or_else(|_|
+            format!("{{\"states\":[{{\"spec\":{{\"serverName\":\"claude-manager\"}},\"status\":\"{status}\",\"tools\":[{{\"name\":\"ping\"}},{{\"name\":\"list_sessions\"}}]}}]}}"))
+    } else {
+        format!("{{\"id\":\"{id}\",\"metadata\":{{\"rootConversationId\":\"{root}\"}}}}")
+    };
     write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
 }
 fn hook(exe: &Path, request: &str, reply: &str, barrier: &str) {
@@ -173,6 +184,7 @@ fn main() {
             fs::remove_file(dir.join("command")).unwrap();
             let fields: Vec<_> = command.trim().split('|').collect();
             match fields[0] {
+                "paint" => println!("\x1b[?2004h\x1b[>5u{}", "AGY composer paint\r\n".repeat(40)),
                 "rotate" => {
                     let next = claim(&home);
                     current = next.0;
@@ -201,7 +213,7 @@ fn main() {
         if let Ok((stream, _)) = listener.accept() {
             let mut roots = vec![(current.clone(), current.clone())];
             roots.extend(children.iter().map(|(id, _)| (id.clone(), current.clone())));
-            metadata(stream, &roots);
+            metadata(stream, &roots, &dir);
         }
         std::hint::black_box(&held);
         thread::sleep(Duration::from_millis(5));

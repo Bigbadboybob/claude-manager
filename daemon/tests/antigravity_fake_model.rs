@@ -85,11 +85,24 @@ fn eager_ping_arguments_satisfy_the_agy_schema() {
 #[test]
 #[ignore = "explicit official agy + Node; run via cm-test-isolated, no Python"]
 fn official_agy_calls_eager_node_mcp_ping() {
+    run_official_agy(false);
+}
+
+#[test]
+#[ignore = "explicit official agy + Node; run via cm-test-isolated, no Python"]
+fn official_agy_delayed_mcp_registry_is_ready_before_first_prompt() {
+    run_official_agy(true);
+}
+
+fn run_official_agy(delayed_mcp: bool) {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use std::io::Write;
     let node = std::env::var("CM_AGY_NODE").expect("explicit Node path required");
     let agy = std::env::var("CM_AGY_REAL_BINARY").expect("explicit pinned agy required");
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
+    let log = home.join(".cm/antigravity/ts-node-stub-1/cli.log");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
     fs::create_dir_all(home.join(".gemini/config")).unwrap();
     fs::create_dir_all(home.join(".gemini/antigravity-cli/cache")).unwrap();
     fs::write(
@@ -123,6 +136,10 @@ fn official_agy_calls_eager_node_mcp_ping() {
     cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     cmd.env("CM_TUI_SESSION_ID", "ts-node-stub-1");
     cmd.env("AGY_SMOKE_EVIDENCE", dir.path());
+    cmd.env(
+        "CM_AGY_STUB_DELAY_MS",
+        if delayed_mcp { "1500" } else { "0" },
+    );
     cmd.cwd(dir.path());
     cmd.args([
         "--model",
@@ -133,13 +150,79 @@ fn official_agy_calls_eager_node_mcp_ping() {
         "--settings",
     ]);
     cmd.arg(json!({"trustedWorkspaces":[dir.path()],"useG1Credits":false,"artifactReviewPolicy":"always-proceed","enableTerminalSandbox":false}).to_string());
-    cmd.args(["-i", "CALLMCP: ping and return own uid"]);
+    cmd.arg("--log-file");
+    cmd.arg(&log);
+    cmd.arg("--csrf_token=offline-readiness-test");
+    if !delayed_mcp {
+        cmd.args(["-i", "CALLMCP: ping and return own uid"]);
+    }
     let mut child = pair.slave.spawn_command(cmd).unwrap();
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().unwrap();
     let drain = std::thread::spawn(move || {
         let _ = std::io::copy(&mut reader, &mut std::io::sink());
     });
+    if delayed_mcp {
+        // Use the exact per-process readiness query that CM gates delivery on.
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                if let Some(home) = self.0.take() {
+                    std::env::set_var("HOME", home)
+                } else {
+                    std::env::remove_var("HOME")
+                }
+            }
+        }
+        let _home = HomeGuard(std::env::var_os("HOME"));
+        std::env::set_var("HOME", &home);
+        let pid = child.process_id().unwrap();
+        let start = cm_daemon::agent_state::StateCell::for_process(pid as i32)
+            .lock()
+            .unwrap()
+            .child_start_time
+            .unwrap();
+        let binary = cm_daemon::antigravity_provenance::Executable::capture(std::path::Path::new(
+            &std::env::var("CM_AGY_REAL_BINARY").unwrap(),
+        ))
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut saw_pending = false;
+        loop {
+            let ready = cm_daemon::antigravity_provenance::launched_peer(
+                pid,
+                start,
+                None,
+                &binary,
+                "ts-node-stub-1",
+            )
+            .and_then(|peer| peer.cm_mcp_ready())
+            .unwrap_or(false);
+            if ready {
+                break;
+            }
+            saw_pending = true;
+            assert!(
+                Instant::now() < until,
+                "delayed MCP registry never became ready"
+            );
+            assert!(
+                !dir.path().join("model-requests.jsonl").exists(),
+                "first prompt escaped readiness gate"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            saw_pending,
+            "regression must exercise pending MCP initialization"
+        );
+        let mut writer = pair.master.take_writer().unwrap();
+        writer
+            .write_all(b"\x1b[200~CALLMCP: ping and return own uid\x1b[201~")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        writer.write_all(b"\r").unwrap();
+    }
     let deadline = Instant::now() + Duration::from_secs(20);
     let passed = loop {
         let result = fs::read_to_string(dir.path().join("tool-results.jsonl")).unwrap_or_default();
@@ -157,6 +240,26 @@ fn official_agy_calls_eager_node_mcp_ping() {
     let _ = drain.join();
     let result = fs::read_to_string(dir.path().join("tool-results.jsonl")).unwrap_or_default();
     assert!(passed, "official eager MCP ping failed: {result}");
+    if delayed_mcp {
+        let requests = fs::read_to_string(dir.path().join("model-requests.jsonl")).unwrap();
+        let first = requests
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|request| {
+                request["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty())
+            })
+            .unwrap();
+        assert!(
+            first["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "mcp_claude-manager_ping"),
+            "first turn started without CM's tools: {first}"
+        );
+    }
     assert!(
         result.contains("Created At: ") && result.contains("Completed At: "),
         "agy MCP wrapper missing: {result}"
