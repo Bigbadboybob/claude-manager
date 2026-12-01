@@ -71,6 +71,25 @@ Python on cm-sessions is limited to ruff and py_compile. The monitor regression
 suite is prepared here and runs as part of the Python lane command below.
 No local test uses the live daemon.
 
+## Fresh-HOME preflight regression
+
+Official agy 1.5.21 creates a zero-byte ~/.gemini/config/mcp_config.json during
+its first models command. The CM installer treats a missing or whitespace-only
+MCP/hook config as an empty object. Malformed nonblank JSON is refused with the
+file path and preserved byte-for-byte. The Rust fake CLI reproduces this real
+models side effect, and a private Unix-RPC spawn test covers preflight through
+installation and process-owned transcript binding without Python.
+
+The Rust-only official-binary probe can be repeated on cm-sessions (no login,
+no Python, isolated HOME/network):
+
+```bash
+CM_AGY_REAL_BINARY="$HOME/.local/share/antigravity-slice1/bin/1.5.21/agy" CARGO_TARGET_DIR="$HOME/.local/share/antigravity-slice1/target" scripts/cm-test-isolated bash -c 'set -euo pipefail; rustc --edition=2021 --test daemon/tests/fixtures/antigravity_preflight_probe.rs -o "$CARGO_TARGET_DIR/agy-preflight-probe"; timeout 30s "$CARGO_TARGET_DIR/agy-preflight-probe" --nocapture'
+```
+
+This only runs --version and models against a fake-key HOME. The runtime
+MCP/terminal acceptance still runs on an authorized Python lane.
+
 ## Plain runtime lane sheet
 
 Coordinator: Swarm-Coord. A runtime attempt requires a fresh Compute-Manager/EP

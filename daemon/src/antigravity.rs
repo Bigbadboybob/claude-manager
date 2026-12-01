@@ -169,16 +169,24 @@ pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<(), Strin
 
 static INSTALL: Mutex<()> = Mutex::new(());
 
-fn update_json(path: &Path, key: &str, value: Value) -> Result<(), String> {
-    let mut document = match fs::read(path) {
+fn read_config_document(path: &Path) -> Result<Value, String> {
+    match fs::read(path) {
+        // The official 1.5.21 `models` preflight creates an empty MCP
+        // config on a fresh HOME. It has the same meaning as an absent
+        // config; malformed nonblank JSON must still be preserved/refused.
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Ok(json!({})),
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-            .map_err(|e| format!("{}: {e}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => return Err(e.to_string()),
-    };
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn update_json(path: &Path, key: &str, value: Value) -> Result<(), String> {
+    let mut document = read_config_document(path)?;
     document
         .as_object_mut()
-        .ok_or("antigravity config must be a JSON object")?
+        .ok_or_else(|| format!("{}: antigravity config must be a JSON object", path.display()))?
         .insert(key.into(), value);
     let parent = path.parent().ok_or("config has no parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -207,18 +215,11 @@ pub fn install(server_override: Option<&str>) -> Result<(), String> {
         PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unset")?).join(".gemini/config");
     let mcp = config.join("mcp_config.json");
     // MCP uses an enclosing mcpServers object; preserve sibling servers and keys.
-    let mut servers = match fs::read(&mcp) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-            .map_err(|e| e.to_string())?
-            .get("mcpServers")
-            .cloned()
-            .unwrap_or_else(|| json!({})),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => return Err(e.to_string()),
-    };
+    let mut servers = read_config_document(&mcp)?
+        .get("mcpServers").cloned().unwrap_or_else(|| json!({}));
     servers
         .as_object_mut()
-        .ok_or("mcpServers must be an object")?
+        .ok_or_else(|| format!("{}: mcpServers must be an object", mcp.display()))?
         .insert(
             "claude-manager".into(),
             json!({

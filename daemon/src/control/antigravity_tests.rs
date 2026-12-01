@@ -222,6 +222,88 @@ fn antigravity_off_by_default_refuses_before_spawning() {
     let config: crate::config::DaemonConfig = toml::from_str("").unwrap();
     assert!(!config.antigravity.enabled);
 }
+
+#[test]
+fn antigravity_enabled_rpc_spawn_accepts_the_real_models_empty_config_placeholder() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let config = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gemini/config");
+        assert!(!config.join("mcp_config.json").exists());
+        // Private scratch-daemon RPC, with the same caller envelope/method
+        // as the lane. No Python server/hook or live daemon is involved.
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(std::env::var_os("CM_DAEMON_SOCKET").unwrap())
+                .unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let request = crate::control::protocol::Request {
+            id: "enabled-after-models".into(),
+            caller: Caller::session("ts-aa-1"),
+            method: "mcp_start_session".into(),
+            params: json!({"type":"antigravity","label":"empty-config regression"}),
+        };
+        crate::control::wire::write_request(&mut stream, &request).unwrap();
+        let response = crate::control::wire::read_response(&mut stream)
+            .unwrap()
+            .unwrap();
+        assert!(response.ok, "enabled fresh spawn failed: {response:?}");
+        let result = response.result.unwrap();
+        let uid = result["session_uid"].as_str().unwrap();
+        let id = fixture.id(uid, "current-id");
+        assert_eq!(
+            fixture.report(uid, &agy_report(uid, fixture.worktree.path(), &id))["ok"],
+            true
+        );
+        let installed: Value =
+            serde_json::from_slice(&std::fs::read(config.join("mcp_config.json")).unwrap())
+                .unwrap();
+        assert!(installed["mcpServers"]["claude-manager"].is_object());
+    });
+}
+
+#[test]
+fn antigravity_installer_accepts_empty_and_whitespace_config_placeholders() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let server = fixture.state.lock().unwrap().config.mcp_server_path.clone();
+        let config = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gemini/config");
+        std::fs::create_dir_all(&config).unwrap();
+        for blank in ["", " \r\n\t"] {
+            for file in ["mcp_config.json", "hooks.json"] {
+                std::fs::write(config.join(file), blank).unwrap();
+            }
+            crate::antigravity::install(Some(&server)).unwrap();
+            let mcp: Value =
+                serde_json::from_slice(&std::fs::read(config.join("mcp_config.json")).unwrap())
+                    .unwrap();
+            let hooks: Value =
+                serde_json::from_slice(&std::fs::read(config.join("hooks.json")).unwrap()).unwrap();
+            assert!(mcp["mcpServers"]["claude-manager"].is_object());
+            assert!(hooks["claude-manager"]["Stop"].is_array());
+        }
+    });
+}
+
+#[test]
+fn antigravity_installer_refuses_malformed_nonblank_config_without_replacing_it() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let server = fixture.state.lock().unwrap().config.mcp_server_path.clone();
+        let config = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gemini/config");
+        std::fs::create_dir_all(&config).unwrap();
+        for file in ["mcp_config.json", "hooks.json"] {
+            for name in ["mcp_config.json", "hooks.json"] {
+                std::fs::write(config.join(name), "{}").unwrap();
+            }
+            let path = config.join(file);
+            std::fs::write(&path, "{broken").unwrap();
+            let error = crate::antigravity::install(Some(&server)).unwrap_err();
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "{broken");
+        }
+    });
+}
 #[test]
 fn antigravity_spawn_binds_only_process_owned_distinct_conversations() {
     with_temp_home(|| {

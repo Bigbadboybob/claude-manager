@@ -99,6 +99,19 @@ fn main() {
         return;
     }
     if args.get(1).map(String::as_str) == Some("models") {
+        // Real 1.5.21 creates this empty placeholder during the first models
+        // probe. It must not erase an existing user's MCP configuration.
+        let config = PathBuf::from(env::var_os("HOME").unwrap()).join(".gemini/config");
+        fs::create_dir_all(&config).unwrap();
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(config.join("mcp_config.json"))
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("models config placeholder: {error}"),
+        }
         println!("gemini-4-neon-xhigh");
         return;
     }
