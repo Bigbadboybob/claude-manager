@@ -3528,6 +3528,9 @@ def usage_failure_limits(export: dict, previous: dict | None, config: dict,
     return []
 
 
+BILLING_SUSPECT_AT_LIMIT_PERCENT = 95
+
+
 def billing_host_suspect(export, now):
     active = export.get('active')
     switch_at = export.get('last_switch_at')
@@ -3539,6 +3542,13 @@ def billing_host_suspect(export, now):
     info = (export.get('accounts') or {}).get(active) or {}
     reading = info.get('reading') if isinstance(info, dict) else None
     reading_at = reading.get('at') if isinstance(reading, dict) else None
+    # An account at its limit gets 429s from the usage endpoint too: that is
+    # the limit, not billing (false "past due" on 11-30 14:09Z, 22:56Z, 12-01 03:40Z).
+    if isinstance(reading, dict) and any(
+            isinstance(limit, dict) and (limit.get('percent') or 0) >= BILLING_SUSPECT_AT_LIMIT_PERCENT
+            and not (isinstance(limit.get('resets_at'), (int, float)) and limit['resets_at'] <= now)
+            for limit in reading.get('limits') or []):
+        return False, ''
     latest = max(v for v in (reading_at, switch_at) if isinstance(v, (int, float)))
     gap = now - latest
     switch_age = now - switch_at

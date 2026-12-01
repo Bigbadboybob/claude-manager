@@ -4373,6 +4373,24 @@ class UsageDashboardTests(unittest.TestCase):
         self.assertTrue(accounts.billing_host_suspect(
             export(3 * 3600, 46 * 60), self.now)[0])
 
+    def test_billing_suspect_ignores_429s_on_an_account_at_its_limit(self):
+        def export(percent, resets_in):
+            return {'active': 'active-uuid-0000',
+                    'last_switch_at': self.now - 3 * 3600,
+                    'poll': {'at': self.now - 60, 'ok': False,
+                             'reason': 'HTTP 429 rate limited'},
+                    'accounts': {'active-uuid-0000': {
+                        'reading': {'at': self.now - 50 * 60, 'limits': [
+                            {'kind': 'session', 'percent': percent,
+                             'resets_at': self.now + resets_in}]}}}}
+
+        # At its 5h limit the usage endpoint answers 429 too: not billing.
+        self.assertFalse(accounts.billing_host_suspect(export(99, 3600), self.now)[0])
+        # Once that limit has reset, a 429 streak is suspicious again.
+        self.assertTrue(accounts.billing_host_suspect(export(99, -60), self.now)[0])
+        # Below the limit, the existing gap rule still applies.
+        self.assertTrue(accounts.billing_host_suspect(export(40, 3600), self.now)[0])
+
 
 if __name__ == "__main__":
     unittest.main()
