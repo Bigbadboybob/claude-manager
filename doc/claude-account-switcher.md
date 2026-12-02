@@ -438,7 +438,9 @@ when few accounts have room left anywhere (`hub policy low_room_accounts`,
 default 1; repeated only if it gets worse, or after 6 h).
 
 **Stall alert (Owner, 2026-12-02).** At each check-in the hub projects the
-host's active account to its switch threshold from the last two readings.
+host's active account to its switch threshold, using its burn over the last
+20–60 minutes. Usage arrives in whole percents every few minutes, so two
+neighbouring readings can't give a burn rate.
 If a host is at a limit, or will reach one within 30 minutes, and the pool
 has nothing the hub would lend in its place, Owner gets one Telegram:
 the host, account, limit, when it hits, when it reopens, and what the other

@@ -1421,9 +1421,10 @@ class PoolTests(HubHarness):
             export["last_switch_at"] = 0
             self.other_host(export)
 
-        checkin(50, 600)
+        checkin(40, 1800)
         self.assertEqual(self.hub("assign", "cm-sessions", "dave@example.com", "--auto")[0], 0)
-        checkin(60, 0)  # the 80% threshold in ~20 min; bob is there to take over
+        checkin(69, 300)
+        checkin(70, 0)  # 60%/h over the half hour: the 80% threshold in ~10 min; bob can take over
         self.assertEqual([a for a in self.alerts() if "cm-sessions will stall" in a], [], self.alerts())
         self.hub("reserve", "bob", "--for", "laptop")
         checkin(61, 0)  # only carol's 2% of a week left: ~8 min at the default burn
@@ -2852,13 +2853,13 @@ class HubTests(HubHarness):
 
     def test_owner_hears_once_before_a_host_stalls_with_no_cutover(self):
         self.hub("policy", "notify_command", str(self.notifier))
-        self.stall_checkin("cm-sessions", "rob", 50, 600)
+        self.stall_checkin("cm-sessions", "rob", 50, 1800)
         self.assertEqual(self.stall_alerts(), [])  # no burn rate yet
-        self.stall_checkin("cm-sessions", "rob", 70, 0)  # 2%/min: the 80% threshold in ~5 min
+        self.stall_checkin("cm-sessions", "rob", 70, 0)  # 40%/h: the 80% threshold in ~15 min
         alerts = self.stall_alerts()
         self.assertEqual(len(alerts), 1, self.alerts())
         self.assertIn("cm-sessions will stall: rob@example.com 5h 70% hits its limit at ~", alerts[0])
-        self.assertIn("(in 5 min)", alerts[0])
+        self.assertIn("(in 15 min)", alerts[0])
         self.assertIn("reopens ~", alerts[0])
         self.assertIn("Nothing in the pool to switch it to.", alerts[0])
         self.stall_checkin("cm-sessions", "rob", 99, 0)  # stalled now: same window, no repeat
@@ -2880,8 +2881,17 @@ class HubTests(HubHarness):
     def test_no_stall_alert_when_the_limit_resets_soon_or_burn_is_slow(self):
         self.hub("policy", "notify_command", str(self.notifier))
         self.stall_checkin("cm-sessions", "rob", 99, 0, reset_in=10 * 60)
-        self.stall_checkin("f-sessions", "bob", 50, 600)
-        self.stall_checkin("f-sessions", "bob", 51, 0)  # 0.1%/min: hours away
+        self.stall_checkin("f-sessions", "bob", 50, 1800)
+        self.stall_checkin("f-sessions", "bob", 51, 0)  # 2%/h: hours away
+        self.assertEqual(self.stall_alerts(), [], self.alerts())
+
+    def test_whole_percent_steps_do_not_fake_a_fast_burn(self):
+        # 12-02 08:20Z: brasil 96 -> 97% between readings 3 min apart looked like
+        # 20%/h and pinged Owner; over the hour it was about 2%/h.
+        self.hub("policy", "notify_command", str(self.notifier))
+        for pct, age in ((85, 3500), (86, 1800), (86, 180), (87, 0)):
+            self.other_host(host_export("cm-manager", active="brasil",
+                                        brasil=(age, ("weekly_all", None, pct, 5 * 86400, True))))
         self.assertEqual(self.stall_alerts(), [], self.alerts())
 
     def test_stall_alert_skip_hosts(self):

@@ -2782,7 +2782,7 @@ def hub_checkin(hub: Hub, export: dict) -> dict:
             else:
                 hub.event("owner-alert", f"cannot evict lend copy {pending[:8]} from {host}: no usable held login", host=host)
     try:
-        hub_check_stall(hub, host, export, previous, reports, now, lent=bool(reply.get("lend")))
+        hub_check_stall(hub, host, export, reports, now, lent=bool(reply.get("lend")))
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as exc:
         hub.event("alert", f"stall check failed on {host}: {type(exc).__name__}", host=host)
     return reply
@@ -3774,6 +3774,44 @@ STALL_ALERT_HORIZON_SECONDS = 30 * 60
 STALL_ALERT_MIN_SECONDS = 15 * 60
 
 
+STALL_BURN_WINDOW_SECONDS = 3600
+STALL_BURN_MIN_SPAN_SECONDS = 20 * 60
+
+
+def hub_burn_reference(hub: Hub, host: str, account: str | None, reading: dict) -> dict | None:
+    """The host's oldest reading of this account from 20-60 minutes back.
+    Usage arrives in whole percents every few minutes, so neighbouring
+    readings one step apart read as a huge burn (12-02 08:20Z: brasil 96->97%
+    in 3 min looked like 20%/h; over the hour it was under 2%/h)."""
+    at = reading.get("at")
+    db_path = hub.dir / "usage.db"
+    if not isinstance(account, str) or not isinstance(at, (int, float)) or not db_path.exists():
+        return None
+    db = None
+    try:
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
+        row = db.execute(
+            "SELECT MIN(at) FROM limit_readings WHERE engine='claude' AND account=? AND source_host=? "
+            "AND at BETWEEN ? AND ?",
+            (account, host, at - STALL_BURN_WINDOW_SECONDS, at - STALL_BURN_MIN_SPAN_SECONDS)).fetchone()
+        if not row or row[0] is None:
+            return None
+        old_at = row[0]
+        rows = db.execute(
+            "SELECT limit_kind,percent,resets_at FROM limit_readings WHERE engine='claude' "
+            "AND account=? AND source_host=? AND at=?", (account, host, old_at)).fetchall()
+    except (OSError, sqlite3.Error):
+        return None
+    finally:
+        if db is not None:
+            db.close()
+    by_kind = {kind: (percent, resets_at) for kind, percent, resets_at in rows}
+    limits = [{**l, "percent": by_kind[usage_kind(l)][0], "resets_at": by_kind[usage_kind(l)][1]}
+              for l in reading.get("limits") or []
+              if isinstance(l, dict) and isinstance(l.get("kind"), str) and usage_kind(l) in by_kind]
+    return {"at": old_at, "limits": limits} if limits else None
+
+
 def stall_eta(limit: dict, old: dict | None, at: float, threshold: float) -> float | None:
     """When the limit reaches threshold at the burn between two readings."""
     if not isinstance(old, dict) or not isinstance(old.get("at"), (int, float)) or old["at"] >= at:
@@ -3827,7 +3865,7 @@ def hub_has_cutover(hub: Hub, host: str, export: dict, reports: dict[str, dict],
     return False
 
 
-def hub_check_stall(hub: Hub, host: str, export: dict, previous: dict | None,
+def hub_check_stall(hub: Hub, host: str, export: dict,
                     reports: dict[str, dict], now: float, lent: bool = False) -> None:
     policy = hub.desired["policy"]
     active = export.get("active")
@@ -3844,10 +3882,7 @@ def hub_check_stall(hub: Hub, host: str, export: dict, previous: dict | None,
     config = hub_account_config(policy, email, emails=emails)
     config["switch_on_scoped"] = config["switch_on_scoped"] \
         and host not in set(policy.get("leftover_hosts") or [])
-    old = (((previous or {}).get("accounts") or {}).get(active) or {}).get("reading") \
-        if (previous or {}).get("active") == active else None
-    if not (isinstance(old, dict) and isinstance(old.get("at"), (int, float)) and old["at"] < reading["at"]):
-        old = hub_distinct_previous_reading(hub, host, export, reading)
+    old = hub_burn_reference(hub, host, info.get("email"), reading)
     burn: dict[str, float] = {}
     for limit in reading.get("limits") or []:
         if isinstance(limit, dict) and limit.get("kind") in ("session", "weekly_all") \
