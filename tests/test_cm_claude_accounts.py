@@ -3021,9 +3021,10 @@ class HubTests(HubHarness):
 
     def test_listen_polls_on_changes_and_when_a_held_login_is_due(self):
         polls, waits = [], []
-        replies = iter([{"token": "a", "changed": False},   # first: learn the token only
+        replies = iter([{"token": "a", "changed": False},   # start: catch-up poll
+                        {"token": "a", "changed": False},   # token after that poll
                         {"token": "b", "changed": True},    # hub changed: poll
-                        {"token": "b2", "changed": False},  # fresh token after our poll
+                        {"token": "b2", "changed": False},  # token after our poll
                         {"token": "b2", "changed": False}]) # quiet timeout: no poll
 
         def wait(state, since, timeout):
@@ -3033,8 +3034,8 @@ class HubTests(HubHarness):
         code = accounts.cmd_listen(self.paths, io.StringIO(), rounds=3, wait=wait,
                                    poll=lambda: polls.append(1), sleep=lambda _: None)
         self.assertEqual(code, 0)
-        self.assertEqual(len(polls), 1)
-        self.assertEqual([w[0] for w in waits], [None, "a", None, "b2"])
+        self.assertEqual(len(polls), 2)
+        self.assertEqual([w[0] for w in waits], [None, None, "a", None, "b2"])
         state = self.state()
         state.setdefault("history", []).append({"event": "switch", "at": int(time.time()) - 290,
                                                 "account": "bob-uuid-0000", "previous": "alice-uuid-0000"})
@@ -3051,6 +3052,18 @@ class HubTests(HubHarness):
         accounts.cmd_listen(self.paths, io.StringIO(), rounds=2, wait=wait,
                             poll=lambda: self.fail("no poll without the hub"), sleep=sleeps.append)
         self.assertEqual(sleeps, [accounts.LISTEN_RETRY_SECONDS] * 2)
+        polls, outcomes = [], iter([accounts.AccountError("down"), {"token": "c", "changed": False},
+                                    {"token": "c", "changed": False}])
+
+        def flaky(state, since, timeout):
+            item = next(outcomes)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        accounts.cmd_listen(self.paths, io.StringIO(), rounds=2, wait=flaky,
+                            poll=lambda: polls.append(1), sleep=lambda _: None)
+        self.assertEqual(len(polls), 1)  # back from an error: catch up once
 
     def test_policy_and_critical_list(self):
         policy_text = self.hub("policy")[1]

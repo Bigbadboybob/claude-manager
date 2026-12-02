@@ -2516,6 +2516,7 @@ def cmd_listen(paths: Paths, out, rounds: int | None = None, wait=None, poll=Non
     wait = wait or (lambda state, since, timeout: listen_wait(paths, state, since, timeout))
     poll = poll or (lambda: main(["poll"], paths=paths, out=out))
     token = None
+    catch_up = True  # check in once on start and after an error: changes missed meanwhile
     n = 0
     while rounds is None or n < rounds:
         n += 1
@@ -2532,12 +2533,14 @@ def cmd_listen(paths: Paths, out, rounds: int | None = None, wait=None, poll=Non
         except AccountError as exc:
             print(f"listen: {exc}; retrying in {LISTEN_RETRY_SECONDS}s", file=sys.stderr)
             token = None
+            catch_up = True
             sleep(LISTEN_RETRY_SECONDS)
             continue
         returned = due is not None and time.time() >= now + due
-        if token is None or not (reply.get("changed") or returned):
+        if not (catch_up or returned or (token is not None and reply.get("changed"))):
             token = reply.get("token")
             continue
+        catch_up = False
         before = state.get("active")
         poll()
         if load_json(paths.state).get("active") != before:
