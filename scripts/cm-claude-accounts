@@ -2781,6 +2781,10 @@ def hub_checkin(hub: Hub, export: dict) -> dict:
                 hub.event("pool", f"evicting {pending[:8]} from {host}; switch to {target[:8]}", host=host)
             else:
                 hub.event("owner-alert", f"cannot evict lend copy {pending[:8]} from {host}: no usable held login", host=host)
+    try:
+        hub_check_stall(hub, host, export, previous, reports, now, lent=bool(reply.get("lend")))
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as exc:
+        hub.event("alert", f"stall check failed on {host}: {type(exc).__name__}", host=host)
     return reply
 
 
@@ -3760,6 +3764,155 @@ def hub_check_low(hub: Hub, reports: dict[str, dict], now: float) -> None:
     hub.save()
 
 
+# Owner 12-02: "ping me whenever any host anywhere is gonna hit a limit with
+# no cutover". Each check-in projects the host's active account to its switch
+# threshold; when that comes within the horizon (or is already there) and the
+# pool has nothing the hub would lend in its place, Owner hears once per
+# host/account/limit window, and the hub log carries it for the account
+# manager. Stalls shorter than the minimum (the limit resets soon after) stay quiet.
+STALL_ALERT_HORIZON_SECONDS = 30 * 60
+STALL_ALERT_MIN_SECONDS = 15 * 60
+
+
+def stall_eta(limit: dict, old: dict | None, at: float, threshold: float) -> float | None:
+    """When the limit reaches threshold at the burn between two readings."""
+    if not isinstance(old, dict) or not isinstance(old.get("at"), (int, float)) or old["at"] >= at:
+        return None
+    match = next((o for o in old.get("limits") or [] if isinstance(o, dict)
+                  and (o.get("kind"), o.get("scope"), o.get("group"))
+                  == (limit.get("kind"), limit.get("scope"), limit.get("group"))), None)
+    if not match or not isinstance(match.get("percent"), (int, float)):
+        return None
+    reset, old_reset = limit.get("resets_at"), match.get("resets_at")
+    if isinstance(reset, (int, float)) != isinstance(old_reset, (int, float)) \
+            or (isinstance(reset, (int, float)) and abs(reset - old_reset) >= 120):
+        return None  # a different window: no burn rate across a reset
+    rate = (limit["percent"] - match["percent"]) / (at - old["at"])
+    if rate <= 0:
+        return None
+    return at + (threshold - limit["percent"]) / rate
+
+
+def hub_has_cutover(hub: Hub, host: str, export: dict, reports: dict[str, dict], now: float,
+                    burn: dict[str, float] | None = None) -> bool:
+    """Would the hub lend this host something worth a switch once its account is full?
+    A bridge the hub ranks as too short still counts when it lasts
+    POOL_BRIDGE_MIN_MINUTES at this host's measured burn (%/h per family):
+    3% of a week is minutes on cm-sessions but hours on cm-manager."""
+    d = hub.desired
+    entry = d["hosts"].get(host) or {}
+    if not d["policy"].get("pool") or not pool_capable(export) or entry.get("mode") != "auto":
+        return False
+    if (export.get("auto_switches_24h") or 0) >= POOL_MAX_SWITCHES_PER_DAY:
+        return False
+    held = set(export.get("accounts") or {}) | {export.get("active")}
+    usable_held = [u for u, info in (export.get("accounts") or {}).items()
+                   if isinstance(info, dict) and info.get("login") not in ("needs /login", "login expired")]
+    readings = {**load_json(hub.dir / "readings.json"), **hub_readings(reports)}
+    emails = hub_emails(reports)
+    for order, candidate, _ in pool_candidates(hub, host, reports, now):
+        uuid = candidate.removesuffix("~copy")
+        if uuid in held or (candidate.endswith("~copy") and not usable_held):
+            continue
+        if order[:2] != (True, 2):
+            return True
+        config = hub_account_config(hub.desired["policy"], uuid, emails=emails)
+        limits = [l for l in (readings.get(uuid) or {}).get("limits") or []
+                  if isinstance(l, dict) and l.get("kind") in ("session", "weekly_all")
+                  and not (l.get("resets_at") is not None and l["resets_at"] <= now)]
+        rates = [(burn or {}).get("session" if l["kind"] == "session" else "weekly") for l in limits]
+        if limits and all(rate and (threshold_for(l, config) - l["percent"]) * 60 / rate
+                          >= POOL_BRIDGE_MIN_MINUTES for l, rate in zip(limits, rates)):
+            return True  # short by the default burn, long enough at this host's own
+    return False
+
+
+def hub_check_stall(hub: Hub, host: str, export: dict, previous: dict | None,
+                    reports: dict[str, dict], now: float, lent: bool = False) -> None:
+    policy = hub.desired["policy"]
+    active = export.get("active")
+    info = (export.get("accounts") or {}).get(active) or {}
+    reading = info.get("reading") if isinstance(info, dict) else None
+    if lent or not active or host in set(policy.get("stall_alert_skip_hosts") or []) \
+            or not isinstance(reading, dict) or not isinstance(reading.get("at"), (int, float)):
+        return
+    entry = hub.desired["hosts"].get(host) or {}
+    if entry.get("mode") == "pin" and entry.get("account") not in (None, active):
+        return  # a move is already queued for this host
+    emails = hub_emails(reports)
+    email = info.get("email") or emails.get(active) or str(active)[:8]
+    config = hub_account_config(policy, email, emails=emails)
+    config["switch_on_scoped"] = config["switch_on_scoped"] \
+        and host not in set(policy.get("leftover_hosts") or [])
+    old = (((previous or {}).get("accounts") or {}).get(active) or {}).get("reading") \
+        if (previous or {}).get("active") == active else None
+    if not (isinstance(old, dict) and isinstance(old.get("at"), (int, float)) and old["at"] < reading["at"]):
+        old = hub_distinct_previous_reading(hub, host, export, reading)
+    burn: dict[str, float] = {}
+    for limit in reading.get("limits") or []:
+        if isinstance(limit, dict) and limit.get("kind") in ("session", "weekly_all") \
+                and isinstance(limit.get("percent"), (int, float)):
+            eta = stall_eta(limit, old, reading["at"], limit["percent"] + 1)
+            if eta is not None:  # one percent took (eta - at) seconds
+                burn["session" if limit["kind"] == "session" else "weekly"] = 3600 / (eta - reading["at"])
+    hits = []
+    for limit in reading.get("limits") or []:
+        if not isinstance(limit, dict) or not isinstance(limit.get("percent"), (int, float)) \
+                or not isinstance(limit.get("kind"), str):
+            continue
+        reset = limit.get("resets_at")
+        if isinstance(reset, (int, float)) and reset <= now:
+            continue
+        if not over_threshold([limit], config, now, for_switch=True):
+            if not (limit["kind"] in ("session", "weekly_all") or config.get("switch_on_scoped")):
+                continue
+            eta = stall_eta(limit, old, reading["at"], threshold_for(limit, config))
+            if eta is None or eta - now > STALL_ALERT_HORIZON_SECONDS:
+                continue
+        else:
+            eta = now
+        eta = max(eta, now)
+        if isinstance(reset, (int, float)) and reset - eta < STALL_ALERT_MIN_SECONDS:
+            continue
+        hits.append((limit, eta))
+    path = hub.dir / "stall-alerts.json"
+    sent = {k: v for k, v in load_json(path).items() if isinstance(v, dict)
+            and (v.get("resets_at") or v.get("at", 0) + 7 * 86400) > now}
+    fresh = [(l, eta) for l, eta in hits
+             if f"{host}|{active}|{limit_name(l)}|{int(l.get('resets_at') or 0) // 60}" not in sent]
+    if not fresh or hub_has_cutover(hub, host, export, reports, now, burn):
+        if len(sent) != len(load_json(path)):
+            atomic_write(path, sent)
+        return
+    hhmm = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%H:%MZ")
+    parts = []
+    for limit, eta in fresh:
+        reset = limit.get("resets_at")
+        when = "now" if eta <= now + 60 else f"at ~{hhmm(eta)} (in {(eta - now) / 60:.0f} min)"
+        reopens = f"reopens ~{hhmm(reset)} ({describe_reset(reset, now).removeprefix('resets in ')})" \
+            if isinstance(reset, (int, float)) else "reopen time unknown"
+        parts.append(f"{limit_name(limit)} {limit['percent']:.0f}% hits its limit {when}; {reopens}")
+    others = []
+    for other, report in sorted(reports.items()):
+        exp = report.get("export") or {}
+        if other in (host, POOL) or now - report.get("at", 0) > HUB_REPORT_FRESH_SECONDS or not exp.get("active"):
+            continue
+        oinfo = (exp.get("accounts") or {}).get(exp["active"]) or {}
+        olimits = [l for l in ((oinfo.get("reading") or {}).get("limits") or [])
+                   if l.get("kind") in ("session", "weekly_all")]
+        oworst = ", ".join(f"{limit_name(l)} {l['percent']:.0f}%" for l in olimits) or "no reading"
+        others.append(f"{other} on {oinfo.get('email') or exp['active'][:8]} ({oworst})")
+    message = (f"{host} will stall: {email} " + "; ".join(parts)
+               + ". Nothing in the pool to switch it to."
+               + (f" Other hosts: {'; '.join(others)}." if others else ""))
+    delivered = notify({}, hub.paths, message, policy.get("notify_command") or str(DEFAULT_NOTIFY))
+    hub.event("owner-alert", message + ("" if delivered else " (NOT delivered)"), host=host)
+    for limit, _ in fresh:
+        sent[f"{host}|{active}|{limit_name(limit)}|{int(limit.get('resets_at') or 0) // 60}"] = \
+            {"at": int(now), "resets_at": limit.get("resets_at"), "delivered": delivered}
+    atomic_write(path, sent)
+
+
 def hub_resolve(reports: dict[str, dict], name: str) -> str:
     emails = hub_emails(reports)
     matches = [u for u, e in emails.items() if e.lower() == name.lower()] \
@@ -3959,6 +4112,7 @@ HUB_POLICY_KEYS = {
     "default_mode": (lambda v: v if v in MODES else None),
     "low_room_accounts": (lambda v: int(v) if v.isdigit() else None),
     "leftover_hosts": (lambda v: [h for h in v.split(",") if h] if v != "none" else []),
+    "stall_alert_skip_hosts": (lambda v: [h for h in v.split(",") if h] if v != "none" else []),
     "leftover_room": (lambda v: float(v) if v.replace(".", "", 1).isdigit() else None),
     "switch_on_scoped": (lambda v: {"true": True, "false": False}.get(v)),
     "min_lend_room": parse_policy_float,

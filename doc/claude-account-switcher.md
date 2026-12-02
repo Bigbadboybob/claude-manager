@@ -437,6 +437,20 @@ active login that isn't saved, billing or hold refusals, and one hub alert
 when few accounts have room left anywhere (`hub policy low_room_accounts`,
 default 1; repeated only if it gets worse, or after 6 h).
 
+**Stall alert (Owner, 2026-12-02).** At each check-in the hub projects the
+host's active account to its switch threshold from the last two readings.
+If a host is at a limit, or will reach one within 30 minutes, and the pool
+has nothing the hub would lend in its place, Owner gets one Telegram:
+the host, account, limit, when it hits, when it reopens, and what the other
+hosts are on (candidates for a swap). A bridge the hub ranks as too short
+counts as a way out only if it lasts 15 minutes at that host's own measured
+burn. Brasil's last 3% is hours on cm-manager but minutes on cm-sessions.
+The same text goes to the hub log as an `owner-alert` for the account
+manager. Quiet when the limit reopens within 15 minutes of hitting, when a
+pin to another account is already queued, or for hosts in `hub policy
+stall_alert_skip_hosts`. One alert per host, account and limit window,
+recorded in `hub/stall-alerts.json`.
+
 ### cm-manager's account
 
 Continuous tasks and the coordinator share cm-manager's one fixed account

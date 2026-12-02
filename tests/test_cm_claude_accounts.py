@@ -1408,6 +1408,29 @@ class PoolTests(HubHarness):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(pool.stat().st_mode), 0o700)
 
+    def test_stall_alert_only_when_the_pool_has_no_real_cutover(self):
+        self.hub("policy", "notify_command", str(self.notifier))
+        self.set_reading("bob", ("weekly_all", None, 10, 5 * 86400, True), age=60)
+        self.set_reading("carol", ("weekly_all", None, 88, 5 * 86400, True), age=60)
+        self.poll()
+        self.poll()  # bob (room) and carol (a short bridge) go to the pool
+
+        def checkin(pct, age):
+            export = host_export("cm-sessions", active="dave",
+                                 dave=(age, ("session", None, pct, 3 * 3600, True)))
+            export["last_switch_at"] = 0
+            self.other_host(export)
+
+        checkin(50, 600)
+        self.assertEqual(self.hub("assign", "cm-sessions", "dave@example.com", "--auto")[0], 0)
+        checkin(60, 0)  # the 80% threshold in ~20 min; bob is there to take over
+        self.assertEqual([a for a in self.alerts() if "cm-sessions will stall" in a], [], self.alerts())
+        self.hub("reserve", "bob", "--for", "laptop")
+        checkin(61, 0)  # only carol's 2% of a week left: ~8 min at the default burn
+        alerts = [a for a in self.alerts() if "cm-sessions will stall" in a]
+        self.assertEqual(len(alerts), 1, self.alerts())
+        self.assertIn("cm-sessions will stall: dave@example.com 5h", alerts[0])
+
     def test_spares_go_to_the_pool_and_tokens_stay_out_of_reports(self):
         self.poll()  # learns the policy
         code, text = self.poll()  # hands spares back
@@ -2652,13 +2675,18 @@ class HubTests(HubHarness):
         self.assertIn("hub cm-manager as laptop: checked in 0m ago, rev 0, no assignment (manual)",
                       self.run_cli("status", "--local")[1])
 
+    def threshold_alerts(self):
+        # The laptop also stalls (manual, nothing to switch to): that is a separate owner-alert.
+        return [e for e in json.loads(self.hub("alerts", "--json")[1])
+                if "of its week limit" in str(e.get("text"))]
+
     def test_threshold_alerts_go_to_the_coordinator_not_owner(self):
         self.poll()
         self.assertEqual(self.alerts(), [])  # no Telegram
         code, text = self.hub("alerts")
         self.assertIn("alert       laptop       alice@example.com (alice-uu) is at 95% of its week limit", text)
         self.poll()  # delivered once, not again
-        self.assertEqual(len(json.loads(self.hub("alerts", "--json")[1])), 1)
+        self.assertEqual(len(self.threshold_alerts()), 1)
 
     def test_alerts_wait_while_the_hub_is_down(self):
         self.hub_down = True
@@ -2668,7 +2696,7 @@ class HubTests(HubHarness):
         self.assertIn("hub cm-manager as laptop: cm-manager: unreachable", self.run_cli("status", "--local")[1])
         self.hub_down = False
         self.poll()
-        self.assertEqual(len(json.loads(self.hub("alerts", "--json")[1])), 1)
+        self.assertEqual(len(self.threshold_alerts()), 1)
         self.assertNotIn("waiting for the hub", self.run_cli("status", "--local")[1])
 
     def test_login_problems_still_reach_owner(self):
@@ -2811,6 +2839,56 @@ class HubTests(HubHarness):
         low = [a for a in self.alerts() if "running low" in a]
         self.assertEqual(len(low), 2)
         self.assertIn("0 of 3 have room", low[1])
+
+    def stall_checkin(self, host, account, pct, age, reset_in=3 * 3600, **extra):
+        export = host_export(host, active=account,
+                             **{account: (age, ("session", None, pct, reset_in, True),
+                                          ("weekly_all", None, 20, 5 * 86400, False))})
+        export.update(extra)
+        self.other_host(export)
+
+    def stall_alerts(self):
+        return [a for a in self.alerts() if "will stall" in a]
+
+    def test_owner_hears_once_before_a_host_stalls_with_no_cutover(self):
+        self.hub("policy", "notify_command", str(self.notifier))
+        self.stall_checkin("cm-sessions", "rob", 50, 600)
+        self.assertEqual(self.stall_alerts(), [])  # no burn rate yet
+        self.stall_checkin("cm-sessions", "rob", 70, 0)  # 2%/min: the 80% threshold in ~5 min
+        alerts = self.stall_alerts()
+        self.assertEqual(len(alerts), 1, self.alerts())
+        self.assertIn("cm-sessions will stall: rob@example.com 5h 70% hits its limit at ~", alerts[0])
+        self.assertIn("(in 5 min)", alerts[0])
+        self.assertIn("reopens ~", alerts[0])
+        self.assertIn("Nothing in the pool to switch it to.", alerts[0])
+        self.stall_checkin("cm-sessions", "rob", 99, 0)  # stalled now: same window, no repeat
+        self.assertEqual(len(self.stall_alerts()), 1, self.alerts())
+        with accounts.Hub(self.hub_paths) as h:
+            self.assertTrue(any(e.get("kind") == "owner-alert" and "will stall" in e.get("text", "")
+                                for e in h.events()))
+
+    def test_already_full_host_alerts_and_other_hosts_are_listed(self):
+        self.hub("policy", "notify_command", str(self.notifier))
+        self.other_host(host_export("cm-manager", active="bob",
+                                    bob=(60, ("weekly_all", None, 18, 5 * 86400, True))))
+        self.stall_checkin("cm-sessions", "rob", 99, 0)
+        alerts = self.stall_alerts()
+        self.assertEqual(len(alerts), 1, self.alerts())
+        self.assertIn("5h 99% hits its limit now", alerts[0])
+        self.assertIn("Other hosts: cm-manager on bob@example.com (week 18%)", alerts[0])
+
+    def test_no_stall_alert_when_the_limit_resets_soon_or_burn_is_slow(self):
+        self.hub("policy", "notify_command", str(self.notifier))
+        self.stall_checkin("cm-sessions", "rob", 99, 0, reset_in=10 * 60)
+        self.stall_checkin("f-sessions", "bob", 50, 600)
+        self.stall_checkin("f-sessions", "bob", 51, 0)  # 0.1%/min: hours away
+        self.assertEqual(self.stall_alerts(), [], self.alerts())
+
+    def test_stall_alert_skip_hosts(self):
+        self.hub("policy", "notify_command", str(self.notifier))
+        self.assertEqual(self.hub("policy", "stall_alert_skip_hosts", "laptop2,laptop3")[0], 0)
+        self.stall_checkin("laptop2", "rob", 99, 0)
+        self.assertEqual(self.stall_alerts(), [], self.alerts())
 
     def test_policy_and_critical_list(self):
         policy_text = self.hub("policy")[1]
