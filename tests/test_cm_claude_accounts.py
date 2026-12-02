@@ -1308,7 +1308,8 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
         for unit in accounts.UNITS:
             self.assertTrue((self.home / ".config/systemd/user" / unit).is_file())
-        self.assertEqual(self.calls, [("daemon-reload",), ("enable", "--now", accounts.UNITS[1])])
+        self.assertEqual(self.calls, [("daemon-reload",), ("enable", "--now", accounts.UNITS[1]),
+                                      ("enable", accounts.UNITS[2]), ("restart", accounts.UNITS[2])])
         self.assertFalse((self.home / "store").exists())  # install touches no saved logins
 
     def test_no_timer_only_copies(self):
@@ -1461,6 +1462,52 @@ class PoolTests(HubHarness):
         checkin("laptop2", 40, 1800)
         checkin("laptop2", 70, 0)
         self.assertEqual([a for a in self.alerts() if "laptop2 will stall" in a], [], self.alerts())
+
+    def test_move_switches_now_then_hands_back_to_auto(self):
+        self.poll()
+        self.poll()  # bob and carol go to the pool
+        self.set_reading("bob", ("weekly_all", None, 10, 5 * 86400, True), age=60)
+        code, text = self.hub("move", "laptop", "bob", "--wait", "0")
+        self.assertEqual(code, 0, text)
+        self.assertIn("laptop: to bob@example.com", text)
+        with accounts.Hub(self.hub_paths) as h:
+            self.assertEqual((h.desired["hosts"]["laptop"]["mode"], h.desired["hosts"]["laptop"]["once"]),
+                             ("pin", True))
+        self.poll()  # lent and switched
+        self.assertEqual(self.live()["claudeAiOauth"]["refreshToken"], "sk-ant-ort-REFRESH-bob")
+        self.poll()  # reports bob: the one-shot pin turns back to auto
+        with accounts.Hub(self.hub_paths) as h:
+            entry = h.desired["hosts"]["laptop"]
+        self.assertEqual((entry["mode"], entry["account"]), ("auto", "bob-uuid-0000"))
+        self.assertNotIn("once", entry)
+        self.assertIn("back to auto after the move", self.hub("history")[1])
+
+    def test_move_widens_the_reservation_and_needs_a_donor_target(self):
+        self.poll()
+        self.poll()
+        self.hub("reserve", "bob", "--for", "cm-manager")
+        self.other_host(host_export("cm-sessions", active="dave", saved=["dave"]))
+        code, text = self.hub("move", "laptop", "bob", "--wait", "0")
+        self.assertEqual(code, 0, text)
+        self.assertIn("bob@example.com: reservation now also for laptop", text)
+        code, text = self.hub("move", "laptop", "dave", "--wait", "0")
+        self.assertEqual(code, 1)
+        self.assertIn("is active on cm-sessions and has no free lend copy", text)
+        code, text = self.hub("move", "laptop", "dave", "--donor-to", "carol", "--wait", "0")
+        self.assertEqual(code, 0, text)
+        self.assertIn("cm-sessions: to carol@example.com (gives up dave@example.com)", text)
+        with accounts.Hub(self.hub_paths) as h:
+            hosts = h.desired["hosts"]
+        self.assertEqual((hosts["cm-sessions"]["account"], hosts["cm-sessions"]["once"]), ("carol-uuid-0000", True))
+        self.assertEqual((hosts["laptop"]["account"], hosts["laptop"]["mode"]), ("dave-uuid-0000", "pin"))
+
+    def test_move_wait_reports_when_hosts_switch(self):
+        self.poll()
+        self.poll()
+        with mock.patch.object(accounts, "move_wait_sleep", side_effect=lambda _: self.poll()):
+            code, text = self.hub("move", "laptop", "bob", "--wait", "60")
+        self.assertEqual(code, 0, text)
+        self.assertIn("switched", text)
 
     def test_spares_go_to_the_pool_and_tokens_stay_out_of_reports(self):
         self.poll()  # learns the policy
@@ -2941,6 +2988,69 @@ class HubTests(HubHarness):
         self.assertEqual(self.hub("policy", "stall_alert_skip_hosts", "laptop2,laptop3")[0], 0)
         self.stall_checkin("laptop2", "rob", 99, 0)
         self.assertEqual(self.stall_alerts(), [], self.alerts())
+
+    def test_hub_wait_returns_on_a_change_or_the_timeout(self):
+        first = accounts.hub_wait(self.hub_paths, "laptop", None, 100)
+        self.assertFalse(first["changed"])
+        same = accounts.hub_wait(self.hub_paths, "laptop", first["token"], 0)
+        self.assertEqual((same["changed"], same["token"]), (False, first["token"]))
+        bumps = []
+
+        def sleep(_):
+            bumps.append(1)
+            if len(bumps) == 3:
+                with accounts.Hub(self.hub_paths) as h:
+                    h.save("a change")
+
+        changed = accounts.hub_wait(self.hub_paths, "laptop", first["token"], 100, sleep=sleep)
+        self.assertTrue(changed["changed"])
+        self.assertNotEqual(changed["token"], first["token"])
+        self.assertEqual(len(bumps), 3)
+
+    def test_checkin_accepts_a_wait_payload(self):
+        payload = json.dumps({"version": 1, "host": "laptop", "wait": {"since": None, "timeout": 0}})
+        code, text = self.hub("checkin", "laptop", stdin=payload)
+        self.assertEqual(code, 0, text)
+        reply = json.loads(text)
+        self.assertEqual((reply["host"], reply["changed"]), ("laptop", False))
+        code, text = self.hub("checkin", "laptop", stdin=json.dumps(
+            {"version": 1, "host": "laptop", "wait": {"since": 5, "timeout": 0}}))
+        self.assertEqual(code, 1)
+        code, text = self.hub("checkin", "other", stdin=payload)
+        self.assertEqual(code, 1)  # host must match, as for a check-in
+
+    def test_listen_polls_on_changes_and_when_a_held_login_is_due(self):
+        polls, waits = [], []
+        replies = iter([{"token": "a", "changed": False},   # first: learn the token only
+                        {"token": "b", "changed": True},    # hub changed: poll
+                        {"token": "b2", "changed": False},  # fresh token after our poll
+                        {"token": "b2", "changed": False}]) # quiet timeout: no poll
+
+        def wait(state, since, timeout):
+            waits.append((since, timeout))
+            return next(replies)
+
+        code = accounts.cmd_listen(self.paths, io.StringIO(), rounds=3, wait=wait,
+                                   poll=lambda: polls.append(1), sleep=lambda _: None)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(polls), 1)
+        self.assertEqual([w[0] for w in waits], [None, "a", None, "b2"])
+        state = self.state()
+        state.setdefault("history", []).append({"event": "switch", "at": int(time.time()) - 290,
+                                                "account": "bob-uuid-0000", "previous": "alice-uuid-0000"})
+        self.paths.state.write_text(json.dumps(state))
+        due = accounts.return_due_in(state, time.time())
+        self.assertTrue(0 < due <= 10, due)
+
+    def test_listen_backs_off_when_the_hub_is_unreachable(self):
+        sleeps = []
+
+        def wait(state, since, timeout):
+            raise accounts.AccountError("cm-manager: unreachable (TimeoutExpired)")
+
+        accounts.cmd_listen(self.paths, io.StringIO(), rounds=2, wait=wait,
+                            poll=lambda: self.fail("no poll without the hub"), sleep=sleeps.append)
+        self.assertEqual(sleeps, [accounts.LISTEN_RETRY_SECONDS] * 2)
 
     def test_policy_and_critical_list(self):
         policy_text = self.hub("policy")[1]

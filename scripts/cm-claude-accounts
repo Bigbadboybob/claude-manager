@@ -2461,6 +2461,94 @@ def remote_checkin(hub: str, export: dict) -> dict:
     return reply
 
 
+LISTEN_WAIT_SECONDS = 110
+LISTEN_RETRY_SECONDS = 30
+
+
+def remote_wait(hub: str, host: str, since: str | None, timeout: float) -> dict:
+    """Hold a check-in connection open until the hub changes (see hub_wait).
+    Uses the same remote command as a check-in, so a forced-command key works."""
+    if not PEER_NAME.match(hub):
+        raise AccountError(f"hub {hub!r} is not a plain ssh host name")
+    payload = {"version": EXPORT_VERSION, "host": host, "wait": {"since": since, "timeout": timeout}}
+    try:
+        result = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=30",
+             hub, f"{REMOTE_CHECKIN} {host}"],
+            input=json.dumps(payload), capture_output=True, text=True,
+            timeout=timeout + HUB_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AccountError(f"{hub}: unreachable ({type(exc).__name__})") from None
+    if result.returncode:
+        raise AccountError(f"{hub}: wait failed (exit {result.returncode})")
+    try:
+        reply = json.loads(result.stdout)
+    except ValueError:
+        raise AccountError(f"{hub}: wait reply was not JSON") from None
+    if not isinstance(reply, dict) or not isinstance(reply.get("token"), str):
+        raise AccountError(f"{hub}: hub does not support waiting (update cm-claude-accounts there)")
+    return reply
+
+
+def listen_wait(paths: Paths, state: dict, since: str | None, timeout: float) -> dict:
+    hub = (state.get("config") or {}).get("hub")
+    host = host_name(state)
+    if hub == "local":
+        return hub_wait(paths, host, since, timeout)
+    return remote_wait(hub, host, since, timeout)
+
+
+def return_due_in(state: dict, now: float) -> float | None:
+    """Seconds until a login this host holds back (POOL_RETURN_AFTER_SECONDS)
+    may go back to the pool, so the listener checks in right then."""
+    due = [h["at"] + POOL_RETURN_AFTER_SECONDS for h in state.get("history") or []
+           if h.get("event") in ("switch", "borrowed") and isinstance(h.get("at"), (int, float))
+           and h["at"] + POOL_RETURN_AFTER_SECONDS > now]
+    return min(due) - now if due else None
+
+
+def cmd_listen(paths: Paths, out, rounds: int | None = None, wait=None, poll=None,
+               sleep=time.sleep) -> int:
+    """Check in the moment the hub changes, instead of on the 2-minute timer
+    alone (Owner 12-02). Each wake runs a normal `poll` under the store lock;
+    a poll that switched accounts is followed by one more, so the hub hears
+    the new account at once (that ends a `hub move`)."""
+    wait = wait or (lambda state, since, timeout: listen_wait(paths, state, since, timeout))
+    poll = poll or (lambda: main(["poll"], paths=paths, out=out))
+    token = None
+    n = 0
+    while rounds is None or n < rounds:
+        n += 1
+        state = load_json(paths.state)  # unlocked: replaced atomically
+        if not (state.get("config") or {}).get("hub"):
+            print("no hub configured; nothing to listen for", file=out)
+            sleep(LISTEN_WAIT_SECONDS)
+            continue
+        now = time.time()
+        due = return_due_in(state, now)
+        timeout = LISTEN_WAIT_SECONDS if due is None else max(1.0, min(LISTEN_WAIT_SECONDS, due + 2))
+        try:
+            reply = wait(state, token, timeout)
+        except AccountError as exc:
+            print(f"listen: {exc}; retrying in {LISTEN_RETRY_SECONDS}s", file=sys.stderr)
+            token = None
+            sleep(LISTEN_RETRY_SECONDS)
+            continue
+        returned = due is not None and time.time() >= now + due
+        if token is None or not (reply.get("changed") or returned):
+            token = reply.get("token")
+            continue
+        before = state.get("active")
+        poll()
+        if load_json(paths.state).get("active") != before:
+            poll()
+        try:  # our own check-ins changed the hub too: start from its current state
+            token = wait(load_json(paths.state), None, 0).get("token")
+        except AccountError:
+            token = reply.get("token")
+    return 0
+
+
 def apply_assignment(paths: Paths, state: dict, accounts: dict[str, dict], reply: dict, out) -> None:
     """Converge on a pinned account. Each result goes to the hub next check-in."""
     entry = reply.get("entry") or {}
@@ -2735,6 +2823,12 @@ def hub_checkin(hub: Hub, export: dict) -> dict:
             cache[uuid] = reading
     atomic_write(hub.dir / "readings.json", cache)
     hub_check_low(hub, reports, now)
+    entry = hub.desired["hosts"].get(host) or {}
+    if entry.get("once") and entry.get("mode") == "pin" and entry.get("account") \
+            and export.get("active") == entry["account"]:
+        hub.desired["hosts"][host] = {**{k: v for k, v in entry.items() if k != "once"},
+                                      "mode": "auto", "at": now}
+        hub.save(f"{host}: on {entry.get('email') or entry['account'][:8]}; back to auto after the move")
     d = hub.desired
     reply_policy = {**d["policy"],
                     "switch_on_scoped": d["policy"].get("switch_on_scoped", DEFAULT_SWITCH_ON_SCOPED),
@@ -4003,6 +4097,113 @@ def usable_on(report: dict, uuid: str) -> bool:
     return isinstance(info, dict) and info.get("login") not in ("needs /login", "login expired")
 
 
+# Push instead of polling (Owner 12-02: "make the hub faster ... complete
+# control with NO WAITS"). A host's listener holds a check-in connection open
+# with a "wait" payload; the hub answers as soon as anything a check-in could
+# act on changes: the desired revision (assign, reserve, move, policy), the
+# pool's logins (a return or a lend) or the lend copies. The host then checks
+# in at once. The 2-minute timer stays as the fallback.
+HUB_WAIT_MAX_SECONDS = 300
+HUB_WAIT_STEP_SECONDS = 1.0
+
+
+def hub_change_token(hub_dir: Path) -> str:
+    parts = []
+    try:
+        parts.append(str(load_json(hub_dir / "desired.json").get("revision")))
+    except (AccountError, OSError, ValueError):
+        parts.append("?")
+    for sub in ("pool", "pool/lent", "pool/copies"):
+        try:
+            parts.append(",".join(sorted(p.name for p in (hub_dir / sub).glob("*.json"))))
+        except OSError:
+            parts.append("?")
+    try:
+        parts.append(json.dumps(load_json(hub_dir / "lend-copies.json"), sort_keys=True))
+    except (AccountError, OSError, ValueError):
+        parts.append("?")
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
+def hub_wait(paths: Paths, host: str, since: str | None, timeout: float,
+             sleep=time.sleep) -> dict:
+    """Return once the change token differs from `since`, or at the timeout.
+    Reads files only: never takes the hub lock while waiting."""
+    hub_dir = paths.store / "hub"
+    timeout = max(0.0, min(float(timeout or 0), HUB_WAIT_MAX_SECONDS))
+    deadline = time.monotonic() + timeout
+    while True:
+        token = hub_change_token(hub_dir)
+        if since is None or token != since or time.monotonic() >= deadline:
+            return {"version": HUB_VERSION, "host": host, "token": token,
+                    "changed": since is not None and token != since}
+        sleep(min(HUB_WAIT_STEP_SECONDS, max(0.0, deadline - time.monotonic())))
+
+
+def hub_move(hub: Hub, host: str, account: str, donor_to: str | None = None,
+             force: bool = False) -> list[str]:
+    """One step for the coordinator: switch HOST to ACCOUNT now (a one-shot
+    pin the hub turns back to auto once the host reports it), widening the
+    account's reservation to HOST. If another host is on the account and no
+    lend copy is free, --donor-to moves that host to another account first,
+    the same way. Returns what changed."""
+    reports = hub.reports()
+    if not PEER_NAME.match(host):
+        raise AccountError(f"{host!r} is not a plain host name")
+    if host not in reports and not force:
+        raise AccountError(f"{host} has never checked in; --force to move it anyway")
+    now = time.time()
+    emails = hub_emails(reports)
+    uuid = hub_resolve(reports, account)
+    email = emails.get(uuid, uuid[:8])
+    d = hub.desired
+    lines = []
+
+    def widen(target: str, for_host: str) -> None:
+        res = d["reservations"].get(target)
+        if res and for_host not in res.get("for", []):
+            res["for"] = [*res.get("for", []), for_host]
+            lines.append(f"{emails.get(target, target[:8])}: reservation now also for {for_host}")
+
+    if uuid in d["draining"] and not force:
+        raise AccountError(f"{email} is draining; undrain it first or --force")
+    copies = hub.copies()
+    on = sorted(h for h, r in reports.items()
+                if h not in (host, POOL) and (r.get("export") or {}).get("active") == uuid
+                and (copies.get(uuid) or {}).get("borrower") != h)
+    if on and not available_lend_copy(hub, host, uuid, reports, now):
+        if not donor_to:
+            raise AccountError(f"{email} is active on {', '.join(on)} and has no free lend copy; "
+                               "pass --donor-to ACCOUNT for that host")
+        donor = hub_resolve(reports, donor_to)
+        if donor == uuid:
+            raise AccountError("--donor-to must name a different account")
+        for other in on:
+            widen(donor, other)
+            d["hosts"][other] = {"account": donor, "email": emails.get(donor, donor[:8]),
+                                 "mode": "pin", "once": True, "at": int(now)}
+            lines.append(f"{other}: to {emails.get(donor, donor[:8])} (gives up {email})")
+    elif on:
+        lines.append(f"{email} stays on {', '.join(on)}; {host} gets its lend copy")
+    widen(uuid, host)
+    d["hosts"][host] = {"account": uuid, "email": email, "mode": "pin", "once": True, "at": int(now)}
+    lines.append(f"{host}: to {email}")
+    hub.save(f"move {host} -> {email}" + (f" (donor {', '.join(on)})" if on and donor_to else ""))
+    return lines
+
+
+def move_wait_sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def hub_move_done(hub_paths: Paths, targets: dict[str, str]) -> dict[str, bool]:
+    """Which hosts already report their move target as active."""
+    with Hub(hub_paths, read_only=True) as hub:
+        reports = hub.reports()
+    return {h: (reports.get(h, {}).get("export") or {}).get("active") == uuid
+            for h, uuid in targets.items()}
+
+
 def hub_assign(hub: Hub, host: str, account: str | None, mode: str, force: bool) -> str:
     reports = hub.reports()
     if not PEER_NAME.match(host):
@@ -4206,6 +4407,17 @@ def cmd_hub(paths: Paths, args, out) -> int:
             raise AccountError("check-in input was not a JSON object")
         if export.get("host") != args.host:
             raise AccountError("check-in host does not match its export")
+        if "wait" in export and "accounts" not in export:
+            wait = export.get("wait") or {}
+            since = wait.get("since")
+            if since is not None and not isinstance(since, str):
+                raise AccountError("wait token must be a string")
+            timeout = wait.get("timeout", 0)
+            if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
+                raise AccountError("wait timeout must be a number")
+            json.dump(hub_wait(paths, args.host, since, timeout), out)
+            out.write("\n")
+            return 0
         with Hub(paths) as hub:
             reply = hub_checkin(hub, export)
         json.dump(reply, out)
@@ -4257,6 +4469,28 @@ def cmd_hub(paths: Paths, args, out) -> int:
         print(f"Codex re-backfill requested for {args.host}; its Codex history will be replaced "
               "starting with the first page", file=out)
         return 0
+    if args.hub_command == "move":
+        with Hub(paths) as hub:
+            lines = hub_move(hub, args.host, args.account, args.donor_to, args.force)
+            targets = {h: e["account"] for h, e in hub.desired["hosts"].items() if e.get("once")}
+        for line in lines:
+            print(line, file=out)
+        if args.wait <= 0:
+            print("hosts switch at their next check-in", file=out)
+            return 0
+        start = time.monotonic()
+        while True:  # the hub lock is released: check-ins proceed meanwhile
+            done = hub_move_done(paths, targets)
+            if all(done.values()):
+                print(f"done in {time.monotonic() - start:.0f}s: "
+                      + ", ".join(sorted(done)) + " switched", file=out)
+                return 0
+            if time.monotonic() - start >= args.wait:
+                print(f"not done after {args.wait:.0f}s; waiting on "
+                      + ", ".join(sorted(h for h, ok in done.items() if not ok))
+                      + " (the move stays queued)", file=out)
+                return 1
+            move_wait_sleep(2)
     if args.hub_command == "import-lend-copy":
         with Hub(paths) as hub:
             uuid = hub_resolve(hub.reports(), args.account)
@@ -4962,7 +5196,8 @@ def cmd_history(paths: Paths, state: dict, limit: int, out) -> int:
     return 0
 
 
-UNITS = ("cm-claude-accounts-poll.service", "cm-claude-accounts-poll.timer")
+UNITS = ("cm-claude-accounts-poll.service", "cm-claude-accounts-poll.timer",
+         "cm-claude-accounts-listen.service")
 
 
 def systemctl(*args: str) -> None:
@@ -4995,9 +5230,12 @@ def cmd_install(out, timer: bool = True) -> int:
     try:
         systemctl("daemon-reload")
         systemctl("enable", "--now", UNITS[1])
+        systemctl("enable", UNITS[2])
+        systemctl("restart", UNITS[2])  # pick up the new script
     except (OSError, subprocess.CalledProcessError) as exc:
         raise AccountError(f"units copied, but systemctl failed ({exc})") from None
     print(f"timer enabled: {UNITS[1]} (poll every 2 min; usage read every ~10 min)", file=out)
+    print(f"listener running: {UNITS[2]} (checks in as soon as the hub changes)", file=out)
     return 0
 
 
@@ -5259,6 +5497,14 @@ def main(argv: list[str] | None = None, paths: Paths | None = None, out=None) ->
     p.add_argument("--due-only", action="store_true", help=argparse.SUPPRESS)
     p = hsub.add_parser("usage-reset-codex", help="request one host's Codex history again")
     p.add_argument("host")
+    p = hsub.add_parser("move", help="switch a host to an account now, then back to auto")
+    p.add_argument("host")
+    p.add_argument("account")
+    p.add_argument("--donor-to", metavar="ACCOUNT",
+                   help="if another host is on ACCOUNT and no lend copy is free, move it here first")
+    p.add_argument("--wait", type=float, default=600,
+                   help="seconds to wait for the hosts to report the switch (0: return at once)")
+    p.add_argument("--force", action="store_true")
     p = hsub.add_parser("assign", help="choose a host's account; ACCOUNT 'none' clears it")
     p.add_argument("host")
     p.add_argument("account")
@@ -5308,6 +5554,7 @@ def main(argv: list[str] | None = None, paths: Paths | None = None, out=None) ->
     install = sub.add_parser("install", help="copy to ~/.local/bin and start the poll timer "
                              "(run from a checkout)")
     install.add_argument("--no-timer", action="store_true")
+    sub.add_parser("listen", help="check in whenever the hub changes (run by the listener service)")
     poll = sub.add_parser("poll", help="read the active account's usage and alert (run by the timer)")
     test_alert = sub.add_parser("test-alert", help="send a test alert through the notifier")
     for p in (poll, test_alert):
@@ -5324,6 +5571,12 @@ def main(argv: list[str] | None = None, paths: Paths | None = None, out=None) ->
         except (AccountError, OSError) as exc:
             print(f"cm-claude-accounts: {exc}", file=sys.stderr)
             return 1
+    if args.command == "listen":
+        # No store lock here: each wake runs `poll`, which takes it.
+        try:
+            return cmd_listen(paths, out)
+        except KeyboardInterrupt:
+            return 0
     if args.command == "hub":
         # The hub has its own lock; a host's check-in must not wait on the
         # hub host's own poll.

@@ -1,0 +1,16 @@
+# systemd USER unit: installed by `cm-claude-accounts install` (see
+# doc/claude-account-switcher.md, "Hub and check-in").
+[Unit]
+Description=Check in with the Claude account hub as soon as it changes (the poll timer stays as fallback)
+After=network-online.target
+ConditionPathExists=%h/.local/bin/cm-claude-accounts
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/cm-claude-accounts listen
+Restart=always
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -361,6 +361,19 @@ fallback a host uses only when told to.
   within about 2 min everywhere; the usage request itself stays at most once
   per 10 min (the 429 budget). The coordinator can also run a cloud host's
   `poll` over ssh for an immediate apply.
+- **Push (Owner 2026-12-02: "complete control with NO WAITS").** Each host
+  also runs `cm-claude-accounts-listen.service` (`cm-claude-accounts
+  listen`, installed and restarted by `install`). It holds a check-in
+  connection open: it sends `{"wait": {"since": <token>, "timeout": 110}}`
+  through the same `hub checkin <host>` command, so F's forced-command key
+  needs no change. The hub answers as soon as its change token moves (the
+  desired revision, the pool's logins, the lend copies), and the host runs
+  a normal `poll` at once. A poll that switched accounts is followed by one
+  more, so the hub hears the new account immediately. The listener also
+  wakes when a login it holds back may return to the pool, at the end of
+  the 5-minute hold. It reads only files and never takes the hub lock while
+  waiting. The 2-minute timer stays as the fallback, and an old hub answers
+  "unsupported export", so the listener backs off and the timer carries on.
 - **Applying.** A host's desired entry is `{account, mode}`:
   - `pin`: converge to `account` (switch if different). If the account is
     not saved on this host or its login expired, don't switch; report
@@ -377,6 +390,7 @@ fallback a host uses only when told to.
 | Command | Effect |
 |---|---|
 | `hub status` | per host: active vs desired account, mode, last check-in age, apply result, live Claude sessions; per account: freshest reading and its age, reset times, hosts using it, hosts with a saved login, reserved/draining |
+| `hub move <host> <account> [--donor-to <account>] [--wait S]` | switch a host now: a one-shot pin the hub turns back to `auto` once the host reports the account, widening the account's reservation to that host. If another host is on the account and no lend copy is free, `--donor-to` moves that host to another account first (also one-shot). Waits up to `--wait` seconds (default 600) for the hosts to report, outside the hub lock |
 | `hub assign <host> <account> [--pin\|--auto\|--manual]` | set a host's desired entry (`none` clears it); refused for an account reserved for another host or not saved on that host, unless `--force` |
 | `hub reserve <account> --for <host>[,..] [--note …]` / `hub release <account>` | keep an account for named hosts (or `nobody`); auto and drains never pick it for others |
 | `hub drain <account> [--dry-run]` | stop placing work on it and pin each host using it to the best other account (most room, saved on that host, not reserved or draining, fewest hosts already on it); prints the plan |
