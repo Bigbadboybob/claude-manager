@@ -2924,6 +2924,18 @@ class HubTests(HubHarness):
                                         brasil=(age, ("weekly_all", None, pct, 5 * 86400, True))))
         self.assertEqual(self.stall_alerts(), [], self.alerts())
 
+    def test_stall_alert_ignores_reset_jitter_and_old_keys(self):
+        self.hub("policy", "notify_command", str(self.notifier))
+        with accounts.Hub(self.hub_paths) as h:  # an alert recorded under the old key format
+            accounts.atomic_write(h.dir / "stall-alerts.json", {
+                "cm-manager|rob-uuid-0000|5h|123": {"at": int(time.time()) - 60,
+                                                  "resets_at": time.time() + 3 * 3600, "delivered": True}})
+        self.stall_checkin("cm-manager", "rob", 99, 0)
+        self.assertEqual(self.stall_alerts(), [], self.alerts())
+        self.stall_checkin("cm-sessions", "rob", 99, 0, reset_in=3 * 3600)
+        self.stall_checkin("cm-sessions", "rob", 99, 0, reset_in=3 * 3600 - 61)  # reset reported a minute off
+        self.assertEqual(len(self.stall_alerts()), 1, self.alerts())
+
     def test_stall_alert_skip_hosts(self):
         self.hub("policy", "notify_command", str(self.notifier))
         self.assertEqual(self.hub("policy", "stall_alert_skip_hosts", "laptop2,laptop3")[0], 0)

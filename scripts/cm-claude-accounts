@@ -3935,16 +3935,23 @@ def hub_check_stall(hub: Hub, host: str, export: dict,
         if isinstance(reset, (int, float)) and reset - eta < STALL_ALERT_MIN_SECONDS:
             continue
         hits.append((limit, eta))
+    # One alert per host/account/limit until that limit resets. The reported
+    # reset jitters by a second (12-02: 08:00:00.19Z then 07:59:59.90Z), so it
+    # is kept beside the key, not in it; older keys carried it as a 4th part.
     path = hub.dir / "stall-alerts.json"
-    sent = {k: v for k, v in load_json(path).items() if isinstance(v, dict)
-            and (v.get("resets_at") or v.get("at", 0) + 7 * 86400) > now}
-    fresh = [(l, eta) for l, eta in hits
-             if f"{host}|{active}|{limit_name(l)}|{int(l.get('resets_at') or 0) // 60}" not in sent]
+    stored = load_json(path)
+    sent: dict[str, dict] = {}
+    for key, value in stored.items():
+        if isinstance(value, dict) and (value.get("resets_at") or value.get("at", 0) + 7 * 86400) > now:
+            key = key.rsplit("|", 1)[0] if key.count("|") == 3 else key
+            if value.get("at", 0) >= (sent.get(key) or {}).get("at", 0):
+                sent[key] = value
+    fresh = [(l, eta) for l, eta in hits if f"{host}|{active}|{limit_name(l)}" not in sent]
     refill = next_pool_refill(hub, host, reports, now) if fresh else None
     if refill:  # a pool account refills soon after the hit: a short wait, not a stall
         fresh = [(l, eta) for l, eta in fresh if refill[0] - eta >= STALL_ALERT_MIN_SECONDS]
     if not fresh or hub_has_cutover(hub, host, export, reports, now, burn):
-        if len(sent) != len(load_json(path)):
+        if sent != stored:
             atomic_write(path, sent)
         return
     hhmm = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%H:%MZ")
@@ -3973,7 +3980,7 @@ def hub_check_stall(hub: Hub, host: str, export: dict,
     delivered = notify({}, hub.paths, message, policy.get("notify_command") or str(DEFAULT_NOTIFY))
     hub.event("owner-alert", message + ("" if delivered else " (NOT delivered)"), host=host)
     for limit, _ in fresh:
-        sent[f"{host}|{active}|{limit_name(limit)}|{int(limit.get('resets_at') or 0) // 60}"] = \
+        sent[f"{host}|{active}|{limit_name(limit)}"] = \
             {"at": int(now), "resets_at": limit.get("resets_at"), "delivered": delivered}
     atomic_write(path, sent)
 

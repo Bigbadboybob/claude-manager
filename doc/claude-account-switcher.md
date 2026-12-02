@@ -452,7 +452,7 @@ The same text goes to the hub log as an `owner-alert` for the account
 manager. Quiet when the limit reopens, or a pool account frees up, within 15
 minutes of hitting, when a
 pin to another account is already queued, or for hosts in `hub policy
-stall_alert_skip_hosts`. One alert per host, account and limit window,
+stall_alert_skip_hosts`. One alert per host, account and limit until that limit resets,
 recorded in `hub/stall-alerts.json`.
 
 ### cm-manager's account
