@@ -443,12 +443,14 @@ host's active account to its switch threshold, using its burn over the last
 neighbouring readings can't give a burn rate.
 If a host is at a limit, or will reach one within 30 minutes, and the pool
 has nothing the hub would lend in its place, Owner gets one Telegram:
-the host, account, limit, when it hits, when it reopens, and what the other
-hosts are on (candidates for a swap). A bridge the hub ranks as too short
+the host, account, limit, when it hits, when it reopens, when the next
+pool account it may borrow frees up, and what the other hosts are on
+(candidates for a swap). A bridge the hub ranks as too short
 counts as a way out only if it lasts 15 minutes at that host's own measured
 burn. Brasil's last 3% is hours on cm-manager but minutes on cm-sessions.
 The same text goes to the hub log as an `owner-alert` for the account
-manager. Quiet when the limit reopens within 15 minutes of hitting, when a
+manager. Quiet when the limit reopens, or a pool account frees up, within 15
+minutes of hitting, when a
 pin to another account is already queued, or for hosts in `hub policy
 stall_alert_skip_hosts`. One alert per host, account and limit window,
 recorded in `hub/stall-alerts.json`.

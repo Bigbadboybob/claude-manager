@@ -1432,6 +1432,36 @@ class PoolTests(HubHarness):
         self.assertEqual(len(alerts), 1, self.alerts())
         self.assertIn("cm-sessions will stall: dave@example.com 5h", alerts[0])
 
+    def test_stall_alert_names_the_next_pool_refill_and_skips_short_waits(self):
+        self.hub("policy", "notify_command", str(self.notifier))
+        self.set_reading("bob", ("weekly_all", None, 95, 2 * 3600, True), age=60)
+        self.set_reading("carol", ("weekly_all", None, 95, 3 * 86400, True), age=60)
+        self.poll()
+        self.poll()  # both full, in the pool; bob refills in 2 h
+
+        def checkin(host, pct, age):
+            name = {"cm-sessions": "dave", "f-sessions": "erin", "laptop2": "frank"}[host]
+            export = host_export(host, active=name, **{name: (age, ("session", None, pct, 3 * 3600, True))})
+            export["last_switch_at"] = 0
+            self.other_host(export)
+
+        checkin("cm-sessions", 40, 1800)
+        checkin("cm-sessions", 70, 0)
+        alerts = [a for a in self.alerts() if "cm-sessions will stall" in a]
+        self.assertEqual(len(alerts), 1, self.alerts())
+        self.assertIn("; next account frees ~", alerts[0])
+        self.assertIn("(bob@example.com, in 2.0h).", alerts[0])
+        checkin("f-sessions", 40, 1800)
+        checkin("f-sessions", 70, 0)
+        self.assertEqual(len([a for a in self.alerts() if "f-sessions will stall" in a]), 1, self.alerts())
+        with accounts.Hub(self.hub_paths) as h:  # bob now refills ~10 min after the hit
+            cache = accounts.load_json(h.dir / "readings.json")
+            cache["bob-uuid-0000"]["limits"][0]["resets_at"] = time.time() + 20 * 60
+            accounts.atomic_write(h.dir / "readings.json", cache)
+        checkin("laptop2", 40, 1800)
+        checkin("laptop2", 70, 0)
+        self.assertEqual([a for a in self.alerts() if "laptop2 will stall" in a], [], self.alerts())
+
     def test_spares_go_to_the_pool_and_tokens_stay_out_of_reports(self):
         self.poll()  # learns the policy
         code, text = self.poll()  # hands spares back

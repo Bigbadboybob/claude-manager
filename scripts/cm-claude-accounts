@@ -3865,6 +3865,31 @@ def hub_has_cutover(hub: Hub, host: str, export: dict, reports: dict[str, dict],
     return False
 
 
+def next_pool_refill(hub: Hub, host: str, reports: dict[str, dict], now: float) -> tuple[float, str] | None:
+    """The pool account this host may borrow whose full limits reset first: (when, email)."""
+    d = hub.desired
+    policy = d["policy"]
+    emails = hub_emails(reports)
+    readings = {**load_json(hub.dir / "readings.json"), **hub_readings(reports)}
+    leftover = host in set(policy.get("leftover_hosts") or [])
+    best = None
+    for uuid, rec in hub.pool().items():
+        res = d["reservations"].get(uuid)
+        if uuid in d["draining"] or login_state(rec, now) in ("needs /login", "login expired") \
+                or (res and host not in res.get("for", []) and not res.get("last_resort")):
+            continue
+        email = rec["oauthAccount"].get("emailAddress") or emails.get(uuid) or uuid[:8]
+        config = hub_account_config(policy, email)
+        config["switch_on_scoped"] = config["switch_on_scoped"] and not leftover
+        over = over_threshold((readings.get(uuid) or {}).get("limits") or [], config, now, for_switch=True)
+        resets = [l.get("resets_at") for l in over]
+        if not over or not all(isinstance(r, (int, float)) for r in resets):
+            continue
+        if best is None or max(resets) < best[0]:
+            best = (max(resets), email)
+    return best
+
+
 def hub_check_stall(hub: Hub, host: str, export: dict,
                     reports: dict[str, dict], now: float, lent: bool = False) -> None:
     policy = hub.desired["policy"]
@@ -3915,6 +3940,9 @@ def hub_check_stall(hub: Hub, host: str, export: dict,
             and (v.get("resets_at") or v.get("at", 0) + 7 * 86400) > now}
     fresh = [(l, eta) for l, eta in hits
              if f"{host}|{active}|{limit_name(l)}|{int(l.get('resets_at') or 0) // 60}" not in sent]
+    refill = next_pool_refill(hub, host, reports, now) if fresh else None
+    if refill:  # a pool account refills soon after the hit: a short wait, not a stall
+        fresh = [(l, eta) for l, eta in fresh if refill[0] - eta >= STALL_ALERT_MIN_SECONDS]
     if not fresh or hub_has_cutover(hub, host, export, reports, now, burn):
         if len(sent) != len(load_json(path)):
             atomic_write(path, sent)
@@ -3938,7 +3966,9 @@ def hub_check_stall(hub: Hub, host: str, export: dict,
         oworst = ", ".join(f"{limit_name(l)} {l['percent']:.0f}%" for l in olimits) or "no reading"
         others.append(f"{other} on {oinfo.get('email') or exp['active'][:8]} ({oworst})")
     message = (f"{host} will stall: {email} " + "; ".join(parts)
-               + ". Nothing in the pool to switch it to."
+               + ". Nothing in the pool to switch it to"
+               + (f"; next account frees ~{hhmm(refill[0])} ({refill[1]}, "
+                  f"{describe_reset(refill[0], now).removeprefix('resets ')})" if refill else "") + "."
                + (f" Other hosts: {'; '.join(others)}." if others else ""))
     delivered = notify({}, hub.paths, message, policy.get("notify_command") or str(DEFAULT_NOTIFY))
     hub.event("owner-alert", message + ("" if delivered else " (NOT delivered)"), host=host)
