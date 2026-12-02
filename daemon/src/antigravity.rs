@@ -136,14 +136,19 @@ fn probe(binary: &Path, arg: &str) -> Result<String, String> {
     }
 }
 
-pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<(), String> {
+/// Probe one immutable descriptor image and return the identity runtime
+/// admission must verify before acknowledging this launch.
+pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<crate::antigravity_provenance::Executable, String> {
     require_enabled(config)?;
     if !config.binary.is_absolute() || !config.binary.is_file() {
         return Err(
             "antigravity binary must name an installed absolute path in daemon.toml".into(),
         );
     }
-    let version = probe(&config.binary, "--version")?;
+    let (executable, image) = crate::antigravity_provenance::Executable::open(&config.binary)?;
+    use std::os::fd::AsRawFd;
+    let image_path = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), image.as_raw_fd()));
+    let version = probe(&image_path, "--version")?;
     if !version.split_whitespace().any(|v| v == VERSION) {
         return Err(format!("antigravity binary must be pinned to {VERSION}"));
     }
@@ -159,14 +164,15 @@ pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<(), Strin
             "antigravity onboarding is incomplete; Owner must run agy and review its terms".into(),
         );
     }
-    let models = probe(&config.binary, "models")?;
+    let models = probe(&image_path, "models")?;
     if !models
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .any(|m| m == model || m == format!("{model}-{effort}"))
     {
         return Err(format!("antigravity requested model {model} is not listed by agy models; check sign-in and model availability"));
     }
-    Ok(())
+    drop(image);
+    Ok(executable)
 }
 
 static INSTALL: Mutex<()> = Mutex::new(());
@@ -267,11 +273,11 @@ pub fn launch(
     model: &str,
     effort: &str,
     server: Option<&str>,
-) -> Result<(String, Vec<String>, Option<String>), String> {
+) -> Result<(String, Vec<String>, Option<String>, crate::antigravity_provenance::Executable), String> {
     if model.to_ascii_lowercase().contains("orchestrator") {
         return Err(unsupported("Orchestrator model selection"));
     }
-    preflight(config, model, effort)?;
+    let executable = preflight(config, model, effort)?;
     install(server)?;
     let log_dir = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unset")?)
         .join(".cm/antigravity")
@@ -282,7 +288,7 @@ pub fn launch(
         json!({"trustedWorkspaces":[worktree], "useG1Credits":false, "artifactReviewPolicy":"always-proceed", "enableTerminalSandbox":false}).to_string(),
         "--log-file".into(), log_dir.join("cli.log").to_string_lossy().into_owned(),
         format!("--csrf_token={}", uuid::Uuid::new_v4())];
-    Ok((config.binary.to_string_lossy().into_owned(), args, None))
+    Ok((config.binary.to_string_lossy().into_owned(), args, None, executable))
 }
 
 pub fn add_env(env: &mut BTreeMap<String, String>) {

@@ -5,7 +5,7 @@ const repo = path.resolve(__dirname,'../../..');
 const source = fs.readFileSync(path.join(repo,'scripts/antigravity/offline-smoke.cjs'),'utf8');
 const start = source.indexOf('function client('), end = source.indexOf('\nconst socketPath=',start);
 assert.ok(start>=0 && end>start);
-// Load the runner's actual framing/client code without starting its Python
+// Load the runner's actual framing/client code without starting its lane
 // scratch-daemon workflow. The server for this test is Rust's real CM stream.
 const client = vm.runInNewContext(`(${source.slice(start,end)})`, {net,Buffer,sockets:[],setTimeout,clearTimeout,Error});
 const frame = value => {const body=Buffer.from(JSON.stringify(value)),header=Buffer.alloc(4);header.writeUInt32BE(body.length);return Buffer.concat([header,body]);};

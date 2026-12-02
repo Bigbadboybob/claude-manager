@@ -83,15 +83,49 @@ fn eager_ping_arguments_satisfy_the_agy_schema() {
 }
 
 #[test]
-#[ignore = "explicit official agy + Node; run via cm-test-isolated, no Python"]
+#[ignore = "explicit official agy + Node; run via cm-test-isolated"]
 fn official_agy_calls_eager_node_mcp_ping() {
     run_official_agy(false);
 }
 
 #[test]
-#[ignore = "explicit official agy + Node; run via cm-test-isolated, no Python"]
+#[ignore = "explicit official agy + Node; run via cm-test-isolated"]
 fn official_agy_delayed_mcp_registry_is_ready_before_first_prompt() {
     run_official_agy(true);
+}
+
+#[test]
+#[ignore = "explicit official agy; run via cm-test-isolated with one test thread"]
+fn official_agy_descriptor_preflight_preserves_exec_identity() {
+    let binary = PathBuf::from(std::env::var("CM_AGY_REAL_BINARY").unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join(".gemini/antigravity-cli/cache")).unwrap();
+    fs::write(home.join(".gemini/antigravity-cli/settings.json"), r#"{"modelProvider":"gemini"}"#).unwrap();
+    fs::write(home.join(".gemini/antigravity-cli/cache/onboarding.json"), r#"{"onboardingComplete":true,"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":true}"#).unwrap();
+    struct Environment(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                match value { Some(value) => std::env::set_var(key, value), None => std::env::remove_var(key) }
+            }
+        }
+    }
+    let values = [
+        ("HOME", home.as_os_str().to_owned()),
+        ("TMPDIR", dir.path().as_os_str().to_owned()),
+        ("GEMINI_API_KEY", "fake-offline-key".into()),
+        ("GOOGLE_GEMINI_BASE_URL", "http://127.0.0.1:9".into()),
+    ];
+    let _environment = Environment(values.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect());
+    for (key, value) in values { std::env::set_var(key, value); }
+    let started = Instant::now();
+    let executable = cm_daemon::antigravity::preflight(
+        &cm_daemon::antigravity::Config { enabled:true, binary:binary.clone() },
+        cm_daemon::antigravity::MODEL, cm_daemon::antigravity::EFFORT,
+    ).unwrap();
+    executable.verify_file(&mut fs::File::open(binary).unwrap()).unwrap();
+    println!("OFFICIAL_PREFLIGHT_AND_EXEC_HASH_MS={}", started.elapsed().as_millis());
 }
 
 fn run_official_agy(delayed_mcp: bool) {
@@ -116,6 +150,10 @@ fn run_official_agy(delayed_mcp: bool) {
     fs::write(home.join(".gemini/config/mcp_config.json"), serde_json::to_vec(&json!({"mcpServers":{"claude-manager":{
         "command":node,"args":[stub],"env":{"CM_AGENT_ENGINE":"antigravity"},"tools":{"ping":{"eager":true}}}}})).unwrap()).unwrap();
     let (_model, url) = fake_model(dir.path());
+    // Match production: pin/hash BEFORE launch. Hashing the official image
+    // after spawn would consume the stub's deliberate pending interval.
+    let binary = delayed_mcp.then(|| cm_daemon::antigravity_provenance::Executable::capture(
+        std::path::Path::new(&agy)).unwrap());
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 40,
@@ -182,10 +220,7 @@ fn run_official_agy(delayed_mcp: bool) {
             .unwrap()
             .child_start_time
             .unwrap();
-        let binary = cm_daemon::antigravity_provenance::Executable::capture(std::path::Path::new(
-            &std::env::var("CM_AGY_REAL_BINARY").unwrap(),
-        ))
-        .unwrap();
+        let binary = binary.as_ref().unwrap();
         let until = Instant::now() + Duration::from_secs(10);
         let mut saw_pending = false;
         loop {
@@ -193,7 +228,7 @@ fn run_official_agy(delayed_mcp: bool) {
                 pid,
                 start,
                 None,
-                &binary,
+                binary,
                 "ts-node-stub-1",
             )
             .and_then(|peer| peer.cm_mcp_ready())

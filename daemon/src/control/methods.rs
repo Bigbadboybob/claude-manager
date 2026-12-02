@@ -479,6 +479,12 @@ enum SpawnedChild {
     Holder(crate::holder_mode::HolderPending),
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ANTIGRAVITY_BEFORE_EXEC: std::cell::RefCell<Option<Box<dyn FnOnce(&str)>>> = Default::default();
+    static ANTIGRAVITY_SPAWNED_PID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 impl SpawnedChild {
     fn pid(&self) -> libc::pid_t {
         match self {
@@ -1083,6 +1089,18 @@ fn start_session_with_origin(
         ),
     };
     let holder_binding = pending.holder_binding();
+
+    #[cfg(test)]
+    if p.session_type == "antigravity" {
+        ANTIGRAVITY_SPAWNED_PID.with(|pid| pid.set(Some(pending.pid() as u32)));
+    }
+
+    // Both backends still own an unadmitted child here. On mismatch, Drop
+    // kills/reaps it (or aborts the holder spawn) before any registry row/ack.
+    if let Some(executable) = p.antigravity_executable.as_ref() {
+        executable.verify_spawn(pending.pid() as u32, &session_uid, p.memory_cap_bytes.is_some())
+            .map_err(|e| (ErrorCode::InvalidParams, e))?;
+    }
 
     // Slice 10d watcher-fix #1: cgroup discovery from
     // `/proc/<pid>/cgroup` — never trust a caller-supplied path.
@@ -11020,13 +11038,14 @@ fn start_agent_with_context(
         let p = st.config.mcp_server_path.clone();
         if p.trim().is_empty() { None } else { Some(p) }
     };
-    let (program, argv_tail, pinned_session_id) = if p.type_ == "antigravity" {
+    let (program, argv_tail, pinned_session_id, antigravity_executable) = if p.type_ == "antigravity" {
         let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
-        crate::antigravity::launch(&config, &session_uid, &working_dir,
+        let (program, args, pin, executable) = crate::antigravity::launch(&config, &session_uid, &working_dir,
             resolved_model.as_ref().map(|(m, _)| m.as_str()).unwrap_or(crate::antigravity::MODEL),
             resolved_effort.as_ref().map(|(e, _)| e.as_str()).unwrap_or(crate::antigravity::EFFORT),
-            configured_mcp_server_path.as_deref()).map_err(|e| (ErrorCode::InvalidParams, e))?
-    } else { crate::mcp_config::build_args(
+            configured_mcp_server_path.as_deref()).map_err(|e| (ErrorCode::InvalidParams, e))?;
+        (program, args, pin, Some(executable))
+    } else { let (program, args, pin) = crate::mcp_config::build_args(
         &p.type_,
         &session_uid,
         None,
@@ -11035,12 +11054,15 @@ fn start_agent_with_context(
         resolved_model.as_ref().map(|(m, _)| m.as_str()),
         resolved_effort.as_ref().map(|(e, _)| e.as_str()),
     )
-    .map_err(|e| (ErrorCode::Internal, format!("build_args: {}", e)))? };
+    .map_err(|e| (ErrorCode::Internal, format!("build_args: {}", e)))?;
+        (program, args, pin, None)
+    };
 
-    let antigravity_executable = if p.type_ == "antigravity" {
-        Some(crate::antigravity_provenance::Executable::capture(std::path::Path::new(&program))
-            .map_err(|e| (ErrorCode::InvalidParams, e))?)
-    } else { None };
+    #[cfg(test)]
+    if p.type_ == "antigravity" {
+        let hook = ANTIGRAVITY_BEFORE_EXEC.with(|hook| hook.borrow_mut().take());
+        if let Some(hook) = hook { hook(&session_uid); }
+    }
 
     // Sub-2b-3 review-fix #1: wrap argv with systemd-run when
     // the caller carries a cap. Mirrors the TUI's

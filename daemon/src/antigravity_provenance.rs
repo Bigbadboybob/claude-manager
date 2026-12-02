@@ -12,17 +12,25 @@ use std::{
 };
 
 /// Trusted at launch, before any cap wrapper is added. Config reloads only
-/// select future launches. Device/inode also authenticate an unlinked ELF.
+/// select future launches. The hash is checked against the kernel's exec'd
+/// image before admission; device/inode then authenticate hooks on that ELF.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Executable {
     path: PathBuf,
     device: u64,
     inode: u64,
     script: bool,
+    #[serde(default)]
+    sha256: Option<[u8; 32]>,
 }
 impl Executable {
-    pub fn capture(binary: &Path) -> Result<Self, String> {
-        use std::io::Read;
+    /// Snapshot the opened image into a sealed descriptor. Every probe executes
+    /// those immutable bytes, including if the source is overwritten in place
+    /// temporarily during preflight. Runtime admission checks the source inode
+    /// AND this snapshot's SHA-256 against /proc/<pid>/exe.
+    pub fn open(binary: &Path) -> Result<(Self, fs::File), String> {
+        use std::io::{Read, Seek};
+        use std::os::fd::{AsRawFd, FromRawFd};
         let path =
             fs::canonicalize(binary).map_err(|_| "antigravity launch executable is unavailable")?;
         let mut file =
@@ -30,18 +38,139 @@ impl Executable {
         let meta = file
             .metadata()
             .map_err(|_| "antigravity executable identity is unavailable")?;
-        let mut head = [0; 2];
-        let script = file.read_exact(&mut head).is_ok() && head == *b"#!";
-        Ok(Self {
+        let mut head = [0; 4];
+        if file.read_exact(&mut head).is_err() || head != *b"\x7fELF" {
+            return Err("antigravity binary must be the pinned official ELF executable; scripts cannot establish exec image provenance".into());
+        }
+        file.rewind().map_err(|_| "antigravity executable cannot be copied")?;
+        // Anonymous and close-on-exec: probes resolve it via the parent brain's
+        // proc descriptor. No installed copy, credentials or inherited fd.
+        // SAFETY: constant NUL-terminated name and supported memfd flags.
+        let raw = unsafe { libc::memfd_create(c"cm-agy-preflight".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        if raw < 0 { return Err("antigravity preflight snapshot cannot be created".into()); }
+        // SAFETY: memfd_create returned a new fd; this File owns it once.
+        let mut snapshot = unsafe { fs::File::from_raw_fd(raw) };
+        std::io::copy(&mut file, &mut snapshot)
+            .map_err(|_| "antigravity executable cannot be copied")?;
+        let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        // SAFETY: the descriptor is owned and the third argument is a bitmask.
+        if unsafe { libc::fcntl(snapshot.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+            return Err("antigravity preflight snapshot cannot be sealed".into());
+        }
+        let sha256 = Some(hash_file(&mut snapshot)?);
+        Ok((Self {
             path,
             device: meta.dev(),
             inode: meta.ino(),
-            script,
-        })
+            script: false,
+            sha256,
+        }, snapshot))
+    }
+
+    /// Capture launch identity for read-only provenance checks. Actual launches
+    /// use antigravity::preflight so the returned snapshot is also probed.
+    pub fn capture(binary: &Path) -> Result<Self, String> {
+        Self::open(binary).map(|(executable, _)| executable)
+    }
+
+    pub fn verify_file(&self, file: &mut fs::File) -> Result<(), String> {
+        let changed = "antigravity launch executable changed since preflight; spawn refused";
+        let meta = file.metadata().map_err(|_| changed)?;
+        if self.sha256.is_none() || self.script || meta.dev() != self.device
+            || meta.ino() != self.inode || Some(hash_file(file)?) != self.sha256 {
+            return Err(changed.into());
+        }
+        Ok(())
     }
     fn matches(&self, path: &Path) -> bool {
         fs::metadata(path).is_ok_and(|m| m.dev() == self.device && m.ino() == self.inode)
     }
+
+    /// Both spawn backends run this before registry insertion/acknowledgement.
+    /// A cap wrapper may still be starting its agy descendant. The log pin
+    /// locates that descendant, while dev/ino + SHA-256 authenticate its image.
+    pub fn verify_spawn(&self, session_pid: u32, uid: &str, wrapped: bool) -> Result<(), String> {
+        let changed = "antigravity launch executable changed since preflight; spawn refused";
+        let session_start = process(session_pid)?.1;
+        let log = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unset")?)
+            .join(".cm/antigravity").join(uid).join("cli.log");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if process(session_pid).map(|(_, start)| start).ok() != Some(session_start) {
+                return Err("antigravity launch exited before executable verification".into());
+            }
+            let candidates = if wrapped { process_tree(session_pid) } else { vec![session_pid] };
+            for pid in candidates {
+                // A systemd wrapper's tail argv contains agy's flags too.
+                // Only its agy child (or the root after an in-place exec) is
+                // a candidate. A replacement at that path must still fail.
+                if wrapped && !argv(pid).is_ok_and(|args| {
+                    arg(&args, "--log-file") == log.to_str()
+                        && (self.matches(Path::new(&format!("/proc/{pid}/exe")))
+                            || args.first().is_some_and(|p| fs::canonicalize(p).ok().as_ref() == Some(&self.path)))
+                }) {
+                    continue;
+                }
+                // Pin the candidate task before inspection, including the
+                // descendant of a wrapper, so mismatch teardown is PID-safe.
+                let pidfd = match crate::session::open_pidfd(pid as libc::pid_t) {
+                    Ok(fd) => fd,
+                    Err(_) => continue,
+                };
+                let start = match process(pid) { Ok((_, start)) => start, Err(_) => continue };
+                let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
+                let verified = fs::File::open(&proc_exe)
+                    .map_err(|_| changed.to_string())
+                    .and_then(|mut file| self.verify_file(&mut file));
+                if verified.is_ok() && self.matches(&proc_exe)
+                    && process(pid).map(|(_, start)| start).ok() == Some(start) {
+                    return Ok(());
+                }
+                // PendingSession/HolderPending tears down the wrapper/root
+                // on Err; explicitly stop a mismatched wrapper descendant too.
+                crate::session::send_sigkill_via_pidfd(&pidfd)
+                    .map_err(|e| format!("{changed}; terminating mismatched executable failed: {e}"))?;
+                return Err(changed.into());
+            }
+            if !wrapped || std::time::Instant::now() >= deadline {
+                return Err("antigravity launch has no verified executable process; spawn refused".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn hash_file(file: &mut fs::File) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek};
+    file.rewind().map_err(|_| "antigravity executable cannot be hashed")?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let len = file.read(&mut buffer).map_err(|_| "antigravity executable cannot be hashed")?;
+        if len == 0 { break; }
+        digest.update(&buffer[..len]);
+    }
+    Ok(digest.finalize().into())
+}
+
+fn process_tree(root: u32) -> Vec<u32> {
+    let mut pending = vec![root];
+    let mut found = BTreeSet::new();
+    while let Some(pid) = pending.pop() {
+        if found.len() >= 256 { break; }
+        if !found.insert(pid) { continue; }
+        // Children can be forked by any thread, not just the group leader.
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+            for task in tasks.flatten() {
+                if let Ok(children) = fs::read_to_string(task.path().join("children")) {
+                    pending.extend(children.split_whitespace().filter_map(|p| p.parse::<u32>().ok()));
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,18 +244,8 @@ fn arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     })
 }
 fn program_matches(pid: u32, binary: &Executable) -> bool {
-    if binary.matches(Path::new(&format!("/proc/{pid}/exe"))) {
-        return true;
-    }
-    // Test/development scripts are allowed binaries too. Authenticate the
-    // configured script's exact path in its interpreter's argv.
-    binary.script
-        && argv(pid).is_ok_and(|args| {
-            args.get(1).is_some_and(|p| {
-                fs::canonicalize(p).ok().as_ref() == Some(&binary.path)
-                    && binary.matches(Path::new(p))
-            })
-        })
+    binary.sha256.is_some() && !binary.script
+        && binary.matches(Path::new(&format!("/proc/{pid}/exe")))
 }
 
 pub fn authenticate(

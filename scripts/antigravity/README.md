@@ -60,8 +60,18 @@ Hook binding requires all of the following:
 - Monotonic kernel hook-process birth ticks within that launch. Delayed older
   reports cannot roll back a newer binding. Equal ticks permit only the same
   UUID. The order and launch executable identity are captured/restored by the real
-  `RestartRecord` sidecar. Device/inode identity is pinned before launch, so
-  reloading the configured binary affects future launches only.
+  `RestartRecord` sidecar. Device/inode and SHA-256 identity are pinned during
+  preflight, so reloading the configured binary affects future launches only.
+
+Preflight opens the configured native ELF once, copies it to an anonymous
+sealed descriptor and runs both probes against that immutable image. Before
+acknowledging either spawn backend, CM opens the actual `/proc/<pid>/exe` and
+checks its source device/inode and the preflight image's SHA-256. A replacement
+or overwrite is refused and the pending child is torn down before insertion
+in the session registry. Cap wrappers get a bounded 5 s search for their agy
+process; the wrapper itself cannot satisfy the check. Scripts are refused
+because their interpreter image cannot establish this provenance. Old sidecars
+without a hash restore without hook authority and need a fresh spawn.
 
 Missing child markers confer no authority. Real Google subagent behavior still
 needs a live check; unknown shapes fail closed.
@@ -78,14 +88,16 @@ admission refuses unsupported engines before registering an obligation.
 ## Local verification on cm-sessions
 
 Rust tests run only through `scripts/cm-test-isolated`, with the labelled private
-`CARGO_TARGET_DIR=$HOME/.local/share/antigravity-slice1/target` and two test threads.
+`CARGO_TARGET_DIR=$HOME/.local/share/antigravity-slice1/target`, two build jobs
+and one test thread. Before selecting a filter on cm-sessions, grep its
+fixtures for `python`, `python3` and `uv`, and exclude matching fixtures.
 The Rust fixture compiles a small process that owns its generated UUID, presence
 FD and loopback metadata server. Its child hooks report through Unix IPC with
 real peer credentials. Invented UUIDs are refusal cases only.
 
 ```bash
-CARGO_TARGET_DIR="$HOME/.local/share/antigravity-slice1/target" CARGO_BUILD_JOBS=2 scripts/cm-test-isolated cargo test -p cm-daemon --lib antigravity -- --test-threads=2
-CARGO_TARGET_DIR="$HOME/.local/share/antigravity-slice1/target" CARGO_BUILD_JOBS=2 scripts/cm-test-isolated cargo test -p claude-manager-tui antigravity -- --test-threads=2
+CARGO_TARGET_DIR="$HOME/.local/share/antigravity-slice1/target" CARGO_BUILD_JOBS=2 scripts/cm-test-isolated cargo test -p cm-daemon --lib antigravity -- --test-threads=1
+CARGO_TARGET_DIR="$HOME/.local/share/antigravity-slice1/target" CARGO_BUILD_JOBS=2 scripts/cm-test-isolated cargo test -p claude-manager-tui antigravity -- --test-threads=1
 ```
 
 Python on cm-sessions is limited to ruff and py_compile. The monitor regression
@@ -155,7 +167,7 @@ Prerequisites:
 | cm-sessions, build | Clean checkout at the full reviewed SHA; Bash, Git, working Rust/Cargo and C linker, bubblewrap for scripts/cm-test-isolated, cached Cargo.lock dependencies, strip, readelf, ldd, sed, sort, tar/gzip and sha256sum; labelled private artifact root |
 | cm-sessions, transfer | SSH to the full granted alias, curl, jq, awk, tar and GNU coreutils; HTTPS to nodejs.org during staging; the reviewed prebuilt bundle and its checksum |
 | Lane, staging | Linux x86_64, system runtime libraries compatible with the shipped binary (listed in RUNTIME_ABI.txt; built on Ubuntu glibc 2.39), system Python >=3.10, uv at /home/lucas/.local/bin/uv or on PATH, Bash, Git, curl, jq, awk, tar/gzip/xz, GNU coreutils (including env, sha256sum/sha512sum and timeout) and taskset; HTTPS to the pinned Google archive and PyPI during staging; writable private stage |
-| Lane, runtime | Prepared .venv and bundled cm-daemon/Node/agy; compatible dynamic runtime libraries; /proc process/FD inspection, PTYs, Unix sockets, loopback TCP, process creation/termination; two granted CPUs |
+| Lane, runtime | Prepared .venv and bundled cm-daemon/Node/agy; compatible dynamic runtime libraries; executable memfd with file sealing, /proc process/FD inspection, PTYs, Unix sockets, loopback TCP, process creation/termination; two granted CPUs |
 
 No lane-side GitHub access, Cargo, Rust compiler, C compiler, pkg-config,
 bubblewrap, user namespaces, root, Google login or real CM socket is needed.

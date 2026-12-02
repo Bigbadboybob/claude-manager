@@ -1,4 +1,4 @@
-// Diagnostic fixture only: no Python or live CM socket. Match agy's protocol.
+// Node-only diagnostic fixture: match agy's protocol on private stdio.
 const fs = require('node:fs'), readline = require('node:readline');
 const log = process.env.AGY_SMOKE_EVIDENCE + '/mcp-launcher.log';
 readline.createInterface({input:process.stdin}).on('line', line => {

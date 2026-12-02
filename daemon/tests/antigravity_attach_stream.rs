@@ -1,5 +1,5 @@
-//! Scratch CM attach stream and the smoke runner's own Node client. No Python,
-//! live socket or Google runtime is needed to isolate a quiet-PTY timeout.
+//! Scratch CM attach stream and the smoke runner's own Node client. Only Rust
+//! and Node are needed to isolate a quiet-PTY timeout.
 use cm_daemon::{
     control::{
         dispatch::{dispatch_request, DispatchOutcome},

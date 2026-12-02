@@ -693,6 +693,134 @@ fn antigravity_config_reload_keeps_the_launched_executable_identity() {
     });
 }
 
+// The test-only pause is after the preflight/capture and before either spawn
+// backend. A separate thread replaces the executable while spawn is paused;
+// neither test relies on timing or on an invented conversation UUID.
+fn antigravity_exec_replacement_race(atomic_replace: bool) {
+    with_temp_home(|| {
+        use std::os::unix::fs::MetadataExt;
+        let fixture = agy_fixture();
+        let binary = fixture.state.lock().unwrap().config.antigravity.binary.clone();
+        let original_inode = std::fs::metadata(&binary).unwrap().ino();
+        let mut changed = std::fs::read(&binary).unwrap();
+        changed.extend_from_slice(b"different executable content after preflight");
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (changed_tx, changed_rx) = std::sync::mpsc::channel();
+        let (uid_tx, uid_rx) = std::sync::mpsc::channel();
+        let target = binary.clone();
+        let replacement = std::thread::spawn(move || {
+            paused_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            if atomic_replace {
+                let next = target.with_extension("replacement");
+                std::fs::copy(&target, &next).unwrap();
+                // Identical bytes and a different inode exercise the dev/ino
+                // fence independently of the content hash.
+                std::fs::rename(next, &target).unwrap();
+                assert_ne!(std::fs::metadata(&target).unwrap().ino(), original_inode);
+            } else {
+                std::fs::write(&target, &changed).unwrap();
+                assert_eq!(std::fs::metadata(&target).unwrap().ino(), original_inode);
+            }
+            changed_tx.send(()).unwrap();
+        });
+        ANTIGRAVITY_BEFORE_EXEC.with(|hook| *hook.borrow_mut() = Some(Box::new(move |uid| {
+            uid_tx.send(uid.to_owned()).unwrap();
+            paused_tx.send(()).unwrap();
+            changed_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        })));
+        ANTIGRAVITY_SPAWNED_PID.with(|pid| pid.set(None));
+        let result = mcp_start_session(&fixture.state,
+            &json!({"type":"antigravity","label":"capture-exec race"}), Some("ts-aa-1"));
+        replacement.join().unwrap();
+        let uid = uid_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        let error = result.expect_err("a changed executable was acknowledged as an agy spawn");
+        assert!(error.1.contains("antigravity launch executable changed"), "{error:?}");
+        assert!(!fixture.state.lock().unwrap().sessions.contains_key(&uid), "mismatched child escaped into registry");
+        let pid = ANTIGRAVITY_SPAWNED_PID.with(|pid| pid.take()).expect("test must reach actual spawn");
+        assert!(!PathBuf::from(format!("/proc/{pid}")).exists(), "mismatched child was not reaped");
+    });
+}
+
+#[test]
+fn antigravity_capture_exec_atomic_replace_is_refused_before_ack() {
+    antigravity_exec_replacement_race(true);
+}
+
+#[test]
+fn antigravity_capture_exec_same_inode_overwrite_is_refused_before_ack() {
+    antigravity_exec_replacement_race(false);
+}
+
+#[test]
+fn antigravity_preflight_descriptor_stays_immutable_during_source_overwrite() {
+    with_temp_home(|| {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let fixture = agy_fixture();
+        let binary = fixture.state.lock().unwrap().config.antigravity.binary.clone();
+        let (executable, image) = crate::antigravity_provenance::Executable::open(&binary).unwrap();
+        let descriptor = format!("/proc/{}/fd/{}", std::process::id(), image.as_raw_fd());
+        let mut attempted_write = std::fs::OpenOptions::new().write(true).open(&descriptor).unwrap();
+        assert!(attempted_write.write_all(b"overwrite").is_err(), "preflight image was writable");
+        drop(attempted_write);
+        let original = std::fs::read(&binary).unwrap();
+        std::fs::write(&binary, b"temporary in-place replacement during probes").unwrap();
+        for argument in ["--version", "models"] {
+            let output = std::process::Command::new(&descriptor).arg(argument).output().unwrap();
+            assert!(output.status.success(), "sealed preflight probe failed");
+            assert!(String::from_utf8_lossy(&output.stdout).contains(
+                if argument == "--version" { "1.5.21" } else { "gemini-4-neon" }));
+        }
+        assert!(executable.verify_file(&mut std::fs::File::open(&binary).unwrap()).is_err());
+        std::fs::write(&binary, original).unwrap();
+        executable.verify_file(&mut std::fs::File::open(&binary).unwrap()).unwrap();
+    });
+}
+
+#[test]
+fn antigravity_exec_verification_skips_wrapper_argv_and_accepts_exec_or_child() {
+    with_temp_home(|| {
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let fixture = agy_fixture();
+        let config = fixture.state.lock().unwrap().config.clone();
+        for (uid, script) in [
+            ("ts-ba-1", "sleep 0.05; exec \"$@\""),
+            ("ts-ba-2", "sleep 0.05; \"$@\" & wait"),
+        ] {
+            let (program, args, _, executable) = crate::antigravity::launch(&config.antigravity,
+                uid, fixture.worktree.path(), "gemini-4-neon", "xhigh", Some(&config.mcp_server_path)).unwrap();
+            let child = Reap(std::process::Command::new("/bin/sh")
+                .args(["-c", script, "cap-wrapper"]).arg(program).args(args)
+                .env("CM_TUI_SESSION_ID", uid).spawn().unwrap());
+            executable.verify_spawn(child.0.id(), uid, true).unwrap();
+            // Ensure the fixture armed its parent-death signal before reaping.
+            fixture.id(uid, "current-id");
+        }
+    });
+}
+
+#[test]
+fn antigravity_old_executable_without_hash_cannot_authenticate_a_hook() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let uid = fixture.launch("old executable pin");
+        let id = fixture.id(&uid, "current-id");
+        {
+            let state = fixture.state.lock().unwrap();
+            let mut cell = state.sessions[&uid].agent_state.lock().unwrap();
+            let mut old = serde_json::to_value(cell.antigravity_executable.as_ref().unwrap()).unwrap();
+            old.as_object_mut().unwrap().remove("sha256");
+            cell.antigravity_executable = Some(serde_json::from_value(old).unwrap());
+        }
+        let report = fixture.report(&uid, &agy_report(&uid, fixture.worktree.path(), &id));
+        assert_eq!(report["ok"], false, "old inode-only pin conferred launch authority");
+        assert!(fixture.state.lock().unwrap().sessions[&uid].transcript_path.is_none());
+    });
+}
+
 #[test]
 fn antigravity_old_restart_sidecar_defaults_to_no_unverified_launch_authority() {
     with_temp_home(|| {

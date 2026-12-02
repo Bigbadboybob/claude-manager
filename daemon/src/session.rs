@@ -3850,7 +3850,7 @@ impl DaemonSession {
 /// Linux 5.3+; this whole crate is Linux-only per
 /// `doc/persistent-host-daemon.md`. `flags = 0` is the only
 /// well-defined value today.
-fn open_pidfd(pid: libc::pid_t) -> std::io::Result<OwnedFd> {
+pub(crate) fn open_pidfd(pid: libc::pid_t) -> std::io::Result<OwnedFd> {
     let ret = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
     if ret < 0 {
         return Err(std::io::Error::last_os_error());

@@ -406,6 +406,12 @@ expected version; onboarding complete; signed in; model listed by
 installed. **CM never writes the onboarding file or accepts terms; Owner does
 that during login.**
 
+Slice-1 launch admission accepts native ELF images. Both probes execute one
+sealed descriptor snapshot, then CM checks the spawned `/proc/<pid>/exe`
+against the captured source device/inode and snapshot SHA-256 before registry
+insertion or acknowledgement. Replacement/overwrite fails closed and tears
+down the pending child; a changed host configuration cannot repin a live run.
+
 Initial prompts use the existing delivery path, not `-i`, so receipts and
 size limits stay uniform and prompts stay out of the process list.
 
