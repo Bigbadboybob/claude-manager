@@ -409,6 +409,19 @@ that during login.**
 Initial prompts use the existing delivery path, not `-i`, so receipts and
 size limits stay uniform and prompts stay out of the process list.
 
+Slice-1 runtime rule: after composer/paint readiness, initial delivery waits
+up to **60 s** for this launch's authenticated `GetMcpServerStates` response
+to show exactly one `claude-manager` server `READY` with `ping` and
+`list_sessions`. This is separate from subsequent engine-turn confirmation.
+At timeout CM leaves the process attachable and the prompt untyped, with
+`prompt_delivery.status="unconfirmed"`, `submitted=false`, `attempts=0` and
+reason `antigravity_cm_mcp_not_ready`. There is no automatic delivery retry.
+`daemon.health.antigravity` reports `mcp_readiness_timeout_seconds`,
+`readiness_failure_total` and `readiness_failures` by final failure reason,
+including unverified/disappeared/replaced launches. These counters retain
+failures after session removal, reset on brain restart, and exclude pending
+polls and successful readiness waits.
+
 ### 2.5 Binding
 
 - The hook reports `conversationId` and `transcriptPath` on every event through
@@ -506,7 +519,7 @@ make every such site explicit: support `antigravity` or refuse it.
 | Transcript binding: `transcript_detect.rs` (`DetectorEngine` :822), `rebind_reported_transcript` (`methods.rs:3766`), `session.rs:1460`, codex rollout watcher | Hook reports only; no directory detector (ids appear late, worktrees are shared); new containment rule; id from the directory | Subagent hooks; compaction and `/clear` behaviour |
 | Agent report: `agent_state.rs` (`Report` :768, `derive` :424), `session.agent_report` engine check (`methods.rs:3588`), `session.turn_ended` | New report kind and source; OSC tracker; open-tool from tool hooks | Real status during long tools, background tasks, subagents |
 | Transcript reading: `daemon/src/workflow/transcript.rs` (+ `history.rs`, cache), `mcp_server/transcripts/`, `monitor.py`, `server.py` (:3528, :3614, :4475), `tui/src/agent/`, `agent_memory.rs` | One Rust and one Python parser with shared fixtures; turn completion from daemon state, never from the file; A-' yank | Format of real thinking, tool and error records; file growth |
-| Prompt delivery: `methods.rs` `is_tui_agent` (:11063), `autodelivery_eligible` (:10747), `prompt_delivery.rs`, `send_key.rs` | Add the engine; confirm by `PreInvocation`; Esc for interrupt (`interrupt_session` :2004 is Codex/Claude only) | Behaviour on large pastes and while busy (`queuedMessages`) |
+| Prompt delivery: `methods.rs` `is_tui_agent` (:11063), `autodelivery_eligible` (:10747), `prompt_delivery.rs`, `send_key.rs` | Add the engine; wait at most 60 s for this launch's CM MCP readiness (§2.4); timeout leaves input untyped with `antigravity_cm_mcp_not_ready` and increments health counters; confirm by `PreInvocation`; Esc for interrupt (`interrupt_session` :2004 is Codex/Claude only) | Behaviour on large pastes and while busy (`queuedMessages`) |
 | Resume / revive / restore: `compose_restore_params_launch` (:12465), `revive_session` (:12930), `transcript_catalog.rs:53`, `resume_identity.rs` | `--conversation`; existence and workspace check; A-s picker lists conversations CM recorded for the directory | Whether `--model` takes effect on resume |
 | `fork_session`: `session_fork` (:19533) | Refuse first, then §2.9 | Fork behaviour with a live source |
 | Handoff / rotation: `handoff.rs:85`, `rotation.rs` | Refuse first; handoff later | — |

@@ -32,6 +32,17 @@ cannot release this gate. A 60-second readiness timeout leaves the prompt
 untyped and records `antigravity_cm_mcp_not_ready` in its delivery receipt.
 The wait occurs before acquiring the writer/restart gate. This prevents a
 first model turn with no CM tools while MCP initialization is still pending.
+The 60 s bound starts after the composer/paint wait, and is separate from
+the later engine-turn confirmation deadline. Timeout leaves the agy process
+available to attach, writes no prompt bytes and marks `prompt_delivery`
+`unconfirmed`, with `submitted=false`, `attempts=0` and reason
+`antigravity_cm_mcp_not_ready`; it does not retry delivery automatically.
+`daemon.health.antigravity` exposes `mcp_readiness_timeout_seconds`,
+`readiness_failure_total` and `readiness_failures` grouped by final reason
+(including an unverified launch, session disappearance or replacement).
+Counters last for this daemon brain's lifetime, survive session removal and
+reset on brain restart. Pending polls and successful readiness waits do not
+increment them.
 
 ## Hook provenance and restore
 

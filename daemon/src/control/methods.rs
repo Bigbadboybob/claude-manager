@@ -4827,6 +4827,12 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         "mcp_ok": mcp_ok,
         "mcp_detail": mcp_detail,
         "messaging_health": state.messaging_health.snapshot(&state.config.messaging_health),
+        "antigravity": {
+            "mcp_readiness_timeout_seconds": crate::antigravity::MCP_READINESS_MAX.as_secs(),
+            "readiness_failure_total": state.antigravity_readiness_failures.values()
+                .fold(0u64, |total, count| total.saturating_add(*count)),
+            "readiness_failures": state.antigravity_readiness_failures,
+        },
         "messaging_sync": messaging_sync,
         "messaging_sync_state": messaging_sync_state,
         "owner_notifications": state.owner_notifications.health(),
@@ -8946,6 +8952,24 @@ fn wait_for_antigravity_mcp(
     }
 }
 
+/// Only the initial agy delivery calls this, once per launch. Count the final
+/// wait outcome, not each pending poll, and retain it if the session is reaped.
+fn antigravity_mcp_delivery_ready(
+    state: &Arc<Mutex<DaemonState>>, uid: &str,
+    ticket: &super::prompt_delivery::Ticket, timeout: std::time::Duration,
+) -> bool {
+    match wait_for_antigravity_mcp(state, uid, timeout) {
+        Ok(()) => true,
+        Err(reason) => {
+            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+            let count = state.antigravity_readiness_failures.entry(reason).or_default();
+            *count = count.saturating_add(1);
+            super::prompt_delivery::finish(ticket, Err(reason));
+            false
+        }
+    }
+}
+
 fn spawn_initial_prompt_delivery(
     state: Arc<Mutex<DaemonState>>,
     handle: crate::session::InputHandle,
@@ -8955,6 +8979,8 @@ fn spawn_initial_prompt_delivery(
     ticket: super::prompt_delivery::Ticket,
 ) {
     use super::prompt_delivery::{self as delivery, Baseline, Check, LaunchWrite};
+    let antigravity = state.lock().unwrap_or_else(|p| p.into_inner()).sessions.get(&uid)
+        .is_some_and(|s| s.session_type == "antigravity");
     let pending = match reserve_detached_delivery(&state, &handle, &uid) {
         Ok(pending) => pending,
         Err(reason) => { delivery::finish(&ticket, Err("session_unavailable")); eprintln!("cm-daemon: initial prompt for {uid} not queued: {reason}"); return; }
@@ -8992,10 +9018,9 @@ fn spawn_initial_prompt_delivery(
                     receipt.attempts = 1;
                     receipt.turn_seq_before = captured.as_ref().map(|(_, _, baseline)| baseline.turn_seq);
                 };
-                let mut before_delivery = || match wait_for_antigravity_mcp(&state, &uid, std::time::Duration::from_secs(60)) {
-                    Ok(()) => true,
-                    Err(reason) => { delivery::finish(&ticket, Err(reason)); false }
-                };
+                let mut before_delivery = || !antigravity || antigravity_mcp_delivery_ready(
+                    &state, &uid, &ticket, crate::antigravity::MCP_READINESS_MAX,
+                );
                 if !deliver_agent_body_inner_with(
                     &handle,
                     &fanout,

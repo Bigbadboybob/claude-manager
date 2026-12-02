@@ -343,13 +343,41 @@ fn antigravity_mcp_readiness_fails_closed_and_has_a_bounded_wait() {
 }
 
 #[test]
+fn antigravity_readiness_failures_are_counted_in_health_after_session_removal() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let uid = fixture.launch("readiness counter");
+        fixture.id(&uid, "current-id");
+        assert_eq!(daemon_health(&fixture.state).unwrap()["antigravity"]["readiness_failure_total"], 0);
+        let ticket = super::super::prompt_delivery::Receipt::pending();
+        assert!(!antigravity_mcp_delivery_ready(&fixture.state, &uid, &ticket,
+            std::time::Duration::from_millis(150)));
+        assert_eq!(ticket.lock().unwrap().reason, Some("antigravity_cm_mcp_not_ready"));
+        std::fs::write(fixture.directory(&uid).join("mcp-ready"), "ready").unwrap();
+        assert!(antigravity_mcp_delivery_ready(&fixture.state, &uid,
+            &super::super::prompt_delivery::Receipt::pending(), std::time::Duration::from_secs(1)));
+        // A successful wait does not add a failure. The final timeout is one
+        // failure regardless of the number of API polls it took.
+        assert_eq!(daemon_health(&fixture.state).unwrap()["antigravity"]["readiness_failure_total"], 1);
+        kill_all_sessions(&fixture.state);
+        assert!(!antigravity_mcp_delivery_ready(&fixture.state, &uid,
+            &super::super::prompt_delivery::Receipt::pending(), std::time::Duration::ZERO));
+        let health = daemon_health(&fixture.state).unwrap();
+        assert_eq!(health["antigravity"]["mcp_readiness_timeout_seconds"], 60);
+        assert_eq!(health["antigravity"]["readiness_failure_total"], 2);
+        assert_eq!(health["antigravity"]["readiness_failures"]["antigravity_cm_mcp_not_ready"], 1);
+        assert_eq!(health["antigravity"]["readiness_failures"]["session_gone"], 1);
+    });
+}
+
+#[test]
 fn antigravity_enabled_rpc_spawn_accepts_the_real_models_empty_config_placeholder() {
     with_temp_home(|| {
         let fixture = agy_fixture();
         let config = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gemini/config");
         assert!(!config.join("mcp_config.json").exists());
         // Private scratch-daemon RPC, with the same caller envelope/method
-        // as the lane. No Python server/hook or live daemon is involved.
+        // as the lane, using only the private Rust server and hook fixture.
         let mut stream =
             std::os::unix::net::UnixStream::connect(std::env::var_os("CM_DAEMON_SOCKET").unwrap())
                 .unwrap();

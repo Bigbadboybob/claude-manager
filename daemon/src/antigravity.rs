@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 pub const VERSION: &str = "1.5.21";
 pub const MODEL: &str = "gemini-4-neon";
 pub const EFFORT: &str = "xhigh";
+/// Bound for the launched process to load CM tools before initial input.
+pub const MCP_READINESS_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
