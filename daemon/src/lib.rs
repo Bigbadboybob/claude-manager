@@ -57,6 +57,8 @@ pub mod adopt;
 pub mod allocator_tuning;
 pub mod assistants;
 pub mod agent_state;
+pub mod antigravity;
+pub mod antigravity_provenance;
 pub mod attach;
 pub mod attach_output;
 pub mod capabilities;

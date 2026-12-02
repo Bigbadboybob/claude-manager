@@ -45,6 +45,9 @@ use crate::control::protocol::{Caller, ErrorCode};
 use crate::session::{DaemonExitStatus, PendingSession, SpawnParams};
 use crate::state::DaemonState;
 
+#[path = "antigravity_reports.rs"]
+mod antigravity_reports;
+
 /// Standard-padded base64. Matches `control::stream`'s encoding so
 /// `read_session_output` bytes decode the same way TUI-side as
 /// streamed attach bytes.
@@ -207,6 +210,9 @@ struct StartSessionParams {
     /// (e.g. `systemd-run --user --scope -- claude ...` for a
     /// memory-capped session) are baked in by the caller.
     argv: Vec<String>,
+    /// Internal fresh-agy funnel only; raw/picker agy spawns are refused.
+    #[serde(default)]
+    antigravity_executable: Option<crate::antigravity_provenance::Executable>,
     /// The model a claude / codex argv selects. Required for agents
     /// (see [`start_session_model`]) and recorded on the session so a
     /// revive, resume or restore reuses it. Must be absent for bash.
@@ -473,6 +479,12 @@ enum SpawnedChild {
     Holder(crate::holder_mode::HolderPending),
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ANTIGRAVITY_BEFORE_EXEC: std::cell::RefCell<Option<Box<dyn FnOnce(&str)>>> = Default::default();
+    static ANTIGRAVITY_SPAWNED_PID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 impl SpawnedChild {
     fn pid(&self) -> libc::pid_t {
         match self {
@@ -697,7 +709,13 @@ fn start_session_with_origin(
     // documented format" so a typo / off-by-one bug surfaces
     // loudly. Format: `ts-<hex>-<hex>` (see
     // `tui/src/app.rs::new_session_uid`).
-    if !is_valid_session_type(&p.session_type) {
+    if p.session_type == "antigravity" {
+        let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
+        crate::antigravity::require_enabled(&config).map_err(|e| (ErrorCode::InvalidParams, e))?;
+        if !local_mcp_spawn { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("raw/picker launch; use start_session(type=antigravity)"))); }
+        if p.antigravity_executable.is_none() { return Err((ErrorCode::InvalidParams, "antigravity launch executable identity is required".into())); }
+    }
+    if p.session_type != "antigravity" && !is_valid_session_type(&p.session_type) {
         return Err((
             ErrorCode::InvalidParams,
             format!(
@@ -1072,6 +1090,18 @@ fn start_session_with_origin(
     };
     let holder_binding = pending.holder_binding();
 
+    #[cfg(test)]
+    if p.session_type == "antigravity" {
+        ANTIGRAVITY_SPAWNED_PID.with(|pid| pid.set(Some(pending.pid() as u32)));
+    }
+
+    // Both backends still own an unadmitted child here. On mismatch, Drop
+    // kills/reaps it (or aborts the holder spawn) before any registry row/ack.
+    if let Some(executable) = p.antigravity_executable.as_ref() {
+        executable.verify_spawn(pending.pid() as u32, &session_uid, p.memory_cap_bytes.is_some())
+            .map_err(|e| (ErrorCode::InvalidParams, e))?;
+    }
+
     // Slice 10d watcher-fix #1: cgroup discovery from
     // `/proc/<pid>/cgroup` — never trust a caller-supplied path.
     //
@@ -1388,6 +1418,10 @@ fn start_session_with_origin(
     let mut session = pending
         .arm(Some(on_exit), pre_ack)
         .map_err(|e| (ErrorCode::Internal, format!("arm reaper: {}", e)))?;
+    if p.session_type == "antigravity" {
+        session.agent_state.lock().unwrap_or_else(|p| p.into_inner())
+            .antigravity_executable = p.antigravity_executable;
+    }
     if local_mcp_spawn && p.managed_by_uid.is_some() && p.workflow_run_id.is_none()
         && p.continuous_task_id.is_none() && matches!(p.session_type.as_str(), "codex" | "claude-code")
     {
@@ -2026,6 +2060,7 @@ pub fn interrupt_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value, ca
             return_auth_error_if_denied_with_state(decision, caller, uid, Some(&state))?;
         }
         let session = state.sessions.get(uid).ok_or((ErrorCode::NotFound, "session not found".into()))?;
+        if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("interrupt"))); }
         if !matches!(session.session_type.as_str(), "codex" | "claude-code") || session.last_exit.kernel_set() {
             return Err((ErrorCode::Conflict, "interrupt requires a live agent session".into()));
         }
@@ -2306,6 +2341,7 @@ pub fn send_input(
                 format!("session '{}' not in daemon registry", p.session_uid),
             )
         })?;
+        if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("send_input"))); }
         if p.expected_pid.is_some_and(|pid| session.pid as i64 != pid || session.holder_incarnation != p.expected_incarnation) {
             return Err((ErrorCode::Conflict, "session incarnation changed".into()));
         }
@@ -3096,6 +3132,8 @@ pub fn list_sessions(
             "label": session.title,
             "name_revision": state.messaging_names.get(uid).map(|n|n.revision),
             "type": session.session_type,
+            "transcript_path": session.transcript_path,
+            "transcript_id": session.transcript_path.as_deref().and_then(crate::session::transcript_id_from_path),
             "kind": if session.session_type == "bash" { "shell" } else { "agent" },
             "model": session.model,
             "model_source": session.model_source,
@@ -3568,8 +3606,17 @@ pub fn session_agent_report(
     params: &Value,
     caller_uid: Option<&str>,
 ) -> MethodResult {
+    session_agent_report_with_peer_pid(state_arc, params, caller_uid, None)
+}
+
+pub fn session_agent_report_with_peer_pid(
+    state_arc: &Arc<Mutex<DaemonState>>, params: &Value, caller_uid: Option<&str>, peer_pid: Option<u32>,
+) -> MethodResult {
     if params.to_string().len() > 256 * 1024 {
         return Err((ErrorCode::InvalidParams, "agent report exceeds 256 KiB".into()));
+    }
+    if params.get("kind").and_then(Value::as_str) == Some("antigravity_hook") {
+        return antigravity_reports::agent_report(state_arc, params, caller_uid, peer_pid);
     }
     let p: SessionAgentReportParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("session.agent_report params: {e}")))?;
@@ -3697,6 +3744,7 @@ pub fn session_turn_ended(
             format!("session '{}' not in daemon registry", p.session_uid),
         )
     })?;
+    if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("turn control"))); }
     if session.session_type == "claude-code" {
         let applied = session.agent_state.lock().unwrap_or_else(|p| p.into_inner()).apply(
                 crate::agent_state::Report::Hook {
@@ -3768,6 +3816,7 @@ fn same_conversation_moved(current: Option<&str>, reported: &str) -> bool {
 
 fn rebind_reported_transcript(state: &mut DaemonState, session_uid: &str, reported: Option<&str>) {
     let Some(session) = state.sessions.get(session_uid) else { return; };
+    if session.session_type == "antigravity" { return; } // only the validated agy report may bind
     // fix-stale-resume: refresh the recorded resume key from the hook's
     // report. Unlike `session.set_transcript_path` (Operator-only, because
     // the TUI is authoritative for path conventions) this is a SELF-report
@@ -4160,6 +4209,7 @@ pub fn set_workflow_context(
             }));
         }
     };
+    if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("workflow binding"))); }
     crate::continuous::adoption::session_available(&p.uid)?;
     if session.continuous_task_id.is_some() && p.workflow_run_id.is_some() {
         return Err((ErrorCode::Conflict, "session belongs to a continuous task".into()));
@@ -4314,7 +4364,9 @@ fn engine_str(session_type: &str) -> &'static str {
     match session_type {
         "codex" => "codex",
         "bash" => "bash",
-        _ => "claude-code",
+        "antigravity" => "antigravity",
+        "claude" | "claude-code" => "claude-code",
+        _ => "unknown",
     }
 }
 
@@ -4796,6 +4848,12 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         "mcp_ok": mcp_ok,
         "mcp_detail": mcp_detail,
         "messaging_health": state.messaging_health.snapshot(&state.config.messaging_health),
+        "antigravity": {
+            "mcp_readiness_timeout_seconds": crate::antigravity::MCP_READINESS_MAX.as_secs(),
+            "readiness_failure_total": state.antigravity_readiness_failures.values()
+                .fold(0u64, |total, count| total.saturating_add(*count)),
+            "readiness_failures": state.antigravity_readiness_failures,
+        },
         "messaging_sync": messaging_sync,
         "messaging_sync_state": messaging_sync_state,
         "owner_notifications": state.owner_notifications.health(),
@@ -7027,7 +7085,8 @@ fn capture_outgoing_last_message(
         .and_then(|ws| ws.worktree_path.clone())?;
     let engine = match ctx.session_type.as_str() {
         "codex" => crate::workflow::toml_schema::Engine::Codex,
-        _ => crate::workflow::toml_schema::Engine::ClaudeCode,
+        "claude" | "claude-code" => crate::workflow::toml_schema::Engine::ClaudeCode,
+        _ => return None,
     };
     crate::workflow::transcript::last_message(&engine, &worktree, sid)
 }
@@ -8887,6 +8946,51 @@ fn spawn_agent_prompt_delivery(
         });
 }
 
+fn wait_for_antigravity_mcp(
+    state: &Arc<Mutex<DaemonState>>, uid: &str, timeout: std::time::Duration,
+) -> Result<(), &'static str> {
+    let snapshot = || {
+        let state = state.lock().unwrap_or_else(|p| p.into_inner());
+        let session = state.sessions.get(uid).ok_or("session_gone")?;
+        if session.last_exit.kernel_set() { return Err("session_gone"); }
+        if session.session_type != "antigravity" { return Ok(None); }
+        let cell = session.agent_state.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(Some((session.pid as u32, session.holder_incarnation,
+            cell.child_start_time.ok_or("antigravity_mcp_unverified_launch")?,
+            cell.antigravity_executable.clone().ok_or("antigravity_mcp_unverified_launch")?)))
+    };
+    let Some((pid, incarnation, start, binary)) = snapshot()? else { return Ok(()); };
+    let deadline = std::time::Instant::now()+timeout;
+    loop {
+        let Some((current_pid, current_incarnation, current_start, _)) = snapshot()? else { return Err("session_replaced_or_exited"); };
+        if (current_pid, current_incarnation, current_start) != (pid, incarnation, start) {
+            return Err("session_replaced_or_exited");
+        }
+        if crate::antigravity_provenance::launched_peer(pid, start, incarnation, &binary, uid)
+            .and_then(|peer| peer.cm_mcp_ready()).unwrap_or(false) { return Ok(()); }
+        if std::time::Instant::now() >= deadline { return Err("antigravity_cm_mcp_not_ready"); }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Only the initial agy delivery calls this, once per launch. Count the final
+/// wait outcome, not each pending poll, and retain it if the session is reaped.
+fn antigravity_mcp_delivery_ready(
+    state: &Arc<Mutex<DaemonState>>, uid: &str,
+    ticket: &super::prompt_delivery::Ticket, timeout: std::time::Duration,
+) -> bool {
+    match wait_for_antigravity_mcp(state, uid, timeout) {
+        Ok(()) => true,
+        Err(reason) => {
+            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+            let count = state.antigravity_readiness_failures.entry(reason).or_default();
+            *count = count.saturating_add(1);
+            super::prompt_delivery::finish(ticket, Err(reason));
+            false
+        }
+    }
+}
+
 fn spawn_initial_prompt_delivery(
     state: Arc<Mutex<DaemonState>>,
     handle: crate::session::InputHandle,
@@ -8896,6 +9000,8 @@ fn spawn_initial_prompt_delivery(
     ticket: super::prompt_delivery::Ticket,
 ) {
     use super::prompt_delivery::{self as delivery, Baseline, Check, LaunchWrite};
+    let antigravity = state.lock().unwrap_or_else(|p| p.into_inner()).sessions.get(&uid)
+        .is_some_and(|s| s.session_type == "antigravity");
     let pending = match reserve_detached_delivery(&state, &handle, &uid) {
         Ok(pending) => pending,
         Err(reason) => { delivery::finish(&ticket, Err("session_unavailable")); eprintln!("cm-daemon: initial prompt for {uid} not queued: {reason}"); return; }
@@ -8933,18 +9039,25 @@ fn spawn_initial_prompt_delivery(
                     receipt.attempts = 1;
                     receipt.turn_seq_before = captured.as_ref().map(|(_, _, baseline)| baseline.turn_seq);
                 };
-                if !deliver_agent_body_inner(
+                let mut before_delivery = || !antigravity || antigravity_mcp_delivery_ready(
+                    &state, &uid, &ticket, crate::antigravity::MCP_READINESS_MAX,
+                );
+                if !deliver_agent_body_inner_with(
                     &handle,
                     &fanout,
                     &uid,
                     &body,
                     true,
+                    false,
                     "initial prompt",
                     None,
                     Some(&mut before_write),
                     Some(&mut launch),
+                    Some(&mut before_delivery),
                 ) {
-                    delivery::finish(&ticket, Err("write_failed_or_cancelled"));
+                    if ticket.lock().unwrap_or_else(|p| p.into_inner()).reason.is_none() {
+                        delivery::finish(&ticket, Err("write_failed_or_cancelled"));
+                    }
                     return;
                 }
                 let Some((pid, generation, baseline)) = captured else {
@@ -9224,7 +9337,7 @@ fn deliver_agent_body_guarded_with(
     notice: Option<&super::continuous_drain::NoticeBinding<'_>>,
     before_write: Option<&mut dyn FnMut()>,
 ) -> bool {
-    deliver_agent_body_inner_with(handle, fanout, session_uid, body_text, fresh_spawn, strict_ready, what, notice, before_write, None)
+    deliver_agent_body_inner_with(handle, fanout, session_uid, body_text, fresh_spawn, strict_ready, what, notice, before_write, None, None)
 }
 
 #[cfg(test)]
@@ -9233,6 +9346,7 @@ thread_local! {
     static TEST_BEFORE_INPUT_UNIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
 fn deliver_agent_body_inner(
     handle: &crate::session::InputHandle,
     fanout: &Arc<crate::session::PtyByteFanout>,
@@ -9241,7 +9355,7 @@ fn deliver_agent_body_inner(
     before_write: Option<&mut dyn FnMut()>,
     launch: Option<&mut super::prompt_delivery::LaunchWrite>,
 ) -> bool {
-    deliver_agent_body_inner_with(handle, fanout, session_uid, body_text, fresh_spawn, false, what, notice, before_write, launch)
+    deliver_agent_body_inner_with(handle, fanout, session_uid, body_text, fresh_spawn, false, what, notice, before_write, launch, None)
 }
 
 fn deliver_agent_body_inner_with(
@@ -9251,6 +9365,7 @@ fn deliver_agent_body_inner_with(
     notice: Option<&super::continuous_drain::NoticeBinding<'_>>,
     before_write: Option<&mut dyn FnMut()>,
     mut launch: Option<&mut super::prompt_delivery::LaunchWrite>,
+    mut before_delivery: Option<&mut dyn FnMut() -> bool>,
 ) -> bool {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Instant;
@@ -9357,6 +9472,10 @@ fn deliver_agent_body_inner_with(
         paint_bytes = bytes_seen.saturating_sub(paint_floor - AGENT_PAINT_MIN_BYTES);
         render_wait_ms = settle_started.elapsed().as_millis();
     }
+    // Readiness waits happen outside the writer/restart gate, after composer
+    // paint has settled and before any prompt byte is sent. Agy's composer can
+    // be usable while its per-process CM MCP registry is still pending.
+    if before_delivery.as_mut().is_some_and(|ready| !ready()) { return false; }
     await_operator_quiet(
         handle,
         session_uid,
@@ -10329,19 +10448,24 @@ fn start_agent_with_context(
             .snapshot.clone();
         snapshot
     };
-    let mut selection = staffing.policy.select(
+    let mut selection = if params.get("type").and_then(Value::as_str) == Some("antigravity") {
+        let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
+        crate::antigravity::require_enabled(&config).map_err(|e| (ErrorCode::InvalidParams, e))?;
+        if operator_launch.is_some() || p.work_kind.is_some() { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("staffing/operator launch"))); }
+        crate::staffing::Decision { engine: "antigravity".into(), rule_model: None, note: None }
+    } else { staffing.policy.select(
         params.get("type").and_then(Value::as_str),
         p.model.as_deref().filter(|s| !s.trim().is_empty()),
         p.work_kind.as_deref(), chrono::Utc::now(),
-    ).map_err(|e| (ErrorCode::InvalidParams, e))?;
-    p.type_ = selection.engine;
+    ).map_err(|e| (ErrorCode::InvalidParams, e))? };
+    p.type_ = selection.engine.clone();
     // H3: drain gate FIRST — while the operator is draining for a
     // restart, minting new sessions is exactly what must not happen
     // (they'd be killed moments later, possibly before first turn).
     refuse_if_draining(state_arc, "mcp_start_session")?;
     // Type validation BEFORE the caller lookup so a bogus type
     // surfaces InvalidParams without needing a live caller.
-    if !is_valid_session_type(&p.type_) {
+    if p.type_ != "antigravity" && !is_valid_session_type(&p.type_) {
         return Err((
             ErrorCode::InvalidParams,
             format!(
@@ -10747,7 +10871,7 @@ fn start_agent_with_context(
     // child the CALLER's own task prompt would re-execute the parent's
     // task. Auto-delivery is for the propose-then-launch flow, where
     // the caller names the task it wants run.
-    let autodelivery_eligible = matches!(p.type_.as_str(), "claude-code" | "codex");
+    let autodelivery_eligible = matches!(p.type_.as_str(), "claude-code" | "codex" | "antigravity");
     let (effective_prompt, prompt_source): (Option<String>, &'static str) = match caller_prompt {
         Some(text) => (Some(text), "caller"),
         None => match p.task_id.as_deref().filter(|_| autodelivery_eligible) {
@@ -10917,7 +11041,14 @@ fn start_agent_with_context(
         let p = st.config.mcp_server_path.clone();
         if p.trim().is_empty() { None } else { Some(p) }
     };
-    let (program, argv_tail, pinned_session_id) = crate::mcp_config::build_args(
+    let (program, argv_tail, pinned_session_id, antigravity_executable) = if p.type_ == "antigravity" {
+        let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
+        let (program, args, pin, executable) = crate::antigravity::launch(&config, &session_uid, &working_dir,
+            resolved_model.as_ref().map(|(m, _)| m.as_str()).unwrap_or(crate::antigravity::MODEL),
+            resolved_effort.as_ref().map(|(e, _)| e.as_str()).unwrap_or(crate::antigravity::EFFORT),
+            configured_mcp_server_path.as_deref()).map_err(|e| (ErrorCode::InvalidParams, e))?;
+        (program, args, pin, Some(executable))
+    } else { let (program, args, pin) = crate::mcp_config::build_args(
         &p.type_,
         &session_uid,
         None,
@@ -10927,6 +11058,14 @@ fn start_agent_with_context(
         resolved_effort.as_ref().map(|(e, _)| e.as_str()),
     )
     .map_err(|e| (ErrorCode::Internal, format!("build_args: {}", e)))?;
+        (program, args, pin, None)
+    };
+
+    #[cfg(test)]
+    if p.type_ == "antigravity" {
+        let hook = ANTIGRAVITY_BEFORE_EXEC.with(|hook| hook.borrow_mut().take());
+        if let Some(hook) = hook { hook(&session_uid); }
+    }
 
     // Sub-2b-3 review-fix #1: wrap argv with systemd-run when
     // the caller carries a cap. Mirrors the TUI's
@@ -10955,7 +11094,8 @@ fn start_agent_with_context(
 
     // Build env: daemon-injected pins plus nothing else (no workflow meta —
     // mcp_start_session agents aren't workflow participants).
-    let env_map = crate::mcp_config::build_env(&session_uid, None);
+    let mut env_map = crate::mcp_config::build_env(&session_uid, None);
+    if p.type_ == "antigravity" { crate::antigravity::add_env(&mut env_map); }
     let env_obj: serde_json::Map<String, Value> = env_map
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
@@ -10966,6 +11106,9 @@ fn start_agent_with_context(
     // pipeline in one place (validation, two-phase spawn,
     // reaper, registry insert).
     let mut full_params = serde_json::Map::new();
+    if let Some(executable) = antigravity_executable {
+        full_params.insert("antigravity_executable".into(), serde_json::to_value(executable).unwrap());
+    }
     full_params.insert("uid".into(), Value::String(session_uid.clone()));
     full_params.insert("workspace_id".into(), Value::String(target_workspace_id.clone()));
     full_params.insert("label".into(), Value::String(p.label.clone()));
@@ -11065,7 +11208,7 @@ fn start_agent_with_context(
                         // bash is a real shell — `\n` is the correct submit.
                         let is_tui_agent = matches!(
                             s.session_type.as_str(),
-                            "codex" | "claude-code"
+                            "codex" | "claude-code" | "antigravity"
                         );
                         (s.input_handle(), s.fanout.clone(), is_tui_agent)
                     })
@@ -11565,6 +11708,7 @@ fn compose_daemon_spawn_params_launch(
     model: &Resolved,
     effort: &Resolved,
 ) -> MethodResult {
+    if engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("picker/resume/fork launch"))); }
     // P-2: prefer the daemon's configured `mcp_server_path` so the
     // written MCP config points at the server on the daemon's host.
     let configured_mcp_server_path: Option<String> = {
@@ -12473,6 +12617,7 @@ fn compose_restore_params_launch(
     task_models: Option<&TaskModelCache>,
     fork: bool,
 ) -> MethodResult {
+    if e.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("resume/revive/restore"))); }
     crate::continuous::retirement::ensure_open(&e.uid).map_err(|err| (ErrorCode::Conflict, err.to_string()))?;
     let mut continuous = TaskDefaults::default();
     if let Some(id) = &e.continuous_task_id {
@@ -14703,6 +14848,7 @@ pub fn report_done(
                 ),
             )
         })?;
+        if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("report_done"))); }
         if session.session_type == "bash" {
             return Err((ErrorCode::InvalidParams,
                 "agent_only: report_done requires an agent; bash is a shell, whose commands complete by exiting".into()));
@@ -17058,6 +17204,7 @@ pub fn create_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value) -> Me
             format!("invalid session uid '{}' (expected ts-<hex>-<hex>)", p.uid),
         ));
     }
+    if p.engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("picker launch"))); }
     if !is_valid_session_type(&p.engine) {
         return Err((
             ErrorCode::InvalidParams,
@@ -17265,6 +17412,7 @@ pub fn snapshot_control(state: &Arc<Mutex<DaemonState>>, params: &Value) -> Meth
         let engine = match session.session_type.as_str() {
             "claude-code" => crate::workflow::toml_schema::Engine::ClaudeCode,
             "codex" => crate::workflow::toml_schema::Engine::Codex,
+            "antigravity" => return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("snapshots"))),
             _ => {
                 return Err((
                     ErrorCode::InvalidParams,
@@ -17320,6 +17468,7 @@ pub fn list_workspace_transcripts(state: &Arc<Mutex<DaemonState>>, params: &Valu
         .get("engine")
         .and_then(Value::as_str)
         .ok_or((ErrorCode::InvalidParams, "engine required".into()))?;
+    if engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("transcript picker"))); }
     let worktree = {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         st.workspaces
@@ -17358,6 +17507,7 @@ pub fn add_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value) -> Metho
             format!("invalid session uid '{}' (expected ts-<hex>-<hex>)", p.uid),
         ));
     }
+    if p.engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("picker/resume launch"))); }
     if !is_valid_session_type(&p.engine) {
         return Err((
             ErrorCode::InvalidParams,
@@ -19476,6 +19626,7 @@ fn resolve_fork_source(state: &DaemonState, uid: &str) -> Result<ForkSource, (Er
                 format!("session '{}' is not known to this daemon", uid),
             ));
         };
+    if engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("fork"))); }
     if !matches!(engine.as_str(), "claude-code" | "codex") {
         return Err((
             ErrorCode::InvalidParams,
@@ -21466,6 +21617,9 @@ pub fn filed_task_defaults(
 ) -> Result<(Option<Value>, Option<Value>), (ErrorCode, String)> {
     let invalid = |e: String| (ErrorCode::InvalidParams, e);
     let model_engine = model_engine.map(str::trim).filter(|e| !e.is_empty());
+    if model_engine == Some("antigravity") {
+        return Err(invalid(crate::antigravity::unsupported("task defaults")));
+    }
     let model = model.filter(|m| !m.trim().is_empty());
     let effort = effort.filter(|e| !e.trim().is_empty());
     let (slot, models) = match model {
@@ -24813,6 +24967,7 @@ mod tests {
                 notify_command: None,
                 codex_inline_scrollback: true,
                 models: Default::default(),
+                antigravity: Default::default(),
             };
             Arc::new(Mutex::new(s))
         };
@@ -27395,6 +27550,7 @@ while True:
     }
 
     include!("adoption_tests.rs");
+    include!("antigravity_tests.rs");
 
     fn make_state_arc() -> Arc<Mutex<DaemonState>> {
         Arc::new(Mutex::new(DaemonState::new()))

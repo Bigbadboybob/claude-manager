@@ -42,10 +42,9 @@ struct Params {
 
 impl Params {
     fn engine(&self) -> &str {
-        if self.engine == "claude" {
-            "claude-code"
-        } else {
-            "codex"
+        match self.engine.as_str() {
+            "claude" => "claude-code",
+            other => other,
         }
     }
 
@@ -65,6 +64,7 @@ impl Params {
                 "request_id and task_id must be 1..128 ASCII letters/digits or -_:.",
             ));
         }
+        if self.engine == "antigravity" { return Err(invalid(&crate::antigravity::unsupported("session.launch"))); }
         if !matches!(self.engine.as_str(), "claude" | "codex") {
             return Err(invalid("engine must be claude or codex"));
         }

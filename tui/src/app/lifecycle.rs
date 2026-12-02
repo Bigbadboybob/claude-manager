@@ -1672,7 +1672,7 @@ impl App {
         let Some(wt) = ws.worktree_path.as_deref() else {
             return;
         };
-        let agent = crate::agent::agent_for(&ts.session_type);
+        let Some(agent) = crate::agent::agent_for(&ts.session_type) else { return; };
         let ctx = crate::agent::AgentCtx { ts, worktree_path: wt };
         let Some(path) = agent.transcript_path(ctx) else {
             return;
@@ -2696,6 +2696,10 @@ impl App {
         };
         let Some(ws) = self.workspaces.get(wi) else { return };
         let Some(ts) = ws.sessions.get(si) else { return };
+        if ts.session_type == "antigravity" {
+            self.set_status_msg(&cm_daemon::antigravity::unsupported("restart/revive"));
+            return;
+        }
         if ts.workflow_run_id.is_some() {
             self.set_status_msg(
                 "Workflow participant — the workflow owns its lifecycle (A-U resumes the run)",
@@ -8578,6 +8582,99 @@ pub(crate) mod revive_session_tests {
             assert_eq!(revives.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(!app.workspaces[0].sessions[0].session.exited);
         }
+    }
+
+    /// Unsupported restarts must refuse before stopping the running engine.
+    #[test]
+    fn antigravity_restart_refuses_before_stopping_a_live_session() {
+        let uid = "ts-aaaaaaaaaaaaaa17-0";
+        let mut ts = dummy_ts(uid, false, cm_daemon::host_id::HostId::local());
+        ts.session_type = "antigravity".into();
+        ts.session.daemon_session_uid = Some(uid.into());
+        let mut app = app_with_session(ts);
+        app.revive_active_session();
+        assert!(status_text(&app).contains("antigravity restart/revive"));
+        assert!(!app.workspaces[0].sessions[0].session.exited);
+        assert!(!app.restart_in_flight(uid));
+        assert!(app.restart_suppressed_exit_uids.is_empty());
+    }
+
+    #[test]
+    fn antigravity_startup_restore_never_falls_back_to_a_shell() {
+        let uid = "ts-aaaaaaaaaaaaaa18-0";
+        let mut ts = dummy_ts(uid, true, cm_daemon::host_id::HostId::local());
+        ts.session_type = "antigravity".into();
+        let app = app_with_session(ts);
+        let entry = app.workspaces[0].sessions[0].to_manifest_entry();
+        // Dead restore must refuse even though the generic shell fallback
+        // could successfully launch /bin/bash in this worktree.
+        assert!(app
+            .spawn_restored_session(&entry, &app.workspaces[0], (80, 24), &Default::default())
+            .is_none());
+        // A stale live-UID snapshot must also refuse on attach failure;
+        // it may never fall through to spawn or a shell.
+        let live = std::collections::HashSet::from([uid.to_string()]);
+        assert!(app
+            .spawn_restored_session(&entry, &app.workspaces[0], (80, 24), &live)
+            .is_none());
+    }
+
+    #[test]
+    fn antigravity_live_startup_restore_only_attaches() {
+        use cm_daemon::control::{
+            protocol::{ErrorCode, Response},
+            wire,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let uid = "ts-aaaaaaaaaaaaaa19-0";
+        let server = std::thread::spawn(move || {
+            // The current attach path must not request start_session. A
+            // direct attach is enough to serve a live daemon-owned agy PTY.
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = wire::read_request(&mut stream).unwrap().unwrap();
+            assert_eq!(req.method, "attach.direct");
+            wire::write_response(&mut stream,&Response::ok(req.id,serde_json::json!({"session_uid":uid,"replay":"screen","stream_id":1,"offset":0}))).unwrap();
+            // resize is asynchronous and engine-neutral; accept its RPC too.
+            listener.set_nonblocking(true).unwrap();
+            for _ in 0..30 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    if let Ok(Some(req)) = wire::read_request(&mut s) {
+                        assert_ne!(req.method, "start_session");
+                        let response = Response::err(req.id, ErrorCode::NotFound, "test fixture");
+                        let _ = wire::write_response(&mut s, &response);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let mut ts = dummy_ts(uid, false, cm_daemon::host_id::HostId::local());
+        ts.session_type = "antigravity".into();
+        let mut app = app_with_session(ts);
+        app.host_pool = std::sync::Arc::new(
+            crate::host_pool::HostPool::from_config(&crate::hosts::HostsConfig {
+                hosts: vec![crate::hosts::HostConfig {
+                    id: cm_daemon::host_id::HostId::local(),
+                    transport: crate::hosts::HostTransport::Unix { socket },
+                    default: true,
+                    operator_token: None,
+                    operator_token_file: None,
+                }],
+            })
+            .unwrap(),
+        );
+        let entry = app.workspaces[0].sessions[0].to_manifest_entry();
+        let live = std::collections::HashSet::from([uid.to_string()]);
+        let restored = app
+            .spawn_restored_session(&entry, &app.workspaces[0], (80, 24), &live)
+            .unwrap();
+        assert!(matches!(restored.1, super::super::RestoreOutcome::Attached));
+        assert_eq!(restored.0.session_type, "antigravity");
+        assert_eq!(restored.0.session.daemon_session_uid.as_deref(), Some(uid));
+        assert!(restored.0.pending_jsonl_files.is_none());
+        drop(restored);
+        server.join().unwrap();
     }
 
     /// A restart that gives up after its exit was suppressed shows the row

@@ -1458,6 +1458,11 @@ pub struct DaemonSession {
 /// extension-less value so the manifest records "no transcript yet"
 /// honestly rather than guessing.
 pub fn transcript_id_from_path(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if p.file_name()?.to_str()? == "transcript_full.jsonl" {
+        let id = p.parent()?.parent()?.parent()?.file_name()?.to_str()?;
+        return crate::antigravity::transcript_path(id).filter(|expected| expected.as_path() == p).map(|_| id.to_string());
+    }
     let stem = std::path::Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())?;
@@ -3845,7 +3850,7 @@ impl DaemonSession {
 /// Linux 5.3+; this whole crate is Linux-only per
 /// `doc/persistent-host-daemon.md`. `flags = 0` is the only
 /// well-defined value today.
-fn open_pidfd(pid: libc::pid_t) -> std::io::Result<OwnedFd> {
+pub(crate) fn open_pidfd(pid: libc::pid_t) -> std::io::Result<OwnedFd> {
     let ret = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
     if ret < 0 {
         return Err(std::io::Error::last_os_error());

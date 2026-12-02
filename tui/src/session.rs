@@ -74,7 +74,7 @@ impl EventListener for EventProxy {
 /// stayed missing or mangled). A resize pulse makes them repaint. Shells
 /// cannot recreate their output, so they are never pulsed.
 pub fn repaints_on_resize(session_type: &str) -> bool {
-    matches!(session_type, "codex" | "claude" | "claude-code")
+    matches!(session_type, "codex" | "claude" | "claude-code" | "antigravity")
 }
 
 /// A terminal session wrapping alacritty's Term + PTY + EventLoop.

@@ -442,10 +442,11 @@ fn submit_prompt_pending_write_has_quiet_window() {
 
 #[test]
 fn agent_for_dispatches_by_session_type() {
-    assert_eq!(agent_for("claude").engine(), Engine::ClaudeCode);
-    assert_eq!(agent_for("codex").engine(), Engine::Codex);
+    assert_eq!(agent_for("claude").unwrap().engine(), Engine::ClaudeCode);
+    assert_eq!(agent_for("codex").unwrap().engine(), Engine::Codex);
     // Unknown defaults to Claude (bash never goes through Agent in real use).
-    assert_eq!(agent_for("bash").engine(), Engine::ClaudeCode);
+    assert!(agent_for("bash").is_none());
+    assert!(agent_for("antigravity").is_none());
 }
 
 #[test]

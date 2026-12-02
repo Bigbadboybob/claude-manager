@@ -647,6 +647,15 @@ impl App {
                         &live_daemon_uids,
                     ) {
                         ws.sessions.push(ts);
+                    } else if entry.session_type == "antigravity" {
+                        eprintln!(
+                            "cm-tui: antigravity startup restore is attach-only; preserving {}",
+                            entry.uid
+                        );
+                        self.skipped_manifest_entries
+                            .entry(ws.id.clone())
+                            .or_default()
+                            .push(entry.clone());
                     }
                 }
             }
@@ -1474,7 +1483,30 @@ impl App {
             } else {
                 None
             };
-        let result = if cloud_vm.is_some() && entry.session_type == "bash" {
+        let result = if entry.session_type == "antigravity" {
+            // Slice 1 is attach-only. Never route an unsupported dead row to
+            // a fresh agent or the generic shell fallback.
+            if !live_daemon_uids.contains(&restored_uid) {
+                return None;
+            }
+            let wt = ws.worktree_path.as_deref()?;
+            outcome = RestoreOutcome::Attached;
+            try_attach_via_daemon_with_deps(
+                &self.host_pool,
+                &restored_uid,
+                &ws.id,
+                wt,
+                &entry.session_type,
+                &entry.label,
+                cols,
+                rows,
+                entry.task_id.as_deref(),
+                entry.workflow_run_id.as_deref(),
+                entry.workflow_role.as_deref(),
+                &entry.host_id,
+                entry.transcript_path.as_deref(),
+            )
+        } else if cloud_vm.is_some() && entry.session_type == "bash" {
             let vm = cloud_vm.unwrap().to_string();
             let zone = ws
                 .worker_zone

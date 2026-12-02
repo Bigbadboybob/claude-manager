@@ -1502,6 +1502,7 @@ impl App {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> std::io::Result<String> {
+        if type_ == "antigravity" { return Err(std::io::Error::other(cm_daemon::antigravity::unsupported("legacy TUI spawn"))); }
         // 12e-r8 F1: derive the target host from the CALLER's
         // pinned host_id, NOT from `self.active_host`.
         // Pre-r8 the round-5 guard used active_host — the

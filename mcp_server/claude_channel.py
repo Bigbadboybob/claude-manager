@@ -134,7 +134,16 @@ class NotificationMCP(FastMCP):
 
     client_session = None  # the initialized connection, for server-initiated messages
 
+    async def call_tool(self, name, arguments):
+        if (os.environ.get("CM_AGENT_ENGINE") == "antigravity"
+                and not os.environ.get("CM_TUI_SESSION_ID")):
+            raise ValueError("CM tools require a CM-launched antigravity session uid")
+        return await super().call_tool(name, arguments)
+
     async def list_tools(self):
+        if (os.environ.get("CM_AGENT_ENGINE") == "antigravity"
+                and not os.environ.get("CM_TUI_SESSION_ID")):
+            return []
         tools = await super().list_tools()
         # Lifespan runs BEFORE initialize. tools/list gives us the actual
         # initialized connection (behind CM's proxy, its preflight replays
@@ -154,4 +163,9 @@ class NotificationMCP(FastMCP):
 
     async def run_stdio_async(self):
         async with stdio_server() as (read_stream, write_stream):
-            await self._mcp_server.run(read_stream, write_stream, self.initialization_options())
+            if os.environ.get("CM_AGENT_ENGINE") == "antigravity":
+                from mcp_server.antigravity import discover_fallback
+                async with discover_fallback(read_stream, write_stream) as compatible:
+                    await self._mcp_server.run(compatible, write_stream, self.initialization_options())
+            else:
+                await self._mcp_server.run(read_stream, write_stream, self.initialization_options())

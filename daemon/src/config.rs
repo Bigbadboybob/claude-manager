@@ -406,6 +406,9 @@ impl Default for SchedulerConfig {
 /// Parsed `daemon.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DaemonConfig {
+    /// Experimental fresh-launch engine; host opt-in only.
+    #[serde(default)]
+    pub antigravity: crate::antigravity::Config,
     /// Session authorization rule; task_tree is the rollback setting.
     #[serde(default)]
     pub session_scope: SessionScope,
@@ -661,6 +664,7 @@ impl Default for DaemonConfig {
             notify_command: None,
             codex_inline_scrollback: true,
             models: crate::models::ModelConfig::default(),
+            antigravity: Default::default(),
             transcript_rotation: TranscriptRotationConfig::default(),
         }
     }
@@ -984,6 +988,7 @@ mode = "ssh-trust"
             notify_command: None,
             codex_inline_scrollback: true,
             models: Default::default(),
+            antigravity: Default::default(),
         };
         let toml_text = toml::to_string(&original).expect("ser");
         let reparsed: DaemonConfig =

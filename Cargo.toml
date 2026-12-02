@@ -6,3 +6,11 @@ members = [
     "holder-proto",
     "holder",
 ]
+
+# Spawn admission hashes the 280 MB agy image before acknowledgement. Keep
+# hashing fast in development bundles and focused tests as well as releases.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
