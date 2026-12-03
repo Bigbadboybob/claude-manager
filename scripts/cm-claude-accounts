@@ -3963,7 +3963,9 @@ def hub_has_cutover(hub: Hub, host: str, export: dict, reports: dict[str, dict],
 
 
 def next_pool_refill(hub: Hub, host: str, reports: dict[str, dict], now: float) -> tuple[float, str] | None:
-    """The pool account this host may borrow whose full limits reset first: (when, email)."""
+    """The pool account this host may borrow whose full limits reset first: (when, email).
+    Skips one whose other limits leave only a bridge the hub would rank too
+    short (12-03 00:10Z: rob's 5h reset was named, with its week at 97%)."""
     d = hub.desired
     policy = d["policy"]
     emails = hub_emails(reports)
@@ -3978,9 +3980,14 @@ def next_pool_refill(hub: Hub, host: str, reports: dict[str, dict], now: float) 
         email = rec["oauthAccount"].get("emailAddress") or emails.get(uuid) or uuid[:8]
         config = hub_account_config(policy, email)
         config["switch_on_scoped"] = config["switch_on_scoped"] and not leftover
-        over = over_threshold((readings.get(uuid) or {}).get("limits") or [], config, now, for_switch=True)
+        limits = (readings.get(uuid) or {}).get("limits") or []
+        over = over_threshold(limits, config, now, for_switch=True)
         resets = [l.get("resets_at") for l in over]
         if not over or not all(isinstance(r, (int, float)) for r in resets):
+            continue
+        after = [l for l in limits if l not in over and l.get("kind") in ("session", "weekly_all")
+                 and not (isinstance(l.get("resets_at"), (int, float)) and l["resets_at"] <= max(resets))]
+        if after and pool_bridge_too_short(after, config):
             continue
         if best is None or max(resets) < best[0]:
             best = (max(resets), email)
