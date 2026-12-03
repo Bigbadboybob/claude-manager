@@ -26,7 +26,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         cls.tmp = tempfile.TemporaryDirectory(prefix='cm-compute-test-')
         cls.root = Path(cls.tmp.name)
         (cls.root / 'OWNER.md').write_text('owner: lease service test\ncreated: 2026-11-25\npurpose: disposable postgres\nkeep: none\ndelete-after: test\n')
-        subprocess.run([str(PG / 'initdb'), '-D', str(cls.root / 'data'), '--no-locale', '--auth=trust'],
+        subprocess.run([str(PG / 'initdb'), '-D', str(cls.root / 'data'), '--no-locale', '--encoding=UTF8', '--auth=trust'],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         subprocess.run([str(PG / 'pg_ctl'), '-D', str(cls.root / 'data'), '-l', str(cls.root / 'pg.log'),
                         '-o', f"-F -k {cls.root} -h '' -p 55483", '-w', 'start'],
