@@ -3963,15 +3963,19 @@ def hub_has_cutover(hub: Hub, host: str, export: dict, reports: dict[str, dict],
 
 
 def next_pool_refill(hub: Hub, host: str, reports: dict[str, dict], now: float) -> tuple[float, str] | None:
-    """The pool account this host may borrow whose full limits reset first: (when, email).
-    Skips one whose other limits leave only a bridge the hub would rank too
-    short (12-03 00:10Z: rob's 5h reset was named, with its week at 97%)."""
+    """The pool account or lend copy this host may borrow whose full limits
+    reset first: (when, email). Skips one whose other limits leave only a
+    bridge the hub would rank too short (12-03 00:10Z: rob's 5h reset was
+    named, with its week at 97%). A copy is judged against its lend caps
+    (12-03 04:53Z: max's copy, free for cm-manager at its 05:20Z 5h reset,
+    was not named)."""
     d = hub.desired
     policy = d["policy"]
     emails = hub_emails(reports)
     readings = {**load_json(hub.dir / "readings.json"), **hub_readings(reports)}
     leftover = host in set(policy.get("leftover_hosts") or [])
-    best = None
+    held = set(((reports.get(host) or {}).get("export") or {}).get("accounts") or {})
+    candidates = []
     for uuid, rec in hub.pool().items():
         res = d["reservations"].get(uuid)
         if uuid in d["draining"] or login_state(rec, now) in ("needs /login", "login expired") \
@@ -3980,6 +3984,19 @@ def next_pool_refill(hub: Hub, host: str, reports: dict[str, dict], now: float) 
         email = rec["oauthAccount"].get("emailAddress") or emails.get(uuid) or uuid[:8]
         config = hub_account_config(policy, email)
         config["switch_on_scoped"] = config["switch_on_scoped"] and not leftover
+        candidates.append((uuid, email, config))
+    for uuid, meta in hub.copies().items():
+        res = d["reservations"].get(uuid) or {}
+        caps = (policy.get("lend_caps") or {}).get((emails.get(uuid) or "").lower())
+        if meta.get("borrower") or not hub.copy_path(uuid).exists() or uuid in d["draining"] \
+                or uuid in held or host in res.get("for", []) or not isinstance(caps, dict) \
+                or not all(isinstance(caps.get(k), (int, float)) for k in ("week", "five_hour")):
+            continue
+        candidates.append((uuid, emails.get(uuid) or uuid[:8],
+                           {"thresholds": {"session": caps["five_hour"], "weekly": caps["week"]},
+                            "switch_on_scoped": False}))
+    best = None
+    for uuid, email, config in candidates:
         limits = (readings.get(uuid) or {}).get("limits") or []
         counted = [l for l in limits if isinstance(l, dict) and l.get("kind") in ("session", "weekly_all")
                    and isinstance(l.get("percent"), (int, float))

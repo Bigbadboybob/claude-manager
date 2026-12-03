@@ -1521,6 +1521,24 @@ class PoolTests(HubHarness):
             refill = accounts.next_pool_refill(h, "cm-sessions", h.reports(), time.time())
         self.assertEqual(refill[1], "carol@example.com")  # bob's 5h resets sooner, but its week is ~full
 
+    def test_next_refill_counts_a_lend_copy_for_hosts_outside_its_reservation(self):
+        self.set_reading("bob", ("session", None, 100, 30 * 60, True),
+                         ("weekly_all", None, 30, 5 * 86400, False), age=60)
+        self.poll()
+        self.poll()  # bob in the pool
+        self.hub("reserve", "bob", "--for", "cm-sessions")
+        with accounts.Hub(self.hub_paths) as h:  # a lend copy of bob, as `import-lend-copy` leaves it
+            directory = h.copy_path("bob-uuid-0000").parent
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            accounts.atomic_write(h.copy_path("bob-uuid-0000"), h.pool()["bob-uuid-0000"])
+            copies = h.copies()
+            copies["bob-uuid-0000"] = {"borrower": None, "fingerprint": "x"}
+            h.save_copies(copies)
+        self.hub("policy", "lend_caps.bob@example.com", "week=98,five_hour=98")
+        with accounts.Hub(self.hub_paths) as h:
+            refill = accounts.next_pool_refill(h, "cm-manager", h.reports(), time.time())
+        self.assertEqual(refill[1], "bob@example.com")  # bob's primary is cm-sessions'; its copy is not
+
     def test_next_refill_counts_a_nearly_full_window(self):
         self.set_reading("bob", ("session", None, 75, 40 * 60, True),  # under 80, but a ~5 min bridge
                          ("weekly_all", None, 30, 5 * 86400, False), age=60)
