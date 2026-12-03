@@ -1636,6 +1636,26 @@ class PoolTests(HubHarness):
         code, text = self.hub("usage", "--json")
         self.assertIn("bob@example.com", [a["email"] for a in json.loads(text)["accounts"]])
 
+    def test_a_fresh_login_replaces_a_refused_pool_login(self):
+        self.poll()
+        self.poll()  # bob and carol in the pool
+        with accounts.Hub(self.hub_paths) as h:
+            path = h.pool_dir / "bob-uuid-0000.json"
+            rec = accounts.load_json(path)
+            fresh = json.loads(json.dumps(rec))
+            rec["needs_login"] = True
+            rec["claudeAiOauth"]["refreshToken"] = "sk-ant-ort-REFRESH-bob-dead"
+            accounts.atomic_write(path, rec)
+        fresh["claudeAiOauth"]["refreshToken"] = "sk-ant-ort-REFRESH-bob-new"
+        export = host_export("cm-manager", active="dave", saved=["dave"])
+        export["last_switch_at"] = 0
+        export["returning"] = {"bob-uuid-0000": fresh}
+        self.other_host(export)
+        with accounts.Hub(self.hub_paths) as h:
+            stored = accounts.load_json(h.pool_dir / "bob-uuid-0000.json")
+        self.assertEqual(stored["claudeAiOauth"]["refreshToken"], "sk-ant-ort-REFRESH-bob-new")
+        self.assertNotIn("needs_login", stored)
+
     def test_spares_go_to_the_pool_and_tokens_stay_out_of_reports(self):
         self.poll()  # learns the policy
         code, text = self.poll()  # hands spares back

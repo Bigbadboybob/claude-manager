@@ -3143,8 +3143,14 @@ def pool_take_returns(hub: Hub, host: str, export: dict, returning,
                 continue  # retry after renewal; never replace the in-flight login
             if primary.exists():
                 existing = load_json(primary)
-                if not valid_login_record(existing) or login_fingerprint(existing) != login_fingerprint(rec):
+                dead = (valid_login_record(existing) and (existing.get("needs_login") or login_state(
+                    existing, time.time()) in ("needs /login", "login expired")))
+                if not dead and (not valid_login_record(existing)
+                                 or login_fingerprint(existing) != login_fingerprint(rec)):
                     continue  # the host keeps this distinct login
+                # A refused or expired pool login gives way to a fresh one
+                # (12-03 16:00Z: bigbadbossbob's 11-28 login, refused by
+                # Anthropic, kept the Owner's new login stuck on cm-manager).
             hub.pool_put(rec)
         hub.event("pool", f"{rec['oauthAccount'].get('emailAddress') or uuid[:8]} returned to the pool",
                   host=host)
