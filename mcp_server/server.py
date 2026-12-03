@@ -5675,6 +5675,28 @@ def compute_status(lease_id: str = "") -> dict:
 
 
 @mcp.tool()
+def resources() -> dict:
+    """List cloud resources, hourly USD estimates, metadata and coverage from the portal."""
+    return control_client.call("resources.list", {})
+
+
+@mcp.tool()
+def resource_update(id: str, notes: str | None = None, category: str | None = None,
+                    purpose: str | None = None) -> dict:
+    """Update resource metadata; prod/baseline require Owner or Compute-Manager. Empty text clears it."""
+    params = {"id": id}
+    params.update({key: value for key, value in
+                   (("notes", notes), ("category", category), ("purpose", purpose)) if value is not None})
+    return control_client.call("resources.update", params)
+
+
+@mcp.tool()
+def compute_schedule() -> dict:
+    """Read the portal's all-holder current, queued and recent lease schedule, including coverage."""
+    return control_client.call("compute.schedule", {})
+
+
+@mcp.tool()
 def submit_backtest(
     branch: str,
     config: str,

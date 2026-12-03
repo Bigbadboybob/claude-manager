@@ -51,9 +51,9 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         self.pool = await asyncpg.create_pool(host=str(self.root), port=55483, database='postgres',
                                                min_size=1, max_size=4, init=db._init_connection)
         async with self.pool.acquire() as conn:
-            await conn.execute('DROP TABLE IF EXISTS compute_iteration_affinity, compute_lease_run_details, compute_lease_sampling_epochs, compute_lease_notices, compute_lease_samples, compute_lease_actions, compute_leases, compute_boxes, item_pushes, incarnations, members CASCADE')
-            await conn.execute('CREATE TABLE members (id text PRIMARY KEY, primary_team_id uuid)')
-            await conn.execute('CREATE TABLE incarnations (member_id text, pid text, ended_at timestamptz)')
+            await conn.execute('DROP TABLE IF EXISTS compute_schedule_outbox, compute_iteration_affinity, compute_lease_run_details, compute_lease_sampling_epochs, compute_lease_notices, compute_lease_samples, compute_lease_actions, compute_leases, compute_boxes, item_pushes, incarnations, members CASCADE')
+            await conn.execute("CREATE TABLE members (id text PRIMARY KEY, primary_team_id uuid, handle text, status text DEFAULT 'active')")
+            await conn.execute("CREATE TABLE incarnations (member_id text, pid text, ended_at timestamptz, started_at timestamptz DEFAULT now(), role text DEFAULT 'main')")
             await conn.execute('''CREATE TABLE item_pushes (id bigserial PRIMARY KEY, daemon_id text, session_uid text,
                 pid text, kind text, text text, dedupe text UNIQUE, delivered_at timestamptz, dropped_reason text)''')
             sql = (ROOT / 'sql/040_compute_leases.sql').read_text()
@@ -74,6 +74,9 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             iteration_sql = (ROOT / 'sql/045_compute_iteration_leases.sql').read_text()
             await conn.execute(iteration_sql)
             await conn.execute(iteration_sql)
+            schedule_sql = (ROOT / 'sql/046_compute_schedule_outbox.sql').read_text()
+            await conn.execute(schedule_sql)
+            await conn.execute(schedule_sql)
             await conn.execute("INSERT INTO compute_boxes (name, enabled, checked_at, evidence) VALUES ('d6', true, now(), '{}'::jsonb)")
         self.request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(pool=self.pool)))
 
@@ -84,6 +87,98 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         return api.LeaseRequest(actor=api.Actor(pid=f'agent:d:{uid}', daemon_id='d', session_uid=uid),
                                 cpus=2, mem_gb=16, duration=300, priority='normal',
                                 purpose='test a job', **{'class': 'burst'})
+
+    async def test_schedule_contains_all_holders_and_recent_with_no_activity_poll_events(self):
+        first_body, second_body = self.body('one'), self.body('two')
+        first_body.actor.name, second_body.actor.name = 'First-Holder', 'Second-Holder'
+        first = await api.request_lease(first_body, self.request)
+        second = await api.request_lease(second_body, self.request)
+        async with self.pool.acquire() as conn:
+            snapshot = await conn.fetchval('SELECT schedule FROM compute_schedule_outbox ORDER BY seq DESC LIMIT 1')
+            rows = {r['holder']: r for r in snapshot['bookings']}
+            self.assertEqual(set(rows), {'First-Holder', 'Second-Holder'})
+            self.assertEqual(rows['First-Holder']['status'], 'granting')
+            self.assertEqual(rows['Second-Holder']['status'], 'queued')
+            self.assertEqual(rows['Second-Holder']['box'], '')
+            self.assertEqual(rows['First-Holder']['mem_gb'], '16')
+            self.assertEqual(rows['First-Holder']['holder_id'], first_body.actor.pid)
+            before = await conn.fetchval('SELECT count(*) FROM compute_schedule_outbox')
+        await api.status(api.StatusRequest(actor=first_body.actor, lease_id=first['lease_id']), self.request)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM compute_schedule_outbox'), before)
+        await api.release(api.LeaseChange(actor=second_body.actor, lease_id=second['lease_id']), self.request)
+        async with self.pool.acquire() as conn:
+            snapshot = await conn.fetchval('SELECT schedule FROM compute_schedule_outbox ORDER BY seq DESC LIMIT 1')
+            recent = next(r for r in snapshot['bookings'] if r['id'] == str(second['lease_id']))
+            self.assertEqual(recent['status'], 'released')
+            self.assertIsNotNone(recent['ends_at'])
+            self.assertIn('excludes legacy lq', snapshot['coverage'])
+
+    async def test_schedule_outbox_is_atomic_notifies_only_after_commit_and_seed_is_idempotent(self):
+        notifications = []
+        event = asyncio.Event()
+        listener = await asyncpg.connect(host=str(self.root), port=55483, database='postgres')
+        await listener.add_listener('cm_compute_schedule', lambda *args: (notifications.append(args[-1]), event.set()))
+        try:
+            async with self.pool.acquire() as conn:
+                before = await conn.fetchval('SELECT count(*) FROM compute_schedule_outbox')
+                transaction = conn.transaction()
+                await transaction.start()
+                await conn.execute("UPDATE compute_boxes SET enabled=false WHERE name='d6'")
+                self.assertEqual(await conn.fetchval('SELECT count(*) FROM compute_schedule_outbox'), before + 1)
+                self.assertEqual(notifications, [])
+                await transaction.rollback()
+                self.assertEqual(await conn.fetchval('SELECT count(*) FROM compute_schedule_outbox'), before)
+                await conn.execute("UPDATE compute_boxes SET enabled=false WHERE name='d6'")
+                await asyncio.wait_for(event.wait(), 2)
+                self.assertEqual(len(notifications), 1)
+                before = await conn.fetchval('SELECT count(*) FROM compute_schedule_outbox')
+                await conn.execute((ROOT / 'sql/046_compute_schedule_outbox.sql').read_text())
+                self.assertEqual(await conn.fetchval('SELECT count(*) FROM compute_schedule_outbox'), before)
+        finally:
+            await listener.close()
+
+    async def test_schedule_recent_bound_and_authority_extensions_releases(self):
+        body = self.body('holder')
+        lease = await api.request_lease(body, self.request)
+        action = (await api.executor_poll(self.request))['action']
+        await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'configured': True, 'workdir': '/work/holder'}), self.request)
+        await api.extend(api.LeaseChange(actor=body.actor, lease_id=lease['lease_id'], duration=60), self.request)
+        action = (await api.executor_poll(self.request))['action']
+        await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'expires': action['payload']['expires_epoch']}), self.request)
+        async with self.pool.acquire() as conn:
+            latest = await conn.fetchval('SELECT schedule FROM compute_schedule_outbox ORDER BY seq DESC LIMIT 1')
+            active = latest['bookings'][0]
+            self.assertEqual(active['status'], 'active')
+            self.assertIsNotNone(active['starts_at'])
+            await conn.execute("""INSERT INTO compute_leases
+                (id,owner,purpose,priority,class,cpus,mem_gb,duration_seconds,status,released_at)
+                SELECT gen_random_uuid(), 'old-' || n, 'old job','normal','burst',2,16,60,'released',
+                    now() - n * interval '1 minute' FROM generate_series(1,55) n""")
+            snapshot = await conn.fetchval('SELECT schedule FROM compute_schedule_outbox ORDER BY seq DESC LIMIT 1')
+            self.assertEqual(len(snapshot['bookings']), 51)
+            self.assertNotIn('old-55', {r['holder'] for r in snapshot['bookings']})
+            events = await conn.fetch('SELECT event_id,event_time FROM compute_schedule_outbox ORDER BY seq')
+            self.assertEqual(len({r['event_id'] for r in events}), len(events))
+            times = [r['event_time'] for r in events]
+            self.assertEqual(times, sorted(times))
+
+    async def test_member_authorization_queries_current_main_incarnation(self):
+        from api.resources import ResourceActor, actor_role
+        candidate = ResourceActor(pid='agent:d:cm', daemon_id='d', session_uid='cm')
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO members(id,handle) VALUES ('mem-cm','compute-manager')")
+            await conn.execute("INSERT INTO incarnations(member_id,pid,role) VALUES ('mem-cm',$1,'assistant')", candidate.pid)
+        with patch.dict(os.environ, {'CM_RESOURCE_COMPUTE_MANAGER_SESSION': '', 'CM_RESOURCE_COMPUTE_MANAGER_MEMBER_ID': 'mem-cm'}):
+            self.assertEqual(await actor_role(candidate, self.pool), 'agent')
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE incarnations SET role='main'")
+            self.assertEqual(await actor_role(candidate, self.pool), 'compute-manager')
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE incarnations SET ended_at=now()")
+            self.assertEqual(await actor_role(candidate, self.pool), 'agent')
 
     async def test_concurrent_requests_reserve_once_and_release_before_next_grant(self):
         first, second = await asyncio.gather(api.request_lease(self.body('one'), self.request),

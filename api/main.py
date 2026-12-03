@@ -30,6 +30,8 @@ from api.staffing import router as staffing_router
 from api.continuous_registration import router as continuous_registration_router
 from api.org import router as org_router
 from api.compute_leases import router as compute_leases_router
+from api.resources import router as resources_router
+from api.compute_schedule import publish_schedule
 from api.task_changes import ChangeBroker, change_log_maintenance_loop
 from dispatch import db, org_db, task_text
 from dispatch.config import DB_DSN, REPOS
@@ -109,14 +111,15 @@ async def lifespan(app: FastAPI):
     )
     # Work-item flags, orchestrator pushes, escalation, close-out.
     app.state.board_task = asyncio.create_task(board_loop(app.state.pool))
+    app.state.compute_schedule_task = asyncio.create_task(publish_schedule(DB_DSN))
     logger.info("API server started")
     yield
     # Shutdown
     for task in (app.state.dispatch_task, app.state.warm_pool_task,
-                 app.state.change_prune_task, app.state.board_task):
+                 app.state.change_prune_task, app.state.board_task, app.state.compute_schedule_task):
         task.cancel()
     for task in (app.state.dispatch_task, app.state.warm_pool_task,
-                 app.state.change_prune_task, app.state.board_task):
+                 app.state.change_prune_task, app.state.board_task, app.state.compute_schedule_task):
         try:
             await task
         except asyncio.CancelledError:
@@ -141,6 +144,7 @@ app.include_router(staffing_router)
 app.include_router(continuous_registration_router)
 app.include_router(org_router)
 app.include_router(compute_leases_router)
+app.include_router(resources_router)
 
 
 @app.exception_handler(RequestValidationError)

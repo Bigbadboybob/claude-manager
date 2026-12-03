@@ -1,0 +1,76 @@
+"""Delivery failure must retain an identical, ordered full-table event."""
+import asyncio
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from api import compute_schedule as api
+
+
+def event(seq):
+    return {'seq': seq, 'event_id': f'cm-lease:event-{seq}',
+            'event_time': datetime(2026, 12, 3, tzinfo=timezone.utc),
+            'schedule': {'available': True, 'bookings': [{'holder': 'CM', 'status': 'queued'}]}}
+
+
+def test_delivery_order_ack_and_duplicate_retry_after_send_failure():
+    conn = AsyncMock()
+    conn.fetchval.return_value = True
+    conn.fetchrow.side_effect = [event(1), event(1), event(2), None]
+    with patch.object(api, 'portal_call', new_callable=AsyncMock) as call:
+        call.side_effect = [RuntimeError('lost response'), {'ok': True}, {'ok': True}]
+        with pytest.raises(RuntimeError):
+            asyncio.run(api.deliver_pending(conn))
+        assert not any('UPDATE' in args.args[0] for args in conn.execute.call_args_list)
+        asyncio.run(api.deliver_pending(conn))
+    payloads = [args.kwargs['payload'] for args in call.call_args_list]
+    assert payloads[0] == payloads[1]
+    assert [p['event_id'] for p in payloads] == ['cm-lease:event-1', 'cm-lease:event-1', 'cm-lease:event-2']
+    updates = [args.args[1] for args in conn.execute.call_args_list if 'UPDATE' in args.args[0]]
+    assert updates == [1, 2]
+    assert sum('pg_advisory_unlock' in args.args[0] for args in conn.execute.call_args_list) == 2
+
+
+def test_losing_publisher_never_sends_or_changes_delivery_state():
+    conn = AsyncMock()
+    conn.fetchval.return_value = False
+    with patch.object(api, 'portal_call', new_callable=AsyncMock) as call:
+        asyncio.run(api.deliver_pending(conn))
+    call.assert_not_awaited()
+    conn.fetchrow.assert_not_awaited()
+    conn.execute.assert_not_awaited()
+
+
+def test_listener_drains_at_start_and_only_after_notifications():
+    async def run():
+        conn = AsyncMock()
+        conn.add_termination_listener = lambda callback: None
+        started, finished = asyncio.Event(), asyncio.Event()
+        notifications = []
+        async def add_listener(channel, callback):
+            assert channel == api.CHANNEL
+            notifications.append(callback)
+            started.set()
+        conn.add_listener.side_effect = add_listener
+        async def drain(_):
+            finished.set()
+        with patch.object(api.asyncpg, 'connect', return_value=conn):
+            with patch.object(api, 'deliver_pending', new_callable=AsyncMock, side_effect=drain) as deliver:
+                task = asyncio.create_task(api.publish_schedule('test-dsn'))
+                try:
+                    await asyncio.wait_for(started.wait(), 1)
+                    await asyncio.wait_for(finished.wait(), 1)
+                    assert deliver.await_count == 1
+                    finished.clear()
+                    # No timer wakes the publisher while the source is idle.
+                    await asyncio.sleep(0.01)
+                    assert deliver.await_count == 1
+                    notifications[0](conn, 1, api.CHANNEL, '2')
+                    await asyncio.wait_for(finished.wait(), 1)
+                    assert deliver.await_count == 2
+                finally:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+    asyncio.run(run())

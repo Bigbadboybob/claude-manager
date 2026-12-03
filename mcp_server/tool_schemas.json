@@ -719,6 +719,10 @@
     "purpose"
    ]
   },
+  "compute_schedule": {
+   "params": {},
+   "required": []
+  },
   "compute_status": {
    "params": {
     "lease_id": {
@@ -1903,6 +1907,19 @@
      "type": "string"
     }
    },
+   "required": []
+  },
+  "resource_update": {
+   "params": {
+    "category": {"type": "string"},
+    "id": {"type": "string"},
+    "notes": {"type": "string"},
+    "purpose": {"type": "string"}
+   },
+   "required": ["id"]
+  },
+  "resources": {
+   "params": {},
    "required": []
   },
   "resolve_stuck": {

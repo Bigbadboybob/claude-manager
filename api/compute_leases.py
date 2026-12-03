@@ -345,6 +345,7 @@ async def _schedule(conn, policy_data, boxes):
 
 def _public(row, boxes):
     result = dict(row)
+    result.pop('holder_name', None)  # Schedule-only metadata; preserve compute_status wire shape.
     if row['status'] == 'active':
         if row['ssh_target'] and row['workdir']:
             box = next((b for b in boxes if b.name == row['box']), None)
@@ -421,11 +422,12 @@ async def request_lease(body: LeaseRequest, request: Request):
         team = await conn.fetchval("""SELECT m.primary_team_id::text FROM incarnations i
             JOIN members m ON m.id=i.member_id WHERE i.pid=$1 AND i.ended_at IS NULL""", owner)
         await conn.execute("""INSERT INTO compute_leases
-            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15)""", ident, owner,
+            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16)""", ident, owner,
             team, body.purpose, body.priority, body.lease_class, body.cpus,
             body.mem_gb, body.duration, body.pinned, body.justification.strip() or None, body.iteration, iteration_slug,
-            previous['box'] if body.fresh and previous else None, (previous['workdir'] or '/home/cmlease/owners/' + previous['slug']) if body.fresh and previous else None)
+            previous['box'] if body.fresh and previous else None, (previous['workdir'] or '/home/cmlease/owners/' + previous['slug']) if body.fresh and previous else None,
+            body.actor.name or owner)
         await _schedule(conn, p, boxes)
         rows = await _rows(conn)
         row = next(x for x in rows if x['id'] == ident)

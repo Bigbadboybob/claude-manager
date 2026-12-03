@@ -329,6 +329,7 @@ pub struct EventsSubscribeHandle {
 /// attached TUI can never pin the counter above zero (see the guard
 /// comment in [`dispatch_request`]).
 pub(crate) const RESTART_BARRIER_READ_ONLY_METHODS: &[&str] = &[
+    "resources.list", "compute.schedule",
     "ping",
     "session.scope_check",
     "staffing.get",
@@ -1037,7 +1038,8 @@ pub fn dispatch_request_with_peer_pid(
         // so headless agents work without `cli/`.
         "backtest.submit" => DispatchOutcome::Done(dispatch_backtest_submit(state, req)),
         "backtest.result" => DispatchOutcome::Done(dispatch_backtest_result(state, req)),
-        "compute.request" | "compute.extend" | "compute.release" | "compute.status" =>
+        "compute.request" | "compute.extend" | "compute.release" | "compute.status"
+        | "resources.list" | "resources.update" | "compute.schedule" =>
             DispatchOutcome::Done(crate::compute::dispatch(state, req)),
 
         // Work items and boards (doc/items-board.md): Session + Operator
@@ -12013,6 +12015,53 @@ mod tests {
         assert_eq!(body["actor"]["pid"], format!("agent:{daemon_id}:ts-compute"));
         assert_eq!(body["actor"]["session_uid"], "ts-compute");
         assert_eq!(body["cpus"], 2);
+    }
+
+    #[test]
+    fn resources_proxy_replaces_forged_identity_and_preserves_slash_ids() {
+        let _g = crate::planning_client::test_env_lock();
+        let (port, captured) = crate::planning_client::spawn_stub_api_for_test(
+            200, r#"{"total_hourly_usd":null,"complete":false}"#);
+        let state = state_with_session_in_workspace("ts-resource", "ws-1");
+        set_stub_api_config(&state, port);
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::messaging::Store::open(root.path()).unwrap();
+        let daemon_id = store.daemon_id.clone();
+        {
+            let mut st = state.lock().unwrap();
+            st.sessions.get_mut("ts-resource").unwrap().session_type = "codex".into();
+            *st.messaging.lock().unwrap() = Some(store);
+        }
+        let response = dispatch_request(&state, &session_request("resources.update",
+            serde_json::json!({"id":"projects/p/disks/d", "notes":"", "category":"prod",
+                "actor":{"pid":"owner", "role":"owner"}}), "ts-resource")).into_response();
+        assert!(response.ok, "{:?}", response.error);
+        assert!(response.result.unwrap()["total_hourly_usd"].is_null());
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.method_and_path(), ("POST".into(), "/resources/update".into()));
+        let body = captured.body_json();
+        assert_eq!(body["actor"]["pid"], format!("agent:{daemon_id}:ts-resource"));
+        assert_eq!(body["id"], "projects/p/disks/d");
+        assert_eq!(body["notes"], "");
+        assert!(body["actor"]["role"].is_null());
+    }
+
+    #[test]
+    fn resources_proxy_validates_owner_and_rejects_unknown_sessions() {
+        let _g = crate::planning_client::test_env_lock();
+        let (port, captured) = crate::planning_client::spawn_stub_api_for_test(200, r#"{"bookings":[]}"#);
+        let state = make_state();
+        set_stub_api_config(&state, port);
+        let root = tempfile::tempdir().unwrap();
+        *state.lock().unwrap().messaging.lock().unwrap() = Some(crate::messaging::Store::open(root.path()).unwrap());
+        let unknown = dispatch_request(&state, &session_request("resources.list", json!({}), "absent")).into_response();
+        assert!(!unknown.ok);
+        let response = dispatch_request(&state, &operator_request("compute.schedule", json!({}))).into_response();
+        assert!(response.ok, "{:?}", response.error);
+        assert_eq!(captured.lock().unwrap().body_json()["actor"]["pid"], "owner");
+        let mut forged = operator_request("resources.list", json!({}));
+        forged.caller = Caller::operator("forged");
+        assert!(!crate::compute::dispatch(&state, &forged).ok);
     }
 
     /// Point state.config at a stub API on `port` (bogus env cleared by the

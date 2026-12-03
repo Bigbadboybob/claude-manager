@@ -49,6 +49,14 @@ active-member records, with the stable member ID pinned by
 assistant/worker attribution and global permissions cannot grant this role.
 Absent configuration or membership fails closed for promotions.
 
+Compute-Manager currently has no org member (`ping.member=null`). An optional
+bootstrap hook `CM_RESOURCE_COMPUTE_MANAGER_SESSION` compares the pinned UID
+to the daemon-authenticated session UID, independently of the future member-ID
+route. Both hooks are empty/off by default, and no deployment config enables
+them. Compute-Manager supplied `ts-18e5eeb24ed9564b-10` as a candidate; enabling
+either hook requires Owner approval (Swarm-Coord ruling, 2026-12-03). Session
+replacement requires a new explicit pin. Task IDs and claimed roles never match.
+
 Both CM and portal reject `prod`/`baseline` updates from ordinary agents.
 All agents may read, annotate, change purpose and move a resource to `temp`.
 Portal authenticates its own Owner cookie separately; booking event ingestion

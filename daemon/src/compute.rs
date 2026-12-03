@@ -6,8 +6,10 @@ use crate::state::DaemonState;
 
 pub fn dispatch(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
     let result = (|| {
+        let resources = matches!(req.method.as_str(), "resources.list" | "resources.update" | "compute.schedule");
         match &req.caller {
             Caller::Session(_) => (),
+            Caller::Operator(_) if resources => (),
             _ => return Err((ErrorCode::Unauthorized, "compute leases require a session caller".into())),
         }
         let ctx = crate::items::rpc::Ctx::capture(state, req)?;
@@ -20,6 +22,9 @@ pub fn dispatch(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
             "compute.extend" => "/compute/extend",
             "compute.release" => "/compute/release",
             "compute.status" => "/compute/status",
+            "resources.list" => "/resources/list",
+            "resources.update" => "/resources/update",
+            "compute.schedule" => "/resources/schedule",
             _ => return Err((ErrorCode::UnknownMethod, "unknown compute method".into())),
         };
         ctx.api.post(path, &Value::Object(body))

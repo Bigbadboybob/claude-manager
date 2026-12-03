@@ -6,6 +6,29 @@ import pytest
 from mcp_server import control_client, server
 
 
+def test_resource_tools_preserve_portal_result_and_do_not_accept_identity():
+    projection = {'complete': False, 'total_hourly_usd': None, 'gaps': ['unpriced']}
+    with patch.object(server.control_client, 'call', return_value=projection) as call:
+        assert server.resources() is projection
+        call.assert_called_once_with('resources.list', {})
+        assert server.resource_update('gcp/project/disks/one', notes='', purpose='batch') is projection
+        call.assert_called_with('resources.update', {'id': 'gcp/project/disks/one', 'notes': '', 'purpose': 'batch'})
+        server.resource_update('id', category='prod')
+        call.assert_called_with('resources.update', {'id': 'id', 'category': 'prod'})
+        server.compute_schedule()
+        call.assert_called_with('compute.schedule', {})
+    for name in ('resources', 'resource_update', 'compute_schedule'):
+        properties = server.mcp._tool_manager.get_tool(name).parameters['properties']
+        assert not {'actor', 'role', 'token', 'session_uid'} & properties.keys()
+
+
+def test_resource_errors_surface_through_mcp():
+    error = control_client.ControlError('unauthorized', 'only Owner or Compute-Manager may promote resources')
+    with patch.object(server.control_client, 'call', side_effect=error):
+        with pytest.raises(Exception, match='only Owner or Compute-Manager'):
+            asyncio.run(server.mcp._tool_manager.call_tool('resource_update', {'id': 'disk', 'category': 'baseline'}))
+
+
 def test_compute_tools_use_daemon_proxy_and_never_send_caller_identity():
     with patch.object(server.control_client, 'call', return_value={'status': 'queued'}) as call:
         assert server.compute_request(2, 16, 300, 'normal', 'unit tests', 'burst', True)['status'] == 'queued'
