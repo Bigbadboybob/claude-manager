@@ -70,6 +70,17 @@ launches, iteration reuse and release/extend cgroup behavior. Existing cleanup
 and executor/API regressions remain required. Any unavailable privileged
 integration capability is reported rather than replaced by a claimed pass.
 
+Compute-Manager's harness condition: destructive signal probes use an existing
+otherwise unused test UID, never root or the shared cmlease UID. The root test
+fixture scans /proc first and refuses if that test UID already owns any process.
+Immediately before every signal the dropped job verifies its expected non-root
+UID, a PID-namespace inode different from the captured host namespace, and a
+private proc view containing fewer than 32 PIDs. The harness runs ephemerally
+inside its booked lease slice; it changes no installed script, account, config,
+sysctl or service. Opt in with CM_LEASE_NAMESPACE_TESTS=1 and an explicitly
+agreed CM_LEASE_TEST_USER. The ordinary Python suite skips this opt-in file;
+the separate enabled root gate must run all cases without skips.
+
 Read-only retained d7 receipts found three runs with rc 143 and rc-file mtime
 exactly 20:35:30 UTC: 3f8032ee-c792-45f7-a134-02387f97592a,
 607c18a6-49e5-4fc9-9220-92d149c1fa23 and

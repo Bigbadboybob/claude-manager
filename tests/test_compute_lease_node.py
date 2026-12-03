@@ -319,8 +319,35 @@ def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatc
     assert '--property=CollectMode=inactive-or-failed' in argv[:argv.index('--')]
     assert argv[-1] == '/bin/true'
     assert '--chdir=' + row['workdir'] in argv
-    assert argv.index('/usr/sbin/runuser') < argv.index('--chdir=' + row['workdir'])
+    assert argv.index('/usr/bin/unshare') < argv.index('/usr/bin/setpriv') < argv.index('--chdir=' + row['workdir'])
+    assert '--pid' in argv and '--mount-proc' in argv and '--kill-child=KILL' in argv
+    assert '--no-new-privs' in argv and '--bounding-set=-all' in argv
+    assert argv.index(node.PID_INIT) < argv.index(node.CAPTURE_RUN)
     assert ('/usr/bin/taskset' in argv) is bool(pin)
+
+
+def test_pid_isolation_refuses_unsafe_config_root_user_and_missing_utilities(context, monkeypatch):
+    cfg, _, _ = context
+    for mode in ('host', None, False):
+        cfg['process_isolation'] = mode
+        with pytest.raises(node.Refused, match='process_isolation must be pid'):
+            node.isolated_run_command(cfg, 'lucas', '/work', ['/bin/true'])
+    cfg['process_isolation'] = 'pid'
+    monkeypatch.setattr(node.os, 'access', lambda *args: False)
+    with pytest.raises(node.Refused, match='requires /usr/bin/unshare'):
+        node.isolated_run_command(cfg, 'lucas', '/work', ['/bin/true'])
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    monkeypatch.setattr(node.pwd, 'getpwnam', lambda user: SimpleNamespace(pw_uid=0, pw_gid=0))
+    with pytest.raises(node.Refused, match='non-root lease user'):
+        node.isolated_run_command(cfg, 'root', '/work', ['/bin/true'])
+
+
+def test_invalid_isolation_mode_does_not_prevent_release(context):
+    cfg, args, calls = context
+    node.grant(args, cfg)
+    cfg['process_isolation'] = 'bad'
+    assert node.release(LEASE, cfg)['released']
+    assert ('/usr/bin/systemctl', 'stop', node.unit(LEASE)) in calls
 
 
 def test_probe_requires_missing_record_and_inactive_empty_slice(context, monkeypatch):

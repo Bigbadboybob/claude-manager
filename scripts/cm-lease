@@ -592,6 +592,55 @@ def reap(cfg):
 
 # This wrapper runs as the lease user, inside the lease scope. The job's
 # combined output is streamed to the caller while also being retained.
+PID_INIT = r"""import os, signal, subprocess, sys
+# PID 1 must explicitly handle signals and reap orphaned descendants.
+child = None
+pending = []
+def forward(signum, frame):
+    if child is None:
+        pending.append(signum)
+        return
+    try: os.killpg(child.pid, signum)
+    except ProcessLookupError: pass
+for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(signum, forward)
+try:
+    child = subprocess.Popen(sys.argv[1:], start_new_session=True)
+except OSError as exc:
+    print(str(exc), file=sys.stderr)
+    sys.exit(127)
+for signum in pending: forward(signum, None)
+while True:
+    try: pid, status = os.waitpid(-1, 0)
+    except InterruptedError: continue
+    if pid == child.pid:
+        rc = os.waitstatus_to_exitcode(status)
+        # Exiting PID 1 makes the kernel kill every remaining namespace child.
+        sys.exit(rc if rc >= 0 else 128 - rc)
+"""
+
+
+def isolated_run_command(cfg, user, workdir, command, pin=None):
+    # Do not let a bad isolation setting prevent operator release/status.
+    if cfg.get('process_isolation', 'pid') != 'pid':
+        raise Refused('process_isolation must be pid; host process execution is disabled')
+    for utility in ('/usr/bin/unshare', '/usr/bin/setpriv'):
+        if not os.access(utility, os.X_OK):
+            raise Refused('PID isolation requires ' + utility)
+    account = pwd.getpwnam(user)
+    if account.pw_uid == 0:
+        raise Refused('PID isolation requires a non-root lease user')
+    job = ['/usr/bin/env', '--chdir=' + str(workdir), '/usr/bin/python3', '-I', '-c',
+           PID_INIT, *command]
+    if pin:
+        job = ['/usr/bin/taskset', '-c', pin, *job]
+    return ['/usr/bin/unshare', '--pid', '--fork', '--mount', '--mount-proc',
+            '--propagation', 'private', '--kill-child=KILL', '--',
+            '/usr/bin/setpriv', '--reuid=' + str(account.pw_uid), '--regid=' + str(account.pw_gid),
+            '--init-groups', '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all',
+            '--no-new-privs', '--reset-env', '--', *job]
+
+
 CAPTURE_RUN = r"""
 import os, pathlib, re, shlex, shutil, subprocess, sys
 work = pathlib.Path(sys.argv[1]); junit = sys.argv[2]; name = sys.argv[3]; lease_id = sys.argv[4]; command = sys.argv[5:]
@@ -834,12 +883,9 @@ def main():
                     raise Refused('junit must be a relative path within the workdir')
                 job_command = command[:]
                 run_name = time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + ('.%06dZ-' % ((time.time_ns() // 1000) % 1000000)) + uuid.uuid4().hex[:8]
-                command = ['/usr/sbin/runuser', '-u', row['user'], '--',
-                           '/usr/bin/env', '--chdir=' + str(workdir), '/usr/bin/python3', '-c',
-                           CAPTURE_RUN, str(workdir), args.junit, run_name, args.lease_id, *command]
-                if row['pin']:
-                    command = ['/usr/sbin/runuser', '-u', row['user'], '--',
-                               '/usr/bin/taskset', '-c', row['pin'], *command[4:]]
+                command = isolated_run_command(cfg, row['user'], workdir,
+                           ['/usr/bin/python3', '-I', '-c', CAPTURE_RUN, str(workdir),
+                            args.junit, run_name, args.lease_id, *command], row['pin'])
                 # Serialize starting the scope with release. Unlock only once
                 # systemd has made the scope active (or the process exited).
                 # Otherwise release could tear down the slice between checking

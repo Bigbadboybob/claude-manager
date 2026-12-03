@@ -107,6 +107,17 @@ longer work must request a fresh lease. The `lucas` Unix account is shared: anyo
 use the privileged script can run in or release another known lease ID.
 Agents must use the prefix for work to be accounted and protected by the slice.
 
+Managed run commands require private PID/mount namespaces and a private proc
+mount (`process_isolation: "pid"`, also the default). Root util-linux `unshare`
+sets up the namespace, then `setpriv` drops to the non-root lease user, removes
+all capabilities and sets no_new_privs. Each run has a reaping PID 1; background
+services die when that run ends, so start test PostgreSQL inside the same run.
+Iteration files remain reusable, but processes do not persist between runs.
+Release/expiry still stop the outer lease slice, and host-side checkout cleanup
+continues to see all processes. Namespace setup failure never falls back to
+host execution. See [process isolation](compute-lease-process-isolation.md)
+for the boundary, tests and future d7 activation requirements.
+
 The planned installation surface is SQL/API, daemon and MCP, the standalone
 executor service, and on each box the root-owned `/usr/local/bin/cm-lease`,
 `/etc/cm-lease.json` (the filename expected by the script; the brief's
