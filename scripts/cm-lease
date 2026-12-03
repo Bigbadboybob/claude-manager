@@ -638,7 +638,7 @@ def isolated_run_command(cfg, user, workdir, command, pin=None):
             '--propagation', 'private', '--kill-child=KILL', '--',
             '/usr/bin/setpriv', '--reuid=' + str(account.pw_uid), '--regid=' + str(account.pw_gid),
             '--init-groups', '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all',
-            '--no-new-privs', '--reset-env', '--', *job]
+            '--no-new-privs', '--pdeathsig=KILL', '--reset-env', '--', *job]
 
 
 CAPTURE_RUN = r"""

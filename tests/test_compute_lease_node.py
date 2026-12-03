@@ -322,6 +322,7 @@ def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatc
     assert argv.index('/usr/bin/unshare') < argv.index('/usr/bin/setpriv') < argv.index('--chdir=' + row['workdir'])
     assert '--pid' in argv and '--mount-proc' in argv and '--kill-child=KILL' in argv
     assert '--no-new-privs' in argv and '--bounding-set=-all' in argv
+    assert '--pdeathsig=KILL' in argv
     assert argv.index(node.PID_INIT) < argv.index(node.CAPTURE_RUN)
     assert ('/usr/bin/taskset' in argv) is bool(pin)
 
@@ -348,6 +349,30 @@ def test_invalid_isolation_mode_does_not_prevent_release(context):
     cfg['process_isolation'] = 'bad'
     assert node.release(LEASE, cfg)['released']
     assert ('/usr/bin/systemctl', 'stop', node.unit(LEASE)) in calls
+
+
+def test_extend_preserves_slice_and_release_stops_that_slice(context, monkeypatch):
+    cfg, args, calls = context
+    row = node.grant(args, cfg)
+    state = node.STATE
+    class RootOwnedState:
+        def mkdir(self, **kwargs): return state.mkdir(**kwargs)
+        def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
+        def is_symlink(self): return False
+        def __truediv__(self, name): return state / name
+    monkeypatch.setattr(node, 'STATE', RootOwnedState())
+    monkeypatch.setattr(node, 'config', lambda: cfg)
+    monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'extend', '--lease-id', LEASE, '--expires-epoch', '2500'])
+    calls.clear()
+    node.main()
+    updated = node.load(LEASE)
+    assert updated['expires'] == 2500
+    assert updated['slice'] == row['slice']
+    assert updated['workdir'] == row['workdir']
+    assert calls == []
+    assert node.release(LEASE, cfg)['released']
+    assert ('/usr/bin/systemctl', 'stop', row['slice']) in calls
 
 
 def test_probe_requires_missing_record_and_inactive_empty_slice(context, monkeypatch):

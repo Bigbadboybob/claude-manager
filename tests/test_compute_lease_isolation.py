@@ -32,7 +32,8 @@ def work(tmp_path):
     assert os.geteuid() == 0, 'namespace proof requires root in the booked lease cgroup'
     assert 'cmlease-' in Path('/proc/self/cgroup').read_text(), 'booked lease cgroup required'
     user = pwd.getpwnam(os.environ['CM_LEASE_TEST_USER'])
-    assert user.pw_uid not in (0, pwd.getpwnam('cmlease').pw_uid)
+    assert user.pw_uid == 65534 and user.pw_name == 'nobody', 'agreed unused test identity required'
+    assert all(account.pw_uid != user.pw_uid for account in pwd.getpwall() if account.pw_name == 'cmlease')
     for entry in Path('/proc').iterdir():
         if not entry.name.isdecimal():
             continue

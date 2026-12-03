@@ -53,6 +53,10 @@ job descendants from turning a setuid/sudo helper into a host-side escape.
 Future d7 deployment must explicitly enable/require the PID isolation mode in
 its root-owned cm-lease config and verify /usr/bin/unshare and /usr/bin/setpriv,
 root PID/mount namespace support, private proc mounting and capability drop.
+setpriv must support --pdeathsig=KILL: changing UID clears the kernel's inherited
+parent-death signal, so setpriv explicitly rearms it after dropping privileges.
+The root integration gate caught this before landing; killing the exact outer
+launcher must also kill its namespace init and descendants.
 No per-lease users, new IAM role or new long-lived service is needed. Drain
 old unisolated managed runs before activation: an old ancestor-namespace job
 can still signal new same-UID processes until it exits. Do not change sysctls
