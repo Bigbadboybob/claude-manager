@@ -92,3 +92,29 @@ exactly 20:35:30 UTC: 3f8032ee-c792-45f7-a134-02387f97592a,
 ts-18eb202aab90a174-12 session. The holder was told these were interrupted by
 the signal incident, not red test results. Only run rc/lease-id/mtime and
 root-owned owner metadata were read, not command/stdout or PostgreSQL data.
+
+## Validation and deployment handoff
+
+Booked d6 pair 1,9 under CM-CMRES-D6-1-1203: all five enabled root
+namespace tests passed, zero skips (0.58s). Both attackers/victims used the
+otherwise idle nobody UID65534, with the guards above. This exercised real
+unshare/setpriv, capability/no_new_privs checks, pkill, kill(-1), explicit host
+PIDs, launcher death, PID1 exit/TERM forwarding/orphan reaping and operator
+scope stop. Earlier failed harness runs were cleaned only through their exact
+test slice. Final receipts show zero nobody processes, the exact slice
+inactive and the labelled /tmp subtree absent. No account was created.
+
+Booked CM-CMRES2-D6-1-1203 then passed all 90 node/executor regressions plus
+ruff fatal-error checks and py_compile. This includes pinned/loose launch,
+failure/cleanup handling, iteration reuse, exact checkout safety and expiry,
+and extension retaining the same slice before release stops it. All d6 source,
+venvs and runtime scratch were removed; both grants and the unused queued d7
+lease were released. No Rust changed for isolation.
+
+Only a future separately approved node deployment needs this script and
+process_isolation=pid in the d7 root-owned config, util-linux including
+setpriv --pdeathsig, capability/mount preflight and a drain of old unisolated
+runs. No API migration, daemon/brain restart, executor update, accounts or
+long-lived service is needed for isolation. The independently staged
+deploy-af6ba803 status package does not contain this isolation patch. Nothing
+from this process-isolation change has been installed on any box.

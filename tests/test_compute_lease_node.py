@@ -355,6 +355,7 @@ def test_extend_preserves_slice_and_release_stops_that_slice(context, monkeypatc
     cfg, args, calls = context
     row = node.grant(args, cfg)
     state = node.STATE
+    real_geteuid = node.os.geteuid
     class RootOwnedState:
         def mkdir(self, **kwargs): return state.mkdir(**kwargs)
         def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
@@ -371,6 +372,8 @@ def test_extend_preserves_slice_and_release_stops_that_slice(context, monkeypatc
     assert updated['slice'] == row['slice']
     assert updated['workdir'] == row['workdir']
     assert calls == []
+    monkeypatch.setattr(node.os, 'geteuid', real_geteuid)
+    monkeypatch.setattr(node, 'STATE', state)
     assert node.release(LEASE, cfg)['released']
     assert ('/usr/bin/systemctl', 'stop', row['slice']) in calls
 
