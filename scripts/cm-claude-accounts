@@ -3873,6 +3873,11 @@ STALL_ALERT_MIN_SECONDS = 15 * 60
 
 STALL_BURN_WINDOW_SECONDS = 3600
 STALL_BURN_MIN_SPAN_SECONDS = 20 * 60
+# A reading this old is not projected: a host just switched onto an account
+# reports its last cached reading until the next poll (12-03 10:20Z: max's
+# 07:24Z reading, projected at that hour's burn, landed in the past and the
+# alert said "hits its limit now" at 65%).
+STALL_READING_FRESH_SECONDS = 15 * 60
 
 
 def hub_burn_reference(hub: Hub, host: str, account: str | None, reading: dict) -> dict | None:
@@ -4063,6 +4068,8 @@ def hub_check_stall(hub: Hub, host: str, export: dict,
             continue
         if not over_threshold([limit], config, now, for_switch=True):
             if not (limit["kind"] in ("session", "weekly_all") or config.get("switch_on_scoped")):
+                continue
+            if now - reading["at"] > STALL_READING_FRESH_SECONDS:
                 continue
             eta = stall_eta(limit, old, reading["at"], threshold_for(limit, config))
             if eta is None or eta - now > STALL_ALERT_HORIZON_SECONDS:

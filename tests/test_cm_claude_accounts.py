@@ -3087,6 +3087,12 @@ class HubTests(HubHarness):
         self.stall_checkin("cm-sessions", "rob", 99, 0, reset_in=3 * 3600 - 61)  # reset reported a minute off
         self.assertEqual(len(self.stall_alerts()), 1, self.alerts())
 
+    def test_no_projection_from_a_stale_reading(self):
+        self.hub("policy", "notify_command", str(self.notifier))
+        self.stall_checkin("cm-sessions", "rob", 40, 3 * 3600 - 600)  # rob was in use hours ago
+        self.stall_checkin("cm-sessions", "rob", 70, 2 * 3600)  # fast then; reading now 2 h old
+        self.assertEqual(self.stall_alerts(), [], self.alerts())
+
     def test_stall_alert_skip_hosts(self):
         self.hub("policy", "notify_command", str(self.notifier))
         self.assertEqual(self.hub("policy", "stall_alert_skip_hosts", "laptop2,laptop3")[0], 0)
