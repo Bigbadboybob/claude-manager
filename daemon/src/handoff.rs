@@ -375,6 +375,14 @@ pub fn request_with_revive(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, req: 
     if !state.sessions.contains_key(uid) && req.to_model.is_some() {
         let entry = state.workspaces.values().flat_map(|w| &w.sessions).find(|e| e.uid == uid);
         let tomb = state.exited_tombstone(uid);
+        if entry.is_some_and(|e|e.workflow_run_id.is_some()) || tomb.is_some_and(|t|t.workflow_run_id.is_some())
+            || revive_fallback.is_some_and(|v|v["workflow_run_id"].is_string()) {
+            return Err((ErrorCode::Conflict,"workflow participants are driven by their run: stop the workflow first".into()));
+        }
+        if entry.is_some_and(|e|e.continuous_task_id.is_some()) || tomb.is_some_and(|t|t.continuous_task_id.is_some())
+            || revive_fallback.is_some_and(|v|v["continuous_task_id"].is_string()) {
+            return Err((ErrorCode::Conflict,"continuous sessions are scheduler-owned".into()));
+        }
         let engine = entry.map(|e|e.session_type.as_str()).or_else(||tomb.map(|t|t.session_type.as_str()))
             .or_else(||revive_fallback.and_then(|v|v["session_type"].as_str()))
             .ok_or((ErrorCode::NotFound, format!("no retained session '{uid}' to revive")))?;
@@ -1253,6 +1261,18 @@ mod tests {
             origin: Origin::Operator,
             now: false,
             requested_by: None,
+        }
+    }
+
+    #[test]
+    fn exited_model_choices_keep_revives_workflow_and_continuous_exclusions() {
+        let state = Arc::new(Mutex::new(DaemonState::new()));
+        for key in ["workflow_run_id", "continuous_task_id"] {
+            let mut fallback = json!({"session_type":"codex", "model":"gpt-6-astra"});
+            fallback[key] = json!("owned");
+            let error = request_with_revive(&state, "exited-switch", req(None,Some("gpt-6.1-sol"),None),None,Some(&fallback)).unwrap_err();
+            assert_eq!(error.0,ErrorCode::Conflict);
+            assert!(error.1.contains("workflow") || error.1.contains("scheduler"));
         }
     }
 

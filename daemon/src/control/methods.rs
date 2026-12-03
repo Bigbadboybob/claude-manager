@@ -28277,10 +28277,9 @@ while True:
                 // Launch, not the model/effort arguments.
                 "compose_daemon_spawn_params_launch",
                 "compose_fork_spawn_params",
-                // The body behind `mcp_start_session` (which adds the O5
-                // worktree-cap hint).
-                "mcp_start_session_inner",
                 "resolve_workflow_spawn_program",
+                // Shared body behind MCP start-session and TUI create/add.
+                "start_agent_with_context",
             ],
             "a new agent-argv call site: cover it in this test, then list it here"
         );

@@ -175,6 +175,14 @@ impl App {
             self.set_status_msg("Only Claude and Codex sessions can be handed off");
             return;
         }
+        if ts.workflow_run_id.is_some() {
+            self.set_status_msg("Workflow participant — its run owns the lifecycle (A-U resumes the run)");
+            return;
+        }
+        if ts.continuous_task_id.is_some() {
+            self.set_status_msg("Continuous session — change the scheduler's model instead");
+            return;
+        }
         let form = HandoffForm::new(&ts.uid, &ts.label, &ts.session_type, ts.model.as_deref(), ts.effort.as_deref());
         self.input_mode = InputMode::Handoff(form);
     }

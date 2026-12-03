@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from mcp_server.codex_capacity import CapacityFork
 from mcp_server.notifications import Queue, atomic_write
@@ -56,6 +57,32 @@ class CapacityForkTests(unittest.IsolatedAsyncioTestCase):
         reloaded = CapacityFork(self.queue)
         self.assertEqual(reloaded.request({**self.request, "action": "arm"}, self.relay)["status"], "confirmed")
         self.assertIsNone(reloaded.armed)
+
+    async def test_real_relay_applies_override_after_launch_pin_and_retains_effort(self):
+        from mcp_server.native_codex import Relay
+
+        relay = Relay("unused", self.queue, model="gpt-6-astra", effort="high")
+        relay.state = self.relay.state
+        relay.thread = self.relay.thread
+        relay.ready.set()
+        relay.connected.set()
+        relay.upstream = SimpleNamespace(send=AsyncMock())
+        relay.capacity_fork = self.fork
+        self.arm()
+
+        class Frontend:
+            def __aiter__(self):
+                async def messages():
+                    yield json.dumps({"id": 10, "method": "thread/fork",
+                                      "params": {"threadId": "source", "model": "gpt-6-astra"}})
+                return messages()
+
+        await relay.serve_frontend(Frontend())
+        sent = json.loads(relay.upstream.send.call_args.args[0])
+        self.assertEqual(sent["params"]["model"], "gpt-6.1-sol")
+        self.assertEqual(sent["params"]["config"]["model_reasoning_effort"], "high")
+        self.assertEqual(sent["params"]["threadId"], "source")
+        self.assertEqual(relay.launch_model, "gpt-6-astra", "pin changes only after confirmed response")
 
     async def test_unconfirmed_or_wrong_fork_never_changes_pin(self):
         for response in ({"error": {"message": "lost"}},
