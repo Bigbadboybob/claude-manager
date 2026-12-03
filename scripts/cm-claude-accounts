@@ -3312,7 +3312,11 @@ def pool_candidates(hub: Hub, host: str, reports: dict[str, dict], now: float) -
         if uuid in ((reports.get(host) or {}).get("export") or {}).get("accounts", {}):
             continue  # existing host protocol would overwrite its own login
         res = d["reservations"].get(uuid) or {}
-        if host in res.get("for", []):
+        if host in res.get("for", []) and uuid in hub.pool():
+            # A reserved host takes the primary while it is in the pool; when
+            # another host holds the primary, the copy is its way in
+            # (12-03 12:23Z: cm-manager held sam's primary as a fallback and
+            # cm-sessions, reserved for sam, stalled beside sam's free copy).
             continue
         rec = load_json(path)
         if not valid_login_record(rec) or login_state(rec, now) in ("needs /login", "login expired"):

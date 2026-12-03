@@ -1501,6 +1501,29 @@ class PoolTests(HubHarness):
         self.assertEqual((hosts["cm-sessions"]["account"], hosts["cm-sessions"]["once"]), ("carol-uuid-0000", True))
         self.assertEqual((hosts["laptop"]["account"], hosts["laptop"]["mode"]), ("dave-uuid-0000", "pin"))
 
+    def test_reserved_host_borrows_the_copy_when_the_primary_is_held_elsewhere(self):
+        self.set_reading("bob", ("weekly_all", None, 10, 5 * 86400, True), age=60)
+        self.poll()
+        self.poll()
+        self.hub("reserve", "bob", "--for", "cm-sessions")
+        with accounts.Hub(self.hub_paths) as h:
+            directory = h.copy_path("bob-uuid-0000").parent
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            accounts.atomic_write(h.copy_path("bob-uuid-0000"), h.pool()["bob-uuid-0000"])
+            copies = h.copies()
+            copies["bob-uuid-0000"] = {"borrower": None, "fingerprint": "x"}
+            h.save_copies(copies)
+        self.hub("policy", "lend_caps.bob@example.com", "week=98,five_hour=98")
+        with mock.patch.object(accounts, "copy_conflict_hosts", return_value=[]):
+            with accounts.Hub(self.hub_paths) as h:
+                cands = [c[1] for c in accounts.pool_candidates(h, "cm-sessions", h.reports(), time.time())]
+            self.assertIn("bob-uuid-0000", cands)          # primary in the pool: take that
+            self.assertNotIn("bob-uuid-0000~copy", cands)
+            with accounts.Hub(self.hub_paths) as h:          # another host now holds the primary
+                os.rename(h.pool_dir / "bob-uuid-0000.json", h.pool_dir / "lent" / "bob-uuid-0000.cm-manager.json")
+                cands = [c[1] for c in accounts.pool_candidates(h, "cm-sessions", h.reports(), time.time())]
+            self.assertIn("bob-uuid-0000~copy", cands)
+
     def test_move_onto_a_lend_copy_leaves_the_reservation_alone(self):
         self.poll()
         self.poll()
