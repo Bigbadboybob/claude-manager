@@ -3,11 +3,12 @@
 Owner: “Is there a way to keep chat up when we deploy?” If a gap remains,
 show a deploy notice only where an agent would otherwise encounter an error.
 
-Recommendation (2026-12-03): first wire the existing maintenance machinery
-into planned brain restarts and make its agent surface quiet and contextual.
-Then add a verified persisted messaging checkpoint to reduce journal replay
-from minutes to seconds. The first change explains the gap; it does not claim
-to eliminate it or to queue sends that were refused.
+Recommendation (2026-12-03): use quiet contextual maintenance notices together
+with a verified persisted messaging checkpoint. The notices landed in
+`dd2bf39b`; the checkpoint implementation is described below. A disposable
+1M-publication release fixture reduced store startup from 222.82 to 18.94
+seconds, with a separate 15.07-second checkpoint write before exit. A gap
+remains; refused sends are not claimed to be queued.
 
 ## What the code actually does
 
@@ -117,7 +118,7 @@ Example local refusal:
  "message":"CM is restarting for a deploy. Nothing was sent; retry the identical request_id in about 30 seconds."}
 ```
 
-## Follow-up checkpoint contract
+## Checkpoint contract
 
 Capture under the store's single-writer lock at journal position P, then write
 a versioned, checksummed temporary checkpoint, fsync and atomically rename.
@@ -133,6 +134,119 @@ and rename; incompatible checkpoint fallback; no duplicate notification/read
 acknowledgement; benchmark cold and warm open on representative ~1M-record hub
 and replica stores. Record actual replay and sync-ready durations before
 promising a seconds-scale ETA. No production restart is needed for this slice.
+
+## Checkpoint implementation (Owner follow-up, 2026-12-03)
+
+Use one optional versioned binary checkpoint at
+`messages/main/_replication/startup-checkpoint.bin`. It is a cache of a
+durable prefix, never a reason to delete journal or immutable event files.
+The cache includes the reduced message model and indexes, rather than just
+packing old journal JSON together and replaying all its reducers again.
+
+The fixed header identifies the format/schema, source space metadata digest,
+payload length, section boundaries and SHA-256. The payload is streamed
+MessagePack through serde, with model metadata and up to eight event sections
+decoded by bounded workers using independent offsets on the verified inode:
+retained publications with their positions, arrival times and original event
+digests; reduced identity/channel/membership/DM/norms state; request dedup;
+replication receipts, rejections, host directory, coverage and transport marks;
+logical/local counters; conversation/read/reaction indexes. Ephemeral locks,
+file descriptors, search workers, sockets, connected/error state and daemon
+authority are reconstructed. Participant-owned state, task bindings, read
+sidecars and owner snapshots are reloaded from their current files after the
+prefix; checkpoint age must never roll those back.
+
+Save the cache under the existing single-writer lock after restart quiescence,
+before PTY freezes. Stream borrowed state to a mode-0600 temporary file, enforce
+a size limit, fsync, and atomically rename plus fsync the containing directory.
+Do not clone the entire live model or require an additional in-memory encoded
+copy. Buffer encoded writes before hashing, avoiding a hash update for each
+small scalar. The previous cache remains until atomic replacement; a failed
+write never installs a partial payload. Cache failure logs but does not
+damage the journal or mark an otherwise healthy messaging store read-only.
+There is one current cache and at most one temporary replacement. An older
+binary ignores the extra file and continues full journal recovery.
+
+On open, validate header/version/source identity and a journal anchor at the
+checkpoint's final position. Hash the bounded payload before deserializing it
+so a corrupt length prefix cannot drive the decoder's allocations. Decode a
+candidate and install it only after integrity/shape checks. Enumerate/sort
+journal filenames and replay only positions above the checkpoint through the
+existing checked replay code. Filename processing remains proportional to the
+retained journal tree. Merge the current coverage sidecar
+without allowing a sidecar older than the cached prefix to overwrite it.
+Unsupported, missing, truncated, mismatched or corrupt caches fall back to a
+pristine full replay with a diagnostic in the startup report. Corruption in
+the authoritative tail remains an ordinary degraded-store error.
+
+The current orphan reconciliation builds every retained event path and walks
+every event directory before readiness. On a valid checkpoint path, move that
+housekeeping off the readiness gate: a bounded background sweep reads directory
+entries outside the store lock and checks/moves batches under the writer lock.
+Unknown files never enter the message model; a concurrent committed publication
+is checked against the current index before any move. Missing/corrupt cache
+fallback keeps synchronous reconciliation. This preserves orphan custody
+without paying a million-file sweep before chat is usable. Existing recovery
+migrations/projections still run; timings must cover the entire open.
+
+For the hub reconnect gap, retain normal exponential backoff for sustained
+outages and authorization/configuration failures. After a previously healthy
+connection drops with a transport error, use a bounded short reconnect window
+(2-second retries for up to 30 seconds), then return to existing backoff. A
+new connection that has processed a valid sync page resets failure history;
+repeated failed handshakes cannot
+extend the short window indefinitely. No send is resubmitted under a new ID,
+and the existing coverage cursor/outbox resume protocol remains authoritative.
+
+The initial 5–15-second startup target was optimistic at the 1M-publication
+stress scale. Measured release-fixture expectations are **about 19 seconds
+to open the checkpoint plus about 15 seconds to write it before exit**;
+allow another 0–2.5 seconds of reconnect backoff once the hub is ready. These
+are store-phase measurements, not an operational deploy ETA. Preflight,
+holder/adoption and other daemon startup work are outside the fixture.
+A corrupt cache still takes full-replay time. The first deployment of this
+code starts without a cache; subsequent planned restarts write one before
+exit. An older cache remains useful after an unexpected crash, with its longer
+journal tail. No production restart is authorized here.
+
+Release measurements on disposable, warm filesystem fixtures:
+
+| Synthetic publications | Full store open | Checkpoint write | Checkpoint open | Cache size |
+| --- | ---: | ---: | ---: | ---: |
+| 100,000, parallel decoder | 8.64 s | 2.72 s | 1.80 s | 223,057,429 B |
+| 1,000,000, final buffered writer | 222.82 s | 15.07 s | 18.94 s | 2,243,557,471 B (2.09 GiB) |
+
+The 1M fixture has five bootstrap publications and no replay tail. The cache
+verification/decoding phase took 11.49 s; filename processing took roughly
+another 5.9 s, sidecar loading 0.7 s and recovery/projection 0.9 s. Combined
+write plus replacement-store startup is about 34.01 s, rather than presenting
+only the faster new-process load. This fixture establishes an 11.8x startup
+improvement, not zero downtime or production tail latency. The 100k row
+predates the final writer buffering change. Synthetic source files are deleted
+at test teardown; no live chat was read or copied for the fixture.
+
+Disk evidence: read-only metadata on this cm-sessions host reports 7.1 GiB for
+the live messaging tree and 278 GiB free on the 1 TiB home volume. Those are
+allocated filesystem bytes, including tiny-file overhead, not payload bytes.
+Expect roughly 0.5–2.5 GiB for a 1M-record cache, subject to event/metadata mix;
+measure a representative fixture before relying on that estimate. Bound one
+cache at 4 GiB (8 GiB worst case during atomic replacement) and retain all
+original files. This is deliberate disk duplication for restart speed, not
+disk reclamation. Stream IO limits memory duplication; decoded steady-state
+memory remains proportional to retained history.
+
+Risks and gates: omitted durable fields can lose dedup/receipts/read state;
+explicit schema versioning plus full-model reopen parity tests guard this.
+Silent cache corruption, partial writes and schema skew must exercise fallback.
+Tail replay must preserve outbox/acknowledgement ordering and coverage marks.
+Background orphan sweeping must never quarantine an in-flight committed event.
+Disk-full/size-limit errors must leave the prior cache usable. A slower-than-
+expected benchmark is reported honestly and attributed before rollout.
+
+A valid cache verifies its own payload and final journal anchor, rather than
+rehashing every original prefix file. That IO saving is intentional: recovery
+trusts the durable prefix copy. Full-replay fallback validates the original
+history again; checked tail replay validates every new record as before.
 
 ## Validation and rollout
 
@@ -152,3 +266,13 @@ Non-test `cargo check --workspace` passed with existing compiler warnings.
 cover transport uncertainty, marker validation and slim projection, but were
 only compiled, not executed, under the CM-host Python restriction. No live
 daemon was changed or restarted.
+
+Checkpoint follow-up validation: the final isolated release messaging suite
+passed 241 tests (6 ignored, including the explicit timing probe). The
+final release checkpoint run passed all 6 cases, including the 1M-publication
+probe, corruption/version/source fallback, failed atomic replacement, current
+sidecars and orphan custody. The same suite exercises checkpointed offline
+send/receipt recovery and bounded reconnect backoff. Final non-test
+`cargo check --workspace` and `git diff --check` passed. This follow-up changes
+Rust and documentation only; no Python runtime tests, live-daemon restart or
+deployment was performed.

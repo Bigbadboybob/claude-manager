@@ -22,6 +22,7 @@ mod owner_sync;
 mod private_sync;
 mod replication;
 mod rebuild;
+mod checkpoint;
 mod read_model;
 mod search;
 mod reactions;
@@ -326,7 +327,7 @@ impl Person {
     }
 }
 /// First-match answers over `Store::events`, kept in step with appends.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct EventLookups {
     /// `data.conversation_create.id` -> index of the first event creating it.
     conversation_creations: HashMap<String, usize>,
@@ -383,7 +384,7 @@ impl EventLookups {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Published {
     event: Value,
     position: u64,
@@ -445,6 +446,8 @@ pub struct Store {
     owner_identity_revision: String,
     /// Where the last open spent its time, for the startup log line.
     pub open_report: String,
+    checkpoint_prefix: Option<u64>,
+    checkpoint_sweep_pending: bool,
 }
 impl Store {
     pub fn open(cm_root: &Path) -> Result<Self> {
@@ -541,6 +544,8 @@ impl Store {
             enrollment_revision: required(&meta, "enrollment_revision")?,
             owner_identity_revision: required(&meta, "owner_identity_revision")?,
             open_report: String::new(),
+            checkpoint_prefix: None,
+            checkpoint_sweep_pending: false,
         };
         for id in [
             &s.space_id,
@@ -566,7 +571,8 @@ impl Store {
         match s.rebuild(workers) {
             Ok((read, skipped)) => {
                 s.open_report = format!(
-                    "journal_read={read} journal_skipped={skipped} events={} readers={workers}",
+                    "{} journal_read={read} journal_skipped={skipped} events={} readers={workers}",
+                    s.open_report,
                     s.events.len()
                 );
                 lap("rebuild", &mut s.open_report);
@@ -595,8 +601,11 @@ impl Store {
             }
         }
         lap("state", &mut s.open_report);
-        if let Err(e) = s
-            .quarantine_staged()
+        let reconciliation = if s.checkpoint_prefix.is_some() {
+            s.checkpoint_sweep_pending = true;
+            Ok(())
+        } else { s.quarantine_staged() };
+        if let Err(e) = reconciliation
             .and_then(|_| File::open(s.journal_dir())?.sync_all())
         {
             s.degraded = Some(format!("Recovery reconciliation failed: {e}"));
@@ -724,6 +733,7 @@ impl Store {
     }
     /// Replays the journal; returns (journal files read, superseded skipped).
     fn rebuild(&mut self, workers: usize) -> Result<(usize, usize)> {
+        self.restore_startup_checkpoint();
         let index = self.load_journal_index();
         let mut paths = fs::read_dir(self.journal_dir())?
             .map(|x| x.map(|e| e.path()))
@@ -732,6 +742,9 @@ impl Store {
         let mut scan = replication::JournalScan::default();
         paths.retain(|path| {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                return false;
+            }
+            if self.checkpoint_prefix.is_some_and(|prefix| replication::journal_file_position(path).is_some_and(|pos| pos <= prefix)) {
                 return false;
             }
             // Compacted coverage records are still skipped without reading.

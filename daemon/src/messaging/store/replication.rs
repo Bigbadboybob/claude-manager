@@ -84,7 +84,7 @@ impl JournalIndex {
             .then_some(pos)
     }
 }
-fn journal_file_position(path: &Path) -> Option<u64> {
+pub(super) fn journal_file_position(path: &Path) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
     let digits = name.strip_suffix(".json")?;
     (digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
@@ -150,23 +150,29 @@ impl ChangeSignal {
 /// larger bounds from the transport (`sync::transport::BULK_PAGE`).
 const LEGACY_PAGE: (usize, usize) = (64, 256 * 1024);
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct Replication {
     pub coordinator_id: String,
     pub coordinator_lineage: BTreeSet<String>,
     pub enabled: bool,
+    #[serde(skip)]
     pub operation_origin: Option<String>,
     pub receipts: BTreeMap<String, Value>,
     pub rejections: BTreeMap<String, Value>,
     pub coverage: BTreeMap<String, Value>,
     pub hosts: BTreeMap<String, Value>,
     pub people: BTreeMap<String, Person>,
+    #[serde(skip)]
     pub owner_snapshot: Option<Value>,
     /// Hub transport checkpoints keyed by the first local position at which
     /// they were known (legacy: their journal position; new: position + 1).
     pub marks: BTreeMap<u64, Value>,
+    #[serde(skip)]
     pub connected: bool,
     pub last_reconciled: Option<String>,
+    #[serde(skip)]
     pub error: Option<String>,
+    #[serde(skip)]
     pub signal: Arc<ChangeSignal>,
 }
 impl Replication {
@@ -2361,6 +2367,7 @@ mod tests {
             receipt
         );
         assert_eq!(p.hub.events.len(), count);
+        p.replica.save_startup_checkpoint().unwrap();
         let root = p
             .replica
             .root
@@ -2372,6 +2379,7 @@ mod tests {
         drop(p.replica);
         p.replica = Store::open(&root).unwrap();
         assert!(p.replica.degraded.is_none());
+        assert!(p.replica.open_report.contains("checkpoint=hit"), "{}", p.replica.open_report);
         assert_eq!(
             p.replica
                 .send(&p.people[0].id, "a", "agent", &request, &p.people)
@@ -3001,13 +3009,18 @@ impl Store {
         mut scan: JournalScan,
     ) -> Result<()> {
         scan.end_run();
-        let mut marks = index.as_ref().map(|i| i.marks.clone()).unwrap_or_default();
+        let mut marks = self.replication.marks.clone();
+        marks.extend(index.as_ref().map(|i| i.marks.clone()).unwrap_or_default());
         marks.extend(std::mem::take(&mut scan.marks));
         let file = load(&self.root.join(COVERAGE_FILE)).ok().filter(|v| {
             v["version"] == 1 && v["generation"] == self.generation && v["replica_id"] == self.daemon_id
         });
         if let Some(file) = &file {
             let written_at = file["journal_position"].as_u64().unwrap_or(0);
+            if self.checkpoint_prefix.is_some_and(|prefix| written_at < prefix) {
+                self.replication.marks = marks;
+                return Ok(());
+            }
             for (scope, data) in file["coverage"].as_object().into_iter().flatten() {
                 // A legacy record journaled after this file (e.g. by an older
                 // binary after a downgrade) is newer for its scope. Entries
@@ -3029,7 +3042,10 @@ impl Store {
             }
         }
         self.replication.marks = marks;
-        self.compact_coverage_journal(index, scan);
+        // A partial tail scan cannot rebuild the prefix's compaction index.
+        if self.checkpoint_prefix.is_none() {
+            self.compact_coverage_journal(index, scan);
+        }
         Ok(())
     }
     /// Fold legacy coverage records into the checkpoint and index, then delete

@@ -1241,10 +1241,72 @@ fn push_loop_scoped(
     Ok(())
 }
 
+#[derive(Default)]
+struct ReconnectBackoff {
+    failures: u32,
+    fast_until: Option<Instant>,
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+
+    #[test]
+    fn healthy_transport_loss_gets_bounded_fast_retries_then_backoff() {
+        let now = Instant::now();
+        let error = Err(error("storage_error", "failed to fill whole buffer"));
+        let mut policy = ReconnectBackoff { failures: 20, fast_until: None };
+        assert_eq!(policy.delay(true, &error, now), Duration::from_secs(2));
+        for second in (2..30).step_by(2) {
+            assert_eq!(policy.delay(false, &error, now + Duration::from_secs(second)), Duration::from_secs(2));
+        }
+        assert_eq!(policy.delay(false, &error, now + Duration::from_secs(31)), Duration::from_secs(30));
+        assert_eq!(policy.delay(false, &error, now + Duration::from_secs(60)), Duration::from_secs(30));
+        assert_eq!(policy.delay(true, &error, now + Duration::from_secs(61)), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn startup_and_authentication_failures_keep_normal_backoff() {
+        let now = Instant::now();
+        let mut policy = ReconnectBackoff::default();
+        let lost = Err(error("storage_error", "Connection refused"));
+        for seconds in [2, 4, 8, 16, 30] {
+            assert_eq!(policy.delay(false, &lost, now), Duration::from_secs(seconds));
+        }
+        policy.fast_until = Some(now + Duration::from_secs(30));
+        let refused = Err(error("unauthorized", "invalid token"));
+        assert_eq!(policy.delay(false, &refused, now), Duration::from_secs(30));
+    }
+}
+impl ReconnectBackoff {
+    fn delay(&mut self, established: bool, result: &Result<()>, now: Instant) -> Duration {
+        if established {
+            self.failures = 0;
+            self.fast_until = Some(now + Duration::from_secs(30));
+        }
+        if result.is_ok() { self.failures = 0; }
+        else { self.failures = self.failures.saturating_add(1); }
+        let transport_loss = result.as_ref().err().is_some_and(|e| {
+            matches!(e.code.as_str(), "storage_error" | "coordinator_unavailable" | "messaging_starting" | "draining")
+                && (crate::maintenance::hub_restart_signature(&e.message)
+                    || matches!(e.code.as_str(), "messaging_starting" | "draining"))
+        });
+        if transport_loss && self.fast_until.is_some_and(|until| now < until) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs((1u64 << self.failures.min(5)).min(30))
+        }
+    }
+}
+
 pub(super) fn run_client(runtime: Arc<Runtime>) {
-    let mut failures = 0u32;
+    let mut backoff = ReconnectBackoff::default();
+    if crate::maintenance::hub_notice(&runtime.root, chrono::Utc::now()).is_some() {
+        backoff.fast_until = Some(Instant::now() + Duration::from_secs(30));
+    }
     while !runtime.stopped.load(Ordering::Acquire) {
-        let result = client_connection(&runtime);
+        let mut established = false;
+        let result = client_connection(&runtime, &mut established);
         runtime.connected.store(false, Ordering::Release);
         if runtime.stopped.load(Ordering::Acquire) {
             break;
@@ -1268,18 +1330,13 @@ pub(super) fn run_client(runtime: Arc<Runtime>) {
         if runtime.stopped.load(Ordering::Acquire) {
             break;
         }
-        if result.is_ok() {
-            failures = 0;
-        } else {
-            failures = failures.saturating_add(1);
-        }
-        let seconds = (1u64 << failures.min(5)).min(30);
+        let delay = backoff.delay(established, &result, Instant::now());
         let jitter = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .subsec_millis() as u64
             % 500;
-        let end = Instant::now() + Duration::from_millis(seconds * 1000 + jitter);
+        let end = Instant::now() + delay + Duration::from_millis(jitter);
         while Instant::now() < end && !runtime.stopped.load(Ordering::Acquire) {
             runtime.signal.wait(
                 runtime.signal.version(),
@@ -1314,7 +1371,7 @@ fn coverage_hints(runtime: &Runtime, generation: Option<&str>) -> (Value, Value)
     }
     (json!(generation), json!(hints))
 }
-fn client_connection(runtime: &Arc<Runtime>) -> Result<()> {
+fn client_connection(runtime: &Arc<Runtime>, established: &mut bool) -> Result<()> {
     let mut link = connect(runtime.config.endpoint.as_ref().unwrap())?;
     let _close = ConnectionGuard(link.connection.clone());
     let (handshake_done, deadline) = mpsc::channel::<()>();
@@ -1407,6 +1464,8 @@ fn client_connection(runtime: &Arc<Runtime>) -> Result<()> {
     let reader_alert_progress = alert_progress.clone();
     let reader_failure = Arc::new(Mutex::new(None));
     let failed = reader_failure.clone();
+    let stream_healthy = Arc::new(AtomicBool::new(false));
+    let reader_healthy = stream_healthy.clone();
     thread::Builder::new()
         .name("cm-chat-sync-reader".into())
         .spawn(move || {
@@ -1419,6 +1478,7 @@ fn client_connection(runtime: &Arc<Runtime>) -> Result<()> {
                 initial_cursor,
                 alerts,
                 &reader_alert_progress,
+                &reader_healthy,
             );
             if let Err(e) = result {
                 if !cloned.stopped.load(Ordering::Acquire) {
@@ -1565,6 +1625,9 @@ fn client_connection(runtime: &Arc<Runtime>) -> Result<()> {
     })();
     connection.close();
     runtime.connected.store(false, Ordering::Release);
+    // A welcome alone is not a healthy sync: a peer that repeatedly fails
+    // before its first valid page must not extend the fast retry window.
+    *established = hello["revoked"] != true && stream_healthy.load(Ordering::Acquire);
     result.and_then(|()| {
         reader_failure
             .lock()
@@ -1582,6 +1645,7 @@ fn client_reader(
     initial_cursor: u64,
     alerts: bool,
     alert_progress: &Arc<Mutex<AlertProgress>>,
+    stream_healthy: &AtomicBool,
 ) -> Result<()> {
     let mut seen_retry = AlertBackoff::default();
     let mut cursor = initial_cursor;
@@ -1678,6 +1742,7 @@ fn client_reader(
                         Some((next, next_revision, &scopes)),
                     )?;
                     store.set_sync_connection(true, None);
+                    stream_healthy.store(true, Ordering::Release);
                 }
                 cursor = next;
                 revision = next_revision;
