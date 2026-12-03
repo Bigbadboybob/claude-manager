@@ -180,6 +180,36 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute("UPDATE incarnations SET ended_at=now()")
             self.assertEqual(await actor_role(candidate, self.pool), 'agent')
 
+    async def test_schedule_waiting_publisher_takes_over_without_another_change(self):
+        from api import compute_schedule as schedule
+        async with self.pool.acquire() as conn:
+            await conn.execute('DELETE FROM compute_schedule_outbox WHERE seq <> (SELECT max(seq) FROM compute_schedule_outbox)')
+        sending = asyncio.Event()
+        calls = []
+        async def send(*args, **kwargs):
+            calls.append(kwargs['payload'])
+            if len(calls) == 1:
+                sending.set()
+                await asyncio.Event().wait()  # Simulate the leader dying mid-send.
+            return {'ok': True}
+        async with self.pool.acquire() as first, self.pool.acquire() as second:
+            with patch.object(schedule, 'portal_call', side_effect=send):
+                leader = asyncio.create_task(schedule.deliver_pending(first))
+                await asyncio.wait_for(sending.wait(), 2)
+                follower = asyncio.create_task(schedule.deliver_pending(second))
+                try:
+                    await asyncio.sleep(0.02)
+                    self.assertEqual(len(calls), 1)
+                    leader.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await leader
+                    await asyncio.wait_for(follower, 2)
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[0], calls[1])
+                    self.assertEqual(await second.fetchval('SELECT count(*) FROM compute_schedule_outbox WHERE delivered_at IS NULL'), 0)
+                finally:
+                    leader.cancel()
+                    follower.cancel()
     async def test_concurrent_requests_reserve_once_and_release_before_next_grant(self):
         first, second = await asyncio.gather(api.request_lease(self.body('one'), self.request),
                                               api.request_lease(self.body('two'), self.request))

@@ -35,14 +35,16 @@ def test_delivery_order_ack_and_duplicate_retry_after_send_failure():
     assert sum('pg_advisory_unlock' in args.args[0] for args in conn.execute.call_args_list) == 2
 
 
-def test_losing_publisher_never_sends_or_changes_delivery_state():
+def test_cancellation_while_waiting_for_publisher_lock_never_sends():
     conn = AsyncMock()
-    conn.fetchval.return_value = False
+    conn.execute.side_effect = asyncio.CancelledError
     with patch.object(api, 'portal_call', new_callable=AsyncMock) as call:
-        asyncio.run(api.deliver_pending(conn))
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(api.deliver_pending(conn))
     call.assert_not_awaited()
     conn.fetchrow.assert_not_awaited()
-    conn.execute.assert_not_awaited()
+    assert conn.execute.await_count == 1
+    assert 'pg_advisory_lock' in conn.execute.call_args.args[0]
 
 
 def test_listener_drains_at_start_and_only_after_notifications():

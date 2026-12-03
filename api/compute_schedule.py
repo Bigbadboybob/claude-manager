@@ -14,8 +14,9 @@ DELIVERY_LOCK = 746392016
 
 async def deliver_pending(conn):
     """One publisher across API processes; retry the same ID after any failure."""
-    if not await conn.fetchval('SELECT pg_try_advisory_lock($1)', DELIVERY_LOCK):
-        return
+    # Waiters take over if the leading process dies, even without a new source
+    # event. A try-lock followed by an indefinite LISTEN wait would strand them.
+    await conn.execute('SELECT pg_advisory_lock($1)', DELIVERY_LOCK)
     try:
         while row := await conn.fetchrow('''SELECT seq,event_id,event_time,schedule
                 FROM compute_schedule_outbox WHERE delivered_at IS NULL ORDER BY seq LIMIT 1'''):
