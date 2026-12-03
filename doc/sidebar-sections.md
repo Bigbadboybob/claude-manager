@@ -4,6 +4,8 @@
 
 The Workspaces (`Task`) sub-view draws org member blocks. Each block has the member's main row, assistants and workers, with reports nested under their manager. Team labels group members, and continuous teams appear in boxes with their member subtrees. Leader marks follow the manager hierarchy. Space or Enter folds synthetic headers; Alt+Space folds a member block on its main row. When `org.snapshot` is unavailable, the sidebar uses the old workspace tree.
 
+Bash shells and watch views follow the agent rows in their own workspace for display, including checkout continuations and continuous boxes. A workspace with only shells or watches keeps its normal workspace header and section (or loose placement). Repository paths, task ancestry and shell spawners do not move those rows into another workspace or a separate Owner block. These rows remain outside org membership and assistant attribution ([org model](org-model.md), §3 and §9.4).
+
 Inside a block, and inside a continuous box, an assistant or worker nests under the session that spawned it when that session is in the same block, at any depth, so a sub-lead's workers sit under the sub-lead. Sessions spawned by the main session, by a session shown in another block or continuation, or by no live spawner stay directly under the main row. A nested session in a different checkout from its spawner shows its checkout name after its label. Alt+Space on a sub-lead's row folds what it spawned and shows the hidden count with running/idle totals, as a folded workspace header does:
 
 ```
