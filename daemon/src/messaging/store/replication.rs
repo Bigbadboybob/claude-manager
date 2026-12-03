@@ -269,10 +269,12 @@ impl Store {
             .unwrap_or(&self.daemon_id)
     }
     pub fn sync_status(&self) -> Value {
-        json!({"enabled":self.sync_enabled(),"role":if self.is_coordinator(){"coordinator"}else{"replica"},
+        let mut status = json!({"enabled":self.sync_enabled(),"role":if self.is_coordinator(){"coordinator"}else{"replica"},
             "coordinator_id":self.coordinator_id(),"connected":self.is_coordinator() || self.replication.connected,
             "last_reconciled":self.replication.last_reconciled,"error":self.replication.error,
-            "handoff_paused":self.messaging_frozen(),"pending":self.read_model.pending_local.len()})
+            "handoff_paused":self.messaging_frozen(),"pending":self.read_model.pending_local.len()});
+        crate::maintenance::explain_sync(self.cm_root(), &mut status, Utc::now());
+        status
     }
     /// The caller's own events saved on this replica that the hub has not
     /// accepted within `OUTBOX_GRACE_S`: `{pending_sync, oldest_age_s,
@@ -2237,10 +2239,22 @@ mod tests {
         // losing the hub afterwards changes nothing.
         let shown = crate::maintenance::current(p.replica.cm_root(), now).expect("replicated");
         assert_eq!(shown["id"], rec["id"]);
+        p.replica.set_sync_connection(false, Some("storage_error: Broken pipe".into()));
+        let status = p.replica.sync_status();
+        assert_eq!(status["error"], "hub_restarting_for_deploy");
+        assert_eq!(status["diagnostic_error"], "storage_error: Broken pipe");
+        let request = json!({"channel":"general","body":"saved during hub deploy","request_id":"hub-deploy-offline"});
+        let sent = p.replica.send(&p.people[0].id, "a", "agent", &request, &p.people).unwrap();
+        assert_eq!(sent["replication"], "pending_sync");
+        assert!(sent["event_id"].is_string(), "real persisted receipt, not a refusal");
+        let again = p.replica.send(&p.people[0].id, "a", "agent", &request, &p.people).unwrap();
+        assert_eq!(again["event_id"], sent["event_id"]);
         let clear = crate::maintenance::build_clear(&rec, now + chrono::Duration::seconds(60));
         assert!(p.hub.publish_maintenance(&clear).unwrap());
         catch_up(&mut p);
         assert!(crate::maintenance::current(p.replica.cm_root(), now + chrono::Duration::seconds(61)).is_none());
+        p.replica.set_sync_connection(true, None);
+        assert!(p.replica.sync_status().get("notice").is_none());
     }
     #[test]
     fn owner_availability_replicates_to_every_host_and_is_hub_only() {

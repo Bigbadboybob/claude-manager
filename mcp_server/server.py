@@ -1,16 +1,17 @@
 """Claude Manager MCP tools for agent sessions, tasks, and messaging."""
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
-from functools import wraps
 import json
 import os
-from pathlib import Path
 import re
 import socket
 import sys
 import time
 import uuid
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
+from functools import wraps
+from pathlib import Path
 from typing import Annotated, cast
 
 from pydantic import Field
@@ -858,7 +859,47 @@ def gate_profile(
 
 def _chat_call(method: str, params: dict) -> dict:
     params = {key: value for key, value in params.items() if value is not None}
-    return _messaging_ready_call("messaging." + method, params)
+    try:
+        return _messaging_ready_call("messaging." + method, params)
+    except control_client.TransportError as exc:
+        # A socket gap may have happened after commit. Never auto-resend or
+        # call this queued/not_sent. Only a local durable marker proves why
+        # the daemon is absent; a replica's hub notice cannot explain it.
+        notice = _local_deploy_notice("messaging." + method)
+        if notice is None or not str(exc).startswith(("connect ", "io ", "unexpected EOF")):
+            raise
+        result = {
+            "status": "temporarily_unavailable", "retryable": True,
+            "retry_after_seconds": 30, "operation_status": "unknown",
+            "notice": notice,
+            "message": ("CM is restarting for a deploy. The operation's outcome is unknown; "
+                        "retry the identical request with the same request_id on the same daemon "
+                        "in about 30 seconds. No automatic resend is scheduled."),
+        }
+        if "request_id" in params:
+            result["request_id"] = params["request_id"]
+        if method == "send":
+            result["delivery_status"] = "unknown"
+        return result
+
+
+def _local_deploy_notice(method: str = "messaging.open") -> dict | None:
+    # A custom socket can live outside the state root. Bind any candidate
+    # marker to the actual RPC socket so another daemon/TUI cannot explain it.
+    socket_path = control_client.resolve_socket_for_method(method)
+    for root in dict.fromkeys((socket_path.parent, Path.home() / ".cm")):
+        try:
+            notice = json.loads((root / "maintenance.json").read_text(encoding="utf-8"))
+            started = datetime.fromisoformat(notice["started_at"])
+            until = datetime.fromisoformat(notice["expect_until"])
+            now = datetime.now(UTC)
+            if (notice.get("active") is True and notice.get("kind") == "brain_restart"
+                    and notice.get("socket_path") == str(socket_path)
+                    and started <= now <= until + timedelta(minutes=15)):
+                return notice
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return None
 
 
 _MESSAGING_STARTING = ("CM messaging on this host is still starting, likely during a CM restart. "
@@ -1244,7 +1285,7 @@ def _attention_fields(result: dict, out: dict) -> None:
     sync = result.get("sync")
     if isinstance(sync, dict) and sync.get("enabled") and (
             not sync.get("connected") or sync.get("error") or sync.get("handoff_paused")):
-        out["sync"] = {k: sync.get(k) for k in ("connected", "error", "pending", "handoff_paused")}
+        out["sync"] = {k: sync[k] for k in ("connected", "error", "pending", "handoff_paused", "notice") if k in sync}
     context = result.get("context_status")
     if isinstance(context, dict) and (context.get("stale_scopes") or context.get("acknowledgement_note")):
         out["context_status"] = {k: context[k] for k in (

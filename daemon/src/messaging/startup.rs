@@ -67,6 +67,7 @@ fn start_with(
                             .unwrap_or_else(|p| p.into_inner())
                             .messaging_registry_restored;
                         if restored {
+                            crate::maintenance::messaging_ready(&state);
                             super::sync::start(&state);
                             super::delivery::signal(&state);
                             break;

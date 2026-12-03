@@ -1,12 +1,74 @@
 """Messaging tool contract and stable workflow identity; all RPCs are mocked."""
 import asyncio
 import copy
+import json
+import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
-from mcp_server import server, control_client
+
+from mcp_server import control_client, server
 
 
 class MessagingToolsTests(unittest.TestCase):
+    def test_socket_gap_has_unknown_outcome_and_preserves_id_in_both_views(self):
+        notice = {"active": True, "kind": "brain_restart"}
+        for view in ["slim", "full"]:
+            with self.subTest(view=view), patch.object(server, "_local_deploy_notice", return_value=notice), \
+                 patch.object(control_client, "call", side_effect=control_client.TransportError("io daemon.sock: EOF")) as call:
+                result = server.chat_send("hello", "keep-id", channel="general", view=view)
+            call.assert_called_once()
+            self.assertEqual(result["status"], "temporarily_unavailable")
+            self.assertEqual(result["delivery_status"], "unknown")
+            self.assertEqual(result["request_id"], "keep-id")
+            self.assertNotIn("event_id", result)
+
+    def test_socket_error_without_marker_and_nontransport_errors_stay_errors(self):
+        cases = [
+            (None, control_client.TransportError("io daemon.sock: EOF")),
+            ({"active": True}, control_client.ControlError("unauthorized", "bad token")),
+            ({"active": True}, control_client.TransportError("malformed response: bad JSON")),
+        ]
+        for notice, error in cases:
+            with self.subTest(error=str(error)), patch.object(server, "_local_deploy_notice", return_value=notice), \
+                 patch.object(control_client, "call", side_effect=error), self.assertRaises(type(error)):
+                server.chat_open()
+
+    def test_local_marker_must_be_active_recent_and_from_pinned_root(self):
+        now = datetime.now(UTC)
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(control_client, "resolve_socket_for_method", return_value=Path(root) / "daemon.sock"), \
+             patch.object(server.Path, "home", return_value=Path(root)):
+            path = Path(root) / "maintenance.json"
+            record = {"active": True, "kind": "brain_restart", "socket_path": str(Path(root) / "daemon.sock"),
+                      "started_at": (now - timedelta(minutes=1)).isoformat(),
+                      "expect_until": (now + timedelta(minutes=2)).isoformat()}
+            path.write_text(json.dumps(record))
+            self.assertEqual(server._local_deploy_notice(), record)
+            for change in [{"active": False}, {"expect_until": (now - timedelta(minutes=16)).isoformat()},
+                           {"started_at": (now + timedelta(minutes=1)).isoformat()}, {"kind": "unknown"},
+                           {"socket_path": "/some/other/daemon.sock"}]:
+                path.write_text(json.dumps(record | change))
+                self.assertIsNone(server._local_deploy_notice())
+            path.write_text("invalid JSON")
+            self.assertIsNone(server._local_deploy_notice())
+
+    def test_definitive_deploy_refusal_and_sync_notice_survive_slim_projection(self):
+        refusal = {"status": "temporarily_unavailable", "delivery_status": "not_sent", "request_id": "id",
+                   "retry_after_seconds": 30, "notice": {"kind": "brain_restart"}}
+        with patch.object(control_client, "call", return_value=refusal):
+            result = server.chat_send("hi", "id", channel="general")
+            self.assertEqual(result["notice"], refusal["notice"])
+            self.assertEqual(result["delivery_status"], "not_sent")
+        sync = {"enabled": True, "connected": False, "error": "hub_restarting_for_deploy",
+                "notice": {"message": "hub restarting for deploy"}, "diagnostic_error": "storage_error: Broken pipe"}
+        with patch.object(control_client, "call", return_value={"sync": sync, "replication": "pending_sync", "event_id": "real-id"}):
+            result = server.chat_send("hi", "id", channel="general")
+        self.assertEqual(result["replication"], "pending_sync")
+        self.assertEqual(result["sync"]["notice"], sync["notice"])
+        self.assertNotIn("diagnostic_error", result["sync"])
+
     def test_startup_retry_preserves_request_until_ready(self):
         for code, message in [("conflict", "messaging_starting: retry shortly"),
                               ("messaging_starting", "retry shortly")]:

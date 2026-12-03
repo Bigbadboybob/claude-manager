@@ -217,17 +217,28 @@ pub fn dispatch_with_peer_pid(
     });
     match result {
         Ok(v) => Response::ok(req.id.clone(), v),
-        Err(e) => Response::err(
-            req.id.clone(),
-            match e.code.as_str() {
-                "not_found" => ErrorCode::NotFound,
-                "unauthorized" => ErrorCode::Unauthorized,
-                "invalid_params" | "invalid_target" => ErrorCode::InvalidParams,
-                _ => ErrorCode::Conflict,
-            },
-            format!("{}: {}", e.code, e.message),
-        ),
+        Err(e) if matches!(req.caller, Caller::Session(_)) => {
+            let root = state.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+            if let Some(v) = crate::maintenance::retry_result(&root, &req.method, &e.code, &req.params, chrono::Utc::now()) {
+                return Response::ok(req.id.clone(), v);
+            }
+            chat_error_response(req, e)
+        }
+        Err(e) => chat_error_response(req, e),
     }
+}
+
+fn chat_error_response(req: &Request, e: ChatError) -> Response {
+    Response::err(
+        req.id.clone(),
+        match e.code.as_str() {
+            "not_found" => ErrorCode::NotFound,
+            "unauthorized" => ErrorCode::Unauthorized,
+            "invalid_params" | "invalid_target" => ErrorCode::InvalidParams,
+            _ => ErrorCode::Conflict,
+        },
+        format!("{}: {}", e.code, e.message),
+    )
 }
 
 /// A session's current chat name and its revision, if it has claimed one
@@ -1169,10 +1180,10 @@ mod tests {
         assert_eq!(denied.unwrap_err().code, "unauthorized");
     }
 
-    /// A maintenance notice rides on every agent chat response while it is
-    /// in force, and each call stamps the caller's last chat use.
+    /// A maintenance notice is silent on healthy chat, and each call stamps
+    /// the caller's last chat use.
     #[test]
-    fn chat_responses_carry_the_maintenance_line_while_a_notice_is_in_force() {
+    fn chat_responses_are_quiet_while_a_notice_is_in_force_and_chat_is_healthy() {
         let root = tempfile::tempdir().unwrap();
         let state = setup(root.path());
         let a = || Caller::session("a");
@@ -1184,7 +1195,7 @@ mod tests {
         crate::maintenance::apply_local(root.path(), &json!({"action":"set","reason":"CM redeploy"}), chrono::Utc::now()).unwrap();
         for (method, p) in [("open", json!({})), ("read", json!({"channel":"general"})), ("send", send("s2"))] {
             let v = dispatched(&state, a(), method, p);
-            assert!(v["maintenance"].as_str().unwrap().starts_with("CM redeploy in progress since"), "{method}: {v}");
+            assert!(v.get("maintenance").is_none(), "{method}: {v}");
         }
         // Operator (TUI) reads are unchanged.
         assert!(dispatched(&state, Caller::operator("t"), "read", json!({"channel":"general"})).get("maintenance").is_none());
@@ -1210,6 +1221,32 @@ mod tests {
         assert!(line.starts_with("CM messaging on this host is still starting") && !line.contains("saved"), "{line}");
         state.lock().unwrap().messaging_opening_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(11 * 60));
         assert!(crate::maintenance::field_for(&state).unwrap().contains("failed to start"));
+    }
+
+    #[test]
+    fn deploy_startup_and_drain_refusals_return_retry_notice_then_same_id_sends_once() {
+        let root = tempfile::tempdir().unwrap();
+        let state = uninitialized(root.path());
+        let guard = crate::maintenance::begin_deploy(&state).unwrap();
+        let params = json!({"channel":"general","name":"Continuity Scout","body":"once","request_id":"deploy-same-id"});
+        let refused = dispatched(&state, Caller::session("a"), "send", params.clone());
+        assert_eq!(refused["status"], "temporarily_unavailable");
+        assert_eq!(refused["delivery_status"], "not_sent");
+        assert_eq!(refused["request_id"], "deploy-same-id");
+        assert!(refused.get("event").is_none());
+        super::super::startup::open_for_test(&state).unwrap();
+        state.lock().unwrap().draining = true;
+        let refused = dispatched(&state, Caller::session("a"), "send", params.clone());
+        assert_eq!(refused["delivery_status"], "not_sent");
+        state.lock().unwrap().draining = false;
+        drop(guard);
+        let sent = dispatched(&state, Caller::session("a"), "send", params.clone());
+        let again = dispatched(&state, Caller::session("a"), "send", params);
+        assert_eq!(sent["event"]["id"], again["event"]["id"]);
+        assert!(sent["event"]["id"].is_string());
+        assert!(sent.get("notice").is_none());
+        let read = call(&state, "a", "read", json!({"channel":"general"})).unwrap();
+        assert_eq!(read["items"].as_array().unwrap().iter().filter(|m| m["body"] == "once").count(), 1);
     }
 
     /// The board's New DM picker leaves out bash sessions, which have no
