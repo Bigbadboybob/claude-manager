@@ -494,6 +494,24 @@ class PollTests(PollHarness):
         self.assertNotIn("5h", text)
         self.assertIn("last poll 0m ago: ok", text)
 
+    def test_poll_keeps_the_active_accounts_recent_readings(self):
+        self.do_login("alice")
+        self.run_cli("capture")
+        token = self.live_token()
+        now = int(time.time())
+        self.usage[token] = usage(("session", None, 50, 3600, True))
+        self.poll()
+        for age, percent in ((1500, 10), (700, 20), (120, 30)):
+            state = self.state()
+            state["usage"]["alice-uuid-0000"] = {
+                "at": now - age, "limits": accounts.parse_limits(usage(("session", None, percent, 3600, True)))}
+            self.paths.state.write_text(json.dumps(state))
+            self.poll()
+        recent = self.state()["usage_recent"]
+        self.assertEqual(list(recent), ["alice-uuid-0000"])
+        self.assertEqual([r["limits"][0]["percent"] for r in recent["alice-uuid-0000"]
+                          if r["limits"][0]["percent"] != 50], [20, 30])
+
     def test_older_fixed_field_shape_still_parses(self):
         limits = accounts.parse_limits({"five_hour": {"utilization": 12, "resets_at": iso_in(600)},
                                         "seven_day": {"utilization": 50, "resets_at": None}})
@@ -3409,6 +3427,28 @@ class UsageIntervalTests(HubHarness):
         state, reading = state_for("session", 96)
         self.assertTrue(accounts.near_switch_point(state, reading, now, 9 * 60))
         self.assertLess(accounts.NEAR_LIMIT_INTERVAL_SECONDS, 2 * 60)
+
+    def test_fast_polling_survives_a_one_percent_step(self):
+        # cm-sessions on isaiah, 12-03: 86% then 87% two minutes later put it
+        # back on 9-minute polls, and the next reading was 98%.
+        start = int(time.time()) - 3600
+        reset = start + 4 * 3600
+        state = {"active": "alice-uuid-0000",
+                 "config": {"thresholds": {"session": 98, "weekly": 98}}}
+
+        def reading(at, percent):
+            return {"at": at, "limits": [{"kind": "session", "scope": None, "group": "session",
+                                          "percent": percent, "resets_at": reset}]}
+        r76, r86, r87 = reading(start, 76), reading(start + 674, 86), reading(start + 804, 87)
+        state["usage_previous"] = {"alice-uuid-0000": r86}
+        state["usage_recent"] = {"alice-uuid-0000": [r76, r86]}
+        self.assertTrue(accounts.near_switch_point(state, r87, r87["at"] + 115, 9 * 60))
+        # Right after a switch there is only a 2-min-old reading: assume a busy host.
+        state["usage_recent"] = {}
+        self.assertTrue(accounts.near_switch_point(state, r87, r87["at"] + 115, 9 * 60))
+        # A slow account keeps its slow polls.
+        state["usage_recent"] = {"alice-uuid-0000": [reading(start, 86), r86]}
+        self.assertFalse(accounts.near_switch_point(state, r87, r87["at"] + 115, 9 * 60))
 
     def test_usage_is_read_at_most_once_per_interval_while_check_ins_continue(self):
         with mock.patch.object(accounts, "USAGE_INTERVAL_SECONDS", 9 * 60):
