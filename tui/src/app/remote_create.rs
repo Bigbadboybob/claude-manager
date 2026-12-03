@@ -222,6 +222,8 @@ impl App {
             org: None,
             model: prepared.model.clone(),
             model_source: prepared.model_source.clone(),
+            starting_model: prepared.model.clone(),
+            capacity_downgrade_owner_locked: false,
             effort: prepared.effort.clone(),
             effort_source: prepared.effort_source.clone(),
             color: None,

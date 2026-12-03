@@ -33,6 +33,21 @@ pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
 /// Codex default: "terra", the best performance per dollar (Owner, 2026-10-26).
 pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.1-terra";
 
+/// Recovery tiers, lowest first. Preset display order is not a ranking.
+pub const CODEX_CAPACITY_LADDER: [&str; 4] = [
+    "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra",
+];
+
+/// At most one tier below the original spawn, never below Terra, and never
+/// upgrade a later manual choice. Unknown model ids remain opaque.
+pub fn capacity_downgrade(current: &str, starting: &str) -> Option<&'static str> {
+    let current = CODEX_CAPACITY_LADDER.iter().position(|m| *m == current)?;
+    if current <= 1 { return None; }
+    let starting = CODEX_CAPACITY_LADDER.iter().position(|m| *m == starting)?;
+    let next = (current - 1).max(starting.saturating_sub(1)).max(1);
+    (next < current).then_some(CODEX_CAPACITY_LADDER[next])
+}
+
 /// `tasks.metadata` key holding a task's per-engine default models:
 /// `{"claude": "<id>", "codex": "<id>"}`. Subtasks inherit it.
 pub const TASK_MODELS_METADATA_KEY: &str = "models";
@@ -412,6 +427,8 @@ pub fn task_model<'a>(metadata: &'a Value, engine: &str) -> Option<&'a str> {
 /// Where a session's model came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelSource {
+    /// Confirmed provider-capacity downgrade; retained on ordinary respawns.
+    CapacityDowngrade,
     /// Named by the caller (MCP `model=`, a TUI Model field).
     Explicit,
     /// The task's (or an ancestor's) default.
@@ -439,6 +456,7 @@ pub enum ModelSource {
 impl ModelSource {
     pub fn as_str(self) -> &'static str {
         match self {
+            ModelSource::CapacityDowngrade => "capacity_downgrade",
             ModelSource::Explicit => "explicit",
             ModelSource::Task => "task",
             ModelSource::StaffingRule => "staffing_rule",
@@ -460,6 +478,7 @@ impl ModelSource {
     /// The inverse of [`ModelSource::as_str`], for persisted sources.
     pub fn parse(s: &str) -> Option<Self> {
         [
+            ModelSource::CapacityDowngrade,
             ModelSource::Explicit,
             ModelSource::Task,
             ModelSource::StaffingRule,
@@ -729,6 +748,25 @@ fn invalid_inherited(source: ModelSource) -> ModelSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_ladder_obeys_starting_and_terra_floors_without_upgrades() {
+        for (current, starting, expected) in [
+            ("gpt-6-astra", "gpt-6-astra", Some("gpt-6.1-sol")),
+            ("gpt-6.1-sol", "gpt-6-astra", None),
+            ("gpt-6.1-sol", "gpt-6.1-sol", Some("gpt-6.1-terra")),
+            ("gpt-6.1-terra", "gpt-6.1-sol", None),
+            ("gpt-6.1-terra", "gpt-6.1-terra", None),
+            ("gpt-6-luna", "gpt-6-luna", None),
+            ("gpt-6-luna", "gpt-6-astra", None),
+            ("custom", "gpt-6-astra", None),
+            ("gpt-6-astra", "custom", None),
+            ("gpt-6-astra", "gpt-6-luna", Some("gpt-6.1-sol")),
+        ] {
+            assert_eq!(capacity_downgrade(current, starting), expected, "{current}, started {starting}");
+        }
+        assert_eq!(ModelSource::parse("capacity_downgrade"), Some(ModelSource::CapacityDowngrade));
+    }
     use serde_json::json;
 
     fn v(words: &[&str]) -> Vec<String> {

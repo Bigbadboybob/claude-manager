@@ -222,6 +222,10 @@ struct StartSessionParams {
     /// recorded with it. Optional: an unknown source is recorded as none.
     #[serde(default)]
     model_source: Option<String>,
+    #[serde(default)]
+    starting_model: Option<String>,
+    #[serde(default)]
+    capacity_downgrade_owner_locked: bool,
     /// The reasoning effort the session runs at, recorded with `model`.
     #[serde(default)]
     effort: Option<String>,
@@ -917,6 +921,19 @@ fn start_session_with_origin(
             .and_then(crate::models::ModelSource::parse)
             .map(|src| src.as_str().to_string()),
     );
+    {
+        let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = st.workspaces.values().flat_map(|w| &w.sessions).find(|e| e.uid == session_uid);
+        let tomb = st.exited_tombstone(&session_uid);
+        spawn_params.starting_model = entry.and_then(|e| e.starting_model.clone())
+            .or_else(|| tomb.and_then(|t| t.starting_model.clone()))
+            .or_else(|| p.starting_model.clone())
+            .or_else(|| entry.and_then(|e|e.model.clone()))
+            .or_else(|| tomb.and_then(|t|t.model.clone())).or_else(|| model.clone());
+        spawn_params.capacity_downgrade_owner_locked = p.capacity_downgrade_owner_locked
+            || entry.is_some_and(|e| e.capacity_downgrade_owner_locked)
+            || tomb.is_some_and(|t| t.capacity_downgrade_owner_locked);
+    }
     spawn_params.model = model;
     spawn_params.effort_source = effort.as_ref().and(
         p.effort_source
@@ -1683,6 +1700,8 @@ pub(crate) fn handle_session_exit(state: &mut DaemonState, uid: &str) {
             continuous_task_id: sess.continuous_task_id.clone(),
             model: sess.model.clone(),
             model_source: sess.model_source.clone(),
+            starting_model: sess.starting_model.clone().or_else(|| sess.model.clone()),
+            capacity_downgrade_owner_locked: sess.capacity_downgrade_owner_locked,
             effort: sess.effort.clone(),
             effort_source: sess.effort_source.clone(),
             label: sess.title.clone(),
@@ -3137,6 +3156,8 @@ pub fn list_sessions(
             "kind": if session.session_type == "bash" { "shell" } else { "agent" },
             "model": session.model,
             "model_source": session.model_source,
+            "starting_model": session.starting_model.as_ref().or(session.model.as_ref()),
+            "capacity_downgrade_owner_locked": session.capacity_downgrade_owner_locked,
             "effort": session.effort,
             "effort_source": session.effort_source,
             "state": state_str,
@@ -3306,6 +3327,8 @@ pub fn list_sessions(
                 "kind": if tomb.session_type == "bash" { "shell" } else { "agent" },
                 "model": tomb.model,
                 "model_source": tomb.model_source,
+                "starting_model": tomb.starting_model.as_ref().or(tomb.model.as_ref()),
+                "capacity_downgrade_owner_locked": tomb.capacity_downgrade_owner_locked,
                 "effort": tomb.effort,
                 "effort_source": tomb.effort_source,
                 "state": "exited",
@@ -12435,6 +12458,26 @@ pub fn backfill_session_models(
             from_registry + from_transcript, from_registry, from_transcript,
         );
     }
+    // Adoption records predating starting_model carry only current model.
+    // Backfill in memory, preserving a registry starting tier even when the
+    // adopted process already supplied its current model. No backfill-only I/O.
+    {
+        let mut st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        for s in st.sessions.values_mut() {
+            if let Some(entry) = entries.get(s.uid.as_str()) {
+                s.starting_model = s.starting_model.take().or_else(|| entry.starting_model.clone()).or_else(|| entry.model.clone());
+                s.capacity_downgrade_owner_locked |= entry.capacity_downgrade_owner_locked;
+            }
+            s.starting_model = s.starting_model.take().or_else(|| s.model.clone());
+        }
+        for t in &mut st.recently_exited {
+            if let Some(entry) = entries.get(t.session_uid.as_str()) {
+                t.starting_model = t.starting_model.take().or_else(|| entry.starting_model.clone()).or_else(|| entry.model.clone());
+                t.capacity_downgrade_owner_locked |= entry.capacity_downgrade_owner_locked;
+            }
+            t.starting_model = t.starting_model.take().or_else(|| t.model.clone());
+        }
+    }
     from_registry + from_transcript
 }
 
@@ -12704,6 +12747,8 @@ fn compose_restore_params_launch(
         &effort,
     )?;
     if let Value::Object(m) = &mut params {
+        m.insert("starting_model".into(), json!(e.starting_model.as_ref().or(e.model.as_ref())));
+        m.insert("capacity_downgrade_owner_locked".into(), json!(e.capacity_downgrade_owner_locked));
         // A restore (and `session.revive`, which rides this composer)
         // re-materializes an EXISTING session — it is not a launch of new
         // work. Suppress the funnel's task-status promotion: a daemon
@@ -13015,6 +13060,10 @@ struct ReviveSessionParams {
     /// Where the caller's `model` came from (the viewer's recorded source).
     #[serde(default)]
     model_source: Option<String>,
+    #[serde(default)]
+    starting_model: Option<String>,
+    #[serde(default)]
+    capacity_downgrade_owner_locked: bool,
     /// The reasoning effort the session runs at, recorded with `model`.
     #[serde(default)]
     effort: Option<String>,
@@ -13047,6 +13096,14 @@ fn merge_revive_settings(
     given: [(Option<&str>, Option<&str>); 2],
 ) {
     use crate::models::Setting;
+    entry.starting_model = entry.starting_model.clone()
+        .or_else(|| tomb.and_then(|t| t.starting_model.clone().or_else(|| t.model.clone())))
+        .or_else(|| entry.model.clone());
+    entry.capacity_downgrade_owner_locked |= tomb.is_some_and(|t| t.capacity_downgrade_owner_locked);
+    if let Some(model) = given[0].0.map(str::trim).filter(|m| !m.is_empty()) {
+        let current = entry.model.as_deref().or_else(|| tomb.and_then(|t|t.model.as_deref()));
+        entry.capacity_downgrade_owner_locked |= current.is_some_and(|old| old != model);
+    }
     for (setting, (given, given_source)) in [Setting::Model, Setting::Effort].into_iter().zip(given) {
         let (tomb_value, tomb_source) = match (setting, tomb) {
             (_, None) => (None, None),
@@ -13238,6 +13295,8 @@ pub fn revive_session(
                 continuous_task_id: None,
                 model: tomb.as_ref().and_then(|t| t.model.clone()),
                 model_source: tomb.as_ref().and_then(|t| t.model_source.clone()),
+                starting_model: tomb.as_ref().and_then(|t| t.starting_model.clone().or_else(|| t.model.clone())),
+                capacity_downgrade_owner_locked: tomb.as_ref().is_some_and(|t| t.capacity_downgrade_owner_locked),
                 effort: tomb.as_ref().and_then(|t| t.effort.clone()),
                 effort_source: tomb.as_ref().and_then(|t| t.effort_source.clone()),
                 task_id: tomb.as_ref().and_then(|t| t.task_id.clone()),
@@ -13287,6 +13346,8 @@ pub fn revive_session(
         if p.transcript_id.is_some() {
             entry.transcript_id = p.transcript_id.clone();
         }
+        entry.starting_model = entry.starting_model.clone().or_else(|| entry.model.clone()).or_else(|| p.starting_model.clone());
+        entry.capacity_downgrade_owner_locked |= p.capacity_downgrade_owner_locked;
         merge_revive_settings(
             &mut entry,
             tomb.as_ref(),
@@ -19577,6 +19638,8 @@ struct ForkSource {
     label: String,
     model: Option<String>,
     model_source: Option<String>,
+    starting_model: Option<String>,
+    capacity_downgrade_owner_locked: bool,
     effort: Option<String>,
     effort_source: Option<String>,
     /// The source conversation's transcript file, for the model it ran.
@@ -19599,7 +19662,7 @@ fn fork_base_choice(raw: Option<&str>) -> Result<bool, (ErrorCode, String)> {
 /// the newest exit tombstone. Fails for bash, for a session with no bound
 /// transcript yet, and for ids that could escape the transcript dirs.
 fn resolve_fork_source(state: &DaemonState, uid: &str) -> Result<ForkSource, (ErrorCode, String)> {
-    let (engine, transcript_path, workspace_id, task_id, label, tomb_worktree, (model, model_source, effort, effort_source)) =
+    let (engine, transcript_path, workspace_id, task_id, label, tomb_worktree, (model, model_source, effort, effort_source, starting_model, capacity_downgrade_owner_locked)) =
         if let Some(s) = state.sessions.get(uid) {
             (
                 s.session_type.clone(),
@@ -19608,7 +19671,7 @@ fn resolve_fork_source(state: &DaemonState, uid: &str) -> Result<ForkSource, (Er
                 s.task_id.clone(),
                 s.title.clone(),
                 None,
-                (s.model.clone(), s.model_source.clone(), s.effort.clone(), s.effort_source.clone()),
+                (s.model.clone(), s.model_source.clone(), s.effort.clone(), s.effort_source.clone(), s.starting_model.clone().or_else(||s.model.clone()), s.capacity_downgrade_owner_locked),
             )
         } else if let Some(t) = state.recently_exited.iter().rev().find(|t| t.session_uid == uid) {
             (
@@ -19618,7 +19681,7 @@ fn resolve_fork_source(state: &DaemonState, uid: &str) -> Result<ForkSource, (Er
                 t.task_id.clone(),
                 t.label.clone(),
                 t.worktree_path.clone().map(PathBuf::from),
-                (t.model.clone(), t.model_source.clone(), t.effort.clone(), t.effort_source.clone()),
+                (t.model.clone(), t.model_source.clone(), t.effort.clone(), t.effort_source.clone(), t.starting_model.clone().or_else(||t.model.clone()), t.capacity_downgrade_owner_locked),
             )
         } else {
             return Err((
@@ -19664,6 +19727,8 @@ fn resolve_fork_source(state: &DaemonState, uid: &str) -> Result<ForkSource, (Er
         label,
         model,
         model_source,
+        starting_model,
+        capacity_downgrade_owner_locked,
         effort,
         effort_source,
         transcript_file,
@@ -20421,6 +20486,8 @@ fn compose_fork_spawn_params(
         "working_dir": working_dir.to_string_lossy(),
         "env": env,
         "session_type": source.engine,
+        "starting_model": source.starting_model.as_ref().or(source.model.as_ref()),
+        "capacity_downgrade_owner_locked": source.capacity_downgrade_owner_locked,
         "cols": cols,
         "rows": rows,
         "task_id": task_id,
@@ -25702,6 +25769,8 @@ mod tests {
                     org: None,
                     model: None,
                     model_source: None,
+                    starting_model: None,
+                    capacity_downgrade_owner_locked: false,
                     effort: None,
                     effort_source: None,
                     transcript_path: None,
@@ -25958,6 +26027,8 @@ mod tests {
                     org: None,
                     model: None,
                     model_source: None,
+                    starting_model: None,
+                    capacity_downgrade_owner_locked: false,
                     effort: None,
                     effort_source: None,
                     transcript_path: None,
@@ -26165,6 +26236,8 @@ mod tests {
                     org: None,
                     model: None,
                     model_source: None,
+                    starting_model: None,
+                    capacity_downgrade_owner_locked: false,
                     effort: None,
                     effort_source: None,
                     transcript_path: None,
@@ -27996,6 +28069,8 @@ while True:
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             color: None,
@@ -28090,6 +28165,8 @@ while True:
                     label: "src".into(),
                     model: Some("source-m".into()),
                     model_source: None,
+                    starting_model: None,
+                    capacity_downgrade_owner_locked: false,
                     effort: None,
                     effort_source: None,
                     transcript_file: None,
@@ -28100,6 +28177,7 @@ while True:
                 )
                 .unwrap();
                 check("fork", engine, &v, "fork-m", "high");
+                assert_eq!(v["starting_model"], "source-m", "legacy fork keeps original source model");
 
                 let meta = crate::mcp_config::WorkflowMeta { run_id: "run-1", role: "worker" };
                 let (_, tail) = resolve_workflow_spawn_program(
@@ -28215,6 +28293,8 @@ while True:
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             incarnation: None,
@@ -28272,6 +28352,9 @@ while True:
         let mut e4 = e.clone();
         merge_revive_settings(&mut e4, None, [(Some(" gpt-6-astra "), Some("recorded")), (Some("LOW"), None)]);
         assert_eq!(pairs(&e4), (some("gpt-6-astra"), some("recorded"), some("low"), some("explicit")));
+        assert_eq!(e4.starting_model.as_deref(), Some("gpt-6-luna"));
+        assert!(e4.capacity_downgrade_owner_locked);
+        assert!(!e3.capacity_downgrade_owner_locked, "same recorded model is not a manual change");
         // Nothing anywhere stays unset for compose_restore_params to resolve.
         let mut e5 = me("ts-r", "codex");
         merge_revive_settings(&mut e5, Some(&tombstone("ts-r", "codex")), [(None, None), (None, None)]);
@@ -29199,6 +29282,8 @@ while True:
                 org: None,
                 model: None,
                 model_source: None,
+                starting_model: None,
+                capacity_downgrade_owner_locked: false,
                 effort: None,
                 effort_source: None,
                 incarnation: None,
@@ -29312,6 +29397,8 @@ while True:
                 org: Some(org.clone()),
                 model: None,
                 model_source: None,
+                starting_model: None,
+                capacity_downgrade_owner_locked: false,
                 effort: None,
                 effort_source: None,
                 incarnation: None,
@@ -29478,6 +29565,8 @@ while True:
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             incarnation: None,

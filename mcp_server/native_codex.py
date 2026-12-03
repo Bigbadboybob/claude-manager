@@ -31,8 +31,9 @@ from websockets.asyncio.server import unix_serve
 from websockets.exceptions import ConnectionClosed
 
 from mcp_server import control_client
-from mcp_server.codex_state import CodexState
+from mcp_server.codex_capacity import CapacityFork
 from mcp_server.codex_startup import UPDATE_OFF, dismiss_cached_update
+from mcp_server.codex_state import CodexState
 from mcp_server.notifications import (
     NotSubmitted,
     Queue,
@@ -206,6 +207,7 @@ class Relay:
         self.launch_model = model
         self.launch_effort = effort
         self.queue = queue
+        self.capacity_fork = CapacityFork(queue)
         self.upstream = None
         self.frontend = None
         self.attachment = FrontendAttachment()
@@ -675,6 +677,7 @@ class Relay:
                     # A timed-out poll may reply later. Relay-owned IDs never
                     # enter the terminal frontend's RPC namespace.
                     continue
+                self.capacity_fork.complete(request_id, message, self)
                 request = (
                     self.requests.pop(request_id, None)
                     if "result" in message or "error" in message
@@ -772,6 +775,8 @@ class Relay:
                             self.launch_model,
                             self.launch_effort,
                         )
+                    if method == "thread/fork":
+                        message["params"] = await self.capacity_fork.prepare(request_id, message["params"], self)
                     self.requests[request_id] = (method, message.get("params", {}))
                     if method in {
                         "thread/start",
@@ -947,6 +952,16 @@ class Relay:
                         and binding.get("incarnation") == request.get("incarnation")
                         and binding.get("thread_id") == request.get("thread_id"))
 
+            if request.get("op") == "capacity_fork_override":
+                binding = await asyncio.to_thread(control_client.call, "session.interrupt_authority", {})
+                if (binding.get("session_pid") != os.getpid() or request.get("pid") != os.getpid()
+                        or binding.get("incarnation") != request.get("incarnation")):
+                    return
+                async with self.delivery_lock:
+                    result = self.capacity_fork.request(request, self)
+                writer.write(json.dumps(result).encode() + b"\n")
+                await writer.drain()
+                return
             if not await valid_identity():
                 return
 
@@ -1179,7 +1194,7 @@ async def launch(args):
             )
             await relay.connect()
             interrupt_server = await asyncio.start_unix_server(relay.serve_interrupt, interrupt_socket)
-            atomic_write(queue.path / "interrupt-control", {"socket": interrupt_socket, "pid": os.getpid()})
+            atomic_write(queue.path / "interrupt-control", {"socket": interrupt_socket, "pid": os.getpid(), "capacity_fork_override": 1})
             async with unix_serve(
                 relay.serve_frontend,
                 frontend_socket,

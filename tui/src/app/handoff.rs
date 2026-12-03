@@ -84,12 +84,14 @@ impl HandoffForm {
 
     /// What submitting will do, for the dialog and the status line.
     pub(crate) fn effect(&self) -> &'static str {
-        let changed = self.model.value().ok().flatten().is_some_and(|m| Some(m.as_str()) != self.recorded_model.as_deref())
-            || self.model.effort_value().is_some_and(|e| Some(e.as_str()) != self.recorded_effort.as_deref());
+        let model_changed = self.model.value().ok().flatten().is_some_and(|m| Some(m.as_str()) != self.recorded_model.as_deref());
+        let effort_changed = self.model.effort_value().is_some_and(|e| Some(e.as_str()) != self.recorded_effort.as_deref());
         if self.to_engine != self.from_engine {
             "Switch: the agent writes a handoff document, then the new engine takes over"
-        } else if changed {
-            "Restart on the new model/effort, same conversation"
+        } else if model_changed {
+            "Busy session: changing the model restarts it in place and interrupts current work, as A-R does."
+        } else if effort_changed {
+            "Restart on the new effort, same conversation, once idle"
         } else {
             "Same engine and model: rotate to a fresh transcript"
         }
@@ -114,7 +116,7 @@ impl HandoffForm {
 
     pub(crate) fn draw(&self, frame: &mut Frame, area: Rect) {
         let width = 76u16.min(area.width.saturating_sub(4));
-        let height = if self.error.is_some() { 11u16 } else { 9u16 };
+        let height = if self.error.is_some() { 14u16 } else { 12u16 };
         let x = area.x + (area.width.saturating_sub(width)) / 2;
         let y = area.y + (area.height.saturating_sub(height)) / 2;
         let dialog = Rect::new(x, y, width, height.min(area.height));
@@ -157,7 +159,7 @@ impl HandoffForm {
             lines.push(Line::from(Span::styled(format!("  {e}"), Style::default().fg(theme::ATTN))));
         }
         lines.push(Line::from(Span::styled("  Tab field · ←/→ choose · Enter hand off · Esc cancel", dim)));
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap {trim:false}), inner);
     }
 }
 
@@ -173,16 +175,12 @@ impl App {
             self.set_status_msg("Only Claude and Codex sessions can be handed off");
             return;
         }
-        if ts.session.exited {
-            self.set_status_msg("The session is not running; A-R revives it");
-            return;
-        }
         let form = HandoffForm::new(&ts.uid, &ts.label, &ts.session_type, ts.model.as_deref(), ts.effort.as_deref());
         self.input_mode = InputMode::Handoff(form);
     }
 
     pub(super) fn submit_handoff(&mut self, form: HandoffForm) {
-        let Some((_, ts)) = self
+        let Some((workspace, ts)) = self
             .workspaces
             .iter()
             .flat_map(|w| w.sessions.iter().map(move |s| (w, s)))
@@ -197,14 +195,20 @@ impl App {
             return;
         };
         let token = self.host_pool.operator_token_for(&host);
-        let params = form.rpc_params();
+        let mut params = form.rpc_params();
+        if ts.session.exited {
+            let mut fallback = serde_json::to_value(ts.to_manifest_entry()).unwrap_or_else(|_|serde_json::json!({}));
+            fallback["workspace_id"] = serde_json::json!(workspace.id);
+            fallback["worktree_path"] = serde_json::json!(workspace.worktree_path);
+            params["revive_fallback"] = fallback;
+        }
         let effect = form.effect();
         let uid = form.session_uid.clone();
         self.set_status_msg("Handing off…");
         self.run_in_background(Some(format!("handoff:{uid}")), move || {
             let result = crate::client_session::rpc_handoff(&socket, &token, params);
             Box::new(move |app: &mut App| match result {
-                Ok(_) => app.set_status_msg(&format!("{effect}. The session restarts in place and says so in its first message.")),
+                Ok(_) => app.set_status_msg(&format!("Model/handoff request accepted. {effect}")),
                 Err(e) => app.set_status_msg(&format!("Handoff refused: {e}")),
             })
         });
@@ -217,6 +221,20 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn different_model_explains_busy_restart_interruptions() {
+        let mut form = HandoffForm::new("uid", "lane", "codex", Some("gpt-6-astra"), Some("high"));
+        form.model.text = "gpt-6.1-sol".into();
+        assert!(form.effect().contains("interrupts current work, as A-R does"));
+        assert_eq!(form.rpc_params()["to_model"], "gpt-6.1-sol");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|frame|form.draw(frame,frame.area())).unwrap();
+        let rendered: String = terminal.backend().buffer().content.iter().map(|c|c.symbol()).collect();
+        assert!(rendered.contains("interrupts current work"));
+        assert!(rendered.contains("as A-R does."));
+        assert!(rendered.contains("Enter hand off"));
     }
 
     #[test]

@@ -1639,6 +1639,8 @@ impl App {
             org: None,
             model: session.spawn_model.clone(),
             model_source: session.spawn_model_source.clone(),
+            starting_model: session.spawn_model.clone(),
+            capacity_downgrade_owner_locked: false,
             effort: session.spawn_effort.clone(),
             effort_source: session.spawn_effort_source.clone(),
             color: None,
@@ -2456,9 +2458,21 @@ impl App {
             let Some(v) = entry.get(key).and_then(|v| v.as_str()) else { continue };
             let source = entry.get(source_key).and_then(|v| v.as_str()).map(str::to_string);
             let (value, src) = if slot == 0 { (&mut ts.model, &mut ts.model_source) } else { (&mut ts.effort, &mut ts.effort_source) };
-            if value.as_deref() != Some(v) {
+            if value.as_deref() != Some(v) || (source.is_some() && *src != source) {
                 *value = Some(v.to_string());
                 *src = source;
+                changed = true;
+            }
+        }
+        if let Some(model) = entry.get("starting_model").and_then(|v| v.as_str()) {
+            if ts.starting_model.as_deref() != Some(model) {
+                ts.starting_model = Some(model.into());
+                changed = true;
+            }
+        }
+        if let Some(locked) = entry.get("capacity_downgrade_owner_locked").and_then(|v| v.as_bool()) {
+            if ts.capacity_downgrade_owner_locked != locked {
+                ts.capacity_downgrade_owner_locked = locked;
                 changed = true;
             }
         }
@@ -2675,6 +2689,8 @@ impl App {
             managed_by_uid: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             daemon_socket: &socket,
@@ -6189,6 +6205,8 @@ pub(super) mod pending_workflow_events_tests {
             managed_by_uid: None,
             model: Some("test-model"),
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: Some("xhigh"),
             effort_source: None,
             daemon_socket: &sock,
@@ -6675,6 +6693,8 @@ pub(super) mod pending_workflow_events_tests {
             managed_by_uid: None,
             model: Some("test-model"),
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: Some("xhigh"),
             effort_source: None,
             daemon_socket: &mgr_sock,
@@ -6863,6 +6883,8 @@ pub(super) mod pending_workflow_events_tests {
             managed_by_uid: None,
             model: Some("test-model"),
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: Some("xhigh"),
             effort_source: None,
             daemon_socket: &mgr_sock,
@@ -6897,6 +6919,8 @@ pub(super) mod pending_workflow_events_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             transcript_path: None,
@@ -7099,6 +7123,8 @@ pub(super) mod pending_workflow_events_tests {
             managed_by_uid: None,
             model: Some("test-model"),
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: Some("xhigh"),
             effort_source: None,
             daemon_socket: &mgr_sock,
@@ -7132,6 +7158,8 @@ pub(super) mod pending_workflow_events_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             transcript_path: None,
@@ -7332,6 +7360,8 @@ pub(super) mod pending_workflow_events_tests {
             managed_by_uid: None,
             model: Some("test-model"),
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: Some("xhigh"),
             effort_source: None,
             daemon_socket: &mgr_sock,
@@ -7364,6 +7394,8 @@ pub(super) mod pending_workflow_events_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             transcript_path: None,
@@ -7530,6 +7562,8 @@ pub(super) mod pending_workflow_events_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             transcript_path: None,
@@ -7688,6 +7722,8 @@ pub(super) mod pending_workflow_events_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             transcript_path: None,
@@ -7969,6 +8005,8 @@ pub(super) mod pending_workflow_events_tests {
             managed_by_uid: None,
             model: Some("test-model"),
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: Some("xhigh"),
             effort_source: None,
             daemon_socket: &mgr_sock,
@@ -8061,6 +8099,8 @@ pub(super) mod pending_workflow_events_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             transcript_path: None,

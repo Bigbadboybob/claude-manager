@@ -916,7 +916,7 @@ fn lifecycle_refusal(state: &DaemonState, uid: &str) -> Option<String> {
     if let Some(busy) = crate::rotation::busy_message(uid) {
         return Some(busy);
     }
-    if crate::handoff::in_progress(uid) {
+    if crate::handoff::in_progress(uid) && !internal_active(uid) {
         return Some("session handoff is already running".into());
     }
     if !internal_active(uid) && state.resume_claims.contains(&("uid".to_string(), uid.to_string())) {
@@ -1156,6 +1156,26 @@ pub(crate) fn confirm(
     identity_value: &Value,
     confirmed: bool,
 ) -> Result<Value, (ErrorCode, String)> {
+    confirm_with_pick(state_arc, identity_value, confirmed, None)
+}
+
+/// A model handoff owns this uid already. Use A-R's captured identity,
+/// native-background stop/proof sequence and guarded revive for busy Claude.
+pub(crate) fn restart_with_model(state: &Arc<Mutex<DaemonState>>, uid: &str, model: &str, effort: Option<&str>) -> Result<Value, (ErrorCode, String)> {
+    let _internal = internal(uid);
+    let offer = preflight(state, uid);
+    if !matches!(offer["status"].as_str(), Some("normal" | "offer")) {
+        return Err((ErrorCode::Conflict, offer["message"].as_str().unwrap_or("restart preflight unavailable").into()));
+    }
+    confirm_with_pick(state, &offer["identity"], true, Some((model, effort)))
+}
+
+fn confirm_with_pick(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    identity_value: &Value,
+    confirmed: bool,
+    pick: Option<(&str, Option<&str>)>,
+) -> Result<Value, (ErrorCode, String)> {
     if !confirmed {
         return Err((ErrorCode::InvalidParams, "explicit confirmation is required".into()));
     }
@@ -1283,10 +1303,8 @@ pub(crate) fn confirm(
                 if normal_restart { Ok(()) } else { verify_native_stopped(&identity) }
             }
             EffectStep::Revive => {
-                #[cfg(test)]
-                if let Some(result) = tests::fake_revive() { return result; }
                 let _internal = internal(&uid);
-                let revive_params = json!({
+                let mut revive_params = json!({
                     "uid": uid,
                     "workspace_id": identity.workspace_id,
                     "worktree_path": identity.canonical_cwd,
@@ -1294,6 +1312,14 @@ pub(crate) fn confirm(
                     "task_id": identity.task_id,
                     "transcript_id": if identity.native_session_id.is_empty() { Value::Null } else { json!(identity.native_session_id) },
                 });
+                if let Some((model, effort)) = pick {
+                    revive_params["model"] = json!(model);
+                    revive_params["model_source"] = json!("explicit");
+                    revive_params["capacity_downgrade_owner_locked"] = json!(true);
+                    if let Some(effort) = effort { revive_params["effort"] = json!(effort); }
+                }
+                #[cfg(test)]
+                if let Some(result) = tests::fake_revive(&revive_params) { return result; }
                 crate::control::methods::revive_session(state_arc, &revive_params)
                     .map(|_| ())
                     .map_err(|(_, e)| e)
@@ -1429,6 +1455,7 @@ mod tests {
     thread_local! {
         static FAKE: RefCell<Option<FakeEffects>> = const { RefCell::new(None) };
         static HOST_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+        static REVIVE_PARAMS: RefCell<Value> = const { RefCell::new(Value::Null) };
     }
     pub(super) fn fake_roster() -> Option<Roster> { FAKE.with(|f| f.borrow().as_ref().map(|f| f.roster.clone())) }
     pub(super) fn fake_host() -> Option<BackgroundHost> {
@@ -1440,7 +1467,33 @@ mod tests {
     pub(super) fn fail_checkpoint(phase: &str) -> bool { FAKE.with(|f| f.borrow().as_ref().is_some_and(|f| f.fail_phase == Some(phase))) }
     pub(super) fn fake_stop() -> Option<Result<(), String>> { FAKE.with(|f| f.borrow_mut().as_mut().map(|f| { f.stops += 1; if f.fail_stop { Err("injected timeout".into()) } else { Ok(()) } })) }
     pub(super) fn fake_post_stop() -> Option<Result<(), String>> { FAKE.with(|f| f.borrow().as_ref().map(|f| if f.fail_proof { Err("injected unreadable roster".into()) } else { Ok(()) })) }
-    pub(super) fn fake_revive() -> Option<Result<(), String>> { FAKE.with(|f| f.borrow_mut().as_mut().and_then(|f| { f.revives += 1; if f.real_revive { None } else if f.fail_revive { Some(Err("injected revive failure".into())) } else { Some(Ok(())) } })) }
+    pub(super) fn fake_revive(params: &Value) -> Option<Result<(), String>> {
+        REVIVE_PARAMS.with(|v| *v.borrow_mut() = params.clone());
+        FAKE.with(|f| f.borrow_mut().as_mut().and_then(|f| { f.revives += 1; if f.real_revive { None } else if f.fail_revive { Some(Err("injected revive failure".into())) } else { Some(Ok(())) } }))
+    }
+
+    #[test]
+    fn model_restart_uses_background_stop_proof_then_revives_with_the_owner_pick() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "ts-model-background-switch";
+        let state = archived_fixture(uid, dir.path());
+        FAKE.with(|f| *f.borrow_mut() = Some(FakeEffects {
+            roster:Roster { rows:json!([{"kind":"background", "sessionId":"123e4567-e89b-12d3-a456-426614174000", "cwd":dir.path()}]) },
+            host:BackgroundHost { pid:123,start:456,in_session_tree:false },
+            fail_phase:None,fail_stop:false,fail_proof:false,fail_revive:false,real_revive:false,stops:0,revives:0,
+        }));
+        let result = restart_with_model(&state, uid, "claude-sonnet-5-5", Some("high")).unwrap();
+        assert_eq!(result["status"], "revived");
+        FAKE.with(|f| { let f=f.borrow(); let f=f.as_ref().unwrap(); assert_eq!((f.stops,f.revives),(1,1)); });
+        REVIVE_PARAMS.with(|v| {
+            let v=v.borrow(); assert_eq!(v["uid"],uid);
+            assert_eq!(v["model"],"claude-sonnet-5-5"); assert_eq!(v["effort"],"high");
+            assert_eq!(v["model_source"],"explicit"); assert_eq!(v["capacity_downgrade_owner_locked"],true);
+            assert_eq!(v["transcript_id"],"123e4567-e89b-12d3-a456-426614174000");
+        });
+        FAKE.with(|f| *f.borrow_mut()=None);
+        fs::remove_file(receipt_path(uid).unwrap()).unwrap();
+    }
 
     fn archived_fixture(uid: &str, dir: &Path) -> Arc<Mutex<DaemonState>> {
         let mut state = DaemonState::new();

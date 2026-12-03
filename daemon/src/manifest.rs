@@ -381,6 +381,12 @@ pub struct ManifestEntry {
     /// unknown (bash, or recorded before sources were).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_source: Option<String>,
+    /// Immutable model selected at this session lineage's original spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_model: Option<String>,
+    /// A later manual model choice disables automatic capacity model changes.
+    #[serde(default)]
+    pub capacity_downgrade_owner_locked: bool,
     /// The reasoning effort the session runs at, recorded with `model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -1089,6 +1095,8 @@ pub(crate) mod tests {
             continuous_task_id: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             task_id: None,
@@ -1262,6 +1270,8 @@ pub(crate) mod tests {
             continuous_task_id: Some("bug-triage".into()),
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             task_id: None,

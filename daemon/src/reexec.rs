@@ -2318,6 +2318,8 @@ fn adopted_meta_from_record(
         // else from the transcript.
         model: None,
         model_source: None,
+        starting_model: None,
+        capacity_downgrade_owner_locked: false,
         effort: None,
         effort_source: None,
         global_perms: rec.global_perms,
@@ -2524,6 +2526,8 @@ fn swap_exit_tombstone(
         // else from the transcript.
         model: None,
         model_source: None,
+        starting_model: None,
+        capacity_downgrade_owner_locked: false,
         effort: None,
         effort_source: None,
         label: rec.title.clone(),

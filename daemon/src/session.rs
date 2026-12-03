@@ -681,6 +681,10 @@ pub struct SpawnParams {
     /// `explicit`, `task`, `engine_default`, `transcript`, … `None` when
     /// unknown (bash, or recorded before sources were).
     pub model_source: Option<String>,
+    /// Immutable model selected at this session lineage's original spawn.
+    pub starting_model: Option<String>,
+    /// A later manual model choice disables automatic capacity model changes.
+    pub capacity_downgrade_owner_locked: bool,
     /// The reasoning effort the session runs at, recorded with `model`.
     pub effort: Option<String>,
     /// Where `effort` came from (the same sources as `model_source`).
@@ -793,6 +797,8 @@ impl SpawnParams {
             continuous_task_id: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             // Global perms default to off — descendant-only scope is
@@ -1212,6 +1218,10 @@ pub struct DaemonSession {
     /// `explicit`, `task`, `engine_default`, `transcript`, … `None` when
     /// unknown (bash, or recorded before sources were).
     pub model_source: Option<String>,
+    /// Immutable model selected at this session lineage's original spawn.
+    pub starting_model: Option<String>,
+    /// A later manual model choice disables automatic capacity model changes.
+    pub capacity_downgrade_owner_locked: bool,
     /// The reasoning effort the session runs at, recorded with `model`.
     pub effort: Option<String>,
     /// Where `effort` came from (the same sources as `model_source`).
@@ -1554,6 +1564,8 @@ impl DaemonSession {
             continuous_task_id: self.continuous_task_id.clone(),
             model: self.model.clone(),
             model_source: self.model_source.clone(),
+            starting_model: self.starting_model.clone().or_else(|| self.model.clone()),
+            capacity_downgrade_owner_locked: self.capacity_downgrade_owner_locked,
             effort: self.effort.clone(),
             effort_source: self.effort_source.clone(),
             task_id: self.task_id.clone(),
@@ -1660,6 +1672,10 @@ struct PendingSessionInner {
     continuous_task_id: Option<String>,
     model: Option<String>,
     model_source: Option<String>,
+    /// Immutable model selected at this session lineage's original spawn.
+    starting_model: Option<String>,
+    /// A later manual model choice disables automatic capacity model changes.
+    capacity_downgrade_owner_locked: bool,
     effort: Option<String>,
     effort_source: Option<String>,
     /// Global-perms grant, carried SpawnParams → DaemonSession.
@@ -2005,8 +2021,10 @@ impl PendingSession {
                 workflow_run_id: params.workflow_run_id,
                 workflow_role: params.workflow_role,
                 continuous_task_id: params.continuous_task_id,
-                model: params.model,
+                model: params.model.clone(),
                 model_source: params.model_source,
+                starting_model: params.starting_model.clone().or_else(|| params.model.clone()),
+                capacity_downgrade_owner_locked: params.capacity_downgrade_owner_locked,
                 effort: params.effort,
                 effort_source: params.effort_source,
                 global_perms: params.global_perms,
@@ -2079,6 +2097,8 @@ impl PendingSession {
             continuous_task_id,
             model,
             model_source,
+            starting_model,
+            capacity_downgrade_owner_locked,
             effort,
             effort_source,
             global_perms,
@@ -2186,6 +2206,8 @@ impl PendingSession {
             continuous_task_id,
             model,
             model_source,
+            starting_model,
+            capacity_downgrade_owner_locked,
             effort,
             effort_source,
             global_perms,
@@ -2516,6 +2538,10 @@ pub struct AdoptedSessionMeta {
     /// `explicit`, `task`, `engine_default`, `transcript`, … `None` when
     /// unknown (bash, or recorded before sources were).
     pub model_source: Option<String>,
+    /// Immutable model selected at this session lineage's original spawn.
+    pub starting_model: Option<String>,
+    /// A later manual model choice disables automatic capacity model changes.
+    pub capacity_downgrade_owner_locked: bool,
     /// The reasoning effort the session runs at, recorded with `model`.
     pub effort: Option<String>,
     /// Where `effort` came from (the same sources as `model_source`).
@@ -2755,8 +2781,10 @@ impl AdoptedSessionBuild {
             workflow_run_id: meta.workflow_run_id,
             workflow_role: meta.workflow_role,
             continuous_task_id: meta.continuous_task_id,
-            model: meta.model,
+            model: meta.model.clone(),
             model_source: meta.model_source,
+            starting_model: meta.starting_model.clone().or_else(|| meta.model.clone()),
+            capacity_downgrade_owner_locked: meta.capacity_downgrade_owner_locked,
             effort: meta.effort,
             effort_source: meta.effort_source,
             global_perms: meta.global_perms,
@@ -3228,7 +3256,8 @@ impl InputHandle {
         ended_at: Option<f64>,
         error_kind: Option<&str>,
         enter: &[u8],
-        screen_unchanged: impl FnOnce() -> bool,
+        screen_unchanged: impl Fn() -> bool,
+        before_write: impl FnOnce() -> std::io::Result<bool>,
     ) -> std::io::Result<bool> {
         let _unit = crate::writer_gate::unit_permit();
         let gate = self.session_uid.as_deref().map(crate::continuous::retirement::gate);
@@ -3243,6 +3272,7 @@ impl InputHandle {
         {
             return Ok(false);
         }
+        if !before_write()? || !screen_unchanged() { return Ok(false); }
         let token = crate::agent_state::unix_now();
         {
             let mut cell = self.agent_state.lock().unwrap_or_else(|p| p.into_inner());

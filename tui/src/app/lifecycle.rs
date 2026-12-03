@@ -52,6 +52,8 @@ pub(crate) fn remote_revive_entry(
         org: None,
         model: None,
         model_source: None,
+        starting_model: None,
+        capacity_downgrade_owner_locked: false,
         effort: None,
         effort_source: None,
         transcript_path: None,
@@ -177,6 +179,8 @@ pub(crate) fn attach_via_daemon(
         managed_by_uid: None,
         model: None,
         model_source: None,
+        starting_model: None,
+        capacity_downgrade_owner_locked: false,
         effort: None,
         effort_source: None,
         daemon_socket: &daemon_socket,
@@ -376,6 +380,7 @@ pub(crate) fn try_spawn_via_daemon_with_deps(
     effort: Option<&str>,
     effort_source: Option<&str>,
     managed_by_uid: Option<&str>,
+    lineage: Option<&cm_daemon::manifest::ManifestEntry>,
 ) -> Option<anyhow::Result<Session>> {
     // 10f: daemon-eligibility is now driven solely by
     // session_type. Pre-flip a `CM_USE_DAEMON_SOCKET` opt-in
@@ -540,6 +545,8 @@ pub(crate) fn try_spawn_via_daemon_with_deps(
         workflow_role,
         global_perms,
         model: resolved_model.as_deref(),
+        starting_model: lineage.and_then(|e|e.starting_model.as_deref().or(e.model.as_deref())).or(model).or(resolved_model.as_deref()),
+        capacity_downgrade_owner_locked: lineage.is_some_and(|e|e.capacity_downgrade_owner_locked),
         model_source: match (model, resolved_model.is_some()) {
             (_, false) => None,
             (Some(_), true) => model_source,
@@ -783,6 +790,7 @@ impl App {
             effort,
             effort_source,
             managed_by_uid,
+            None,
         )
     }
 
@@ -2441,6 +2449,8 @@ impl App {
             org: None,
             model: s.spawn_model.clone(),
             model_source: s.spawn_model_source.clone(),
+            starting_model: s.spawn_model.clone(),
+            capacity_downgrade_owner_locked: false,
             effort: s.spawn_effort.clone(),
             effort_source: s.spawn_effort_source.clone(),
             color: None,
@@ -6198,6 +6208,8 @@ mod slice_12e_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             transcript_path: None,
@@ -6230,6 +6242,8 @@ mod slice_12e_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             transcript_path: None,
@@ -8378,6 +8392,8 @@ pub(crate) mod revive_session_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             color: None,

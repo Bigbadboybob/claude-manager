@@ -2556,7 +2556,7 @@ fn dispatch_session_handoff(state: &Arc<Mutex<DaemonState>>, req: &Request) -> R
     let wait = p.get("wait_secs").and_then(serde_json::Value::as_u64).map(std::time::Duration::from_secs);
     let mut request = handoff_request(p, origin, now);
     request.requested_by = requested_by;
-    match crate::handoff::request(state, &uid, request, wait) {
+    match crate::handoff::request_with_revive(state, &uid, request, wait, p.get("revive_fallback")) {
         Ok(v) => Response::ok(req.id.clone(), v),
         Err((code, message)) => Response::err(req.id.clone(), code, message),
     }

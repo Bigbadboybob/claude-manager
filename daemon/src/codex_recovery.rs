@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
+mod control;
+
 /// `[codex_recovery]` in daemon.toml. Capacity backoff is measured from each
 /// failed turn, not from daemon startup or an earlier attempt. Lost continuation
 /// recovery keeps its existing immediate, single-attempt policy.
@@ -64,15 +66,39 @@ fn active() -> &'static Mutex<HashSet<String>> {
     ACTIVE.get_or_init(Default::default)
 }
 
+fn deadlines() -> &'static Mutex<HashMap<String, f64>> {
+    static DEADLINES: OnceLock<Mutex<HashMap<String, f64>>> = OnceLock::new();
+    DEADLINES.get_or_init(Default::default)
+}
+
+pub(crate) fn busy_message(state: &DaemonState, uid: &str) -> Option<String> {
+    let now = crate::agent_state::unix_now();
+    let persisted = state.daemon_sessions_path.as_ref().and_then(|base| receipt_path(base, uid))
+        .and_then(|path| load(&path).ok().flatten())
+        .filter(|r| matches!(r.phase.as_str(), "claimed" | "submitted") && now < r.claimed_at + FORK_BIND_SECS + 7.0)
+        .map(|r| r.claimed_at + FORK_BIND_SECS + 7.0);
+    if !in_progress(uid) && persisted.is_none() { return None; }
+    let deadline = deadlines().lock().unwrap_or_else(|p| p.into_inner()).get(uid).copied().or(persisted);
+    let seconds = deadline.map(|at| (at - now).max(1.0).ceil() as u64).unwrap_or(1);
+    Some(format!("recovery fork in progress, retry in {seconds}s"))
+}
+
 pub(crate) fn in_progress(uid: &str) -> bool {
     active().lock().unwrap_or_else(|p| p.into_inner()).contains(uid)
 }
 
 struct Permit { uid: String, held: bool }
+#[cfg(test)]
+pub(crate) fn test_with_permit(uid: &str, body: impl FnOnce()) {
+    active().lock().unwrap().insert(uid.into());
+    let _permit = Permit { uid:uid.into(), held:false };
+    body();
+}
 impl Drop for Permit {
     fn drop(&mut self) {
         if self.held { crate::rotation::unhold(&self.uid, crate::rotation::HoldOwner::CodexRecovery); }
         active().lock().unwrap_or_else(|p| p.into_inner()).remove(&self.uid);
+        deadlines().lock().unwrap_or_else(|p| p.into_inner()).remove(&self.uid);
     }
 }
 
@@ -89,7 +115,7 @@ fn fork_of(source: &str, target: &str) -> bool {
         to["forked_from_id"].as_str().or_else(|| to["forkedFromId"].as_str()) == Some(id))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Receipt {
     version: u32,
     source_transcript: String,
@@ -108,6 +134,35 @@ struct Receipt {
     alert_reason: Option<String>,
     #[serde(default)]
     alert_id: Option<String>,
+    #[serde(default)]
+    current_model: Option<String>,
+    #[serde(default)]
+    starting_model: Option<String>,
+    #[serde(default)]
+    prior_model_source: Option<String>,
+    #[serde(default)]
+    requested_model: Option<String>,
+    #[serde(default)]
+    model_request_id: Option<String>,
+    #[serde(default)]
+    model_phase: String,
+    #[serde(default)]
+    turn_seq: u64,
+    #[serde(default)]
+    model_changes: Vec<ModelChange>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ModelChange {
+    from: String,
+    to: String,
+    starting_model: String,
+    prior_source: Option<String>,
+    at: f64,
+    attempt: u32,
+    #[serde(default)]
+    source_transcript: String,
+    target_transcript: String,
 }
 
 fn first_attempt() -> u32 { 1 }
@@ -125,7 +180,7 @@ fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
     match std::fs::read(path) {
         Ok(bytes) => {
             let receipt: Receipt = serde_json::from_slice(&bytes)?;
-            if !matches!(receipt.version, 1 | 2) || !receipt.claimed_at.is_finite()
+            if !matches!(receipt.version, 1 | 2 | 3) || !receipt.claimed_at.is_finite()
                 || !(1..=3).contains(&receipt.attempts)
                 || receipt.failure_at.is_some_and(|at| !at.is_finite())
             {
@@ -146,7 +201,10 @@ fn save(path: &Path, receipt: &Receipt) -> std::io::Result<()> {
 pub(crate) fn status(base: &Path, uid: &str) -> Option<serde_json::Value> {
     let receipt = load(&receipt_path(base, uid)?).ok()??;
     Some(serde_json::json!({"phase": receipt.phase, "attempts": receipt.attempts,
-        "reason": receipt.reason, "error_kind": receipt.error_kind}))
+        "reason": receipt.reason, "error_kind": receipt.error_kind,
+        "current_model":receipt.current_model, "starting_model":receipt.starting_model,
+        "requested_model":receipt.requested_model, "model_phase":receipt.model_phase,
+        "model_changes":receipt.model_changes}))
 }
 
 /// Only a completed, post-attempt turn rearms the episode. Another failure can
@@ -215,6 +273,12 @@ struct Target {
     messaging_root: PathBuf,
     label: String,
     config: Config,
+    model: Option<String>,
+    starting_model: Option<String>,
+    model_source: Option<String>,
+    owner_locked: bool,
+    pid: libc::pid_t,
+    incarnation: Option<u64>,
     state: Weak<Mutex<DaemonState>>,
     _permit: Option<Permit>,
 }
@@ -230,7 +294,7 @@ pub(crate) fn tick(state: &Arc<Mutex<DaemonState>>) {
         st.sessions.iter().filter_map(|(uid, s)| {
             if s.session_type != "codex" || s.last_exit.kernel_set()
                 || s.workflow_run_id.is_some() || s.continuous_task_id.is_some()
-                || crate::rotation::in_progress(uid) || crate::handoff::in_progress(uid)
+                || crate::rotation::in_progress(uid) || crate::handoff::pending(uid)
                 || crate::claude_recovery::admission_blocked(uid)
                 || in_progress(uid)
             { return None; }
@@ -251,6 +315,9 @@ pub(crate) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 cols: s.last_cols, rows: s.last_rows, captured: Instant::now(),
                 messaging_root: st.messaging_root.clone(),
                 label: s.title.clone(), config: st.config.codex_recovery.clone(),
+                model:s.model.clone(), starting_model:s.starting_model.clone().or_else(||s.model.clone()),
+                model_source:s.model_source.clone(), owner_locked:s.capacity_downgrade_owner_locked,
+                pid:s.pid, incarnation:s.holder_incarnation,
                 state: Arc::downgrade(state), _permit: Some(Permit { uid: uid.clone(), held: false }),
             })
         }).collect()
@@ -279,6 +346,10 @@ fn stop_and_alert(target: &Target, receipt: &mut Receipt, why: &str) -> std::io:
         "Codex recovery stopped for {} (uid {}): provider capacity refusal ({}) after {} native /fork attempts. {}. Automatic recovery is held until a later successful completed turn.",
         target.label, target.uid, receipt.error_kind.as_deref().unwrap_or("provider capacity refusal"),
         receipt.attempts, receipt.alert_reason.as_deref().unwrap_or(why));
+    let history = receipt.model_changes.iter().map(|c|format!("{} → {}",c.from,c.to)).collect::<Vec<_>>().join(", ");
+    let message = format!("{message} Current model: {}; started on {}; model recovery: {} ({} confirmed downgrade(s): {}).",
+        target.model.as_deref().unwrap_or("unknown"), receipt.starting_model.as_deref().unwrap_or("unknown"),
+        receipt.model_phase, receipt.model_changes.len(), history);
     // Reconcile a crash after the queue persisted but before this receipt did.
     let pending = crate::owner_attention::snapshot(&st).map_err(std::io::Error::other)?;
     let id = if let Some(alert) = pending.get(&target.uid).filter(|a| a.message == message) {
@@ -297,15 +368,77 @@ fn step(target: Target) -> std::io::Result<()> {
     step_at(target, crate::agent_state::unix_now())
 }
 
+fn confirm_model(target: &Target, receipt: &mut Receipt) -> std::io::Result<bool> {
+    let Some(model) = receipt.requested_model.clone().filter(|_| receipt.model_phase != "downgrade_unavailable") else { return Ok(true); };
+    let Some(proof) = control::call(&target.messaging_root, &target.uid, target.pid,
+        &control::request(target, receipt, "status"))? else { return Ok(false); };
+    let thread = crate::session::transcript_id_from_path(&target.transcript);
+    if proof["status"] != "confirmed" || proof["model"].as_str() != Some(model.as_str())
+        || proof["thread_id"].as_str() != thread.as_deref() { return Ok(false); }
+    if let Some(state) = target.state.upgrade() {
+        let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = st.sessions.get_mut(&target.uid) else { return Ok(false); };
+        if session.pid != target.pid || session.holder_incarnation != target.incarnation
+            || session.capacity_downgrade_owner_locked
+            || (session.model != receipt.current_model && session.model.as_deref() != Some(model.as_str())) {
+            return Ok(false);
+        }
+        session.starting_model = session.starting_model.clone().or_else(||receipt.starting_model.clone());
+        session.model = Some(model.clone());
+        session.model_source = Some(crate::models::ModelSource::CapacityDowngrade.as_str().into());
+        let entry = serde_json::to_value(session.to_manifest_entry())?;
+        st.persist_sessions_best_effort();
+        st.manifest_watcher.broadcast(crate::manifest::ManifestDiff::Updated { uid:target.uid.clone(), entry });
+    }
+    if receipt.model_phase != "confirmed" {
+        receipt.model_changes.push(ModelChange {
+            from:receipt.current_model.clone().unwrap_or_default(), to:model.clone(),
+            starting_model:receipt.starting_model.clone().unwrap_or_default(), prior_source:receipt.prior_model_source.clone(),
+            at:crate::agent_state::unix_now(), attempt:receipt.attempts, target_transcript:target.transcript.clone(),
+            source_transcript:receipt.source_transcript.clone(),
+        });
+    }
+    receipt.model_phase = "confirmed".into();
+    receipt.current_model = Some(model);
+    Ok(true)
+}
+
+fn model_notice(receipt: &Receipt, limit: u32) -> String {
+    let current = receipt.current_model.as_deref().unwrap_or("unknown");
+    let starting = receipt.starting_model.as_deref().unwrap_or("unknown");
+    let change = receipt.model_changes.last().filter(|c|
+        receipt.model_phase == "confirmed" && Some(c.target_transcript.as_str()) == receipt.target_transcript.as_deref());
+    let outcome = if let Some(change) = change {
+        format!("model {} → {current}",change.from)
+    } else {
+        let why = match receipt.model_phase.as_str() {
+            "owner_locked" => "a later manual model choice is protected",
+            "unknown_model" => "unknown model tier",
+            "downgrade_unavailable" => "launcher capability unavailable; a normal restart/resume loads the new launcher",
+            _ => "starting-model or Terra floor",
+        };
+        format!("model {current} unchanged ({why})")
+    };
+    format!(" Capacity recovery attempt {}/{}: {outcome} (started on {starting}). Confirmed model changes persist; no automatic restoration.",receipt.attempts,limit)
+}
+
 fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
     if !target.config.enabled { return Ok(()); }
     let mut previous = None;
+    let mut model_changes = Vec::new();
     if let Some(mut receipt) = load(&target.receipt)? {
+        model_changes = receipt.model_changes.clone();
         if matches!(receipt.phase.as_str(), "claimed" | "submitted" | "write_failed_or_uncertain")
             && target.transcript != receipt.source_transcript
             && fork_of(&receipt.source_transcript, &target.transcript)
         {
             // A fresh thread binding is the receipt, never PTY repaint alone.
+            if !confirm_model(&target, &mut receipt)? {
+                if now >= receipt.claimed_at + FORK_BIND_SECS {
+                    stop_and_alert(&target, &mut receipt, "fork bound but the requested model was not confirmed")?;
+                }
+                return Ok(());
+            }
             receipt.phase = "forked".into();
             receipt.target_transcript = Some(target.transcript.clone());
             save(&target.receipt, &receipt)?;
@@ -323,7 +456,10 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
                 Reason::LostContinuation => "a lost provider continuation",
                 Reason::Capacity => "a provider capacity refusal; the conversation is retained",
             };
-            let body = format!("{marker} CM automatically ran native /fork after {cause} (attempt {}). Your CM identity, task and workspace are unchanged. Reconcile the retained conversation, board, inbox and any in-flight work, then continue the interrupted request. Verify prior side effects before repeating them.", receipt.attempts);
+            let model = if receipt.reason == Reason::Capacity {
+                model_notice(&receipt, target.config.limit())
+            } else { String::new() };
+            let body = format!("{marker} CM automatically ran native /fork after {cause} (attempt {}).{model} Your CM identity, task and workspace are unchanged. Reconcile the retained conversation, board, inbox and any in-flight work, then continue the interrupted request. Verify prior side effects before repeating them.", receipt.attempts);
             crate::notifications::publish(&target.messaging_root, &target.uid, &id,
                 "codex-recovery", &body, &marker)?;
             receipt.phase = "resume_queued".into();
@@ -431,26 +567,38 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
     }
     // Do not wait out a draft: leave the error visible for the operator.
     if target.input.operator_quiet_for().is_some_and(|gap| gap.as_secs() < 2) { return Ok(()); }
-    let mut receipt = Receipt { version: 2, source_transcript: target.transcript,
+    let requested_model = (cause == Reason::Capacity && !target.owner_locked).then(|| {
+        crate::models::capacity_downgrade(target.model.as_deref()?, target.starting_model.as_deref()?).map(str::to_owned)
+    }).flatten();
+    let model_phase = if cause != Reason::Capacity { "not_capacity" } else if requested_model.is_some() { "claimed" } else if target.owner_locked { "owner_locked" }
+        else if target.model.as_deref().is_none_or(|m| !crate::models::CODEX_CAPACITY_LADDER.contains(&m))
+            || target.starting_model.as_deref().is_none_or(|m| !crate::models::CODEX_CAPACITY_LADDER.contains(&m)) { "unknown_model" }
+        else { "unchanged_floor" };
+    let mut receipt = Receipt { version: 3, source_transcript: target.transcript.clone(),
         claimed_at: now, phase: "claimed".into(), target_transcript: None,
         attempts: attempts + 1, reason: cause, error_kind: target.agent.detail.error_kind.clone(),
-        failure_at: target.agent.last_turn.ended_at, alert_reason: None, alert_id: None };
+        failure_at: target.agent.last_turn.ended_at, alert_reason: None, alert_id: None,
+        model_request_id:requested_model.as_ref().map(|_|format!("capacity-{}-{}",target.uid,(now*1e6) as u64)),
+        requested_model, model_phase:model_phase.into(), current_model:target.model.clone(),
+        starting_model:target.starting_model.clone(), prior_model_source:target.model_source.clone(),
+        model_changes, turn_seq:target.agent.turn_seq };
     if let Some(state) = target.state.upgrade() {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.restarting || !st.config.codex_recovery.enabled
+        if st.restarting || !st.config.codex_recovery.enabled || crate::handoff::pending(&target.uid)
             || !crate::rotation::hold(&st, &target.uid, crate::rotation::HoldOwner::CodexRecovery) {
             return Ok(());
         }
         if let Some(permit) = target._permit.as_mut() { permit.held = true; }
     }
     save(&target.receipt, &receipt)?;
+    deadlines().lock().unwrap_or_else(|p|p.into_inner()).insert(target.uid.clone(), now + FORK_BIND_SECS + 7.0);
     let path = target.receipt.clone();
     let uid = target.uid.clone();
     let enter = crate::workflow::pty_tracker::enter_bytes_for_mode(mode.unwrap()).to_vec();
     let spawn_path = path.clone();
     let mut spawn_failure = receipt.clone();
     let spawned = std::thread::Builder::new().name(format!("cm-codex-recovery-{uid}")).spawn(move || {
-        let _permit = target._permit;
+        let _permit = target._permit.take();
         eprintln!("cm-daemon: Codex recovery {uid}: {:?}; native /fork attempt {} (error {:?})",
             receipt.reason, receipt.attempts, receipt.error_kind);
         let result = (|| {
@@ -461,6 +609,16 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
                 target.agent.detail.error_kind.as_deref(), &enter, || {
                     let now = target.fanout.snapshot_since(Some(snapshot.cursor));
                     !now.closed && now.cursor == snapshot.cursor
+                }, || {
+                    if receipt.requested_model.is_none() { return Ok(true); }
+                    match control::call(&target.messaging_root, &uid, target.pid, &control::request(&target, &receipt, "arm")) {
+                        Ok(None) => receipt.model_phase = "downgrade_unavailable".into(),
+                        Ok(Some(reply)) if reply["status"] == "armed" => receipt.model_phase = "armed".into(),
+                        Ok(Some(_)) => { receipt.model_phase = "refused".into(); save(&path, &receipt)?; return Ok(false); },
+                        Err(error) => { receipt.model_phase = "arm_uncertain".into(); save(&path, &receipt)?; return Err(error); },
+                    }
+                    save(&path, &receipt)?;
+                    Ok(true)
                 })
         })();
         receipt.phase = match result {
@@ -528,7 +686,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap(); let p = d.path().join("receipt.json");
         let r = Receipt { version:1, source_transcript:"old".into(), claimed_at:101.0,
             phase:"claimed".into(), target_transcript:None, attempts:1, reason:Reason::LostContinuation,
-            error_kind:None, failure_at:None, alert_reason:None, alert_id:None };
+            error_kind:None, failure_at:None, alert_reason:None, alert_id:None, ..Receipt::default() };
         save(&p, &r).unwrap();
         let loaded = load(&p).unwrap().unwrap();
         let mut a = failed(); assert!(!successful_since(&a, &loaded));
@@ -573,7 +731,108 @@ mod tests {
             transcript:"old.jsonl".into(), agent, input, fanout,
             cols:160, rows:24,captured:Instant::now(),messaging_root:dir.into(),
             label:"Capacity test".into(), config:Config { backoff_secs:[0,0,0], ..Config::default() },
+            model:None, starting_model:None, model_source:None, owner_locked:false, pid:0, incarnation:None,
             state:Weak::new(),_permit:None }, writes)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn downgrade_history_requires_relay_confirmation_of_the_exact_new_thread_and_model() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        target.pid = std::process::id() as libc::pid_t;
+        target.transcript = d.path().join("11111111-2222-3333-4444-555555555555.jsonl").to_string_lossy().into_owned();
+        let mut r = capacity_receipt("submitted", 1, 100.0);
+        r.current_model = Some("gpt-6-astra".into()); r.starting_model = r.current_model.clone();
+        r.requested_model = Some("gpt-6.1-sol".into()); r.model_request_id = Some("proof".into());
+        r.model_phase = "armed".into();
+        let registry = crate::notifications::directory(d.path(), &target.uid);
+        std::fs::create_dir_all(&registry).unwrap();
+        let path = d.path().join("relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::fs::write(registry.join("interrupt-control"), json!({"socket":path,"capacity_fork_override":1}).to_string()).unwrap();
+        let server = std::thread::spawn(move || {
+            for (model, thread) in [("wrong", "11111111-2222-3333-4444-555555555555"),
+                                    ("gpt-6.1-sol", "wrong"),
+                                    ("gpt-6.1-sol", "11111111-2222-3333-4444-555555555555"),
+                                    ("gpt-6.1-sol", "11111111-2222-3333-4444-555555555555")] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream); let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let reply = json!({"status":"confirmed","model":model,"thread_id":thread});
+                writeln!(reader.get_mut(), "{reply}").unwrap();
+            }
+        });
+        assert!(!confirm_model(&target, &mut r).unwrap()); assert!(r.model_changes.is_empty());
+        assert!(!confirm_model(&target, &mut r).unwrap()); assert!(r.model_changes.is_empty());
+        assert!(confirm_model(&target, &mut r).unwrap());
+        assert_eq!(r.model_changes.len(), 1);
+        assert_eq!(r.model_changes[0].from, "gpt-6-astra");
+        assert_eq!(r.model_changes[0].to, "gpt-6.1-sol");
+        assert_eq!(r.current_model.as_deref(), Some("gpt-6.1-sol"));
+        assert!(confirm_model(&target, &mut r).unwrap()); assert_eq!(r.model_changes.len(), 1);
+        r.target_transcript = Some(target.transcript.clone());
+        let notice = model_notice(&r, 3);
+        assert!(notice.contains("attempt 1/3"));
+        assert!(notice.contains("gpt-6-astra → gpt-6.1-sol"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_restart_does_not_forget_the_bounded_submitted_fork_guard() {
+        let d = tempfile::tempdir().unwrap();
+        let mut state = DaemonState::new();
+        let base = d.path().join("sessions.json");
+        state.daemon_sessions_path = Some(base.clone());
+        let uid = "persisted-model-fork";
+        let path = receipt_path(&base, uid).unwrap();
+        let mut r = capacity_receipt("submitted", 1, crate::agent_state::unix_now());
+        save(&path, &r).unwrap();
+        assert!(busy_message(&state, uid).unwrap().contains("recovery fork in progress, retry in"));
+        r.claimed_at -= 38.0; save(&path, &r).unwrap();
+        assert!(busy_message(&state, uid).is_none(), "uncertain submission is not an unbounded lifecycle lock");
+    }
+
+    #[test]
+    fn first_capacity_attempt_requests_a_downgrade_and_old_launchers_record_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, writes) = capacity_fixture(d.path(), "capacity-model-first");
+        target.model = Some("gpt-6-astra".into());
+        target.starting_model = target.model.clone();
+        target.model_source = Some("explicit".into());
+        step(target).unwrap();
+        let receipt = submitted(d.path());
+        assert_eq!(receipt.attempts, 1);
+        assert_eq!(receipt.requested_model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(receipt.current_model.as_deref(), Some("gpt-6-astra"));
+        assert_eq!(receipt.prior_model_source.as_deref(), Some("explicit"));
+        assert_eq!(receipt.model_phase, "downgrade_unavailable");
+        assert!(receipt.model_changes.is_empty(), "unavailable is not a confirmed model change");
+        assert_eq!(writes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn later_owner_choice_keeps_same_model_recovery_and_history_across_rearming() {
+        let d = tempfile::tempdir().unwrap();
+        let mut old = capacity_receipt("rearmed", 3, 1.0);
+        old.model_changes.push(ModelChange {
+            from:"gpt-6-astra".into(), to:"gpt-6.1-sol".into(), starting_model:"gpt-6-astra".into(),
+            prior_source:Some("explicit".into()), at:1.0, attempt:1, source_transcript:"old".into(), target_transcript:"fork".into(),
+        });
+        save(&d.path().join("receipt.json"), &old).unwrap();
+        let (mut target, writes) = capacity_fixture(d.path(), "capacity-owner-lock");
+        target.owner_locked = true;
+        target.model = Some("gpt-6.1-sol".into());
+        target.starting_model = Some("gpt-6.1-sol".into());
+        step(target).unwrap();
+        let r = submitted(d.path());
+        assert_eq!(r.attempts, 1, "successful episode rearms budget");
+        assert_eq!(r.model_phase, "owner_locked");
+        assert!(r.requested_model.is_none());
+        assert_eq!(r.model_changes.len(), 1);
+        assert_eq!(writes.lock().unwrap().len(), 2, "same-model recovery remains available");
     }
 
     #[test]
@@ -627,7 +886,7 @@ mod tests {
         Receipt { version:2, source_transcript:"old.jsonl".into(), claimed_at,
             phase:phase.into(), target_transcript:Some("fork.jsonl".into()), attempts,
             reason:Reason::Capacity, error_kind:Some("serverOverloaded".into()),
-            failure_at:Some(claimed_at-1.0), alert_reason:None, alert_id:None }
+            failure_at:Some(claimed_at-1.0), alert_reason:None, alert_id:None, ..Receipt::default() }
     }
 
     #[test]
@@ -918,7 +1177,7 @@ mod tests {
             if condition == 0 { target.input.stamp_operator_input_at(Instant::now()); }
             if condition == 2 { target.input.test_agent_state().lock().unwrap().note_input(crate::agent_state::unix_now()); }
             assert!(!target.input.write_codex_recovery_fork(target.captured, target.agent.turn_seq,
-                target.agent.last_turn.ended_at, Some("other"), b"\r", || condition != 1).unwrap());
+                target.agent.last_turn.ended_at, Some("other"), b"\r", || condition != 1, || Ok(true)).unwrap());
             assert!(writes.lock().unwrap().is_empty());
         }
     }

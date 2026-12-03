@@ -1,9 +1,9 @@
 # Codex capacity downgrade and manual model switching
 
-Status: recommended defaults for Owner confirmation; implementation has not started.
+Status: defaults confirmed by Swarm-Coord on 2026-12-03 at 21:34Z; implementation in progress.
 Base: `ae4af3d102397520ef3c0f9dc42c447157d8cd97` (`origin/main`). No deployment is authorized.
 
-## Decisions to confirm
+## Confirmed defaults
 
 | Question | Recommended default |
 |---|---|
@@ -87,7 +87,12 @@ task, workspace and resumed conversation. Apply the same A-R exclusions for
 workflow and scheduler-owned continuous sessions, and the same background-work
 and interruption semantics. This supersedes the narrower proposal to admit
 only clean `serverOverloaded`/`previous_response_not_found` failures; do not
-generally relax rotation's boundary rules. A-e must say: **"Busy session: changing
+generally relax rotation's boundary rules. Busy Codex restarts leave the resumed
+conversation ready for Owner input, without requiring a successful provider turn
+or rolling back the selected model on a provider error. Busy Claude model changes
+reuse A-R's native background preflight, stop/proof sequence and guarded revive.
+Exited rows use the revive composer with the selected model; the viewer supplies
+its retained row when the daemon lacks it. A-e must say: **"Busy session: changing
 the model restarts it in place and interrupts current work, as A-R does."**
 
 Serialize admission with recovery's `in_progress`/`Permit` and lifecycle holds.

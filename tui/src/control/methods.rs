@@ -3174,6 +3174,8 @@ mod tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             color: None,

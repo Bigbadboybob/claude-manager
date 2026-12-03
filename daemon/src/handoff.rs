@@ -252,6 +252,13 @@ pub fn in_progress(uid: &str) -> bool {
     registry().lock().unwrap_or_else(|p| p.into_inner()).running.contains(uid)
 }
 
+/// Called under DaemonState, like recovery admission. A queued manual choice
+/// wins over a later automatic capacity attempt, even before its worker starts.
+pub(crate) fn pending(uid: &str) -> bool {
+    let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+    reg.running.contains(uid) || reg.queue.iter().any(|q| q.uid == uid)
+}
+
 /// A failed handoff: recorded, and Owner is alerted when it left the uid not
 /// running.
 /// `killed_by` on the `Exited` viewers get when a handoff leaves the session
@@ -357,8 +364,37 @@ fn finish(uid: &str, phase: &'static str, outcome: String) {
 /// (`req.now`: check the boundary now, without the idle and Owner-quiet
 /// waits, and refuse if it fails). Returns the queued record.
 pub fn request(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, req: Request, wait: Option<Duration>) -> MethodResult {
+    request_with_revive(state_arc, uid, req, wait, None)
+}
+
+/// An exited row can change model through the same revive composer as A-R.
+/// The operator viewer may supply its retained row when the host lost it.
+pub fn request_with_revive(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, req: Request, wait: Option<Duration>, revive_fallback: Option<&Value>) -> MethodResult {
+    // Keep admission and queue insertion atomic with recovery's reservation.
+    let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+    if !state.sessions.contains_key(uid) && req.to_model.is_some() {
+        let entry = state.workspaces.values().flat_map(|w| &w.sessions).find(|e| e.uid == uid);
+        let tomb = state.exited_tombstone(uid);
+        let engine = entry.map(|e|e.session_type.as_str()).or_else(||tomb.map(|t|t.session_type.as_str()))
+            .or_else(||revive_fallback.and_then(|v|v["session_type"].as_str()))
+            .ok_or((ErrorCode::NotFound, format!("no retained session '{uid}' to revive")))?;
+        let model = entry.and_then(|e|e.model.as_deref()).or_else(||tomb.and_then(|t|t.model.as_deref()))
+            .or_else(||revive_fallback.and_then(|v|v["model"].as_str()));
+        let p = plan(engine, model, None, &req).map_err(|why|(ErrorCode::InvalidParams,why))?;
+        if !changes_model(&p, model) {
+            return Err((ErrorCode::Conflict, "an exited session can change model on the same engine; use A-R to revive without a change".into()));
+        }
+        if let Some(why) = crate::codex_recovery::busy_message(&state, uid) { return Err((ErrorCode::Conflict,why)); }
+        let mut params = revive_fallback.filter(|v|v.is_object()).cloned().unwrap_or_else(||json!({}));
+        params["uid"] = json!(uid);
+        params["model"] = json!(p.to_model);
+        params["model_source"] = json!("explicit");
+        params["capacity_downgrade_owner_locked"] = json!(true);
+        if let Some(effort) = p.to_effort { params["effort"] = json!(effort); }
+        drop(state);
+        return crate::control::methods::revive_session(state_arc, &params);
+    }
     let plan = {
-        let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         let sess = state
             .sessions
             .get(uid)
@@ -377,8 +413,11 @@ pub fn request(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, req: Request, wai
         }
         let plan = plan(&sess.session_type, sess.model.as_deref(), sess.effort.as_deref(), &req)
             .map_err(|e| (ErrorCode::InvalidParams, e))?;
+        if let Some(why) = crate::codex_recovery::busy_message(&state, uid) {
+            return Err((ErrorCode::Conflict, why));
+        }
         if req.now {
-            boundary(&state, uid, &req).map_err(|why| (ErrorCode::Conflict, format!("not at a safe boundary: {why}")))?;
+            admission(&state, uid, &req, &plan).map_err(|why| (ErrorCode::Conflict, format!("not at a safe boundary: {why}")))?;
         }
         plan
     };
@@ -428,6 +467,7 @@ pub fn request(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, req: Request, wai
         reg.queue.push_back(Queued { uid: uid.into(), req, plan, until });
     }
     drop(reg);
+    drop(state);
     tick(state_arc);
     Ok(json!({ "ok": true, "session_uid": uid, "queued": true, "handoff": out }))
 }
@@ -519,6 +559,30 @@ fn boundary(state: &DaemonState, uid: &str, req: &Request) -> Result<(), String>
     )
 }
 
+fn changes_model(plan: &Plan, current: Option<&str>) -> bool {
+    plan.kind == Kind::Repick && plan.to_model.as_deref().is_some_and(|m| Some(m) != current)
+}
+
+/// A different model has A-R's forced-restart semantics outside an idle
+/// boundary. Effort changes, engine switches and rotations still wait safely.
+fn admission(state: &DaemonState, uid: &str, req: &Request, plan: &Plan) -> Result<(), String> {
+    let session = state.sessions.get(uid).ok_or("session is no longer live")?;
+    if session.workflow_run_id.is_some() { return Err("workflow participants are driven by their run".into()); }
+    if session.continuous_task_id.is_some() { return Err("continuous sessions are scheduler-owned".into()); }
+    if let Some(why) = crate::codex_recovery::busy_message(state, uid) { return Err(why); }
+    if changes_model(plan, session.model.as_deref()) {
+        if state.restarting { return Err("daemon restart is in progress".into()); }
+        if crate::rotation::in_progress(uid) { return Err("a transcript rotation is running".into()); }
+        if crate::claude_recovery::internal_active(uid)
+            || crate::claude_recovery::lifecycle_gate(uid).try_read().is_err()
+            || crate::claude_recovery::admission_blocked(uid) {
+            return Err("Claude recovery is running or needs reconciliation".into());
+        }
+        return Ok(());
+    }
+    boundary(state, uid, req)
+}
+
 /// Start every queued handoff whose session is at a safe boundary; they run
 /// in parallel. Expired requests are dropped and recorded.
 pub fn tick(state_arc: &Arc<Mutex<DaemonState>>) {
@@ -554,7 +618,7 @@ fn tick_one(state_arc: &Arc<Mutex<DaemonState>>) -> bool {
                 expired.push((q.uid.clone(), "the session is no longer live".to_string()));
                 continue;
             }
-            match boundary(&state, &q.uid, &q.req) {
+            match admission(&state, &q.uid, &q.req, &q.plan) {
                 Ok(()) => chosen = Some(q),
                 Err(why) if Instant::now() >= q.until => {
                     expired.push((q.uid.clone(), format!("never reached a safe boundary (last: {why})")))
@@ -582,6 +646,10 @@ fn tick_one(state_arc: &Arc<Mutex<DaemonState>>) -> bool {
             }
         }
         let Some(q) = chosen else { return false };
+        drop(reg);
+        let forced = state.sessions.get(&q.uid).is_some_and(|s| changes_model(&q.plan, s.model.as_deref()))
+            && boundary(&state, &q.uid, &q.req).is_err();
+        let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
         let snap = match crate::rotation::snapshot(&state, &q.uid) {
             Ok(s) => Some(s),
             // A repick or a switch needs no transcript (a session that never
@@ -612,9 +680,9 @@ fn tick_one(state_arc: &Arc<Mutex<DaemonState>>) -> bool {
             r.deferred = None;
             r.from_id = Some(snap.from_id.clone()).filter(|id| !id.is_empty());
         }
-        (q, snap)
+        (q, snap, forced)
     };
-    let (q, snap) = next;
+    let (q, snap, forced) = next;
     if q.plan.kind == Kind::Rotate {
         // The same engine with nothing to change: #24's rotation (it checks
         // the boundary itself and keeps its own record).
@@ -641,6 +709,7 @@ fn tick_one(state_arc: &Arc<Mutex<DaemonState>>) -> bool {
                 eprintln!("cm-daemon: handoff of {}: in-flight marker not written: {e}", q.uid);
             }
             match q.plan.kind {
+                Kind::Repick if forced => run_model_restart(&state, &q.uid, &q.plan, snap),
                 Kind::Repick => run_repick(&state, &q.uid, &q.plan, &q.req, snap),
                 _ => run_switch(&state, &q.uid, &q.plan, &q.req, snap),
             }
@@ -934,6 +1003,7 @@ fn restore_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &crate::rot
 }
 
 fn set_pick(entry: &mut crate::manifest::ManifestEntry, plan: &Plan) {
+    entry.starting_model = entry.starting_model.clone().or_else(|| entry.model.clone());
     if plan.kind == Kind::Switch {
         // Another engine: the old engine's model and effort do not apply.
         entry.model = None;
@@ -942,12 +1012,46 @@ fn set_pick(entry: &mut crate::manifest::ManifestEntry, plan: &Plan) {
         entry.effort_source = None;
     }
     if let Some(m) = &plan.to_model {
+        entry.capacity_downgrade_owner_locked |= entry.model.as_ref() != Some(m);
         entry.model = Some(m.clone());
         entry.model_source = Some(crate::models::ModelSource::Explicit.as_str().into());
     }
     if let Some(e) = &plan.to_effort {
         entry.effort = Some(e.clone());
         entry.effort_source = Some(crate::models::ModelSource::Explicit.as_str().into());
+    }
+}
+
+/// A-R-style model restart: interrupt current work, resume the conversation,
+/// and leave it for Owner's next input. A provider error on the selected model
+/// must not silently undo Owner's choice by requiring an assistant reply.
+fn run_model_restart(state: &Arc<Mutex<DaemonState>>, uid: &str, plan: &Plan, snap: crate::rotation::Snapshot) {
+    if plan.from_engine == "claude-code" {
+        update(uid, |r|r.phase = "restart preflight");
+        match crate::claude_recovery::restart_with_model(state, uid, plan.to_model.as_deref().expect("model restart"), plan.to_effort.as_deref()) {
+            Ok(reply) if reply["status"] == "revived" => finish(uid, "done", "restarted in place on the selected model with A-R's background-work checks".into()),
+            Ok(reply) => fail(state, uid, reply["message"].as_str().unwrap_or("restart result is uncertain; reconcile background recovery").into()),
+            Err((_, why)) => fail(state, uid, format!("A-R restart preflight refused: {why}")),
+        }
+        return;
+    }
+    update(uid, |r| r.phase = "stopping");
+    match stop(state, uid) {
+        crate::rotation::Stopped::Yes | crate::rotation::Stopped::Late => {}
+        crate::rotation::Stopped::Stuck => {
+            fail(state, uid, "restart interrupted the session but its process did not exit".into());
+            return;
+        }
+    }
+    let mut entry = snap.entry.clone();
+    set_pick(&mut entry, plan);
+    update(uid, |r| r.phase = "restarting");
+    match crate::control::methods::restore_one_session_launch(state, &snap.workspace_id, &snap.worktree, &entry, None, false) {
+        Ok(_) => {
+            crate::rotation::rebroadcast_binding(state, uid);
+            finish(uid, "done", format!("restarted in place on {}; interrupted current work as A-R does; same conversation", entry.model.as_deref().unwrap_or("selected model")));
+        }
+        Err((_, why)) => restore_old(state, uid, &snap, &format!("model restart failed: {why}"), None),
     }
 }
 
@@ -1150,6 +1254,100 @@ mod tests {
             now: false,
             requested_by: None,
         }
+    }
+
+    #[test]
+    fn different_models_have_restart_admission_in_every_agent_state() {
+        let mut st = DaemonState::new();
+        let uid = "model-switch-states";
+        let mut sp = crate::session::SpawnParams::new(uid, "model switch", "/bin/sleep");
+        sp.args = vec!["30".into()];
+        sp.session_type = "codex".into();
+        sp.model = Some("gpt-6-astra".into());
+        let session = crate::session::DaemonSession::spawn(sp).unwrap();
+        st.sessions.insert(uid.into(), session);
+        st.sessions.get_mut(uid).unwrap().transcript_path = Some("/old.jsonl".into());
+        let r = req(None, Some("gpt-6.1-sol"), None);
+        let p = plan("codex", Some("gpt-6-astra"), None, &r).unwrap();
+        // Unknown/starting, a visible prompt, open turn, failed turn, and
+        // background work all have the same forced A-R admission.
+        for foreground in ["active", "idle", "systemError"] {
+            let s = st.sessions.get_mut(uid).unwrap();
+            s.agent_state.lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
+                "backend_connected":true,"foreground":foreground,"observed_at":now(),
+                "turn_seq":1,"pending_requests":[{"kind":"approval","since":now()}],
+                "last_turn":{"ended_at":now(),"status":"failed"},
+                "error_kind":"serverOverloaded","background":{"complete":true,"crons":[{"id":"cron","schedule":"* * * * *","recurring":true}]}
+            })).unwrap());
+            assert!(admission(&st, uid, &r, &p).is_ok(), "{foreground}");
+            assert!(boundary(&st, uid, &r).is_err());
+        }
+        st.sessions.get_mut(uid).unwrap().workflow_run_id = Some("run".into());
+        assert!(admission(&st, uid, &r, &p).unwrap_err().contains("workflow"));
+        st.sessions.get_mut(uid).unwrap().workflow_run_id = None;
+        st.sessions.get_mut(uid).unwrap().continuous_task_id = Some("continuous".into());
+        assert!(admission(&st, uid, &r, &p).unwrap_err().contains("scheduler"));
+        st.sessions.get_mut(uid).unwrap().continuous_task_id = None;
+        let effort = req(None, None, Some("high"));
+        let effort_plan = plan("codex", Some("gpt-6-astra"), None, &effort).unwrap();
+        assert!(admission(&st, uid, &effort, &effort_plan).is_err(), "effort alone keeps its safe boundary");
+        let s = st.sessions.get_mut(uid).unwrap();
+        s.agent_state.lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
+            "backend_connected":true,"foreground":"idle","observed_at":now(), "turn_seq":2,
+            "last_turn":{"ended_at":now()-10.0,"status":"completed"},"background":{"complete":true}
+        })).unwrap());
+        let mut now_request = r.clone(); now_request.now = true;
+        assert!(boundary(&st, uid, &now_request).is_ok(), "idle uses the gentle safe-boundary path");
+        let _ = st.sessions.get_mut(uid).unwrap().kill();
+    }
+
+    #[test]
+    fn manual_and_recovery_admission_respect_both_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "manual-recovery-orders";
+        let state = Arc::new(Mutex::new(DaemonState::new()));
+        {
+            let mut st = state.lock().unwrap();
+            st.daemon_sessions_path = Some(dir.path().join("sessions.json"));
+            let mut sp = crate::session::SpawnParams::new(uid, "race", "/bin/sleep");
+            sp.args = vec!["30".into()]; sp.session_type = "codex".into();
+            sp.model = Some("gpt-6-astra".into());
+            st.sessions.insert(uid.into(), crate::session::DaemonSession::spawn(sp).unwrap());
+        }
+        let r = req(None, Some("gpt-6.1-sol"), None);
+        crate::codex_recovery::test_with_permit(uid, || {
+            let error = request(&state, uid, r.clone(), None).unwrap_err();
+            assert_eq!(error.0, ErrorCode::Conflict);
+            assert!(error.1.contains("recovery fork in progress, retry in"));
+            assert!(!pending(uid));
+        });
+        let p = plan("codex", Some("gpt-6-astra"), None, &r).unwrap();
+        registry().lock().unwrap().queue.push_back(Queued { uid:uid.into(), req:r, plan:p, until:Instant::now()+Duration::from_secs(60) });
+        assert!(pending(uid));
+        crate::codex_recovery::tick(&state);
+        assert!(!crate::codex_recovery::in_progress(uid));
+        test_drop_queued(uid);
+        let _ = state.lock().unwrap().sessions.get_mut(uid).unwrap().kill();
+    }
+
+    #[test]
+    fn model_choice_locks_lineage_but_effort_alone_does_not() {
+        let original: crate::manifest::ManifestEntry = serde_json::from_value(json!({
+            "uid":"lock", "label":"lock", "session_type":"codex", "model":"gpt-6-astra"
+        })).unwrap();
+        let mut effort = original.clone();
+        let p = plan("codex", Some("gpt-6-astra"), None, &req(None, None, Some("high"))).unwrap();
+        set_pick(&mut effort, &p);
+        assert!(!effort.capacity_downgrade_owner_locked);
+        let mut model = original;
+        let p = plan("codex", Some("gpt-6-astra"), None, &req(None, Some("gpt-6.1-sol"), None)).unwrap();
+        set_pick(&mut model, &p);
+        assert_eq!(model.starting_model.as_deref(), Some("gpt-6-astra"));
+        assert_eq!(model.model_source.as_deref(), Some("explicit"));
+        assert!(model.capacity_downgrade_owner_locked);
+        let restored: crate::manifest::ManifestEntry = serde_json::from_value(serde_json::to_value(&model).unwrap()).unwrap();
+        assert!(restored.capacity_downgrade_owner_locked);
+        assert_eq!(restored.starting_model, model.starting_model);
     }
 
     #[test]

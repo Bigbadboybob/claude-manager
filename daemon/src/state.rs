@@ -83,6 +83,12 @@ pub struct ExitedTombstone {
     /// unknown (bash, or recorded before sources were).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_source: Option<String>,
+    /// Immutable model selected at this session lineage's original spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_model: Option<String>,
+    /// A later manual model choice disables automatic capacity model changes.
+    #[serde(default)]
+    pub capacity_downgrade_owner_locked: bool,
     /// The reasoning effort the session runs at, recorded with `model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -1184,6 +1190,7 @@ impl DaemonState {
         self.workspaces = manifest.workspaces;
         for ws in self.workspaces.values_mut() {
             for entry in &mut ws.sessions {
+                entry.starting_model = entry.starting_model.take().or_else(|| entry.model.clone());
                 if let Some(name) = self.messaging_names.get(&entry.uid) {
                     entry.label = name.name.clone();
                 }
@@ -1517,8 +1524,11 @@ pub fn read_daemon_tombstones(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let file: TombstoneFile = serde_json::from_str(&contents)
+    let mut file: TombstoneFile = serde_json::from_str(&contents)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    for tomb in &mut file.recently_exited {
+        tomb.starting_model = tomb.starting_model.take().or_else(|| tomb.model.clone());
+    }
     Ok(Some(file))
 }
 
@@ -1538,8 +1548,11 @@ pub fn read_daemon_sessions(path: &Path) -> std::io::Result<Option<Manifest>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let manifest: Manifest = serde_json::from_str(&contents)
+    let mut manifest: Manifest = serde_json::from_str(&contents)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    for entry in manifest.workspaces.values_mut().flat_map(|w| &mut w.sessions) {
+        entry.starting_model = entry.starting_model.take().or_else(|| entry.model.clone());
+    }
     Ok(Some(manifest))
 }
 
@@ -1664,6 +1677,8 @@ mod tests {
             continuous_task_id: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             label: uid.to_string(),
@@ -1769,6 +1784,8 @@ mod tests {
             continuous_task_id: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             task_id: None,
@@ -1778,6 +1795,32 @@ mod tests {
             host_id: crate::host_id::HostId::local(),
             global_perms: false,
         }
+    }
+
+    #[test]
+    fn starting_model_backfills_at_read_time_without_rewriting_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = Manifest::default();
+        let mut workspace = ManifestWorkspace::default();
+        let mut old = entry("legacy-model"); old.model = Some("gpt-6.1-sol".into());
+        let mut changed = entry("changed-model"); changed.model = Some("gpt-6.1-sol".into());
+        changed.starting_model = Some("gpt-6-astra".into());
+        changed.capacity_downgrade_owner_locked = true;
+        workspace.sessions = vec![old, changed];
+        manifest.workspaces.insert("ws".into(), workspace);
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let path = dir.path().join("sessions.json"); std::fs::write(&path, &bytes).unwrap();
+        let loaded = read_daemon_sessions(&path).unwrap().unwrap();
+        let entries = &loaded.workspaces["ws"].sessions;
+        assert_eq!(entries[0].starting_model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(entries[1].starting_model.as_deref(), Some("gpt-6-astra"));
+        assert!(entries[1].capacity_downgrade_owner_locked);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let mut t = tomb("legacy-tomb"); t.model = Some("gpt-6.1-terra".into());
+        let bytes = serde_json::to_vec(&TombstoneFile {version:1, recently_exited:vec![t]}).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_daemon_tombstones(&path).unwrap().unwrap().recently_exited[0].starting_model.as_deref(), Some("gpt-6.1-terra"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]
@@ -1818,6 +1861,10 @@ mod tests {
         sp.args = vec!["120".to_string()];
         sp.workspace_id = "ws-1".to_string();
         sp.session_type = "codex".to_string();
+        sp.model = Some("gpt-6.1-sol".into());
+        sp.model_source = Some("capacity_downgrade".into());
+        sp.starting_model = Some("gpt-6-astra".into());
+        sp.capacity_downgrade_owner_locked = true;
         sp.task_id = Some("task-xyz".to_string());
         sp.managed_by_uid = Some("ts-parent".to_string());
         sp.continuous_task_id = Some("ct-1".to_string());
@@ -1843,6 +1890,9 @@ mod tests {
             "exactly the live session, not the stale workspace entry",
         );
         let e = &ws.sessions[0];
+        assert_eq!(e.starting_model.as_deref(), Some("gpt-6-astra"));
+        assert_eq!(e.model_source.as_deref(), Some("capacity_downgrade"));
+        assert!(e.capacity_downgrade_owner_locked);
         assert_eq!(e.uid, "ts-aaaa-bbbb");
         assert_eq!(e.session_type, "codex", "engine carried");
         assert_eq!(e.label, "bug-002");

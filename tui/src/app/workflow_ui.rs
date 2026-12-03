@@ -232,6 +232,7 @@ pub(crate) fn respawn_existing_with_workflow_mcp(
     let pre_spawn_transcript = session_id.and_then(|sid| {
         pre_spawn_transcript_path(session_type_str, wt, sid)
     });
+    let lineage = ts.to_manifest_entry();
     let new_sess = match try_spawn_via_daemon_with_deps(
         host_pool,
         config,
@@ -256,6 +257,7 @@ pub(crate) fn respawn_existing_with_workflow_mcp(
         ts.effort.as_deref().or(task_effort),
         if ts.effort.is_some() { ts.effort_source.as_deref() } else { task_effort.map(|_| "task") },
         ts.managed_by_uid.as_deref(),
+        Some(&lineage),
     ) {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
@@ -1126,6 +1128,8 @@ mod stop_workflow_local_cleanup_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             transcript_path: None,
@@ -1306,6 +1310,8 @@ mod rotation_binding_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             color: None,

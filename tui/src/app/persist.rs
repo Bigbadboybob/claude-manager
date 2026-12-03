@@ -1214,6 +1214,8 @@ impl App {
             org: s.org.clone(),
             model: s.model.clone().or_else(|| session.spawn_model.clone()),
             model_source: s.model_source.clone().or_else(|| session.spawn_model_source.clone()),
+            starting_model: s.starting_model.clone().or_else(|| s.model.clone()),
+            capacity_downgrade_owner_locked: s.capacity_downgrade_owner_locked,
             effort: s.effort.clone().or_else(|| session.spawn_effort.clone()),
             effort_source: s.effort_source.clone().or_else(|| session.spawn_effort_source.clone()),
             color: None,
@@ -1262,6 +1264,8 @@ impl App {
             org: s.org.clone(),
             model: s.model.clone(),
             model_source: s.model_source.clone(),
+            starting_model: s.starting_model.clone().or_else(|| s.model.clone()),
+            capacity_downgrade_owner_locked: s.capacity_downgrade_owner_locked,
             effort: s.effort.clone(),
             effort_source: s.effort_source.clone(),
             transcript_path: None,
@@ -1566,6 +1570,13 @@ impl App {
                 entry.transcript_id.as_deref().and_then(|sid| {
                     pre_spawn_transcript_path(&entry.session_type, wt_path, sid)
                 });
+            let resume = entry.transcript_id.as_deref().map(|id|(wt_path, pre_spawn_transcript.as_deref(), id));
+            let (restore_model, model_source) = self.pick_spawn_setting(cm_daemon::models::Setting::Model,
+                &entry.session_type, entry.model.as_deref(), entry.task_id.as_deref(), resume);
+            let (restore_effort, effort_source) = self.pick_spawn_setting(cm_daemon::models::Setting::Effort,
+                &entry.session_type, entry.effort.as_deref(), entry.task_id.as_deref(), resume);
+            let model_source = entry.model_source.as_deref().filter(|_|entry.model.is_some()).or(model_source);
+            let effort_source = entry.effort_source.as_deref().filter(|_|entry.effort.is_some()).or(effort_source);
 
             // migrate-tui-local Issue 1: the daemon survives TUI
             // restarts. If the daemon already has this UID, we
@@ -1635,7 +1646,8 @@ impl App {
                          probe ({}); falling back to start_session",
                         session_uid_for_mcp, attach_err,
                     );
-                    match self.try_spawn_via_daemon(
+                    match super::lifecycle::try_spawn_via_daemon_with_deps(
+                        &self.host_pool, &self.config, &self.memory_cap_status,
                         &session_uid_for_mcp,
                         &ws.id,
                         wt_path,
@@ -1651,9 +1663,12 @@ impl App {
                         pre_spawn_transcript.as_deref(),
                         false, // restore/attach is not a fresh owner placement
                         entry.global_perms, // global_perms
-                        entry.model.as_deref(),
-                        entry.effort.as_deref(),
+                        restore_model.as_deref(),
+                        model_source,
+                        restore_effort.as_deref(),
+                        effort_source,
                         entry.managed_by_uid.as_deref(),
+                        Some(entry),
                     ) {
                         Some(Ok(s)) => Ok(s),
                         Some(Err(e)) => Err(e),
@@ -1669,7 +1684,8 @@ impl App {
                     // the daemon never had this UID OR when the
                     // daemon restarted between TUI sessions and
                     // its registry is empty.
-                    match self.try_spawn_via_daemon(
+                    match super::lifecycle::try_spawn_via_daemon_with_deps(
+                        &self.host_pool, &self.config, &self.memory_cap_status,
                         &session_uid_for_mcp,
                         &ws.id,
                         wt_path,
@@ -1685,9 +1701,12 @@ impl App {
                         pre_spawn_transcript.as_deref(),
                         false, // restore/attach is not a fresh owner placement
                         entry.global_perms, // global_perms
-                        entry.model.as_deref(),
-                        entry.effort.as_deref(),
+                        restore_model.as_deref(),
+                        model_source,
+                        restore_effort.as_deref(),
+                        effort_source,
                         entry.managed_by_uid.as_deref(),
+                        Some(entry),
                     ) {
                         Some(Ok(s)) => Ok(s),
                         Some(Err(e)) => Err(e),
@@ -1734,6 +1753,8 @@ impl App {
             org: entry.org.clone(),
             model: s.spawn_model.clone().or_else(|| entry.model.clone()),
             model_source: s.spawn_model_source.clone().or_else(|| entry.model_source.clone()),
+            starting_model: entry.starting_model.clone().or_else(|| entry.model.clone()),
+            capacity_downgrade_owner_locked: entry.capacity_downgrade_owner_locked,
             effort: s.spawn_effort.clone().or_else(|| entry.effort.clone()),
             effort_source: s.spawn_effort_source.clone().or_else(|| entry.effort_source.clone()),
             color: entry.color.clone(),
@@ -1793,6 +1814,8 @@ mod adopt_daemon_session_tests {
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             session_uid: uid.to_string(),

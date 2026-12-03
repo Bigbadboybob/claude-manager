@@ -76,6 +76,8 @@ fn test_meta(title: &str) -> AdoptedSessionMeta {
         session_type: "bash".into(),
         model: None,
         model_source: None,
+        starting_model: None,
+        capacity_downgrade_owner_locked: false,
         effort: None,
         effort_source: None,
         workspace_id: "ws-test".into(),

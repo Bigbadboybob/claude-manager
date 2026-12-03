@@ -243,6 +243,8 @@ pub struct ClientSessionConfig<'a> {
     pub model: Option<&'a str>,
     /// Where `model` came from (`ModelSource::as_str`), recorded with it.
     pub model_source: Option<&'a str>,
+    pub starting_model: Option<&'a str>,
+    pub capacity_downgrade_owner_locked: bool,
     /// The reasoning effort the session runs at, recorded with `model`.
     pub effort: Option<&'a str>,
     /// Where `effort` came from (the same sources as `model_source`).
@@ -973,6 +975,8 @@ pub(crate) fn rpc_start_session_full(
     }
     if let Some(model) = config.model {
         params["model"] = serde_json::Value::String(model.to_string());
+        params["starting_model"] = serde_json::json!(config.starting_model.or(config.model));
+        params["capacity_downgrade_owner_locked"] = serde_json::json!(config.capacity_downgrade_owner_locked);
         if let Some(source) = config.model_source {
             params["model_source"] = serde_json::Value::String(source.to_string());
         }
@@ -1027,6 +1031,8 @@ pub(crate) struct CreateSessionResult {
     /// The model the host resolved and spawned with (`None` from an older daemon).
     pub model: Option<String>,
     pub model_source: Option<String>,
+    pub starting_model: Option<String>,
+    pub capacity_downgrade_owner_locked: bool,
     pub effort: Option<String>,
     pub effort_source: Option<String>,
 }
@@ -1161,6 +1167,8 @@ pub(crate) fn rpc_create_session_with_timeout(
             .to_string(),
         model: result["model"].as_str().map(str::to_owned),
         model_source: result["model_source"].as_str().map(str::to_owned),
+        starting_model: result["starting_model"].as_str().or_else(|| result["model"].as_str()).map(str::to_owned),
+        capacity_downgrade_owner_locked: result["capacity_downgrade_owner_locked"].as_bool().unwrap_or(false),
         effort: result["effort"].as_str().map(str::to_owned),
         effort_source: result["effort_source"].as_str().map(str::to_owned),
     })
@@ -1176,6 +1184,8 @@ pub(crate) struct AddSessionResult {
     /// The model the host spawned with (a resume reports the entry's).
     pub model: Option<String>,
     pub model_source: Option<String>,
+    pub starting_model: Option<String>,
+    pub capacity_downgrade_owner_locked: bool,
     pub effort: Option<String>,
     pub effort_source: Option<String>,
 }
@@ -1289,6 +1299,8 @@ pub fn rpc_add_session_with_resume(
     Ok(AddSessionResult {
         model,
         model_source,
+        starting_model: result["starting_model"].as_str().map(str::to_owned).or_else(|| entry.as_ref().and_then(|e|e.starting_model.clone().or_else(|| e.model.clone()))),
+        capacity_downgrade_owner_locked: result["capacity_downgrade_owner_locked"].as_bool().unwrap_or_else(||entry.as_ref().is_some_and(|e|e.capacity_downgrade_owner_locked)),
         effort,
         effort_source,
         entry,
@@ -1674,6 +1686,8 @@ pub struct DaemonSessionSummary {
     /// The model the session runs (`list_sessions` projects it).
     pub model: Option<String>,
     pub model_source: Option<String>,
+    pub starting_model: Option<String>,
+    pub capacity_downgrade_owner_locked: bool,
     pub effort: Option<String>,
     pub effort_source: Option<String>,
     /// The session's org object (doc/org-model.md §12), opaque; carried
@@ -1720,6 +1734,8 @@ pub fn parse_daemon_session_summary(entry: &serde_json::Value) -> Option<DaemonS
             .unwrap_or(false),
         model: str_field("model"),
         model_source: str_field("model_source"),
+        starting_model: str_field("starting_model").or_else(|| str_field("model")),
+        capacity_downgrade_owner_locked: entry["capacity_downgrade_owner_locked"].as_bool().unwrap_or(false),
         effort: str_field("effort"),
         effort_source: str_field("effort_source"),
         org: entry.get("org").and_then(|v| v.as_object()).cloned(),
@@ -1755,11 +1771,11 @@ pub fn rpc_list_daemon_sessions(
 /// The `list_sessions` row fields [`parse_daemon_session_summary`] reads.
 /// Asking for only these drops `agent_state` (three quarters of the reply;
 /// the TUI gets it from `manifest.watch`). Older daemons ignore the list.
-const SUMMARY_FIELDS: [&str; 19] = [
+const SUMMARY_FIELDS: [&str; 21] = [
     "session_uid", "label", "type", "managed_by_uid", "workspace_id", "task_id",
     "workflow_run_id", "workflow_role", "worktree_path", "continuous_task_id", "cols",
     "rows", "global_perms", "model", "model_source", "effort", "effort_source", "org",
-    "transcript_bytes",
+    "transcript_bytes", "starting_model", "capacity_downgrade_owner_locked",
 ];
 
 /// [`rpc_list_daemon_sessions`] for a poller: pass the etag of the list it
@@ -2164,6 +2180,8 @@ pub fn rpc_session_revive(
             // than re-resolving a default.
             "model": entry.model,
             "model_source": entry.model_source,
+            "starting_model": entry.starting_model.as_ref().or(entry.model.as_ref()),
+            "capacity_downgrade_owner_locked": entry.capacity_downgrade_owner_locked,
             "effort": entry.effort,
             "effort_source": entry.effort_source,
             // doc/org-model.md §12: used when the host's own record has
@@ -2900,6 +2918,8 @@ pub(crate) mod tests {
             managed_by_uid: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             daemon_socket: socket,
@@ -2988,6 +3008,8 @@ time.sleep(60)
             managed_by_uid: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             daemon_socket: &socket,
@@ -3297,6 +3319,8 @@ time.sleep(60)
             org: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             transcript_path: None,
@@ -5340,6 +5364,8 @@ while True:
                 managed_by_uid: None,
                 model: None,
                 model_source: None,
+                starting_model: None,
+                capacity_downgrade_owner_locked: false,
                 effort: None,
                 effort_source: None,
                 daemon_socket: &socket_path,
@@ -5506,6 +5532,8 @@ while True:
             managed_by_uid: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             daemon_socket: &socket_path,
@@ -5601,6 +5629,8 @@ while True:
             managed_by_uid: None,
             model: None,
             model_source: None,
+            starting_model: None,
+            capacity_downgrade_owner_locked: false,
             effort: None,
             effort_source: None,
             daemon_socket: &socket,
