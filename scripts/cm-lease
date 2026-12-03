@@ -329,12 +329,16 @@ def release(ident, cfg):
                 refresh_retained_owner(path, row, ident)
             job['identity'] = inspect_checkout(path, row['user'])
             result.update(checkout_cleanup_state='pending', checkout_bytes_freed=0,
+                          checkout_accounting_complete=True,
                           checkout_logical_bytes=job['identity']['logical_bytes'],
                           checkout_retained_entries=job['identity']['retained_entries'])
             hours = cfg.get('checkout_cleanup_grace_hours', 0)
             if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours < 0:
                 raise Refused('checkout_cleanup_grace_hours must be finite and nonnegative')
-            result['checkout_cleanup_after_epoch'] = time.time() + hours * 3600
+            due = time.time() + hours * 3600
+            if not math.isfinite(due) or due > 253402300799:
+                raise Refused('checkout_cleanup_grace_hours exceeds the supported timestamp range')
+            result['checkout_cleanup_after_epoch'] = due
     except (Refused, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         result['cleanup_skipped'] = str(exc)
         result['checkout_cleanup_state'] = 'skipped'
@@ -382,7 +386,7 @@ def save_cleanup(ident, job):
 # Stage under a lease-specific name first: a replacement repo is never a retry
 # target, including when the parent process dies while the child is deleting.
 CHECKOUT_IO = r'''
-import ctypes, json, os, stat, sys
+import ctypes, fcntl, json, os, stat, sys
 path, mode = sys.argv[1:3]
 expected = json.loads(sys.argv[3]) if len(sys.argv) > 3 else None
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -457,6 +461,13 @@ try:
         try:
             info = os.fstat(root)
             if identity(info) != expected['checkout']: raise RuntimeError('staged checkout identity changed')
+            # The child retains this inode lock even if its privileged parent
+            # dies. A retry cannot traverse the same tree concurrently.
+            fcntl.flock(root, fcntl.LOCK_EX)
+            if os.fstat(root).st_nlink == 0:
+                print(json.dumps(dict(complete=True, freed=0))); sys.exit(0)
+            if identity(os.stat(target, dir_fd=fd, follow_symlinks=False)) != expected['checkout']:
+                raise RuntimeError('staged checkout identity changed')
             remove(root)
             if identity(os.stat(target, dir_fd=fd, follow_symlinks=False)) != expected['checkout']:
                 raise RuntimeError('staged checkout identity changed')
@@ -514,6 +525,7 @@ def cleanup_checkout(ident, cfg):
             result.update(checkout_busy_pids=sorted(set(busy)), checkout_cleanup_after_epoch=time.time() + 60)
             save_cleanup(ident, job)
             return result
+        result.pop('checkout_busy_pids', None)
         if identity['checkout'] is None:
             result.update(checkout_cleanup_state='absent')
         else:
@@ -529,6 +541,8 @@ def cleanup_checkout(ident, cfg):
             result['checkout_cleanup_state'] = 'done' if deleted['complete'] else 'pending'
             if not deleted['complete']:
                 result.update(checkout_cleanup_after_epoch=time.time() + 60, cleanup_skipped=deleted['error'])
+            else:
+                result.pop('cleanup_skipped', None)
         result['workdir_bytes'] = int(run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/du', '-sb', '--', str(path)).split()[0])
     except (Refused, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         if job.get('running'):

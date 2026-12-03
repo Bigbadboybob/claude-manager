@@ -652,6 +652,54 @@ def test_active_or_replaced_workdir_cannot_be_cleaned(context, monkeypatch):
     assert (path / 'repo').exists()
 
 
+def test_partial_cleanup_retries_only_staged_inode_and_keeps_new_checkout(context, monkeypatch):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    repo = path / 'repo'
+    (repo / 'readonly').mkdir(parents=True)
+    (repo / 'readonly' / 'payload').write_bytes(b'x' * 16384)
+    (repo / 'readonly').chmod(0o500)
+    result = node.release(LEASE, cfg)
+    staged = path / ('.cm-checkout-' + LEASE)
+    assert result['checkout_cleanup_state'] == 'pending' and staged.is_dir()
+    (staged / 'readonly').chmod(0o700)
+    repo.mkdir()
+    (repo / 'fresh').write_text('new checkout must stay')
+    monkeypatch.setattr(node.time, 'time', lambda: 1061)
+    result = node.reap(cfg)['cleanups'][0]
+    assert result['checkout_cleanup_state'] == 'done'
+    assert result['checkout_bytes_freed'] > 0 and result['checkout_accounting_complete']
+    assert 'cleanup_skipped' not in result
+    assert not staged.exists() and (repo / 'fresh').read_text() == 'new checkout must stay'
+
+
+@pytest.mark.parametrize('hours', [-1, True, '2', float('inf'), float('nan'), 1e308])
+def test_invalid_cleanup_grace_never_prevents_slice_release(context, monkeypatch, hours):
+    cfg, args, calls = context
+    node.grant(args, cfg)
+    cfg['checkout_cleanup_grace_hours'] = hours
+    result = node.release(LEASE, cfg)
+    assert result['released'] and result['checkout_cleanup_state'] == 'skipped'
+    assert 'checkout_cleanup_grace_hours' in result['cleanup_skipped']
+    assert node.load(LEASE) is None
+
+
+def test_existing_unrelated_staged_directory_is_never_overwritten(context, monkeypatch):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / 'repo').mkdir()
+    (path / 'repo' / 'source').write_text('original')
+    staged = path / ('.cm-checkout-' + LEASE)
+    staged.mkdir()
+    (staged / 'foreign').write_text('keep')
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'skipped'
+    assert (staged / 'foreign').read_text() == 'keep'
+    assert (path / 'repo' / 'source').read_text() == 'original'
+
+
 def test_status_works_with_bad_workdir_root(context, tmp_path, monkeypatch, capsys):
     cfg, args, calls = context
     node.grant(args, cfg)
