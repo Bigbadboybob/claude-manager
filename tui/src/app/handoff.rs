@@ -234,15 +234,18 @@ mod tests {
     #[test]
     fn different_model_explains_busy_restart_interruptions() {
         let mut form = HandoffForm::new("uid", "lane", "codex", Some("gpt-6-astra"), Some("high"));
-        form.model.text = "gpt-6.1-sol".into();
+        form.key(key(KeyCode::Tab));
+        for _ in 0..form.model.text.len() { form.key(key(KeyCode::Backspace)); }
+        for character in "gpt-6.1-sol".chars() { form.key(key(KeyCode::Char(character))); }
         assert!(form.effect().contains("interrupts current work, as A-R does"));
         assert_eq!(form.rpc_params()["to_model"], "gpt-6.1-sol");
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
         terminal.draw(|frame|form.draw(frame,frame.area())).unwrap();
         let rendered: String = terminal.backend().buffer().content.iter().map(|c|c.symbol()).collect();
-        assert!(rendered.contains("interrupts current work"));
-        assert!(rendered.contains("as A-R does."));
-        assert!(rendered.contains("Enter hand off"));
+        let readable: String = rendered.chars().map(|c|if c.is_ascii() {c} else {' '}).collect();
+        let readable = readable.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(readable.contains("interrupts current work, as A-R does."));
+        assert!(readable.contains("Enter hand off"));
     }
 
     #[test]

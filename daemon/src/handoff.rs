@@ -1329,10 +1329,24 @@ mod tests {
         {
             let mut st = state.lock().unwrap();
             st.daemon_sessions_path = Some(dir.path().join("sessions.json"));
+            st.messaging_root = dir.path().join("messages");
+            st.config.codex_recovery.backoff_secs = [0,0,0];
             let mut sp = crate::session::SpawnParams::new(uid, "race", "/bin/sleep");
             sp.args = vec!["30".into()]; sp.session_type = "codex".into();
             sp.model = Some("gpt-6-astra".into());
-            st.sessions.insert(uid.into(), crate::session::DaemonSession::spawn(sp).unwrap());
+            let mut session = crate::session::DaemonSession::spawn(sp).unwrap();
+            session.transcript_path = Some("/old.jsonl".into());
+            {
+                let mut cell = session.agent_state.lock().unwrap();
+                cell.inputs.background.complete = true;
+                cell.inputs.relay = Some(serde_json::from_value(json!({
+                    "backend_connected":true,"foreground":"idle","observed_at":now(),
+                    "turn_seq":1,"last_turn":{"ended_at":now()-120.0,"status":"failed"},
+                    "error_kind":"serverOverloaded","background":{"complete":true}
+                })).unwrap());
+            }
+            session.fanout.push("\x1b[>1u\x1b[?25h\x1b[H■ Selected model is at capacity.\r\n› Ask Codex to do anything\x1b[2;3H".as_bytes());
+            st.sessions.insert(uid.into(), session);
         }
         let r = req(None, Some("gpt-6.1-sol"), None);
         crate::codex_recovery::test_with_permit(uid, || {
@@ -1346,7 +1360,11 @@ mod tests {
         assert!(pending(uid));
         crate::codex_recovery::tick(&state);
         assert!(!crate::codex_recovery::in_progress(uid));
+        let base = dir.path().join("sessions.json");
+        assert!(crate::codex_recovery::status(&base,uid).is_none(), "a queued manual choice prevents the fork claim");
         test_drop_queued(uid);
+        crate::codex_recovery::tick(&state);
+        assert!(crate::codex_recovery::status(&base,uid).is_some(), "the same failed session is otherwise eligible for recovery");
         let _ = state.lock().unwrap().sessions.get_mut(uid).unwrap().kill();
     }
 
