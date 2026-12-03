@@ -4157,7 +4157,7 @@ def hub_wait(paths: Paths, host: str, since: str | None, timeout: float,
 
 
 def hub_move(hub: Hub, host: str, account: str, donor_to: str | None = None,
-             force: bool = False) -> list[str]:
+             force: bool = False) -> tuple[list[str], dict[str, str]]:
     """One step for the coordinator: switch HOST to ACCOUNT now (a one-shot
     pin the hub turns back to auto once the host reports it), widening the
     account's reservation to HOST. If another host is on the account and no
@@ -4205,7 +4205,10 @@ def hub_move(hub: Hub, host: str, account: str, donor_to: str | None = None,
     d["hosts"][host] = {"account": uuid, "email": email, "mode": "pin", "once": True, "at": int(now)}
     lines.append(f"{host}: to {email}")
     hub.save(f"move {host} -> {email}" + (f" (donor {', '.join(on)})" if on and donor_to else ""))
-    return lines
+    targets = {host: uuid}
+    if on and donor_to:
+        targets.update({other: d["hosts"][other]["account"] for other in on})
+    return lines, targets
 
 
 def move_wait_sleep(seconds: float) -> None:
@@ -4508,9 +4511,8 @@ def cmd_hub(paths: Paths, args, out) -> int:
               "starting with the first page", file=out)
         return 0
     if args.hub_command == "move":
-        with Hub(paths) as hub:
-            lines = hub_move(hub, args.host, args.account, args.donor_to, args.force)
-            targets = {h: e["account"] for h, e in hub.desired["hosts"].items() if e.get("once")}
+        with Hub(paths) as hub:  # wait only for the hosts this move touched
+            lines, targets = hub_move(hub, args.host, args.account, args.donor_to, args.force)
         for line in lines:
             print(line, file=out)
         if args.wait <= 0:

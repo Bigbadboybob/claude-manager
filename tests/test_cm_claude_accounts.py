@@ -1504,6 +1504,8 @@ class PoolTests(HubHarness):
     def test_move_wait_reports_when_hosts_switch(self):
         self.poll()
         self.poll()
+        self.other_host(host_export("cm-sessions", active="dave", saved=["dave"]))
+        self.hub("move", "cm-sessions", "carol", "--wait", "0")  # another move still in flight
         with mock.patch.object(accounts, "move_wait_sleep", side_effect=lambda _: self.poll()):
             code, text = self.hub("move", "laptop", "bob", "--wait", "60")
         self.assertEqual(code, 0, text)
