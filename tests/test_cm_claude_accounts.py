@@ -1530,6 +1530,22 @@ class PoolTests(HubHarness):
         self.assertEqual(email, "bob@example.com")
         self.assertLess(when - time.time(), 3600)
 
+    def test_status_lists_an_account_lent_but_not_yet_reported(self):
+        self.poll()
+        self.poll()  # bob and carol go to the pool
+        self.other_host(host_export("cm-sessions", active="dave", saved=["dave"]))
+        self.hub("assign", "--force", "cm-sessions", "bob")
+        export = host_export("cm-sessions", active="dave", saved=["dave"])
+        export["last_switch_at"] = 0
+        self.other_host(export)  # the hub lends bob; cm-sessions has not reported it yet
+        view = json.loads(self.hub("status", "--json")[1])
+        bob = view["accounts"].get("bob-uuid-0000")
+        self.assertIsNotNone(bob, sorted(view["accounts"]))
+        self.assertEqual(bob["lent_to"], ["cm-sessions"])
+        self.assertIn("lent to cm-sessions (switching)", self.hub("status")[1])
+        code, text = self.hub("usage", "--json")
+        self.assertIn("bob@example.com", [a["email"] for a in json.loads(text)["accounts"]])
+
     def test_spares_go_to_the_pool_and_tokens_stay_out_of_reports(self):
         self.poll()  # learns the policy
         code, text = self.poll()  # hands spares back

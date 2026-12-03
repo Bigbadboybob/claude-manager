@@ -4311,6 +4311,24 @@ def hub_status_view(hub: Hub, now: float) -> dict:
     readings = hub_readings(reports)
     billing = billing_cache_load(hub)
     room = room_by_account(reports, d["policy"], now)
+    # A login lent to a host that has not checked in since is in no report:
+    # list it anyway (12-03 02:27Z: rob vanished from the usage panel mid-move).
+    lent: dict[str, list[str]] = {}
+    lent_dir = hub.pool_dir / "lent"
+    cache = None
+    for path in sorted(lent_dir.glob("*.json")) if lent_dir.is_dir() else []:
+        try:
+            rec = load_json(path)
+        except (AccountError, ValueError):
+            continue
+        uuid = (rec.get("oauthAccount") or {}).get("accountUuid") if isinstance(rec, dict) else None
+        if not isinstance(uuid, str):
+            continue
+        lent.setdefault(uuid, []).append(path.stem.rsplit(".", 1)[-1])
+        if uuid not in emails:
+            emails[uuid] = rec["oauthAccount"].get("emailAddress") or uuid[:8]
+            cache = load_json(hub.dir / "readings.json") if cache is None else cache
+            readings.setdefault(uuid, cache.get(uuid))
     hosts = {}
     for host in sorted((set(reports) | set(d["hosts"])) - {POOL}):
         rep = reports.get(host) or {}
@@ -4329,6 +4347,7 @@ def hub_status_view(hub: Hub, now: float) -> dict:
                        "account_threshold": account_threshold(d["policy"], email),
                        "room": room.get(uuid, (True, ""))[0],
                        "active_on": sorted(h for h, v in hosts.items() if v["active"] == uuid),
+                       "lent_to": sorted(lent.get(uuid, [])),
                        "saved_on": sorted(("pool" if h == POOL else h) for h, rep in reports.items()
                                           if usable_on(rep, uuid)),
                        "reserved_for": (d["reservations"].get(uuid) or {}).get("for"),
@@ -4365,6 +4384,9 @@ def print_hub_status(view: dict, now: float, out) -> None:
         tags = []
         if a["active_on"]:
             tags.append(f"active on {', '.join(a['active_on'])}")
+        moving = [h for h in a.get("lent_to") or [] if h not in a["active_on"]]
+        if moving:
+            tags.append(f"lent to {', '.join(moving)} (switching)")
         if a["reserved_for"] is not None:
             tags.append(("last resort; first " if a.get("last_resort") else "")
                         + f"reserved for {', '.join(a['reserved_for']) or 'nobody'}"
