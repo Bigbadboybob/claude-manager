@@ -4229,7 +4229,12 @@ def hub_move(hub: Hub, host: str, account: str, donor_to: str | None = None,
             lines.append(f"{other}: to {emails.get(donor, donor[:8])} (gives up {email})")
     elif on:
         lines.append(f"{email} stays on {', '.join(on)}; {host} gets its lend copy")
-    widen(uuid, host)
+    if not (on and not donor_to):
+        # Only a host taking the primary joins its reservation: one that
+        # borrows the copy must not later grab the primary (12-03 08:20Z:
+        # cm-manager, added to sam's reservation by a copy move, took sam's
+        # primary from under cm-sessions).
+        widen(uuid, host)
     d["hosts"][host] = {"account": uuid, "email": email, "mode": "pin", "once": True, "at": int(now)}
     lines.append(f"{host}: to {email}")
     hub.save(f"move {host} -> {email}" + (f" (donor {', '.join(on)})" if on and donor_to else ""))

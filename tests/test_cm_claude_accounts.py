@@ -1501,6 +1501,27 @@ class PoolTests(HubHarness):
         self.assertEqual((hosts["cm-sessions"]["account"], hosts["cm-sessions"]["once"]), ("carol-uuid-0000", True))
         self.assertEqual((hosts["laptop"]["account"], hosts["laptop"]["mode"]), ("dave-uuid-0000", "pin"))
 
+    def test_move_onto_a_lend_copy_leaves_the_reservation_alone(self):
+        self.poll()
+        self.poll()
+        self.hub("reserve", "bob", "--for", "cm-sessions")
+        self.other_host(host_export("cm-sessions", active="bob", saved=["bob"]))
+        with accounts.Hub(self.hub_paths) as h:
+            directory = h.copy_path("bob-uuid-0000").parent
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            accounts.atomic_write(h.copy_path("bob-uuid-0000"), h.pool().get("carol-uuid-0000"))
+            copies = h.copies()
+            copies["bob-uuid-0000"] = {"borrower": None, "fingerprint": "x"}
+            h.save_copies(copies)
+        self.hub("policy", "lend_caps.bob@example.com", "week=98,five_hour=98")
+        with mock.patch.object(accounts, "available_lend_copy", return_value=True):
+            code, text = self.hub("move", "laptop", "bob", "--wait", "0")
+        self.assertEqual(code, 0, text)
+        self.assertIn("laptop gets its lend copy", text)
+        self.assertNotIn("reservation now also for laptop", text)
+        with accounts.Hub(self.hub_paths) as h:
+            self.assertEqual(h.desired["reservations"]["bob-uuid-0000"]["for"], ["cm-sessions"])
+
     def test_move_wait_reports_when_hosts_switch(self):
         self.poll()
         self.poll()
