@@ -31,3 +31,12 @@ Deployment requires the API file, daemon binary and MCP server/schema together;
 no migration, node script or box configuration change is needed. This branch
 does not deploy or restart services. Existing agents can use their old calls;
 fresh tool discovery exposes history/limit/cursor.
+
+Validation: booked CM-CMRES-D6-1-1203 (d6 pair 1,9, transient scope16G,
+nice10) passed 77 real disposable PostgreSQL16 API tests +16 subtests and
+108 MCP/schema/node/executor tests +6 subtests, with no skips. The fixture's
+CM_TEST_PG_BIN selects existing test binaries (default remains PostgreSQL17),
+and initializes UTF8 for the multi-megabyte Unicode regression. Workspace
+cargo check passed on the approved df2 build slot; two daemon proxy tests
+passed through scripts/cm-test-isolated with a private target. All Rust build
+scratch/executables were removed immediately after validation.
