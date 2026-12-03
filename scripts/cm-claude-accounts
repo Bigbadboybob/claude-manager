@@ -1530,6 +1530,8 @@ BILLING_SUSPECT_LONG_GAP_SECONDS = 45 * 60
 # the same reset window, and far enough apart to avoid timestamp noise.
 MEASURED_BURN_MAX_AGE_SECONDS = 60 * 60
 MEASURED_BURN_MIN_INTERVAL_SECONDS = 5 * 60
+# How long the active account's readings are kept to measure that burn.
+RECENT_READINGS_SECONDS = 20 * 60
 
 
 def conservative_projection(limit: dict, horizon: float) -> float | None:
@@ -1633,6 +1635,20 @@ def usage_risk_limits(reading: dict | None, previous: dict | None, config: dict,
     return out
 
 
+def burn_baseline(state: dict, uuid: str | None, reading: dict) -> dict | None:
+    """The newest earlier reading old enough to measure a burn rate from.
+
+    Readings are whole percents: two taken 2 min apart can hide a fast burn
+    (12-03: 86% -> 87% in 2 min at ~50%/h put cm-sessions back on 9-min polls).
+    """
+    earlier = [*((state.get("usage_recent") or {}).get(uuid) or []),
+               (state.get("usage_previous") or {}).get(uuid)]
+    at = reading.get("at")
+    usable = [r for r in earlier if isinstance(r, dict) and isinstance(r.get("at"), (int, float))
+              and isinstance(at, (int, float)) and at - r["at"] >= MEASURED_BURN_MIN_INTERVAL_SECONDS]
+    return max(usable, key=lambda r: r["at"], default=None)
+
+
 def near_switch_point(state: dict, reading: dict, now: float, interval: float | None = None,
                       accounts: dict[str, dict] | None = None) -> bool:
     """Poll quickly when the current reading or next two-poll projection is near."""
@@ -1640,7 +1656,7 @@ def near_switch_point(state: dict, reading: dict, now: float, interval: float | 
     horizon = 2 * interval
     uuid = state.get("active")
     config = usage_threshold_config(state, uuid, accounts)
-    previous = (state.get("usage_previous") or {}).get(uuid)
+    previous = burn_baseline(state, uuid, reading)
     for limit in reading.get("limits") or []:
         reset = limit.get("resets_at")
         threshold = threshold_for(limit, config)
@@ -5074,10 +5090,14 @@ def poll_usage(paths: Paths, state: dict, accounts: dict[str, dict], out, alert,
     if previous.get("failures", 0) >= FAILURE_ALERT_AFTER:
         alert(f"usage poll recovered after {previous['failures']} failures")
     if isinstance(reading, dict) and reading.get("limits") and reading.get("at", 0) < now:
-        state.setdefault("usage_previous", {})[uuid] = {
+        last = {
             "at": reading["at"],
             "limits": [dict(limit) for limit in reading["limits"] if isinstance(limit, dict)],
         }
+        state.setdefault("usage_previous", {})[uuid] = last
+        recent = (state.get("usage_recent") or {}).get(uuid) or []
+        # Only the active account's: burn_baseline measures from these.
+        state["usage_recent"] = {uuid: [r for r in recent if now - r["at"] <= RECENT_READINGS_SECONDS] + [last]}
     state.setdefault("usage", {})[uuid] = {"at": now, "limits": limits}
     state["poll"] = {"at": now, "ok": True, "account": uuid}
     state.pop("rate_limit_signal_at", None)

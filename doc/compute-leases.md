@@ -8,9 +8,20 @@ Agents use `compute_request(cpus, mem_gb, duration, priority, purpose, class,
 pinned, justification)` with duration in seconds, then `compute_status(lease_id)` while
 waiting. Priorities are `v221-gate`, `normal`, and `low`; classes are `burst`
 and `long`. A granted lease identifies its box, CPU slots, expiry, SSH alias,
-workdir, and command prefix. Pinned requests restrict CPU placement; loose
-requests have a memory limit and share CPUs through the OS scheduler. Release
+workdir, and command prefix. Every newly scheduled grant is confined to its
+reserved CPUs by the node slice's AllowedCPUs and the run's taskset. The optional
+`pinned` argument remains compatible; false no longer permits unbound execution.
+Pending legacy grant actions also receive their authoritative reserved cpuset
+at executor poll. Active pre-cutover loose leases are unchanged until they end
+or an operator separately approves rebinding. Release
 with `compute_release`.
+Current pool configuration allows 1800 seconds for the default `burst` class,
+14400 seconds for `long`, and 43200 seconds total across extensions. A 60-minute
+run should request `class="long", duration=3600`; extensions are refused when
+another queued holder can fit the box. These numeric caps are configuration,
+not hardcoded limits. CPU pair ownership across lq and booking is coordinated
+by Compute-Manager; there is no automatic lane_grant join. See
+[CPU binding and scheduler split](compute-cpu-binding.md).
 Only work run under the returned prefix is accounted to the lease.
 Use `v221-gate` only for work named by EP or the deploy lead, and put the
 authorizing ruling ID in the purpose. Requests above the normal per-lease slot

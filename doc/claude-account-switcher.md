@@ -358,8 +358,10 @@ fallback a host uses only when told to.
   checks in locally. Hub unreachable: keep the current account and the
   last reply's policy, and say so in `status`.
 - **Cadence:** the timer moves to every 2 min so an assignment applies
-  within about 2 min everywhere; the usage request itself stays at most once
-  per 10 min (the 429 budget). The coordinator can also run a cloud host's
+  within about 2 min everywhere; the usage request itself runs about every
+  9 min (the 429 budget), and every 2 min once a limit is projected to be
+  close. That projection measures the burn from a reading at least 5 min
+  older, so a 1% step can't hide a fast burn. The coordinator can also run a cloud host's
   `poll` over ssh for an immediate apply.
 - **Push (Owner 2026-12-02: "complete control with NO WAITS").** Each host
   also runs `cm-claude-accounts-listen.service` (`cm-claude-accounts

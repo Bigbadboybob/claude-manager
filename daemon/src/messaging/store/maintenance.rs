@@ -66,8 +66,15 @@ mod tests {
         let count = s.events.len();
         assert!(s.publish_maintenance(&rec).unwrap(), "idempotent per record");
         assert_eq!(s.events.len(), count);
+        // A quick successful/aborted restart can clear in the same second.
+        // Its clear must not deduplicate against the set.
+        let clear = maintenance::build_clear(&rec, now);
+        s.publish_maintenance(&clear).unwrap();
+        assert_eq!(s.events.len(), count + 1);
+        assert!(maintenance::hub_notice(tmp.path(), now).is_none());
         let projected: Value = serde_json::from_slice(&std::fs::read(maintenance::projection_path(tmp.path())).unwrap()).unwrap();
         assert_eq!(projected["id"], rec["id"]);
+        assert_eq!(projected["active"], false);
         // A forged author is refused.
         let mut forged = s.events.iter().find(|e| e.event["type"] == maintenance::EVENT_TYPE).unwrap().event.clone();
         forged["actor"]["id"] = json!("owner");

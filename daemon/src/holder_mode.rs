@@ -1440,6 +1440,14 @@ fn spawn_deploy_thread(
                     return;
                 }
             };
+            let _deploy_notice = match crate::maintenance::begin_deploy(&state) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("cm-daemon: brain deploy ABORTED (deploy notice persist): {e}");
+                    guard.abort();
+                    return;
+                }
+            };
             if let Err(t) = guard.wait_quiesced(Duration::from_secs(10)) {
                 eprintln!("cm-daemon: brain deploy ABORTED: {t}");
                 guard.abort();

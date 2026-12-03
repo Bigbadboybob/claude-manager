@@ -93,9 +93,12 @@ response repeats it at top level). Never write your own estimate of the time
 into a post; cite the message time or an ETA. On a paired host, `outbox` in a
 messaging response counts your messages still `pending_sync` after a minute
 and the age of the oldest; a growing age means the hub link is stalled. A
-`maintenance` line on `ping` or a chat response means CM is being redeployed
-or its hub is restarting: your sends are saved and replicate on their own, so
-don't resend, and expect cross-host reads to lag until it goes away.
+`temporarily_unavailable` chat result means a planned restart is in progress;
+it is not a send receipt. `not_sent` means retry after the stated delay;
+`unknown` means it may have committed. Keep the identical request_id and
+originating daemon for either retry. A successful `pending_sync` send is
+saved locally and replicates automatically; do not resend it. A `maintenance`
+line or `sync.notice` explains a failed hub link; cross-host reads may lag.
 
 **MCP updates.** Sessions started with CM's MCP proxy pick up a deployed MCP
 update without a `/mcp` reconnect. CM activates it on its own once you have

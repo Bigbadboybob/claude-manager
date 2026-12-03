@@ -16,7 +16,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api.auth import verify_token
 from dispatch.compute_scheduler import Box, Policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, select_box, session_cap_blocked, slots_needed
@@ -397,14 +397,14 @@ async def _schedule(conn, policy_data, boxes):
         box, selected = choice
         expires = datetime.now(timezone.utc) + timedelta(seconds=row['duration_seconds'])
         cpuset = ','.join(selected)
-        await conn.execute("UPDATE compute_leases SET status='granting', box=$2, cpuset=$3, slot_ids=$4, expires_at=$5, ssh_target=$6 WHERE id=$1",
+        await conn.execute("UPDATE compute_leases SET status='granting', box=$2, cpuset=$3, slot_ids=$4, expires_at=$5, ssh_target=$6, pinned=true WHERE id=$1",
                            row['id'], box.name, cpuset, list(selected), expires, box.ssh_target)
         if row.get('iteration'):
             await conn.execute("""INSERT INTO compute_iteration_affinity(owner,slug,box)
                 VALUES ($1,$2,$3) ON CONFLICT(owner) DO UPDATE SET slug=EXCLUDED.slug,box=EXCLUDED.box""",
                 row['owner'], row['iteration_slug'], box.name)
         await _action(conn, row['id'], 'grant', dict(box=box.name, owner=row['owner'],
-                      slots=len(selected), mem_gb=row['mem_gb'], pin=cpuset if row['pinned'] else None,
+                      slots=len(selected), mem_gb=row['mem_gb'], pin=cpuset,
                       expires_epoch=int(expires.timestamp()), iteration=row.get('iteration', False),
                       iteration_slug=row.get('iteration_slug')))
         row.update(status='granting', box=box.name, slot_ids=list(selected), expires_at=expires)
@@ -724,9 +724,37 @@ async def extend(body: LeaseChange, request: Request):
         return {'lease_id': body.lease_id, 'status': 'extending', 'requested_expires_at': expires}
 
 
+def _jsonb_receipt_text(value):
+    """PostgreSQL JSONB cannot store NUL or unpaired Unicode surrogates.
+
+    Node log artifacts stay byte-for-byte intact. Only their JSONB projection
+    replaces these characters with U+FFFD, including in nested object keys.
+    """
+    if isinstance(value, str):
+        return re.sub('[\x00\ud800-\udfff]', '\ufffd', value)
+    if isinstance(value, list):
+        return [_jsonb_receipt_text(item) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            safe_key = _jsonb_receipt_text(key)
+            # Preserve both entries if replacement makes formerly distinct
+            # freeform metadata keys identical.
+            while safe_key in result:
+                safe_key += '\ufffd'
+            result[safe_key] = _jsonb_receipt_text(item)
+        return result
+    return value
+
+
 class ActionReceipt(BaseModel):
     action_id: uuid.UUID
     result: dict
+
+    @field_validator('result')
+    @classmethod
+    def jsonb_text(cls, value):
+        return _jsonb_receipt_text(value)
 
 
 class BoxEnable(BaseModel):
@@ -865,6 +893,13 @@ async def executor_poll(request: Request, body: PollRequest | None = None):
         payload = action['payload']
         if isinstance(payload, str):
             payload = json.loads(payload)
+        if action['kind'] == 'grant':
+            # Pending/reclaimed pre-cutover actions can still contain pin=null.
+            # Never trust their old optional preference to bypass slot binding.
+            cpuset = await conn.fetchval('SELECT cpuset FROM compute_leases WHERE id=$1', action['lease_id'])
+            if not cpuset:
+                raise HTTPException(409, 'grant has no reserved CPU set; cannot run unbound')
+            payload['pin'] = cpuset
         return {'action': {'action_id': action['id'], 'lease_id': action['lease_id'],
                            'kind': action['kind'], 'payload': payload}}
 
@@ -1067,6 +1102,11 @@ class SampleReceipt(BaseModel):
     lease_id: uuid.UUID
     cpu_usage_usec: int = Field(ge=0)
     last_run: dict | None = None
+
+    @field_validator('last_run')
+    @classmethod
+    def jsonb_text(cls, value):
+        return _jsonb_receipt_text(value)
 
 
 @router.post('/executor/samples')

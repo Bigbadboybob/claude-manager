@@ -341,6 +341,10 @@ pub fn perform_reexec(
         Ok(g) => g,
         Err(busy) => return anyhow::anyhow!("{}", busy),
     };
+    let _deploy_notice = match crate::maintenance::begin_deploy(state) {
+        Ok(n) => n,
+        Err(e) => return anyhow::anyhow!("deploy notice persist: {e}"),
+    };
     if let Err(timeout) = guard.wait_quiesced(QUIESCE_TIMEOUT) {
         let err = anyhow::anyhow!("{}", timeout);
         // Guard drop (abort) un-drains and clears `restarting`;

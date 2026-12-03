@@ -2828,8 +2828,7 @@ fn dispatch_daemon_drain(
 /// `daemon.maintenance` — `{action: "get" | "set" | "clear", reason?,
 /// started_at?, expect_until?}`: this host's maintenance notice (see
 /// `crate::maintenance`). On the messaging hub a set or clear also
-/// replicates to every replica. A set that opens a new notice tells live
-/// agents that used chat in the last hour, once.
+/// replicates to every replica. It never broadcasts to agents.
 fn dispatch_daemon_maintenance(
     state: &Arc<Mutex<DaemonState>>,
     req: &Request,
@@ -2855,7 +2854,7 @@ fn dispatch_daemon_maintenance(
         );
     }
     let now = chrono::Utc::now();
-    let (mut out, fresh) = match crate::maintenance::apply_local(&root, &req.params, now) {
+    let (mut out, _) = match crate::maintenance::apply_local(&root, &req.params, now) {
         Ok(r) => r,
         Err(m) => return Response::err(req.id.clone(), ErrorCode::InvalidParams, m),
     };
@@ -2873,10 +2872,6 @@ fn dispatch_daemon_maintenance(
                 out["replication_error"] = serde_json::json!(e);
             }
         }
-    }
-    if let Some(notice) = fresh {
-        let targets = crate::maintenance::announce_targets(state);
-        out["notified"] = serde_json::json!(crate::maintenance::announce(&root, &notice, &targets, now));
     }
     Response::ok(req.id.clone(), out)
 }
@@ -5490,7 +5485,7 @@ mod tests {
     /// Operator-only; refused while draining; persists; shows on ping;
     /// wakes nobody who isn't mid-turn; clear removes it.
     #[test]
-    fn maintenance_notice_is_operator_set_shown_on_ping_and_announced_once() {
+    fn maintenance_notice_is_operator_set_and_quiet_until_messaging_is_unavailable() {
         let tmp = tempfile::tempdir().unwrap();
         let state = make_state();
         state.lock().unwrap().messaging_root = tmp.path().into();
@@ -5516,10 +5511,13 @@ mod tests {
         let r = dispatch_request(&state, &operator_request("daemon.maintenance", set.clone())).into_response().result.unwrap();
         // Both agents are fresh (`starting`), not mid-turn: neither is woken;
         // they see the field on their next chat call.
-        assert_eq!((r["active"].clone(), r["notified"].clone()), (serde_json::json!(true), serde_json::json!(0)));
+        assert_eq!(r["active"], true);
+        assert!(r.get("notified").is_none(), "sets never broadcast");
         // No messaging store here: recorded locally, not replicated.
         assert_eq!(r["replicated"], false);
-        assert!(ping(&state)["maintenance"].as_str().unwrap().starts_with("CM redeploy in progress since"));
+        assert!(ping(&state).get("maintenance").is_none(), "a notice alone is silent");
+        state.lock().unwrap().messaging_opening_since = Some(std::time::Instant::now());
+        assert!(ping(&state)["maintenance"].as_str().unwrap().contains("Nothing was sent"));
         let id = crate::maintenance::notification_id(&r["notice"]);
         assert!(crate::notifications::get(tmp.path(), "ts-chatty", &id).unwrap().is_none(), "not mid-turn: not woken");
         assert!(crate::notifications::get(tmp.path(), "ts-quiet", &id).unwrap().is_none());
@@ -5530,6 +5528,7 @@ mod tests {
         let got = dispatch_request(&state, &operator_request("daemon.maintenance", serde_json::json!({}))).into_response().result.unwrap();
         assert_eq!(got["active"], true);
         dispatch_request(&state, &operator_request("daemon.maintenance", serde_json::json!({"action":"clear"}))).into_response();
+        state.lock().unwrap().messaging_opening_since = None;
         assert!(ping(&state).get("maintenance").is_none());
         let bad = dispatch_request(&state, &operator_request("daemon.maintenance", serde_json::json!({"action":"set","expect_until":"later"}))).into_response();
         assert_eq!(bad.error.unwrap().code, ErrorCode::InvalidParams);

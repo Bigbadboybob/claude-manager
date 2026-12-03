@@ -91,6 +91,40 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                                 cpus=2, mem_gb=16, duration=300, priority='normal',
                                 purpose='test a job', **{'class': 'burst'})
 
+    async def test_every_new_grant_is_cpu_bound_even_when_caller_requests_loose(self):
+        body = self.body('loose')
+        self.assertFalse(body.pinned)
+        lease = await api.request_lease(body, self.request)
+        action = (await api.executor_poll(self.request))['action']
+        self.assertEqual(action['payload']['pin'], '0,8')
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow('SELECT cpuset,pinned FROM compute_leases WHERE id=$1', lease['lease_id'])
+        self.assertTrue(row['pinned'])
+        self.assertEqual(row['cpuset'], action['payload']['pin'])
+
+    async def test_pending_and_reclaimed_legacy_grants_use_authoritative_reserved_cpuset(self):
+        lease = await api.request_lease(self.body('legacy'), self.request)
+        async with self.pool.acquire() as conn:
+            action = await conn.fetchrow("SELECT id,payload FROM compute_lease_actions WHERE lease_id=$1 AND kind='grant'", lease['lease_id'])
+            payload = api._json_object(action['payload'])
+            payload['pin'] = None
+            await conn.execute('UPDATE compute_lease_actions SET payload=$2::jsonb WHERE id=$1', action['id'], payload)
+        first = (await api.executor_poll(self.request))['action']
+        self.assertEqual(first['payload']['pin'], '0,8')
+        async with self.pool.acquire() as conn:
+            payload['pin'] = '99'
+            await conn.execute("UPDATE compute_lease_actions SET payload=$2::jsonb,claimed_until=now()-interval '1 second' WHERE id=$1", action['id'], json.dumps(payload))
+        retry = (await api.executor_poll(self.request))['action']
+        self.assertEqual(retry['action_id'], first['action_id'])
+        self.assertEqual(retry['payload']['pin'], '0,8')
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE compute_lease_actions SET claimed_until=now()-interval '1 second' WHERE id=$1", action['id'])
+            await conn.execute('UPDATE compute_leases SET cpuset=NULL WHERE id=$1', lease['lease_id'])
+        with self.assertRaises(api.HTTPException) as exc:
+            await api.executor_poll(self.request)
+        self.assertEqual(exc.exception.status_code, 409)
+        self.assertIn('cannot run unbound', exc.exception.detail)
+
     async def test_schedule_contains_all_holders_and_recent_with_no_activity_poll_events(self):
         first_body, second_body = self.body('one'), self.body('two')
         first_body.actor.name, second_body.actor.name = 'First-Holder', 'Second-Holder'
@@ -517,6 +551,62 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(api.HTTPException) as exc:
             await api.status(api.StatusRequest(actor=owner.actor, lease_id=private), self.request)
         self.assertEqual(exc.exception.status_code, 404)
+
+    async def test_executor_complete_and_sample_replace_jsonb_invalid_text(self):
+        owner = self.body('owner')
+        lease = await api.request_lease(owner, self.request)
+        grant = (await api.executor_poll(self.request))['action']
+        bad = {'rc': 143, 'tail': 'before\x00after\ud800\U0001f680',
+               'nested': [{'bad\x00': '\udfff', 'bad\ufffd': 'keep both keys'}]}
+        safe = {'rc': 143, 'tail': 'before\ufffdafter\ufffd\U0001f680',
+                'nested': [{'bad\ufffd': '\ufffd', 'bad\ufffd\ufffd': 'keep both keys'}]}
+        await api.executor_complete(api.ActionReceipt(action_id=grant['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'configured': True, 'workdir': '/work/id',
+            'last_run': bad}), self.request)
+        result = await api.sample(api.SampleReceipt(lease_id=lease['lease_id'], cpu_usage_usec=0,
+                                                    last_run=bad), self.request)
+        self.assertTrue(result['accepted'])
+        async with self.pool.acquire() as conn:
+            detail = api._json_object(await conn.fetchval('SELECT detail FROM compute_lease_run_details WHERE lease_id=$1', lease['lease_id']))
+            grant_result = api._json_object(await conn.fetchval('SELECT result FROM compute_lease_actions WHERE id=$1', grant['action_id']))
+        self.assertEqual(detail, safe)
+        self.assertEqual(grant_result['last_run'], safe)
+        self.assertIn('\x00', bad['tail'])  # Ingress projection does not edit the source artifact.
+        await api.release(api.LeaseChange(actor=owner.actor, lease_id=lease['lease_id']), self.request)
+        release = (await api.executor_poll(self.request))['action']
+        receipt = api.ActionReceipt(action_id=release['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'released': True, 'last_run': bad,
+            'checkout_cleanup_state': 'skipped', 'cleanup_skipped': 'binary\x00tail\udfff'})
+        await api.executor_complete(receipt, self.request)
+        self.assertTrue((await api.executor_complete(receipt, self.request))['already_done'])
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow('SELECT status,checkout_cleanup FROM compute_leases WHERE id=$1', lease['lease_id'])
+            result = api._json_object(await conn.fetchval('SELECT result FROM compute_lease_actions WHERE id=$1', release['action_id']))
+        self.assertEqual(row['status'], 'released')
+        self.assertEqual(api._json_object(row['checkout_cleanup'])['cleanup_skipped'], 'binary\ufffdtail\ufffd')
+        self.assertEqual(result['last_run'], safe)
+        status = await api.status(api.StatusRequest(actor=owner.actor, lease_id=lease['lease_id']), self.request)
+        self.assertEqual(status['leases'][0]['last_run'], safe)
+
+    async def test_cleanup_receipt_replaces_jsonb_invalid_nested_values(self):
+        owner = self.body('owner')
+        lease = await api.request_lease(owner, self.request)
+        grant = (await api.executor_poll(self.request))['action']
+        await api.executor_complete(api.ActionReceipt(action_id=grant['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'configured': True, 'workdir': '/work/id'}), self.request)
+        await api.release(api.LeaseChange(actor=owner.actor, lease_id=lease['lease_id']), self.request)
+        release = (await api.executor_poll(self.request))['action']
+        await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'released': True, 'checkout_cleanup_state': 'pending',
+            'checkout_cleanup_after_epoch': 0}), self.request)
+        cleanup = (await api.executor_poll(self.request))['action']
+        self.assertEqual(cleanup['kind'], 'cleanup')
+        await api.executor_complete(api.ActionReceipt(action_id=cleanup['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'checkout_cleanup_state': 'done',
+            'checkout_detail': {'nested': ['\x00', '\ud800', '\U0001f680']}}), self.request)
+        async with self.pool.acquire() as conn:
+            result = api._json_object(await conn.fetchval('SELECT result FROM compute_lease_actions WHERE id=$1', cleanup['action_id']))
+        self.assertEqual(result['checkout_detail']['nested'], ['\ufffd', '\ufffd', '\U0001f680'])
 
     async def test_expired_grant_release_cleanup_is_visible(self):
         owner = self.body('owner')
