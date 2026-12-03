@@ -16,7 +16,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api.auth import verify_token
 from dispatch.compute_scheduler import Box, Policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, select_box, session_cap_blocked, slots_needed
@@ -724,9 +724,37 @@ async def extend(body: LeaseChange, request: Request):
         return {'lease_id': body.lease_id, 'status': 'extending', 'requested_expires_at': expires}
 
 
+def _jsonb_receipt_text(value):
+    """PostgreSQL JSONB cannot store NUL or unpaired Unicode surrogates.
+
+    Node log artifacts stay byte-for-byte intact. Only their JSONB projection
+    replaces these characters with U+FFFD, including in nested object keys.
+    """
+    if isinstance(value, str):
+        return re.sub('[\x00\ud800-\udfff]', '\ufffd', value)
+    if isinstance(value, list):
+        return [_jsonb_receipt_text(item) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            safe_key = _jsonb_receipt_text(key)
+            # Preserve both entries if replacement makes formerly distinct
+            # freeform metadata keys identical.
+            while safe_key in result:
+                safe_key += '\ufffd'
+            result[safe_key] = _jsonb_receipt_text(item)
+        return result
+    return value
+
+
 class ActionReceipt(BaseModel):
     action_id: uuid.UUID
     result: dict
+
+    @field_validator('result')
+    @classmethod
+    def jsonb_text(cls, value):
+        return _jsonb_receipt_text(value)
 
 
 class BoxEnable(BaseModel):
@@ -1067,6 +1095,11 @@ class SampleReceipt(BaseModel):
     lease_id: uuid.UUID
     cpu_usage_usec: int = Field(ge=0)
     last_run: dict | None = None
+
+    @field_validator('last_run')
+    @classmethod
+    def jsonb_text(cls, value):
+        return _jsonb_receipt_text(value)
 
 
 @router.post('/executor/samples')
