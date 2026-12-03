@@ -38,7 +38,7 @@ def command_for(action):
             args += ['--iteration', '--owner-slug', payload['iteration_slug']]
     elif action['kind'] == 'extend':
         args += ['--expires-epoch', str(payload['expires_epoch'])]
-    elif action['kind'] != 'release':
+    elif action['kind'] not in ('release', 'cleanup'):
         raise ValueError('unknown action')
     return shlex.join(args)
 
@@ -82,6 +82,8 @@ def _execute(action, routes):
         raise ValueError('node result does not match lease')
     if action['kind'] == 'release' and result.get('released') is not True:
         raise ValueError('node did not confirm release')
+    if action['kind'] == 'cleanup' and result.get('checkout_cleanup_state') not in ('pending','done','absent','skipped','retained_iteration'):
+        raise ValueError('node did not report checkout cleanup')
     return result
 
 
@@ -89,7 +91,7 @@ def execute(action, routes):
     try:
         return _execute(action, routes)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        if action['kind'] not in ('grant', 'extend', 'release'):
+        if action['kind'] not in ('grant', 'extend', 'release', 'cleanup'):
             raise
         # A node or transport failure proves neither success nor absence.
         # Report uncertainty so the API can reconcile it at expiry.

@@ -7,6 +7,7 @@ sudoers entry. It deliberately never accepts an arbitrary unit name or path.
 import argparse
 import fcntl
 import json
+import math
 import os
 import pwd
 import re
@@ -21,6 +22,8 @@ CONFIG = Path('/etc/cm-lease.json')
 STATE = Path('/run/cm-lease')
 LOG = Path('/var/log/cm-lease.log')
 OWNERS_ROOT = Path('/home/cmlease/owners')
+CLEANUP_STATE = Path('/var/lib/cm-lease/checkout-cleanup')
+PROC = Path('/proc')
 
 
 class Refused(Exception):
@@ -152,37 +155,6 @@ print(json.dumps({"device": info.st_dev, "inode": info.st_ino, "sha256": hashlib
     return json.loads(output)
 
 
-def workdir_size_and_remove_if_empty(path, user, owner_marker):
-    # Like creation, cleanup is performed with the owning user's credentials.
-    if not path.exists():
-        return 0
-    out = run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/du', '-sb', '--', str(path))
-    # The marker is removed only when it is the same regular file and still
-    # has exactly the contents created for this lease. Run as the lease user.
-    code = '''import hashlib, json, os, pathlib, stat, sys
-p = pathlib.Path(sys.argv[1])
-marker = json.loads(sys.argv[2])
-try:
-    fd = os.open(p / "OWNER.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as f:
-        info = os.fstat(f.fileno())
-        if (marker and stat.S_ISREG(info.st_mode) and info.st_dev == marker.get("device")
-                and info.st_ino == marker.get("inode") and info.st_size <= 65536
-                and hashlib.sha256(f.read()).hexdigest() == marker.get("sha256")
-                and set(os.listdir(p)) == {"OWNER.md"}):
-            (p / "OWNER.md").unlink()
-except OSError:
-    pass
-try:
-    p.rmdir()
-except OSError:
-    pass
-'''
-    run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-c', code,
-        str(path), json.dumps(owner_marker))
-    return int(out.split()[0])
-
-
 def refresh_retained_owner(path, row, ident):
     # Do not replace a file the owner changed or a symlink. Recreate only a
     # missing marker or replace the exact generated marker, as the lease user.
@@ -269,6 +241,8 @@ def grant(args, cfg):
         if len(set(cpus)) != args.slots * cfg['cpus_per_slot'] or len(cpus) != len(set(cpus)):
             raise Refused('CPU list does not match slot count')
     old = load(args.lease_id)
+    if load_cleanup(args.lease_id):
+        raise Refused('released lease ID cannot be granted again')
     iteration = getattr(args, 'iteration', False)
     slug = getattr(args, 'owner_slug', None)
     proposed = {'lease_id': args.lease_id, 'owner': args.owner, 'user': cfg['user'],
@@ -331,13 +305,14 @@ def grant(args, cfg):
 def release(ident, cfg):
     row = load(ident)
     if not row:
+        if load_cleanup(ident):
+            return {**cleanup_checkout(ident, cfg), 'already_absent': True}
         return {'lease_id': ident, 'released': True, 'already_absent': True}
     # systemd stops the slice and all child units with their normal TERM grace;
     # TimeoutStopSec is configured on the lease's run scope.
     run('/usr/bin/systemctl', 'stop', unit(ident))
-    record_path(ident).unlink()
-    audit('release', ident)
     result = {'lease_id': ident, 'released': True, 'workdir': row.get('workdir')}
+    job = {'row': row, 'result': result}
     try:
         root = workdir_root(cfg) if not row.get('iteration') else None
         path = Path(row['workdir'])
@@ -348,12 +323,219 @@ def release(ident, cfg):
         if row.get('iteration'):
             result['workdir_bytes'] = int(run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/du', '-sb', '--', str(path)).split()[0])
             prepare_iteration_workdir(path, row['owner'], ident, row['user'])
+            result.update(checkout_cleanup_state='retained_iteration', checkout_bytes_freed=0)
         else:
-            result['workdir_bytes'] = workdir_size_and_remove_if_empty(path, row['user'], row.get('owner_marker'))
-            if path.exists():
+            if not (path / 'OWNER.md').exists() and not (path / 'OWNER.md').is_symlink():
                 refresh_retained_owner(path, row, ident)
+            job['identity'] = inspect_checkout(path, row['user'])
+            result.update(checkout_cleanup_state='pending', checkout_bytes_freed=0,
+                          checkout_logical_bytes=job['identity']['logical_bytes'],
+                          checkout_retained_entries=job['identity']['retained_entries'])
+            hours = cfg.get('checkout_cleanup_grace_hours', 0)
+            if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours < 0:
+                raise Refused('checkout_cleanup_grace_hours must be finite and nonnegative')
+            result['checkout_cleanup_after_epoch'] = time.time() + hours * 3600
     except (Refused, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         result['cleanup_skipped'] = str(exc)
+        result['checkout_cleanup_state'] = 'skipped'
+    # Save before dropping the active record: a lost response must not lose a
+    # cleanup job, its accounting, or the fact that this UUID was released.
+    save_cleanup(ident, job)
+    record_path(ident).unlink()
+    audit('release', ident)
+    return cleanup_checkout(ident, cfg)
+
+
+def cleanup_path(ident):
+    return CLEANUP_STATE / (lease_id(ident) + '.json')
+
+
+def load_cleanup(ident):
+    try:
+        return json.loads(cleanup_path(ident).read_text())
+    except FileNotFoundError:
+        return None
+
+
+def save_cleanup(ident, job):
+    CLEANUP_STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = CLEANUP_STATE.lstat()
+    if (any(p.is_symlink() for p in (CLEANUP_STATE, *CLEANUP_STATE.parents)) or
+            info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise Refused('cleanup state must be owned by the node service and private, without symlinks')
+    path = cleanup_path(ident)
+    temporary = path.with_suffix('.tmp')
+    with temporary.open('w') as stream:
+        json.dump(job, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    fd = os.open(CLEANUP_STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# All traversal runs as the lease user with directory descriptors. Every
+# component is opened O_NOFOLLOW; symlink entries are unlinked, never followed.
+# Stage under a lease-specific name first: a replacement repo is never a retry
+# target, including when the parent process dies while the child is deleting.
+CHECKOUT_IO = r'''
+import ctypes, json, os, stat, sys
+path, mode = sys.argv[1:3]
+expected = json.loads(sys.argv[3]) if len(sys.argv) > 3 else None
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+def identity(info): return [info.st_dev, info.st_ino]
+fd = os.open('/', flags)
+try:
+    for part in path.split('/')[1:]:
+        if not part or part in ('.', '..'): raise RuntimeError('invalid workdir component')
+        child = os.open(part, flags, dir_fd=fd)
+        os.close(fd); fd = child
+    work = os.fstat(fd)
+    if expected and identity(work) != expected['workdir']:
+        raise RuntimeError('workdir identity changed')
+    retained = sorted(name for name in os.listdir(fd) if name != 'repo')[:1000]
+    if mode == 'inspect':
+        try: root = os.open('repo', flags, dir_fd=fd)
+        except FileNotFoundError:
+            print(json.dumps(dict(workdir=identity(work), checkout=None, logical_bytes=0, retained_entries=retained)))
+            sys.exit(0)
+        seen = set()
+        def logical(directory):
+            total = os.fstat(directory).st_size
+            for name in os.listdir(directory):
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if info.st_dev != work.st_dev: raise RuntimeError('checkout crosses a filesystem boundary')
+                key = tuple(identity(info))
+                if stat.S_ISDIR(info.st_mode):
+                    child = os.open(name, flags, dir_fd=directory)
+                    try: total += logical(child)
+                    finally: os.close(child)
+                elif key not in seen:
+                    total += info.st_size; seen.add(key)
+            return total
+        try:
+            info = os.fstat(root)
+            if info.st_dev != work.st_dev: raise RuntimeError('checkout crosses a filesystem boundary')
+            print(json.dumps(dict(workdir=identity(work), checkout=identity(info), logical_bytes=logical(root), retained_entries=retained)))
+        finally: os.close(root)
+    else:
+        target = '.cm-checkout-' + sys.argv[4]
+        try: root = os.open(target, flags, dir_fd=fd)
+        except FileNotFoundError:
+            try: info = os.stat('repo', dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                print(json.dumps(dict(complete=True, freed=0, workdir_bytes=0))); sys.exit(0)
+            if not stat.S_ISDIR(info.st_mode) or identity(info) != expected['checkout']:
+                raise RuntimeError('checkout identity changed')
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.renameat2(fd, b'repo', fd, target.encode(), 1) != 0:  # RENAME_NOREPLACE
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
+            root = os.open(target, flags, dir_fd=fd)
+        freed = 0
+        def remove(directory):
+            global freed
+            for name in os.listdir(directory):
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if info.st_dev != work.st_dev: raise RuntimeError('checkout crosses a filesystem boundary')
+                if stat.S_ISDIR(info.st_mode):
+                    child = os.open(name, flags, dir_fd=directory)
+                    try:
+                        if identity(os.fstat(child)) != identity(info): raise RuntimeError('directory identity changed')
+                        remove(child)
+                        if identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != identity(info):
+                            raise RuntimeError('directory identity changed')
+                        os.rmdir(name, dir_fd=directory)
+                        freed += info.st_blocks * 512
+                    finally: os.close(child)
+                else:
+                    os.unlink(name, dir_fd=directory)
+                    if info.st_nlink == 1: freed += info.st_blocks * 512
+        try:
+            info = os.fstat(root)
+            if identity(info) != expected['checkout']: raise RuntimeError('staged checkout identity changed')
+            remove(root)
+            if identity(os.stat(target, dir_fd=fd, follow_symlinks=False)) != expected['checkout']:
+                raise RuntimeError('staged checkout identity changed')
+            os.rmdir(target, dir_fd=fd)
+            freed += info.st_blocks * 512
+            result = dict(complete=True, freed=freed)
+        except OSError as exc:
+            result = dict(complete=False, freed=freed, error=str(exc))
+        finally: os.close(root)
+        print(json.dumps(result))
+finally: os.close(fd)
+'''
+
+
+def inspect_checkout(path, user):
+    return json.loads(run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-c', CHECKOUT_IO, str(path), 'inspect'))
+
+
+def checkout_busy_processes(path):
+    busy = []
+    for proc in PROC.iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            cwd = os.readlink(proc / 'cwd').removesuffix(' (deleted)')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if cwd == str(path) or cwd.startswith(str(path) + '/'):
+            busy.append(int(proc.name))
+    return busy
+
+
+def cleanup_checkout(ident, cfg):
+    job = load_cleanup(ident)
+    if not job:
+        raise Refused('no released lease cleanup receipt')
+    result = job['result']
+    if result.get('checkout_cleanup_state') != 'pending':
+        return result
+    if load(ident):
+        raise Refused('checkout cleanup requires a released lease')
+    if result['checkout_cleanup_after_epoch'] > time.time():
+        return result
+    row, identity = job['row'], job['identity']
+    try:
+        path = Path(row['workdir'])
+        expected = workdir_root(cfg) / ident
+        if path != expected or path.is_symlink() or path.resolve() != expected:
+            raise Refused('workdir realpath must be the lease directory directly under workdir_root')
+        for state in STATE.glob('*.json'):
+            if json.loads(state.read_text()).get('workdir') == str(path):
+                raise Refused('workdir is acquired by an active lease')
+        busy = checkout_busy_processes(path / 'repo') + checkout_busy_processes(path / ('.cm-checkout-' + ident))
+        if busy:
+            result.update(checkout_busy_pids=sorted(set(busy)), checkout_cleanup_after_epoch=time.time() + 60)
+            save_cleanup(ident, job)
+            return result
+        if identity['checkout'] is None:
+            result.update(checkout_cleanup_state='absent')
+        else:
+            # A failed/killed helper may have unreported partial accounting.
+            if job.get('running'):
+                result['checkout_accounting_complete'] = False
+            job['running'] = True
+            save_cleanup(ident, job)
+            deleted = json.loads(run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/python3', '-c',
+                                     CHECKOUT_IO, str(path), 'remove', json.dumps(identity), ident))
+            job['running'] = False
+            result['checkout_bytes_freed'] += deleted['freed']
+            result['checkout_cleanup_state'] = 'done' if deleted['complete'] else 'pending'
+            if not deleted['complete']:
+                result.update(checkout_cleanup_after_epoch=time.time() + 60, cleanup_skipped=deleted['error'])
+        result['workdir_bytes'] = int(run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/du', '-sb', '--', str(path)).split()[0])
+    except (Refused, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        if job.get('running'):
+            result['checkout_accounting_complete'] = False
+        result.update(checkout_cleanup_state='skipped', cleanup_skipped=str(exc))
+    save_cleanup(ident, job)
+    audit('checkout-cleanup', ident, result)
     return result
 
 
@@ -381,8 +563,17 @@ def reap(cfg):
                 audit('reap-failed', path.stem, str(exc))
             except OSError:
                 pass
+    cleanups = []
+    if CLEANUP_STATE.exists():
+        for path in CLEANUP_STATE.glob('*.json'):
+            try:
+                job = load_cleanup(path.stem)
+                if job['result'].get('checkout_cleanup_state') == 'pending' and not load(path.stem):
+                    cleanups.append(cleanup_checkout(path.stem, cfg))
+            except Exception as exc:
+                failed.append({'lease_id': path.stem, 'error': str(exc)})
     audit('reap', '*')
-    return {'released': released, 'failed': failed}
+    return {'released': released, 'failed': failed, 'cleanups': cleanups}
 
 
 # This wrapper runs as the lease user, inside the lease scope. The job's
@@ -460,7 +651,7 @@ def parser():
     g.add_argument('--iteration', action='store_true')
     g.add_argument('--owner-slug')
     g.add_argument('--expires-epoch', type=int, required=True)
-    for action in ('release', 'status', 'run', 'probe'):
+    for action in ('release', 'status', 'run', 'probe', 'cleanup'):
         q = sub.add_parser(action)
         q.add_argument('--lease-id', type=lease_id, required=True)
         if action == 'run':
@@ -514,6 +705,8 @@ def main():
             result = grant(args, cfg)
         elif args.action == 'release':
             result = release(args.lease_id, cfg)
+        elif args.action == 'cleanup':
+            result = cleanup_checkout(args.lease_id, cfg)
         elif args.action == 'reap':
             result = reap(cfg)
         elif args.action == 'probe':

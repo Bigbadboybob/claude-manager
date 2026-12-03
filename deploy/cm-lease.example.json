@@ -6,6 +6,7 @@
   "drain_ignore_datadirs": [],
   "owner_dir_cap_gb": 20,
   "min_free_gb": 15,
+  "checkout_cleanup_grace_hours": 0,
   "workdir_root": "/home/lucas/ep-lanes/lease",
   "user": "lucas"
 }

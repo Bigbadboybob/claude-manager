@@ -65,7 +65,7 @@ automatically on restart. `compute_status` reports `quarantined` and
 reservations that no longer match the configured slots.
 
 Before starting the updated API, apply SQL migrations through
-`045_compute_iteration_leases.sql` and install the reviewed pool config,
+`047_compute_checkout_cleanup.sql` and install the reviewed pool config,
 including `reclaim_notice_grace_seconds`, `transport_failure_threshold`,
 `transport_failure_window_seconds`, `action_claim_seconds` and each box's `run_argv`. Deploy the
 updated API before starting the updated executor. Install the reviewed node
@@ -163,10 +163,13 @@ and a specific older lease can still be requested by ID. Released leases show
 cleanup was skipped; unavailable values are null.
 Node slices use `cmlease-<32 hex digits>.slice` under `cmlease.slice`. Job
 scopes use `CollectMode=inactive-or-failed`, and after a job exits the node
-also resets any failed job scope. Release removes the generated
-`OWNER.md` only if its recorded identity and contents still match and it is
-the only file, then removes the workdir. Other files and their ownership
-marker remain in place.
+also resets any failed job scope. One-off release deletes exactly the lease's
+`repo` checkout after `checkout_cleanup_grace_hours` (default zero), retaining
+the workdir, marker, logs, evidence and other siblings. Iteration checkouts
+remain for reuse. Logical size, allocated last-link blocks unlinked and cleanup
+state are retained on the lease row and action history. See
+[checkout cleanup](compute-lease-checkout-cleanup.md) for the durable receipt,
+cwd, inode and symlink guards, delayed retry and accounting semantics.
 
 ## Access decisions before widening
 

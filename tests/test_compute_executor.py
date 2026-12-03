@@ -22,6 +22,17 @@ def test_node_command_keeps_owner_as_single_argument():
     assert '--iteration' in parts and parts[parts.index('--owner-slug') + 1] == 'owner-1'
 
 
+def test_cleanup_is_exact_id_only_and_requires_a_cleanup_receipt(monkeypatch):
+    action = {'kind': 'cleanup', 'lease_id': 'released-id', 'payload': {'box': 'box', 'path': '/must/not/be/used'}}
+    parts = shlex.split(executor.command_for(action))
+    assert parts == ['sudo', '-n', '/usr/local/bin/cm-lease', 'cleanup', '--lease-id', 'released-id']
+    routes = {'box': {'argv': ['ssh', 'box']}}
+    monkeypatch.setattr(executor.subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout='{"lease_id":"released-id","checkout_cleanup_state":"done","checkout_bytes_freed":4096}'))
+    assert executor.execute(action, routes)['checkout_bytes_freed'] == 4096
+    monkeypatch.setattr(executor.subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout='{"lease_id":"released-id"}'))
+    assert executor.execute(action, routes)['retryable'] is True
+
+
 def test_cutover_is_fail_closed_and_enable_requires_both_drains(monkeypatch, tmp_path):
     calls = []
     cfg = {'cutover_ready': False, 'lq_directory': str(tmp_path),

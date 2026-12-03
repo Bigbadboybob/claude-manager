@@ -770,9 +770,10 @@ async def executor_poll(request: Request, body: PollRequest | None = None):
         await _schedule(conn, p, boxes)
         action = await conn.fetchrow("""SELECT a.* FROM compute_lease_actions a
             JOIN compute_leases l ON l.id=a.lease_id
-            WHERE a.kind IN ('grant','extend','release') AND NOT (l.box=ANY($1::text[])) AND
+            WHERE a.kind IN ('grant','extend','release','cleanup') AND a.not_before <= now()
+                  AND NOT (l.box=ANY($1::text[])) AND
                   (a.status='pending' OR (a.status='claimed' AND a.claimed_until < now()))
-            ORDER BY a.created_at, a.id LIMIT 1 FOR UPDATE OF a""", body.exclude_boxes if body else [])
+            ORDER BY (a.kind='cleanup'), a.created_at, a.id LIMIT 1 FOR UPDATE OF a""", body.exclude_boxes if body else [])
         if not action:
             return {'action': None}
         await conn.execute("UPDATE compute_lease_actions SET status='claimed', claimed_until=now() + make_interval(secs => $2) WHERE id=$1", action['id'], float(p['action_claim_seconds']))
@@ -796,6 +797,21 @@ async def executor_complete(body: ActionReceipt, request: Request):
         if body.result.get('lease_id') != str(action['lease_id']):
             raise HTTPException(422, 'node result lease ID mismatch')
         lease = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', action['lease_id'])
+        if action['kind'] == 'cleanup':
+            if lease['status'] not in ('released','failed'):
+                raise HTTPException(409, 'checkout cleanup requires a terminal lease')
+            if body.result.get('retryable') is True:
+                await conn.execute("""UPDATE compute_lease_actions SET status='pending',claimed_until=NULL,
+                    not_before=now()+interval '60 seconds',result=$2::jsonb WHERE id=$1""", action['id'], body.result)
+                return {'ok': True, 'retryable': True}
+            await _record_checkout_result(conn, lease['id'], body.result)
+            if body.result.get('checkout_cleanup_state') == 'pending':
+                await conn.execute("""UPDATE compute_lease_actions SET status='pending',claimed_until=NULL,
+                    not_before=to_timestamp($2),result=$3::jsonb WHERE id=$1""", action['id'],
+                    max(body.result['checkout_cleanup_after_epoch'], datetime.now(timezone.utc).timestamp() + 1), body.result)
+                return {'ok': True, 'cleanup_pending': True}
+            await conn.execute("UPDATE compute_lease_actions SET status='done',result=$2::jsonb WHERE id=$1", action['id'], body.result)
+            return {'ok': True}
         recorded_result = body.result
         if body.result.get('transport_error') is True and body.result.get('retryable') is True:
             await _record_transport_failure(conn, lease, p, action)
@@ -933,9 +949,33 @@ async def executor_complete(body: ActionReceipt, request: Request):
             await conn.execute('DELETE FROM compute_lease_sampling_epochs WHERE lease_id=$1', lease['id'])
         else:
             raise HTTPException(409, 'notice delivery is acknowledged by the owner daemon')
+        if body.result.get('released') is True and body.result.get('checkout_cleanup_state') is not None:
+            await _record_checkout_result(conn, lease['id'], body.result)
+            if body.result['checkout_cleanup_state'] == 'pending':
+                cleanup_id = await _action(conn, lease['id'], 'cleanup', {'box': lease['box']})
+                await conn.execute('UPDATE compute_lease_actions SET not_before=to_timestamp($2) WHERE id=$1',
+                                   cleanup_id, body.result['checkout_cleanup_after_epoch'])
         await conn.execute("UPDATE compute_lease_actions SET status='done', result=$2::jsonb WHERE id=$1", body.action_id, recorded_result)
         await _schedule(conn, p, boxes)
         return {'ok': True}
+
+
+async def _record_checkout_result(conn, ident, result):
+    state = result.get('checkout_cleanup_state')
+    if state not in ('pending','done','absent','skipped','retained_iteration'):
+        raise HTTPException(422, 'invalid checkout cleanup state')
+    for field in ('checkout_bytes_freed', 'checkout_logical_bytes'):
+        value = result.get(field)
+        if value is not None and (type(value) is not int or value < 0):
+            raise HTTPException(422, f'invalid {field}')
+    if state == 'pending':
+        due = result.get('checkout_cleanup_after_epoch')
+        if type(due) not in (int, float) or not 0 <= due <= 253402300799:
+            raise HTTPException(422, 'invalid checkout cleanup time')
+    detail = {key: value for key, value in result.items() if key.startswith('checkout_') or key == 'cleanup_skipped'}
+    await conn.execute('''UPDATE compute_leases SET checkout_bytes_freed=$2,
+        checkout_logical_bytes=$3,checkout_cleanup=$4::jsonb WHERE id=$1''', ident,
+        result.get('checkout_bytes_freed'), result.get('checkout_logical_bytes'), detail)
 
 
 class SampleReceipt(BaseModel):

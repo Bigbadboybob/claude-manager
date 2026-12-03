@@ -77,6 +77,9 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             schedule_sql = (ROOT / 'sql/046_compute_schedule_outbox.sql').read_text()
             await conn.execute(schedule_sql)
             await conn.execute(schedule_sql)
+            cleanup_sql = (ROOT / 'sql/047_compute_checkout_cleanup.sql').read_text()
+            await conn.execute(cleanup_sql)
+            await conn.execute(cleanup_sql)
             await conn.execute("INSERT INTO compute_boxes (name, enabled, checked_at, evidence) VALUES ('d6', true, now(), '{}'::jsonb)")
         self.request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(pool=self.pool)))
 
@@ -113,6 +116,77 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(recent['status'], 'released')
             self.assertIsNotNone(recent['ends_at'])
             self.assertIn('excludes legacy lq', snapshot['coverage'])
+
+    async def release_with_checkout_result(self, detail):
+        owner = self.body('checkout-owner')
+        lease = await api.request_lease(owner, self.request)
+        grant = (await api.executor_poll(self.request))['action']
+        await api.executor_complete(api.ActionReceipt(action_id=grant['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'configured': True, 'workdir': '/work/checkout'}), self.request)
+        await api.release(api.LeaseChange(actor=owner.actor, lease_id=lease['lease_id']), self.request)
+        release = (await api.executor_poll(self.request))['action']
+        await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'released': True, **detail}), self.request)
+        return owner, lease, release
+
+    async def test_checkout_bytes_are_on_lease_status_and_release_history(self):
+        owner, lease, release = await self.release_with_checkout_result({
+            'checkout_cleanup_state': 'done', 'checkout_bytes_freed': 4096, 'checkout_logical_bytes': 8192})
+        status = await api.status(api.StatusRequest(actor=owner.actor, lease_id=lease['lease_id']), self.request)
+        row = next(r for r in status['leases'] if r['id'] == lease['lease_id'])
+        self.assertEqual(row['status'], 'released')
+        self.assertEqual((row['checkout_bytes_freed'], row['checkout_logical_bytes']), (4096, 8192))
+        self.assertEqual(row['checkout_cleanup']['checkout_cleanup_state'], 'done')
+        async with self.pool.acquire() as conn:
+            history = await conn.fetchval('SELECT result FROM compute_lease_actions WHERE id=$1', release['action_id'])
+            self.assertEqual(history['checkout_bytes_freed'], 4096)
+        self.assertIsNone((await api.executor_poll(self.request))['action'])
+
+    async def test_delayed_checkout_action_does_not_hold_capacity_and_records_eventual_result(self):
+        from datetime import datetime, timezone
+        due = datetime.now(timezone.utc).timestamp() + 7200
+        owner, lease, release = await self.release_with_checkout_result({
+            'checkout_cleanup_state': 'pending', 'checkout_bytes_freed': 0, 'checkout_logical_bytes': 8192,
+            'checkout_cleanup_after_epoch': due})
+        self.assertIsNone((await api.executor_poll(self.request))['action'])
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', lease['lease_id']), 'released')
+            await conn.execute("UPDATE compute_lease_actions SET not_before=now() WHERE kind='cleanup'")
+        cleanup = (await api.executor_poll(self.request))['action']
+        self.assertEqual(cleanup['kind'], 'cleanup')
+        retry = await api.executor_complete(api.ActionReceipt(action_id=cleanup['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'retryable': True, 'transport_error': True, 'error': 'lost SSH'}), self.request)
+        self.assertTrue(retry['retryable'])
+        async with self.pool.acquire() as conn:
+            self.assertTrue(await conn.fetchval("SELECT enabled FROM compute_boxes WHERE name='d6'"))
+            await conn.execute("UPDATE compute_lease_actions SET not_before=now() WHERE kind='cleanup'")
+        cleanup = (await api.executor_poll(self.request))['action']
+        pending = {'lease_id': str(lease['lease_id']), 'checkout_cleanup_state': 'pending',
+                   'checkout_bytes_freed': 1024, 'checkout_logical_bytes': 8192, 'checkout_cleanup_after_epoch': due}
+        self.assertTrue((await api.executor_complete(api.ActionReceipt(action_id=cleanup['action_id'], result=pending), self.request))['cleanup_pending'])
+        self.assertIsNone((await api.executor_poll(self.request))['action'])
+        final = {**pending, 'checkout_cleanup_state': 'done', 'checkout_bytes_freed': 4096}
+        await api.executor_complete(api.ActionReceipt(action_id=cleanup['action_id'], result=final), self.request)
+        duplicate = await api.executor_complete(api.ActionReceipt(action_id=cleanup['action_id'], result=final), self.request)
+        self.assertTrue(duplicate['already_done'])
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', lease['lease_id'])
+            self.assertEqual(row['status'], 'released')
+            self.assertEqual(row['checkout_bytes_freed'], 4096)
+            self.assertEqual(await conn.fetchval('SELECT result FROM compute_lease_actions WHERE id=$1', cleanup['action_id']), final)
+
+    async def test_cleanup_cannot_target_active_lease_and_rejects_negative_accounting(self):
+        owner = self.body('active-owner')
+        lease = await api.request_lease(owner, self.request)
+        async with self.pool.acquire() as conn:
+            action_id = await api._action(conn, lease['lease_id'], 'cleanup', {'box': 'd6'})
+        with self.assertRaises(api.HTTPException) as exc:
+            await api.executor_complete(api.ActionReceipt(action_id=action_id, result={
+                'lease_id': str(lease['lease_id']), 'checkout_cleanup_state': 'done', 'checkout_bytes_freed': 4096}), self.request)
+        self.assertEqual(exc.exception.status_code, 409)
+        async with self.pool.acquire() as conn:
+            with self.assertRaises(api.HTTPException):
+                await api._record_checkout_result(conn, lease['lease_id'], {'checkout_cleanup_state': 'done', 'checkout_bytes_freed': -1})
 
     async def test_schedule_outbox_is_atomic_notifies_only_after_commit_and_seed_is_idempotent(self):
         notifications = []

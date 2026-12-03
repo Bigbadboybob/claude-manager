@@ -11,8 +11,9 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 node = importlib.util.module_from_spec(spec)
 loader.exec_module(node)
 REAL_CREATE_WORKDIR = node.create_workdir
-REAL_CLEANUP_WORKDIR = node.workdir_size_and_remove_if_empty
 REAL_REFRESH_OWNER = node.refresh_retained_owner
+REAL_INSPECT_CHECKOUT = node.inspect_checkout
+REAL_BUSY_PROCESSES = node.checkout_busy_processes
 
 LEASE = '21da6f57-0d54-4e75-a19d-4a9faab79aaa'
 
@@ -30,6 +31,10 @@ def context(tmp_path, monkeypatch):
     work = tmp_path / 'work'
     work.mkdir()
     monkeypatch.setattr(node, 'STATE', state)
+    monkeypatch.setattr(node, 'CLEANUP_STATE', tmp_path / 'cleanup-state')
+    monkeypatch.setattr(node, 'checkout_busy_processes', lambda path: [])
+    monkeypatch.setattr(node, 'inspect_checkout', lambda *args: {'workdir': [1,2], 'checkout': None,
+                          'logical_bytes': 0, 'retained_entries': ['OWNER.md']})
     monkeypatch.setattr(node, 'LOG', tmp_path / 'audit.log')
     monkeypatch.setattr(node.time, 'time', lambda: 1000)
     monkeypatch.setattr(node.os, 'chown', lambda *args: None)
@@ -40,11 +45,10 @@ def context(tmp_path, monkeypatch):
         (path / 'OWNER.md').write_text(owner)
         return {'device': 1, 'inode': 2, 'sha256': 'test'}
     monkeypatch.setattr(node, 'create_workdir', make_workdir)
-    monkeypatch.setattr(node, 'workdir_size_and_remove_if_empty', lambda path, user, marker: 1)
     monkeypatch.setattr(node, 'refresh_retained_owner', lambda *args: None)
     monkeypatch.setattr(node, 'last_run_detail', lambda *args: {})
     calls = []
-    monkeypatch.setattr(node, 'run', lambda *args: calls.append(args))
+    monkeypatch.setattr(node, 'run', lambda *args: calls.append(args) or ('1 path' if '/usr/bin/du' in args else ''))
     cfg = dict(user='lucas', max_slots=4, cpus_per_slot=2, mem_gb_per_slot=16,
                max_duration_seconds=3600, workdir_root=str(work))
     args = SimpleNamespace(lease_id=LEASE, owner='agent:daemon:session', slots=1,
@@ -104,7 +108,7 @@ def test_pinned_grant_and_release_address_only_lease_slice(context):
     assert properties[4:] == ('MemoryMax=16G', 'AllowedCPUs=0,8')
     result = node.release(LEASE, cfg)
     assert result['released']
-    assert calls[-1] == ('/usr/bin/systemctl', 'stop', node.unit(LEASE))
+    assert ('/usr/bin/systemctl', 'stop', node.unit(LEASE)) in calls
     assert (node.Path(cfg['workdir_root']) / LEASE / 'OWNER.md').exists()
     assert node.release(LEASE, cfg)['already_absent']
 
@@ -128,7 +132,7 @@ def test_expired_grant_retry_releases_the_node_reservation(context, monkeypatch)
     result = node.grant(args, cfg)
     assert result['lease_id'] == LEASE and result['expired'] and result['released']
     assert node.load(LEASE) is None
-    assert calls[-1] == ('/usr/bin/systemctl', 'stop', node.unit(LEASE))
+    assert ('/usr/bin/systemctl', 'stop', node.unit(LEASE)) in calls
 
 
 def test_workdir_creation_drops_privileges_before_touching_user_path(monkeypatch, tmp_path):
@@ -152,13 +156,13 @@ def _use_local_workdir_commands(monkeypatch):
                             ('/usr/bin/systemctl', 'set-property'))
         return ''
     monkeypatch.setattr(node, 'create_workdir', REAL_CREATE_WORKDIR)
-    monkeypatch.setattr(node, 'workdir_size_and_remove_if_empty', REAL_CLEANUP_WORKDIR)
     monkeypatch.setattr(node, 'refresh_retained_owner', REAL_REFRESH_OWNER)
+    monkeypatch.setattr(node, 'inspect_checkout', REAL_INSPECT_CHECKOUT)
     monkeypatch.setattr(node, 'run', run)
     return calls
 
 
-def test_release_removes_unchanged_generated_owner_file_and_empty_directory(context, monkeypatch):
+def test_release_preserves_generated_marker_and_workdir_even_when_empty(context, monkeypatch):
     cfg, args, _ = context
     calls = _use_local_workdir_commands(monkeypatch)
     row = node.grant(args, cfg)
@@ -167,7 +171,7 @@ def test_release_removes_unchanged_generated_owner_file_and_empty_directory(cont
     assert row['owner_marker']['inode'] == (path / 'OWNER.md').stat().st_ino
     result = node.release(LEASE, cfg)
     assert result['released'] and result['workdir_bytes'] > 0
-    assert not path.exists()
+    assert path.exists() and (path / 'OWNER.md').is_file()
     assert ('/usr/bin/systemctl', 'stop', node.unit(LEASE)) in calls
 
 
@@ -429,12 +433,10 @@ def test_release_skips_unresolvable_workdir(context, monkeypatch, non_raising_re
         def resolve(self, *args, **kwargs):
             return self if self == path else original_resolve(self, *args, **kwargs)
         monkeypatch.setattr(type(path), 'resolve', resolve)
-    monkeypatch.setattr(node, 'workdir_size_and_remove_if_empty', REAL_CLEANUP_WORKDIR)
+    monkeypatch.setattr(node, 'inspect_checkout', REAL_INSPECT_CHECKOUT)
     result = node.release(LEASE, cfg)
     assert result['released']
     assert result.get('cleanup_skipped') or result.get('workdir_bytes') == 0
-    if non_raising_resolve:
-        assert result['workdir_bytes'] == 0
     assert node.load(LEASE) is None
     assert path.is_symlink()
 
@@ -511,11 +513,143 @@ def test_cleanup_failure_does_not_reverse_confirmed_release(context, monkeypatch
     node.grant(args, cfg)
     def fail(*args):
         raise OSError('du failed')
-    monkeypatch.setattr(node, 'workdir_size_and_remove_if_empty', fail)
+    monkeypatch.setattr(node, 'inspect_checkout', fail)
     result = node.release(LEASE, cfg)
     assert result['released'] and 'du failed' in result['cleanup_skipped']
     assert node.load(LEASE) is None
     assert calls[-1] == ('/usr/bin/systemctl', 'stop', node.unit(LEASE))
+
+
+def test_release_deletes_only_checkout_keeps_evidence_and_reports_allocated_hardlinks(context, monkeypatch, tmp_path):
+    import os
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    row = node.grant(args, cfg)
+    path = node.Path(row['workdir'])
+    repo = path / 'repo'
+    repo.mkdir()
+    unique = repo / 'unique'
+    unique.write_bytes(b'a' * 32768)
+    expected = unique.stat().st_blocks * 512 + repo.stat().st_blocks * 512
+    os.link(unique, repo / 'same-inode')
+    external = tmp_path / 'outside-hardlink'
+    external.write_bytes(b'b' * 32768)
+    os.link(external, repo / 'shared-outside')
+    (path / 'sync.log').write_text('keep sync')
+    (path / 'results.xml').write_text('keep evidence')
+    (path / 'repo-main').mkdir()
+    (path / 'repo-main' / 'data').write_text('manual checkout stays')
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'done'
+    assert result['checkout_bytes_freed'] == expected
+    assert result['checkout_logical_bytes'] > 65536
+    assert not repo.exists()
+    assert (path / 'OWNER.md').is_file() and (path / 'sync.log').read_text() == 'keep sync'
+    assert (path / 'results.xml').read_text() == 'keep evidence'
+    assert (path / 'repo-main' / 'data').read_text() == 'manual checkout stays'
+    assert 'repo-main' in result['checkout_retained_entries']
+    assert external.read_bytes() == b'b' * 32768 and external.stat().st_nlink == 1
+    assert node.release(LEASE, cfg)['checkout_bytes_freed'] == expected
+    with pytest.raises(node.Refused, match='released lease ID'):
+        node.grant(args, cfg)
+
+
+def test_checkout_grace_survives_reap_and_preserves_a_replacement(context, monkeypatch):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / 'repo').mkdir()
+    (path / 'repo' / 'payload').write_text('old')
+    cfg['checkout_cleanup_grace_hours'] = 2
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'pending'
+    assert result['checkout_cleanup_after_epoch'] == 8200
+    assert node.reap(cfg)['cleanups'][0]['checkout_cleanup_state'] == 'pending'
+    (path / 'repo').rename(path / 'repo-old')
+    (path / 'repo').mkdir()
+    (path / 'repo' / 'payload').write_text('new checkout')
+    monkeypatch.setattr(node.time, 'time', lambda: 8201)
+    result = node.reap(cfg)['cleanups'][0]
+    assert result['checkout_cleanup_state'] == 'skipped'
+    assert (path / 'repo' / 'payload').read_text() == 'new checkout'
+    assert (path / 'repo-old' / 'payload').read_text() == 'old'
+
+
+def test_due_checkout_cleanup_records_receipt_once_and_retains_marker(context, monkeypatch):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / 'repo').mkdir()
+    (path / 'repo' / 'payload').write_bytes(b'data' * 1024)
+    cfg['checkout_cleanup_grace_hours'] = 0.5
+    node.release(LEASE, cfg)
+    monkeypatch.setattr(node.time, 'time', lambda: 2801)
+    result = node.reap(cfg)['cleanups'][0]
+    assert result['checkout_cleanup_state'] == 'done' and result['checkout_bytes_freed'] > 0
+    assert not (path / 'repo').exists() and (path / 'OWNER.md').is_file()
+    assert node.reap(cfg)['cleanups'] == []
+    assert node.release(LEASE, cfg)['checkout_bytes_freed'] == result['checkout_bytes_freed']
+
+
+def test_cleanup_skips_process_cwd_then_retries_without_new_lease(context, monkeypatch, tmp_path):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / 'repo').mkdir()
+    (path / 'repo' / 'payload').write_text('busy')
+    proc = tmp_path / 'proc'
+    proc.mkdir()
+    (proc / '42').mkdir()
+    (proc / '42' / 'cwd').symlink_to(path / 'repo', target_is_directory=True)
+    monkeypatch.setattr(node, 'PROC', proc)
+    monkeypatch.setattr(node, 'checkout_busy_processes', REAL_BUSY_PROCESSES)
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'pending' and result['checkout_busy_pids'] == [42]
+    assert (path / 'repo' / 'payload').exists()
+    (proc / '42' / 'cwd').unlink()
+    monkeypatch.setattr(node.time, 'time', lambda: 1061)
+    assert node.reap(cfg)['cleanups'][0]['checkout_cleanup_state'] == 'done'
+
+
+@pytest.mark.parametrize('link_root', [True, False])
+def test_checkout_symlinks_never_escape_lease(context, monkeypatch, tmp_path, link_root):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'evidence').write_text('untouched')
+    if link_root:
+        (path / 'repo').symlink_to(outside, target_is_directory=True)
+    else:
+        (path / 'repo').mkdir()
+        (path / 'repo' / 'escape').symlink_to(outside, target_is_directory=True)
+        (path / 'repo' / 'loop').symlink_to(path / 'repo')
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == ('skipped' if link_root else 'done')
+    assert (outside / 'evidence').read_text() == 'untouched'
+    assert (path / 'OWNER.md').exists()
+
+
+def test_active_or_replaced_workdir_cannot_be_cleaned(context, monkeypatch):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    row = node.grant(args, cfg)
+    path = node.Path(row['workdir'])
+    (path / 'repo').mkdir()
+    cfg['checkout_cleanup_grace_hours'] = 1
+    node.release(LEASE, cfg)
+    monkeypatch.setattr(node.time, 'time', lambda: 4601)
+    node.save(LEASE, row)
+    with pytest.raises(node.Refused, match='released lease'):
+        node.cleanup_checkout(LEASE, cfg)
+    node.record_path(LEASE).unlink()
+    path.rename(path.with_name('retained-original'))
+    path.mkdir()
+    (path / 'repo').mkdir()
+    result = node.cleanup_checkout(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'skipped'
+    assert (path / 'repo').exists()
 
 
 def test_status_works_with_bad_workdir_root(context, tmp_path, monkeypatch, capsys):
