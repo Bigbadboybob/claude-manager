@@ -725,6 +725,15 @@
   },
   "compute_status": {
    "params": {
+    "history": {
+     "type": "boolean"
+    },
+    "limit": {
+     "type": "integer"
+    },
+    "cursor": {
+     "type": "string"
+    },
     "lease_id": {
      "type": "string"
     }

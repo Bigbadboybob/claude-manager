@@ -5668,9 +5668,19 @@ def compute_release(lease_id: str) -> dict:
 
 
 @mcp.tool()
-def compute_status(lease_id: str = "") -> dict:
-    """Inspect your leases, the pool and queue; specifying a lease acknowledges its idle notice."""
+def compute_status(lease_id: str = "", history: bool = False, limit: int = 20, cursor: str = "") -> dict:
+    """Inspect your live/queued leases and pool. lease_id returns only that lease and acknowledges its idle notice.
+
+    history=True returns terminal history pages (limit 1..50, default 20); pass next_cursor as cursor for more.
+    Large run/cleanup details are truncated explicitly; complete artifacts remain in the lease workdir.
+    """
     params = {"lease_id": lease_id} if lease_id else {}
+    if history:
+        params['history'] = True
+    if limit != 20:
+        params['limit'] = limit
+    if cursor:
+        params['cursor'] = cursor
     return control_client.call("compute.status", params)
 
 

@@ -3,6 +3,8 @@
 All reservation transitions run under one PostgreSQL transaction advisory
 lock. An uncertain remote operation holds capacity until reconciled.
 """
+import base64
+import binascii
 import json
 import logging
 import os
@@ -13,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.auth import verify_token
@@ -23,6 +26,8 @@ router = APIRouter(prefix='/compute', dependencies=[Depends(verify_token)])
 logger = logging.getLogger('cm.api.compute')
 LOCK_KEY = 746392015
 RECENT_LEASE_LIMIT = 50
+STATUS_MAX_BYTES = 1024 * 1024
+STATUS_DETAIL_BYTES = 16 * 1024
 
 
 class Actor(BaseModel):
@@ -62,6 +67,70 @@ class LeaseChange(BaseModel):
 class StatusRequest(BaseModel):
     actor: Actor
     lease_id: uuid.UUID | None = None
+    history: bool = False
+    limit: int = Field(default=20, ge=1, le=RECENT_LEASE_LIMIT, strict=True)
+    cursor: str = Field(default='', max_length=512)
+
+
+def _history_cursor(row):
+    value = [str(row['id']), (row['released_at'] or row['created_at']).isoformat()]
+    return base64.urlsafe_b64encode(json.dumps(value).encode()).decode()
+
+
+def _decode_history_cursor(cursor):
+    try:
+        ident, timestamp = json.loads(base64.b64decode(cursor, altchars=b'-_', validate=True))
+        at = datetime.fromisoformat(timestamp)
+        if at.tzinfo is None:
+            raise ValueError('naive cursor')
+        return uuid.UUID(ident), at
+    except (ValueError, TypeError, binascii.Error) as exc:
+        raise HTTPException(422, 'invalid history cursor') from exc
+
+
+def _bounded_status_detail(value):
+    """Keep small receipts intact, bound large arbitrary log/JUnit payloads."""
+    def encoded(item):
+        return json.dumps(jsonable_encoder(item), ensure_ascii=True).encode()
+
+    original_bytes = len(encoded(value))
+    if original_bytes <= STATUS_DETAIL_BYTES:
+        return value, False
+
+    def shorten(item, depth=0):
+        if isinstance(item, str):
+            # Keep the end of log tails; escaped Unicode still fits the budget.
+            return item[-1024:]
+        if depth >= 3:
+            return '[truncated]'
+        if isinstance(item, dict):
+            return {str(k)[:128]: shorten(v, depth + 1) for k, v in list(item.items())[:20]}
+        if isinstance(item, list):
+            return [shorten(v, depth + 1) for v in item[-20:]]
+        return item
+
+    bounded = shorten(value)
+    if len(encoded(bounded)) > STATUS_DETAIL_BYTES:
+        # Preserve the outcome and artifact path even for wide nested receipts.
+        bounded = {key: value[key][-256:] if isinstance(value[key], str) else value[key]
+                   for key in ('rc', 'path', 'tail', 'error')
+                   if isinstance(value, dict) and key in value and
+                   isinstance(value[key], (str, int, bool, type(None)))}
+        bounded['original_bytes'] = original_bytes
+    return bounded, True
+
+
+def _bounded_status_response(result):
+    for lease in result['leases']:
+        for key in ('last_run', 'checkout_cleanup', 'cleanup_skipped', 'error'):
+            if key in lease:
+                lease[key], truncated = _bounded_status_detail(lease[key])
+                if truncated:
+                    lease[key + '_truncated'] = True
+    size = len(json.dumps(jsonable_encoder(result), ensure_ascii=True).encode())
+    if size > STATUS_MAX_BYTES:
+        raise HTTPException(413, 'compute_status exceeds 1 MiB; request a specific lease_id or a smaller history limit')
+    return result
 
 
 def settings():
@@ -454,6 +523,10 @@ async def request_lease(body: LeaseRequest, request: Request):
 @router.post('/status')
 async def status(body: StatusRequest, request: Request):
     owner = body.actor.checked()
+    if body.lease_id and (body.history or body.cursor):
+        raise HTTPException(422, 'lease_id cannot be combined with history or cursor')
+    if body.cursor and not body.history:
+        raise HTTPException(422, 'cursor requires history=true')
     p, boxes = settings()
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
@@ -471,7 +544,8 @@ async def status(body: StatusRequest, request: Request):
         no_fit = {r['id'] for r in rows if r['status'] == 'queued' and not _fits_any_box(r, policy, enabled_boxes)}
         unjustified = {r['id'] for r in rows if r['status'] == 'queued' and justification_missing(r, policy)}
         affinities = {r['owner']: r for r in await conn.fetch('SELECT owner,box FROM compute_iteration_affinity WHERE owner=$1', owner)}
-        mine = [_public(r, boxes) for r in rows if r['owner'] == owner]
+        mine = ([_public(dict(row), boxes)] if body.lease_id else
+                [] if body.history else [_public(r, boxes) for r in rows if r['owner'] == owner])
         for lease in mine:
             affinity = affinities.get(owner) if lease.get('iteration') and lease['status'] == 'queued' else None
             if affinity and affinity['box']:
@@ -489,14 +563,24 @@ async def status(body: StatusRequest, request: Request):
                 lease['waiting'] = 'justification required'
             if lease['id'] in unjustified:
                 lease['missing_justification'] = True
-        recent = await conn.fetch("""SELECT * FROM compute_leases
-            WHERE owner=$1 AND status IN ('released','failed')
-            ORDER BY COALESCE(released_at, created_at) DESC, id DESC LIMIT $2""",
-                                  owner, RECENT_LEASE_LIMIT)
-        mine.extend(_public(dict(r), boxes) for r in recent)
-        if (body.lease_id and row['status'] not in ('queued', 'granting', 'active', 'releasing')
-                and not any(lease['id'] == row['id'] for lease in mine)):
-            mine.append(_public(dict(row), boxes))
+        next_cursor = None
+        if body.history:
+            cursor_id = cursor_at = None
+            if body.cursor:
+                cursor_id, cursor_at = _decode_history_cursor(body.cursor)
+                valid = await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM compute_leases
+                    WHERE id=$1 AND owner=$2 AND status IN ('released','failed')
+                    AND COALESCE(released_at, created_at)=$3)""", cursor_id, owner, cursor_at)
+                if not valid:
+                    raise HTTPException(422, 'invalid history cursor for caller')
+            recent = await conn.fetch("""SELECT * FROM compute_leases
+                WHERE owner=$1 AND status IN ('released','failed')
+                AND ($3::timestamptz IS NULL OR (COALESCE(released_at, created_at),id)<($3,$4::uuid))
+                ORDER BY COALESCE(released_at, created_at) DESC, id DESC LIMIT $2""",
+                                      owner, body.limit + 1, cursor_at, cursor_id)
+            if len(recent) > body.limit:
+                next_cursor = _history_cursor(recent[body.limit - 1])
+            mine.extend(_public(dict(r), boxes) for r in recent[:body.limit])
         if mine:
             details = await conn.fetch('SELECT lease_id,detail FROM compute_lease_run_details WHERE lease_id=ANY($1::uuid[])',
                                        [lease['id'] for lease in mine])
@@ -545,7 +629,8 @@ async def status(body: StatusRequest, request: Request):
                   **({'missing_justification': True} if r['id'] in unjustified else {}),
                   **({'waiting': 'no enabled box fits'} if r['id'] in no_fit else
                      {'waiting': 'justification required'} if r['id'] in unjustified else {})}
-                 for i, r in enumerate(ordered)]
+                 for i, r in enumerate(ordered) if r['owner'] == owner and
+                 (not body.lease_id or r['id'] == body.lease_id)]
         occupancy = []
         for b in boxes:
             evidence = _json_object(box_state[b.name]['evidence']) if b.name in box_state else {}
@@ -557,8 +642,8 @@ async def status(body: StatusRequest, request: Request):
                                                     if r['box'] == b.name and r['status'] in ('granting', 'active', 'releasing')),
                               'quarantined': bool(reason), 'quarantine_reason': reason,
                               'quarantine_reasons': (evidence or {}).get('quarantine_reasons', [reason] if reason else [])})
-        return {'leases': mine, 'queue': queue, 'pool': occupancy,
-                'eta': queue_eta(rows, datetime.now(timezone.utc))}
+        return _bounded_status_response({'leases': mine, 'queue': queue, 'pool': occupancy,
+                'eta': queue_eta(rows, datetime.now(timezone.utc)), 'next_cursor': next_cursor})
 
 
 @router.post('/release')

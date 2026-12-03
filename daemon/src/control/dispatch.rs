@@ -12018,6 +12018,35 @@ mod tests {
     }
 
     #[test]
+    fn compute_status_proxy_pages_and_rejects_oversized_api_responses() {
+        let _g = crate::planning_client::test_env_lock();
+        for oversized in [false, true] {
+            let response = serde_json::json!({"leases":[], "tail":
+                if oversized { "x".repeat(1024 * 1024) } else { String::new() }}).to_string();
+            let (port, captured) = crate::planning_client::spawn_stub_api_for_test(
+                200, Box::leak(response.into_boxed_str()));
+            let state = state_with_session_in_workspace("ts-status", "ws-1");
+            set_stub_api_config(&state, port);
+            let root = tempfile::tempdir().unwrap();
+            *state.lock().unwrap().messaging.lock().unwrap() =
+                Some(crate::messaging::Store::open(root.path()).unwrap());
+            let resp = dispatch_request(&state, &session_request("compute.status",
+                serde_json::json!({"history":true, "limit":3, "cursor":"opaque",
+                    "actor":{"pid":"forged"}}), "ts-status")).into_response();
+            assert_eq!(resp.ok, !oversized);
+            if oversized {
+                assert!(resp.error.unwrap().message.contains("exceeds 1 MiB"));
+            }
+            let body = captured.lock().unwrap().body_json();
+            assert_eq!(body["history"], true);
+            assert_eq!(body["limit"], 3);
+            assert_eq!(body["cursor"], "opaque");
+            assert_eq!(body["actor"]["session_uid"], "ts-status");
+            assert_ne!(body["actor"]["pid"], "forged");
+        }
+    }
+
+    #[test]
     fn resources_proxy_replaces_forged_identity_and_preserves_slash_ids() {
         let _g = crate::planning_client::test_env_lock();
         let (port, captured) = crate::planning_client::spawn_stub_api_for_test(

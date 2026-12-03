@@ -503,7 +503,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             await conn.execute("UPDATE compute_lease_actions SET result=$2::jsonb WHERE lease_id=$1 AND kind='release'",
                                measured, {'lease_id': str(measured), 'released': True, 'workdir_bytes': 123})
-        result = await api.status(api.StatusRequest(actor=owner.actor), self.request)
+        result = await api.status(api.StatusRequest(actor=owner.actor, history=True), self.request)
         recent = {lease['id']: lease for lease in result['leases']}
         self.assertEqual(set(recent), {measured, skipped})
         self.assertIsNotNone(recent[measured]['released_at'])
@@ -901,13 +901,84 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                     (id,owner,purpose,priority,class,cpus,mem_gb,duration_seconds,status,released_at)
                     VALUES ($1,$2,'history','normal','burst',2,16,300,'released',now()+make_interval(secs => $3))""",
                     ident, owner.actor.pid, i)
-        result = await api.status(api.StatusRequest(actor=owner.actor), self.request)
+        empty = await api.status(api.StatusRequest(actor=owner.actor), self.request)
+        self.assertEqual(empty['leases'], [])
+        result = await api.status(api.StatusRequest(actor=owner.actor, history=True, limit=50), self.request)
         self.assertEqual(len(result['leases']), api.RECENT_LEASE_LIMIT)
         self.assertNotIn(ids[0], [lease['id'] for lease in result['leases']])
+        last = await api.status(api.StatusRequest(actor=owner.actor, history=True, cursor=result['next_cursor']), self.request)
+        self.assertEqual([lease['id'] for lease in last['leases']], [ids[0]])
+        self.assertIsNone(last['next_cursor'])
         result = await api.status(api.StatusRequest(actor=owner.actor, lease_id=ids[0]), self.request)
+        self.assertEqual(len(result['leases']), 1)
         oldest = next(lease for lease in result['leases'] if lease['id'] == ids[0])
         self.assertIsNone(oldest['cleanup_skipped'])
         self.assertIsNone(oldest['workdir_bytes'])
+
+    async def test_status_pagination_ties_and_cursor_owner_validation(self):
+        import uuid
+        owner = self.body('owner').actor
+        ids = sorted(uuid.uuid4() for _ in range(5))
+        async with self.pool.acquire() as conn:
+            for ident in ids:
+                await conn.execute("""INSERT INTO compute_leases
+                    (id,owner,purpose,priority,class,cpus,mem_gb,duration_seconds,status,released_at)
+                    VALUES ($1,$2,'history','normal','burst',2,16,300,'released','2026-12-03T00:00:00Z')""",
+                                   ident, owner.pid)
+        cursor = ''
+        found = []
+        while True:
+            result = await api.status(api.StatusRequest(actor=owner, history=True, limit=2, cursor=cursor), self.request)
+            found.extend(lease['id'] for lease in result['leases'])
+            cursor = result['next_cursor']
+            if not cursor:
+                break
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.status(api.StatusRequest(actor=self.body('other').actor, history=True, cursor=cursor), self.request)
+            self.assertEqual(exc.exception.status_code, 422)
+        self.assertEqual(found, list(reversed(ids)))
+        for kwargs in ({'cursor': 'bad'}, {'history': True, 'cursor': 'bad'},
+                       {'lease_id': ids[0], 'history': True}):
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.status(api.StatusRequest(actor=owner, **kwargs), self.request)
+            self.assertEqual(exc.exception.status_code, 422)
+        for limit in (0, 51, True):
+            with self.assertRaises(ValueError):
+                api.StatusRequest(actor=owner, history=True, limit=limit)
+
+    async def test_status_own_queue_preserves_global_positions_and_exact_lease(self):
+        await api.request_lease(self.body('busy'), self.request)
+        other = await api.request_lease(self.body('other'), self.request)
+        mine = await api.request_lease(self.body('mine'), self.request)
+        extra = await api.request_lease(self.body('mine'), self.request)
+        actor = self.body('mine').actor
+        result = await api.status(api.StatusRequest(actor=actor), self.request)
+        self.assertEqual({lease['id'] for lease in result['leases']}, {mine['lease_id'], extra['lease_id']})
+        self.assertEqual([entry['position'] for entry in result['queue']], [2, 3])
+        self.assertNotIn(other['lease_id'], [entry['lease_id'] for entry in result['queue']])
+        result = await api.status(api.StatusRequest(actor=actor, lease_id=mine['lease_id']), self.request)
+        self.assertEqual([lease['id'] for lease in result['leases']], [mine['lease_id']])
+        self.assertEqual([entry['lease_id'] for entry in result['queue']], [mine['lease_id']])
+
+    async def test_status_bounds_multimegabyte_run_details_and_explicit_final_cap(self):
+        owner = self.body('owner')
+        lease = await api.request_lease(owner, self.request)
+        huge = {'rc': 143, 'tail': '\U0001f680' * 1500000, 'path': '/work/runs/one'}
+        async with self.pool.acquire() as conn:
+            await conn.execute('INSERT INTO compute_lease_run_details (lease_id,detail) VALUES ($1,$2::jsonb)',
+                               lease['lease_id'], huge)
+        result = await api.status(api.StatusRequest(actor=owner.actor, lease_id=lease['lease_id']), self.request)
+        row = result['leases'][0]
+        self.assertEqual(row['last_run']['rc'], 143)
+        self.assertTrue(row['last_run_truncated'])
+        self.assertLessEqual(len(json.dumps(row['last_run']).encode()), api.STATUS_DETAIL_BYTES)
+        self.assertLess(len(json.dumps(api.jsonable_encoder(result)).encode()), api.STATUS_MAX_BYTES)
+        # Even unexpected wide top-level payloads produce a small explicit error.
+        with patch.object(api, 'STATUS_MAX_BYTES', 100):
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.status(api.StatusRequest(actor=owner.actor), self.request)
+        self.assertEqual(exc.exception.status_code, 413)
+        self.assertIn('specific lease_id', exc.exception.detail)
 
     async def test_configured_box_stays_off_until_confirmed_drained(self):
         async with self.pool.acquire() as conn:
@@ -1364,7 +1435,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status['leases'][0]['waiting'], 'no enabled box fits')
             waiting = {entry['lease_id']: entry.get('waiting') for entry in status['queue']}
             self.assertEqual(waiting[first['lease_id']], 'no enabled box fits')
-            self.assertEqual(waiting[second['lease_id']], 'no enabled box fits')
+            self.assertNotIn(second['lease_id'], waiting)
             # Configuration-level disablement has the same status semantics.
             cfg['boxes'][1]['enabled'] = False
             cfg_path.write_text(json.dumps(cfg))

@@ -32,7 +32,14 @@ pub fn dispatch(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
             "compute.schedule" => "/resources/schedule",
             _ => return Err((ErrorCode::UnknownMethod, "unknown compute method".into())),
         };
-        ctx.api.post(path, &Value::Object(body))
+        let value = ctx.api.post(path, &Value::Object(body))?;
+        // Protect the control framing even against an older or broken API.
+        if req.method == "compute.status" && serde_json::to_vec(&value)
+            .map_err(|e| (ErrorCode::Internal, e.to_string()))?.len() > 1024 * 1024 {
+            return Err((ErrorCode::Internal,
+                "compute_status exceeds 1 MiB; request a specific lease_id or a smaller history limit".into()));
+        }
+        Ok(value)
     })();
     match result {
         Ok(value) => Response::ok(req.id.clone(), value),

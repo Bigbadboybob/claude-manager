@@ -56,6 +56,19 @@ def test_compute_request_preserves_no_enabled_box_error():
         assert message in str(wrapped.value)
 
 
+def test_compute_status_adds_optional_paging_without_changing_old_calls():
+    with patch.object(server.control_client, 'call', return_value={}) as call:
+        server.compute_status()
+        call.assert_called_with('compute.status', {})
+        server.compute_status('lease-id')
+        call.assert_called_with('compute.status', {'lease_id': 'lease-id'})
+        asyncio.run(server.mcp._tool_manager.call_tool('compute_status', {'history': True, 'limit': 3, 'cursor': 'opaque'}))
+        call.assert_called_with('compute.status', {'history': True, 'limit': 3, 'cursor': 'opaque'})
+    schema = server.mcp._tool_manager.get_tool('compute_status').parameters
+    assert not schema.get('required')
+    assert not {'actor', 'role', 'session_uid'} & schema['properties'].keys()
+
+
 @pytest.mark.parametrize('requested_class', [None, 'long'])
 def test_compute_request_accepts_class_alias_through_mcp_validation(requested_class):
     args = {'cpus': 2, 'mem_gb': 16, 'duration': 300,
