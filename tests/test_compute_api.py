@@ -16,10 +16,10 @@ from api import compute_leases as api
 from dispatch import db
 
 ROOT = Path(__file__).resolve().parents[1]
-PG = Path('/usr/lib/postgresql/17/bin')
+PG = Path(os.environ.get('CM_TEST_PG_BIN', '/usr/lib/postgresql/17/bin'))
 
 
-@unittest.skipUnless((PG / 'initdb').exists(), 'PostgreSQL 17 required')
+@unittest.skipUnless((PG / 'initdb').exists(), 'PostgreSQL test binaries required')
 class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
