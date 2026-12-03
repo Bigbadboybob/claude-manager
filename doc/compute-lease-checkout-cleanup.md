@@ -51,3 +51,14 @@ Apply SQL migration 047 and deploy API, executor, then the reviewed root-owned
 node script/config together with the pending rollout. Leave the existing reap
 timer enabled. No manual cleanup of the 19 historical d7 directories is part
 of this implementation or its tests.
+
+Validation on 2026-12-03: 161 tests and 16 subtests passed across
+`test_compute_lease_node.py`, `test_compute_executor.py` and the real PostgreSQL
+`test_compute_api.py`, in booked d7 lease
+`064362f3-10a1-4df7-b969-92b9c41874a1`. Coverage includes logical/allocated
+hardlink accounting, marker/evidence retention, fractional grace, cwd blocks,
+symlink escapes, replaced workdirs/checkouts, reserved-name collisions, partial
+cleanup resuming without deleting a fresh repo, iteration reuse, terminal-ID
+regrant refusal, delayed API receipts and duplicate/retry handling. Static
+lint and compilation passed. No Rust was changed. No deployed node, executor,
+API, service or historical checkout was modified.
