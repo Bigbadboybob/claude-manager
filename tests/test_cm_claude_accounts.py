@@ -1519,6 +1519,17 @@ class PoolTests(HubHarness):
             refill = accounts.next_pool_refill(h, "cm-sessions", h.reports(), time.time())
         self.assertEqual(refill[1], "carol@example.com")  # bob's 5h resets sooner, but its week is ~full
 
+    def test_next_refill_counts_a_nearly_full_window(self):
+        self.set_reading("bob", ("session", None, 75, 40 * 60, True),  # under 80, but a ~5 min bridge
+                         ("weekly_all", None, 30, 5 * 86400, False), age=60)
+        self.set_reading("carol", ("weekly_all", None, 95, 2 * 3600, True), age=60)
+        self.poll()
+        self.poll()
+        with accounts.Hub(self.hub_paths) as h:
+            when, email = accounts.next_pool_refill(h, "cm-sessions", h.reports(), time.time())
+        self.assertEqual(email, "bob@example.com")
+        self.assertLess(when - time.time(), 3600)
+
     def test_spares_go_to_the_pool_and_tokens_stay_out_of_reports(self):
         self.poll()  # learns the policy
         code, text = self.poll()  # hands spares back

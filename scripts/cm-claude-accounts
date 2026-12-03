@@ -3981,11 +3981,17 @@ def next_pool_refill(hub: Hub, host: str, reports: dict[str, dict], now: float) 
         config = hub_account_config(policy, email)
         config["switch_on_scoped"] = config["switch_on_scoped"] and not leftover
         limits = (readings.get(uuid) or {}).get("limits") or []
-        over = over_threshold(limits, config, now, for_switch=True)
-        resets = [l.get("resets_at") for l in over]
-        if not over or not all(isinstance(r, (int, float)) for r in resets):
+        counted = [l for l in limits if isinstance(l, dict) and l.get("kind") in ("session", "weekly_all")
+                   and isinstance(l.get("percent"), (int, float))
+                   and not (isinstance(l.get("resets_at"), (int, float)) and l["resets_at"] <= now)]
+        # Full, or so nearly full the hub would not count it as a way out
+        # (12-03 02:17Z: sam's 5h at 92% reset at 03:20Z, but was not named).
+        blocking = [l for l in counted if over_threshold([l], config, now, for_switch=True)
+                    or pool_bridge_too_short([l], config)]
+        resets = [l.get("resets_at") for l in blocking]
+        if not blocking or not all(isinstance(r, (int, float)) for r in resets):
             continue
-        after = [l for l in limits if l not in over and l.get("kind") in ("session", "weekly_all")
+        after = [l for l in counted if l not in blocking
                  and not (isinstance(l.get("resets_at"), (int, float)) and l["resets_at"] <= max(resets))]
         if after and pool_bridge_too_short(after, config):
             continue
