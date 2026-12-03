@@ -447,7 +447,9 @@ to the hub's alert log (`hub alerts`). If `hub policy coordinator_command`
 is set, the hub also runs that command once per alert to wake the
 coordinator. They queue on the host while the hub is unreachable. Owner's
 Telegram gets only what needs Owner: a saved login that expired or an
-active login that isn't saved, billing or hold refusals, and one hub alert
+active login that isn't saved, a pool login or lend copy the hub could not
+renew (refused by Anthropic; sent once, when it is marked as needing a new
+login), billing or hold refusals, and one hub alert
 when few accounts have room left anywhere (`hub policy low_room_accounts`,
 default 1; repeated only if it gets worse, or after 6 h).
 

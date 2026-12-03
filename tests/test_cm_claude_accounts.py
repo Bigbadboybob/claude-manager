@@ -2174,6 +2174,7 @@ class PoolTests(HubHarness):
         self.assertFalse(room["bob-uuid-0000"][0])
 
     def test_the_hub_renews_pool_logins_before_they_expire(self):
+        self.hub("policy", "notify_command", str(self.notifier))
         self.poll()
         self.poll()
         pool = self.hub_paths.store / "hub" / "pool"
@@ -2201,6 +2202,12 @@ class PoolTests(HubHarness):
         self.assertTrue(pool_now["carol-uuid-0000"].get("needs_login"))  # refused: never lent
         self.assertEqual(list((pool / "renewing").glob("*")), [])
         self.assertIn("carol@example.com: the login was refused", self.hub("history")[1])
+        refused = [a for a in self.alerts() if "carol@example.com: the hub's saved login was refused" in a]
+        self.assertEqual(len(refused), 1, self.alerts())  # Owner hears once
+        self.assertIn("run `cm-claude-accounts login` and sign in as carol@example.com", refused[0])
+        with mock.patch.object(accounts, "refresh_login", side_effect=renew):
+            accounts.read_pool_usage(self.hub_paths, io.StringIO())
+        self.assertEqual(len([a for a in self.alerts() if "carol@example.com: the hub's saved" in a]), 1)
         self.files_outside_pool_have_no_tokens()
 
     def test_renewals_stop_after_a_failure_that_is_not_a_refusal(self):

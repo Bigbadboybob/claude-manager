@@ -3017,8 +3017,19 @@ def read_pool_usage(paths: Paths, out) -> None:
             record = renewed.get(slot) or load_json(held)
             if slot in refused:
                 record["needs_login"] = True
-                hub.event("pool", f"{record['oauthAccount'].get('emailAddress') or uuid[:8]}: "
-                                  f"{refused[slot]}")
+                email = record['oauthAccount'].get('emailAddress') or uuid[:8]
+                hub.event("pool", f"{email}: {refused[slot]}")
+                # Owner 12-03: say so at once. bigbadbossbob's pool login was
+                # refused on 11-28 and only logged; nobody knew for five days.
+                # A refused login is skipped afterwards, so this fires once.
+                message = (f"Claude account {email}: the hub's saved "
+                           f"{'lend copy' if slot.endswith('~copy') else 'login'} was refused when renewing "
+                           f"({refused[slot]}). It can't be lent until it is logged in again: run "
+                           f"`cm-claude-accounts {'login --into FOLDER, then hub import-lend-copy' if slot.endswith('~copy') else 'login'}` "
+                           f"and sign in as {email}.")
+                delivered = notify({}, paths, message,
+                                   hub.desired["policy"].get("notify_command") or str(DEFAULT_NOTIFY))
+                hub.event("owner-alert", message + ("" if delivered else " (NOT delivered)"))
             dest = hub.copy_path(uuid) if slot.endswith("~copy") else hub.pool_dir / f"{uuid}.json"
             if dest.exists():
                 # Preserve both for inspection; never discard a different login.
