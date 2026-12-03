@@ -464,16 +464,16 @@ impl App {
         let mut result = OrgPlacement::default();
         let by_host_uid: HashMap<_, _> = self.workspaces.iter()
             .flat_map(|w| &w.sessions).map(|session| ((session.host_id.as_str(), session.uid.as_str()), session)).collect();
-        // Keep the member ids found in each checkout while placing agent
-        // sessions. Shells can live in a separate workspace row for the same
-        // checkout (or only on a child task), so resolving them after the
-        // agent pass gives us the complete set of evidence.
+        // Attribute agents exactly as before. Non-members use only this
+        // workspace's resulting display placement, never a task, repository,
+        // spawner or Owner fallback that would lift them into another block.
         let mut workspace_members: HashMap<usize, HashSet<String>> = HashMap::new();
         for (wi, ws) in self.workspaces.iter().enumerate().filter(|(_, ws)| !ws.is_closed) {
-            let mut members = HashSet::new();
-            for ts in &ws.sessions {
-                if !is_agent_engine(&ts.session_type) { continue; }
-                let Some(daemon) = snap.host_daemons.get(ts.host_id.as_str()) else { continue; };
+            for (si, ts) in ws.sessions.iter().enumerate().filter(|(_, ts)| is_agent_engine(&ts.session_type)) {
+                let Some(daemon) = snap.host_daemons.get(ts.host_id.as_str()) else {
+                    result.fallback.insert((wi, si));
+                    continue;
+                };
                 if let Some(member) = snap.member_by_session(daemon, &ts.uid).or_else(|| {
                     let mut seen = HashSet::from([ts.uid.as_str()]);
                     let mut parent = ts.managed_by_uid.as_deref();
@@ -483,139 +483,44 @@ impl App {
                     }
                     snap.owner()
                 }) {
-                    members.insert(member.id.clone());
-                }
-            }
-            workspace_members.insert(wi, members);
-        }
-        for (wi, ws) in self.workspaces.iter().enumerate() {
-            if ws.is_closed { continue; }
-            let mut placed = Vec::new();
-            let mut members = workspace_members.get(&wi).cloned().unwrap_or_default();
-            let mut non_agents = Vec::new();
-            for (si, ts) in ws.sessions.iter().enumerate() {
-                let Some(daemon) = snap.host_daemons.get(ts.host_id.as_str()) else {
-                    result.fallback.insert((wi, si));
-                    continue;
-                };
-                if !is_agent_engine(&ts.session_type) {
-                    non_agents.push(si);
-                } else if let Some(member) = snap.member_by_session(daemon, &ts.uid).or_else(|| {
-                    let mut seen = HashSet::from([ts.uid.as_str()]);
-                    let mut parent = ts.managed_by_uid.as_deref();
-                    while let Some(uid) = parent.filter(|uid| seen.insert(*uid)) {
-                        if let Some(member) = snap.member_by_session(daemon, uid) { return Some(member); }
-                        parent = by_host_uid.get(&(ts.host_id.as_str(), uid)).and_then(|session| session.managed_by_uid.as_deref());
-                    }
-                    snap.owner()
-                }) {
-                    members.insert(member.id.clone());
-                    placed.push((si, member.id.clone()));
+                    workspace_members.entry(wi).or_default().insert(member.id.clone());
+                    result.members.entry(member.id.clone()).or_default().push((wi, si));
                 } else {
                     result.fallback.insert((wi, si));
                 }
             }
-            // Shells and backtest watches are never members. Resolve them to
-            // the member responsible for this workspace, checkout or task;
-            // Owner is the final fallback when none of those identify one.
+        }
+        for (wi, ws) in self.workspaces.iter().enumerate().filter(|(_, ws)| !ws.is_closed) {
+            let non_agents: Vec<_> = ws.sessions.iter().enumerate()
+                .filter(|(_, ts)| !is_agent_engine(&ts.session_type)).map(|(si, _)| si).collect();
+            if non_agents.is_empty() { continue; }
+            let member = workspace_members.get(&wi)
+                .and_then(|members| self.placement_member_for_workspace(snap, wi, members));
             for si in non_agents {
-                let ts = &ws.sessions[si];
-                let shell_member = self.placement_member_for_shell(
-                    snap, wi, ts, &workspace_members, &by_host_uid,
-                ).or_else(|| snap.owner().map(|owner| owner.id.clone()));
-                if let Some(member) = &shell_member { placed.push((si, member.clone())); }
-                else { result.fallback.insert((wi, si)); }
-            }
-            for (si, member) in placed {
-                result.members.entry(member).or_default().push((wi, si));
+                if let Some(member) = &member {
+                    result.members.entry(member.clone()).or_default().push((wi, si));
+                } else {
+                    // Shell/watch-only workspaces stay in the normal forest,
+                    // retaining their workspace header and section choice.
+                    result.fallback.insert((wi, si));
+                }
             }
         }
+        for rows in result.members.values_mut() { rows.sort_unstable(); }
         result
     }
 
-    /// Resolve a non-agent session to the member whose workspace or task it
-    /// belongs to. The direct workspace wins; a same-checkout row and the
-    /// task's ancestor workspaces cover split/renamed rows. When a checkout
-    /// contains several members, choose its root member (the one whose main
-    /// was not spawned by another session), then the most senior member.
-    fn placement_member_for_shell(
+    /// Choose among the agents actually displayed in this workspace. Shared
+    /// checkouts can contain several members: prefer their root main, then
+    /// the most senior member. This affects display only, never attribution.
+    fn placement_member_for_workspace(
         &self,
         snap: &super::org_model::OrgSnapshot,
         wi: usize,
-        ts: &TerminalSession,
-        workspace_members: &HashMap<usize, HashSet<String>>,
-        by_host_uid: &HashMap<(&str, &str), &TerminalSession>,
+        members: &HashSet<String>,
     ) -> Option<String> {
-        let non_owner = |ids: &HashSet<String>| -> Vec<String> {
-            ids.iter().filter(|id| snap.member(id).is_some_and(|m| !m.is_owner() && !m.retired())).cloned().collect()
-        };
-        let mut candidates = non_owner(workspace_members.get(&wi).unwrap_or(&HashSet::new()));
-
-        // A second workspace row may carry the agent sessions while this row
-        // carries only the shell. Match the actual checkout path, never a
-        // display name or workspace id alone.
-        if candidates.is_empty() {
-            let same_checkout = |a: &Workspace, b: &Workspace| {
-                a.worktree_path.as_ref().is_some_and(|p| b.worktree_path.as_ref() == Some(p))
-                    || a.main_repo_path.as_ref().is_some_and(|p| b.main_repo_path.as_ref() == Some(p))
-                    || a.worktree_path.as_ref().is_some_and(|p| b.main_repo_path.as_ref() == Some(p))
-                    || a.main_repo_path.as_ref().is_some_and(|p| b.worktree_path.as_ref() == Some(p))
-            };
-            for (other, ws) in self.workspaces.iter().enumerate().filter(|(other, _)| *other != wi) {
-                if same_checkout(&self.workspaces[wi], ws) {
-                    candidates.extend(non_owner(workspace_members.get(&other).unwrap_or(&HashSet::new())));
-                }
-            }
-        }
-
-        // A shell task can be a child task with its own workspace row. Walk
-        // the task/filer ancestry and use the first ancestor checkout that
-        // actually has a member session.
-        if candidates.is_empty() {
-            let mut current = ts.task_id.clone();
-            let mut seen = HashSet::new();
-            while let Some(task_id) = current.take() {
-                if !seen.insert(task_id.clone()) { break; }
-                let Some(task) = self.tasks.iter().find(|task| task.task_id.as_deref() == Some(task_id.as_str())) else {
-                    if let Some(ws_id) = self.manifest_bindings.get(&task_id) {
-                        if let Some(parent) = self.workspaces.iter().position(|ws| &ws.id == ws_id) {
-                            candidates.extend(non_owner(workspace_members.get(&parent).unwrap_or(&HashSet::new())));
-                        }
-                    }
-                    break;
-                };
-                for ws_id in [
-                    task.workspace_id.clone(),
-                    task.metadata.as_ref().and_then(|m| m.get("filer")).and_then(|f| f.get("workspace_id")).and_then(|v| v.as_str()).map(str::to_owned),
-                    self.manifest_bindings.get(&task_id).cloned(),
-                ].into_iter().flatten() {
-                    if let Some(parent) = self.workspaces.iter().position(|ws| ws.id == ws_id) {
-                        candidates.extend(non_owner(workspace_members.get(&parent).unwrap_or(&HashSet::new())));
-                    }
-                }
-                if !candidates.is_empty() { break; }
-                current = task.parent_task_id.clone().or_else(|| {
-                    task.metadata.as_ref().and_then(|m| m.get("filer")).and_then(|f| f.get("task_id")).and_then(|v| v.as_str()).map(str::to_owned)
-                });
-            }
-        }
-
-        // The spawner is useful for a restored child whose task row is no
-        // longer in the planning snapshot. It is still constrained to the
-        // same host-qualified daemon identity.
-        if candidates.is_empty() {
-            let daemon = snap.host_daemons.get(ts.host_id.as_str()).map(String::as_str);
-            let mut parent = ts.managed_by_uid.as_deref();
-            let mut seen = HashSet::new();
-            while let Some(uid) = parent.filter(|uid| seen.insert(*uid)) {
-                if let Some(member) = daemon.and_then(|daemon| snap.member_by_session(daemon, uid)).filter(|m| !m.is_owner() && !m.retired()) {
-                    candidates.push(member.id.clone());
-                    break;
-                }
-                parent = by_host_uid.get(&(ts.host_id.as_str(), uid)).and_then(|session| session.managed_by_uid.as_deref());
-            }
-        }
-
+        let mut candidates: Vec<_> = members.iter()
+            .filter(|id| snap.member(id).is_some_and(|m| !m.retired())).cloned().collect();
         candidates.sort();
         candidates.dedup();
         let depth = |id: &str| {
@@ -630,11 +535,15 @@ impl App {
             depth
         };
         let root_main = |id: &str| {
-            let uid = snap.member(id).and_then(|m| m.main_uid());
-            uid.is_some_and(|uid| self.workspaces[wi].sessions.iter().any(|session| session.uid == uid && session.managed_by_uid.is_none()))
+            let main = snap.member(id).and_then(|m| m.main.as_ref());
+            main.is_some_and(|main| self.workspaces[wi].sessions.iter().any(|session|
+                main.session_uid.as_deref() == Some(session.uid.as_str())
+                    && main.daemon_id.as_deref() == snap.host_daemons.get(session.host_id.as_str()).map(String::as_str)
+                    && session.managed_by_uid.is_none()))
         };
         candidates.sort_by(|a, b| {
-            root_main(b).cmp(&root_main(a))
+            snap.member(a).is_some_and(|m| m.is_owner()).cmp(&snap.member(b).is_some_and(|m| m.is_owner()))
+                .then_with(|| root_main(b).cmp(&root_main(a)))
                 .then_with(|| depth(a).cmp(&depth(b)))
                 .then_with(|| {
                     let a_home = snap.member(a).and_then(|m| m.home_workspace.as_ref()).and_then(|home| home.workspace_id.as_deref()) == Some(self.workspaces[wi].id.as_str());
@@ -837,11 +746,13 @@ impl App {
             out.folded.insert(node, self.rollup(hidden.iter().map(|(wi, si)| &self.workspaces[*wi].sessions[*si])));
             return;
         }
-        // Rows nest under the row that spawned them; the top-level rows keep
+        // Agent rows nest under the row that spawned them; shells and watches
+        // stay with their workspace instead of following a cross-checkout spawn.
+        // The top-level rows keep
         // the block's order and its checkout subheadings, and a nested row
         // in another checkout than its spawner names it.
         let rest: Vec<(usize, usize)> = block.sessions.iter().copied().filter(|row| Some(*row) != block.main).collect();
-        let spawn_rows: Vec<_> = rest.iter().map(|&(wi, si)| {
+        let spawn_rows: Vec<_> = rest.iter().filter(|&&(wi, si)| is_agent_engine(&self.workspaces[wi].sessions[si].session_type)).map(|&(wi, si)| {
             let ts = &self.workspaces[wi].sessions[si];
             ((wi, si), ts.host_id.as_str(), ts.uid.as_str(), ts.managed_by_uid.as_deref())
         }).collect();
@@ -2152,7 +2063,7 @@ mod tree_tests {
     }
 
     #[test]
-    fn shells_follow_the_workspace_root_and_task_ancestor_member() {
+    fn shells_follow_only_their_own_workspace_member() {
         use super::super::org_model::fixtures::{member, owner, snapshot};
         use cm_daemon::host_id::HostId;
         let mut app = test_app();
@@ -2175,8 +2086,100 @@ mod tree_tests {
         let snap = serde_json::from_value(value).unwrap();
 
         let placement = app.org_placement(&snap);
-        assert_eq!(placement.members["root"], vec![(0, 0), (0, 2), (1, 0)]);
+        assert_eq!(placement.members["root"], vec![(0, 0), (0, 2)]);
         assert_eq!(placement.members["nested"], vec![(0, 1)]);
+        assert_eq!(placement.fallback, HashSet::from([(1, 0)]));
+    }
+
+    #[test]
+    fn owner_shells_and_watch_rows_keep_their_workspace_section_or_loose_placement() {
+        use super::super::org_model::fixtures::{member, owner, snapshot};
+        use cm_daemon::host_id::HostId;
+        let mut app = test_app();
+        app.sidebar_view = SidebarView::Task;
+        app.workspaces = ["office", "section-shells", "loose-shells"].into_iter().map(bare_ws).collect();
+        // Sharing a repository, task ancestry, or a spawner does not move a
+        // shell out of its own checkout into another member's office.
+        for (wi, ws) in app.workspaces.iter_mut().enumerate() {
+            ws.host_id = HostId::new("h1");
+            if wi < 2 { ws.main_repo_path = Some("/repo".into()); }
+            ws.worktree_path = Some(format!("/worktrees/{wi}").into());
+        }
+        for (wi, uid, engine) in [(0, "main", "codex"), (1, "bash", "bash"), (1, "watch", "backtest"), (2, "loose", "bash")] {
+            session(&mut app, wi, uid, uid, engine);
+            app.workspaces[wi].sessions.last_mut().unwrap().host_id = HostId::new("h1");
+        }
+        app.workspaces[1].sessions[0].managed_by_uid = Some("main".into());
+        app.tasks = vec![task("main", "office", None), task("bash", "section-shells", Some("main"))];
+        app.sections.push(SidebarSection { id: "sec".into(), name: "Section".into(), ..Default::default() });
+        app.workspace_sections.insert("section-shells".into(), "sec".into());
+        app.workspace_sections.insert("loose-shells".into(), String::new());
+        let mut value = snapshot(1, vec![owner(), member("m", "M", Some("mem-owner"), None, Some("main"))], vec![]);
+        value["host_daemons"] = serde_json::json!({"h1":"d1"});
+        app.org.accept(value);
+
+        let placement = app.org_placement(app.sidebar_org_live().unwrap());
+        assert_eq!(placement.members["m"], vec![(0, 0)]);
+        assert!(!placement.members.contains_key("mem-owner"));
+        let tree = app.task_tree();
+        for wi in [1, 2] {
+            assert!(tree.items.contains(&VisualItem::WorkspaceHeader(wi)));
+            for si in 0..app.workspaces[wi].sessions.len() {
+                let row = VisualItem::Session(wi, si);
+                assert_eq!(tree.items.iter().filter(|item| **item == row).count(), 1);
+                assert_eq!(tree.rows[&row].node, Some(Node::Workspace(wi)));
+            }
+        }
+        assert_eq!(tree.section_sessions["sec"], vec![(1, 0), (1, 1)]);
+        assert!(!tree.section_of.contains_key(&2));
+        assert!(!tree.org_labels.values().any(|label| label.contains("Owner")));
+
+        // A snapshot containing only Owner must still show a shell-only workspace.
+        app.workspaces.remove(0);
+        let mut value = snapshot(2, vec![owner()], vec![]);
+        value["host_daemons"] = serde_json::json!({"h1":"d1"});
+        app.org.accept(value);
+        assert!(app.task_tree().items.contains(&VisualItem::WorkspaceHeader(0)));
+    }
+
+    #[test]
+    fn non_member_rows_follow_member_checkout_continuations_and_continuous_boxes() {
+        use super::super::org_model::fixtures::{member, owner, snapshot, team};
+        use cm_daemon::host_id::HostId;
+        for boxed in [false, true] {
+            let mut app = test_app();
+            app.sidebar_view = SidebarView::Task;
+            app.workspaces = ["home", "stream"].into_iter().map(bare_ws).collect();
+            // Put the shell before its agent to exercise placement order.
+            for (wi, uid, engine) in [(0, "home-shell", "bash"), (0, "main", "codex"), (1, "stream-shell", "bash"), (1, "assistant", "codex")] {
+                session(&mut app, wi, uid, uid, engine);
+                app.workspaces[wi].sessions.last_mut().unwrap().host_id = HostId::new("h1");
+            }
+            app.workspaces[0].sessions[0].managed_by_uid = Some("assistant".into());
+            app.sections = ["a", "b"].into_iter().map(|id| SidebarSection { id: id.into(), name: id.into(), ..Default::default() }).collect();
+            app.member_sections.insert("m".into(), "a".into());
+            app.workspace_sections.insert("stream".into(), "b".into());
+            let mut m = member("m", "M", Some("mem-owner"), None, Some("main"));
+            m["assistants"] = serde_json::json!([{"daemon_id":"d1", "session_uid":"assistant", "acting_as":"assistant"}]);
+            // Stale shell attribution must never make the shell a member.
+            let mut other = member("other", "Other", Some("mem-owner"), None, None);
+            other["assistants"] = serde_json::json!([{"daemon_id":"d1", "session_uid":"stream-shell", "acting_as":"assistant"}]);
+            let mut ct = team("ct", "Continuous", None, Some("m"), &[]);
+            ct["continuous"] = serde_json::json!({"lead_member_id":"m"});
+            let mut value = snapshot(1, vec![owner(), m, other], if boxed { vec![ct] } else { vec![] });
+            value["host_daemons"] = serde_json::json!({"h1":"d1"});
+            app.org.accept(value);
+            let tree = app.task_tree();
+            for wi in 0..2 {
+                let row = if boxed { VisualItem::ContinuousTeamSession(wi, 0) } else { VisualItem::Session(wi, 0) };
+                assert_eq!(tree.items.iter().filter(|item| **item == row).count(), 1);
+                assert_eq!(tree.row_sections[&row], if wi == 0 || boxed { "a" } else { "b" });
+                assert_eq!(tree.rows[&row].node, Some(Node::Member("m".into())));
+                assert!(!tree.items.contains(&VisualItem::WorkspaceHeader(wi)));
+            }
+            assert!(!tree.member_headers.contains_key(&(0, 0)));
+            assert!(!tree.member_headers.contains_key(&(1, 0)));
+        }
     }
 
     #[test]
