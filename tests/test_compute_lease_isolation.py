@@ -41,11 +41,15 @@ def work(tmp_path):
             assert user.pw_uid not in map(int, fields['Uid'].split()), 'test UID already owns a process'
         except FileNotFoundError:
             pass
-    # pytest ancestors are root-private by default; the dropped job needs traverse.
+    # Only this harness's explicit disposable /tmp subtree may change mode.
+    # Never chmod arbitrary ancestors of pytest's selected temp directory.
+    scratch = Path(os.environ['CM_LEASE_ISOLATION_SCRATCH'])
+    assert scratch.parent == Path('/tmp') and scratch.name.startswith('cm-resources-isolation-')
+    assert tmp_path.is_relative_to(scratch)
     for parent in (tmp_path, *tmp_path.parents):
-        if parent == Path('/tmp'):
-            break
         parent.chmod(0o755)
+        if parent == scratch:
+            break
     os.chown(tmp_path, user.pw_uid, user.pw_gid)
     (tmp_path / 'OWNER.md').write_text('session: CM-Resources\ncreated: 2026-12-03\npurpose: disposable namespace proof\nkeep: none\ndelete-after: test\n')
     return tmp_path
