@@ -3944,6 +3944,17 @@ def hub_has_cutover(hub: Hub, host: str, export: dict, reports: dict[str, dict],
     usable_held = [u for u, info in (export.get("accounts") or {}).items()
                    if isinstance(info, dict) and info.get("login") not in ("needs /login", "login expired")]
     readings = {**load_json(hub.dir / "readings.json"), **hub_readings(reports)}
+    # On a borrowed lend copy, the cap evicts the host to the login it held
+    # before (the copy's fallback). If that login still has room, the host
+    # does not stall (12-03 06:54Z: cm-manager on max's copy fell back to
+    # sam's copy with 4% of the 5h window left, until sam's 08:20Z reset).
+    copy = hub.copies().get(export.get("active")) or {}
+    fallback = copy.get("fallback")
+    if copy.get("borrower") == host and fallback in usable_held:
+        config = hub_account_config(d["policy"], fallback, emails=hub_emails(reports))
+        limits = (readings.get(fallback) or {}).get("limits") or []
+        if limits and not over_threshold(limits, config, now, for_switch=True):
+            return True
     emails = hub_emails(reports)
     for order, candidate, _ in pool_candidates(hub, host, reports, now):
         uuid = candidate.removesuffix("~copy")

@@ -1539,6 +1539,32 @@ class PoolTests(HubHarness):
             refill = accounts.next_pool_refill(h, "cm-manager", h.reports(), time.time())
         self.assertEqual(refill[1], "bob@example.com")  # bob's primary is cm-sessions'; its copy is not
 
+    def test_a_borrowed_copy_with_a_roomy_fallback_is_a_way_out(self):
+        self.poll()
+        self.poll()
+
+        def export(dave_pct):
+            e = host_export("cm-manager", active="bob",
+                            bob=(60, ("session", None, 99, 3 * 3600, True)),
+                            dave=(60, ("session", None, dave_pct, 3600, True),
+                                  ("weekly_all", None, 40, 5 * 86400, False)))
+            e["last_switch_at"] = 0
+            return e
+
+        self.other_host(export(60))
+        self.assertEqual(self.hub("assign", "--force", "--auto", "cm-manager", "bob")[0], 0)
+        with accounts.Hub(self.hub_paths) as h:
+            copies = h.copies()
+            copies["bob-uuid-0000"] = {"borrower": "cm-manager", "fallback": "dave-uuid-0000"}
+            h.save_copies(copies)
+        for pct, expected in ((60, True), (85, False)):  # session threshold 80 in tests
+            self.other_host(export(pct))
+            with accounts.Hub(self.hub_paths) as h:
+                reports = h.reports()
+                got = accounts.hub_has_cutover(h, "cm-manager", reports["cm-manager"]["export"],
+                                               reports, time.time())
+            self.assertEqual(got, expected, pct)
+
     def test_next_refill_counts_a_nearly_full_window(self):
         self.set_reading("bob", ("session", None, 75, 40 * 60, True),  # under 80, but a ~5 min bridge
                          ("weekly_all", None, 30, 5 * 86400, False), age=60)
