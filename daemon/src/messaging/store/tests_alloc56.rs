@@ -21,7 +21,7 @@ pub(super) fn write_fault(path: &Path, phase: &str) -> io::Result<()> {
         }
     })
 }
-fn with_fault<T>(path: PathBuf, phase: &'static str, run: impl FnOnce() -> T) -> T {
+pub(super) fn with_fault<T>(path: PathBuf, phase: &'static str, run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {

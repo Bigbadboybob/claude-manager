@@ -34,7 +34,7 @@ pub(super) struct ReadState {
     #[serde(default)]
     pub legacy_pending: BTreeSet<String>,
 }
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct ConversationIndex {
     pub messages: Vec<(ReadCursor, usize)>,
     pub arrivals: Vec<(u64, usize)>,
@@ -42,13 +42,15 @@ pub(super) struct ConversationIndex {
     pub authors: BTreeMap<String, Vec<ReadCursor>>,
     pub mentions: BTreeMap<String, Vec<ReadCursor>>,
 }
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct ReadModel {
+    #[serde(skip)]
     pub search: super::search::SearchIndex,
     pub conversations: BTreeMap<String, ConversationIndex>,
     pub metadata: Vec<usize>,
     pub pending_local: BTreeSet<usize>,
     pub pins: Vec<usize>,
+    #[serde(skip)]
     pub loaded: BTreeSet<String>,
     // Legacy ack events may arrive before their messages in sparse replicas.
     pub pending_legacy: BTreeMap<String, BTreeSet<String>>,

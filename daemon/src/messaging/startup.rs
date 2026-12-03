@@ -69,6 +69,8 @@ fn start_with(
                         if restored {
                             crate::maintenance::messaging_ready(&state);
                             super::sync::start(&state);
+                            let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
+                            Store::start_checkpoint_sweep(&handle);
                             super::delivery::signal(&state);
                             break;
                         }
@@ -100,6 +102,20 @@ fn install(state: &Arc<Mutex<DaemonState>>, mut store: Store) {
     let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
     super::rpc::project_names(state, &store, false);
     *slot = Some(store);
+}
+
+/// Planned restart optimization only. No daemon lock crosses serialization,
+/// and a cache failure never makes a healthy store read-only or blocks deploy.
+pub fn checkpoint_for_restart(state: &Arc<Mutex<DaemonState>>) {
+    let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
+    let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(store) = slot.as_ref() {
+        let began = Instant::now();
+        match store.save_startup_checkpoint() {
+            Ok(bytes) => eprintln!("cm-daemon: messaging startup checkpoint saved: {bytes} bytes in {:.3}s", began.elapsed().as_secs_f64()),
+            Err(e) => eprintln!("cm-daemon: messaging startup checkpoint skipped ({e}); next brain can replay the journal"),
+        }
+    }
 }
 
 /// Fixtures that need an already-open store deliberately bypass background

@@ -352,6 +352,7 @@ pub fn perform_reexec(
         guard.abort();
         return err;
     }
+    crate::messaging::startup::checkpoint_for_restart(state);
 
     // ---- Step (c): gate freezes, on this thread, lock-free. ----
     // Taken AFTER wait_quiesced succeeded. Order and deadlock-freedom

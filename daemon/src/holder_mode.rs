@@ -1451,6 +1451,7 @@ fn spawn_deploy_thread(
                 guard.abort();
                 return;
             }
+            crate::messaging::startup::checkpoint_for_restart(&state);
             // Byte + prompt quiescence (the doc's planned-restart
             // zero-loss guarantee): reader gate (no bytes die on
             // reader stacks) and writer gate (no half-typed prompts).
