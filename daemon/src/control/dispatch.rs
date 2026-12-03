@@ -12056,6 +12056,11 @@ mod tests {
         *state.lock().unwrap().messaging.lock().unwrap() = Some(crate::messaging::Store::open(root.path()).unwrap());
         let unknown = dispatch_request(&state, &session_request("resources.list", json!({}), "absent")).into_response();
         assert!(!unknown.ok);
+        {
+            let _auth = crate::control::operator::test_override::set(None);
+            assert!(!crate::compute::dispatch(&state, &operator_request("resources.list", json!({}))).ok);
+        }
+        let _auth = crate::control::operator::test_override::set(Some("op-default"));
         let response = dispatch_request(&state, &operator_request("compute.schedule", json!({}))).into_response();
         assert!(response.ok, "{:?}", response.error);
         assert_eq!(captured.lock().unwrap().body_json()["actor"]["pid"], "owner");

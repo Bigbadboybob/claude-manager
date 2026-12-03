@@ -43,7 +43,9 @@ deployment; landing code does not activate it or restart services.
 CM supplies `X-CM-Actor` (authenticated participant ID, or `owner`) and
 `X-CM-Role` (`owner`, `compute-manager`, `agent`). Tool parameters cannot supply
 identity or role. Owner means the daemon's validated operator caller. CM
-resolves Compute-Manager against its central current main-incarnation and
+requires configured strong operator-token authentication for this new surface;
+an operator-shaped frame on a daemon with authentication disabled is rejected.
+CM resolves Compute-Manager against its central current main-incarnation and
 active-member records, with the stable member ID pinned by
 `CM_RESOURCE_COMPUTE_MANAGER_MEMBER_ID`; display names, claimed roles,
 assistant/worker attribution and global permissions cannot grant this role.

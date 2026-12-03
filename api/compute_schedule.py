@@ -38,8 +38,8 @@ async def publish_schedule(dsn):
         try:
             changed, disconnected = asyncio.Event(), asyncio.Event()
             conn = await asyncpg.connect(dsn)
-            conn.add_termination_listener(lambda _: (disconnected.set(), changed.set()))
-            await conn.add_listener(CHANNEL, lambda *_: changed.set())
+            conn.add_termination_listener(lambda _, lost=disconnected, wake=changed: (lost.set(), wake.set()))
+            await conn.add_listener(CHANNEL, lambda *_, wake=changed: wake.set())
             while not disconnected.is_set():
                 # Clearing before reading closes the notify/drain/wait race.
                 changed.clear()
@@ -48,7 +48,7 @@ async def publish_schedule(dsn):
                 await changed.wait()
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 -- reconnect on DB, HTTP or configuration failure
             # Do not interpolate exception bodies (HTTP credentials may occur).
             logger.warning('compute schedule delivery unavailable; retrying pending events')
         finally:

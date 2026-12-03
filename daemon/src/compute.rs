@@ -9,7 +9,12 @@ pub fn dispatch(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
         let resources = matches!(req.method.as_str(), "resources.list" | "resources.update" | "compute.schedule");
         match &req.caller {
             Caller::Session(_) => (),
-            Caller::Operator(_) if resources => (),
+            Caller::Operator(_) if resources => {
+                if !crate::control::operator::strong_operator_auth_configured() {
+                    return Err((ErrorCode::Unauthorized, "resource Owner calls require configured operator authentication".into()));
+                }
+                crate::control::operator::require_strong_operator(&req.caller)?;
+            },
             _ => return Err((ErrorCode::Unauthorized, "compute leases require a session caller".into())),
         }
         let ctx = crate::items::rpc::Ctx::capture(state, req)?;
