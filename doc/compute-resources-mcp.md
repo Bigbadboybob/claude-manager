@@ -77,6 +77,18 @@ Queued leases have an empty box/slot until placed. `granting`, `active`, and
 There are no invented upcoming reservations. Coverage explicitly names the CM
 lease authority; legacy lq/manual/external bookings are outside this feed.
 
+For the inventory holder join, Compute-Manager confirmed the following mapping
+from `lq.sh` and gcloud on 2026-12-03. All rows are in project
+`prediction-market-scalper`, zone `us-east4-b`. Booking box IDs remain unchanged;
+the portal may use this explicit mapping, never name heuristics.
+
+| Box ID | Canonical instance name | Coverage note |
+| --- | --- | --- |
+| d6 | integ-devbox6-20261010 | confirmed |
+| d7 | integ-devbox7-20261028 | confirmed |
+| df1 | f-devbox1-20261029 | machine no longer exists |
+| df2 | f-devbox2-20261029 | confirmed |
+
 Every visible lease or pool change writes an immutable full schedule to a
 transactional PostgreSQL outbox and issues a commit-delivered notification.
 An initial full snapshot seeds empty/existing pools. The publisher LISTENs
@@ -91,3 +103,34 @@ Activation needs the SQL migration, CM API/daemon/MCP deployment, pinned
 Compute-Manager member ID, approved token distribution, and the portal routes.
 No cloud feed configuration, daemon deployment, brain restart or cloud mutation
 is authorized by this implementation task.
+
+## Validation and activation handoff (2026-12-03)
+
+The targeted Python suite passed in booked d7 lease
+`1600d53e-145f-4ad5-83d5-f36df9a82fd1`: 110 tests and 22 subtests. It covers
+the gateway, MCP schemas/tools, existing compute API and real PostgreSQL
+atomic snapshots, commit notifications, holder/history bounds, authorization
+and publisher failover/replay without another source change. New Python files
+passed static lint; changed files passed compilation.
+
+`cargo check --workspace` passed on Compute-Manager's approved Rust build box,
+f-devbox2-20261029, at nice 15 with four build jobs. The built executable was
+copied back and all three targeted proxy tests passed through
+`scripts/cm-test-isolated` on cm-sessions; the isolation wrapper was not bypassed.
+Build targets and the copied test executable were removed after validation.
+
+Read-only `daemon.health` probes at approximately 18:48 UTC reported
+`strong_operator_auth=true` on cm-sessions, cm-manager and f-sessions. None of
+those hosts would reject Owner calls for disabled operator authentication.
+Laptop/other hosts were not checked; any daemon reporting false refuses this
+surface's Owner calls until operator authentication is configured.
+
+Owner approval is still required for deployment and enabling either CM
+promotion hook. Setting the session hook grants only that authenticated UID
+prod/baseline resource classification, with no compute control, IAM or session
+authority. Unset both hooks to revoke CM promotion; values are read per request.
+All agents retain read/notes/purpose/temp access. Approved rollout must provision
+the dedicated 0600 service-token file and portal URL, migrate SQL through 046,
+deploy CM API/daemon/MCP and portal routes, then verify from a fresh MCP session.
+No production API/MCP deployment or authenticated live integration was performed
+as part of these tests.
