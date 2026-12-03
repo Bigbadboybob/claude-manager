@@ -1,6 +1,6 @@
 # Codex capacity downgrade and manual model switching
 
-Status: defaults confirmed by Swarm-Coord on 2026-12-03 at 21:34Z; implementation in progress.
+Status: implemented and validated; defaults confirmed by Swarm-Coord on 2026-12-03 at 21:34Z.
 Base: `ae4af3d102397520ef3c0f9dc42c447157d8cd97` (`origin/main`). No deployment is authorized.
 
 ## Confirmed defaults
@@ -18,8 +18,8 @@ Base: `ae4af3d102397520ef3c0f9dc42c447157d8cd97` (`origin/main`). No deployment 
 `daemon/src/models.rs` is authoritative for model identifiers, but its
 `codex_choices` is explicitly a **preset shortlist**, with the default first,
 not a capability ranking. Staffing supplies selection precedence and work-kind
-rules; it defines no tier order. Recommend adding an explicit recovery ladder
-there, using the existing exact identifiers:
+rules; it defines no tier order. The explicit recovery ladder added there uses
+the existing exact identifiers:
 
 `gpt-6-astra > gpt-6.1-sol > gpt-6.1-terra > gpt-6-luna`.
 
@@ -60,7 +60,7 @@ supports `codex fork <id> -m <model>`. However, CM's
 launch model on every `thread/fork`; `/model` followed by `/fork` alone is not a
 reliable implementation.
 
-Recommend extending the existing authenticated relay control connection with a
+The implementation extends the existing authenticated relay control connection with a
 receipt-bound, one-use fork-model override for the exact process incarnation,
 source thread and failed turn. The daemon persists the claim, arms that override,
 then submits its existing guarded native `/fork`. The relay applies the override
@@ -100,7 +100,7 @@ If a fork is already claimed, return **"Recovery fork in progress; retry in Ns"*
 with its remaining bounded bind deadline; do not cancel or replay uncertain
 writes. A queued manual model choice prevents a later recovery admission.
 
-Recommend a persisted `capacity_downgrade_owner_locked` flag, initially false,
+A persisted `capacity_downgrade_owner_locked` flag, initially false, is
 set when an explicit manual model selection is accepted (including an explicit
 MCP handoff selection). Carry it through forks, respawns and tombstones. It
 blocks future automatic model changes for that session lineage, including after
@@ -127,3 +127,10 @@ Run Rust tests via `scripts/cm-test-isolated` with a labelled private data-disk
 target, plus non-test `cargo check --workspace` before merging. Python checks on
 CM hosts remain limited to ruff, py_compile and the pyclosure_git walker; any
 needed Python runtime/integration validation must use a booked build/test box.
+
+Implementation validation: 115 daemon recovery/model/state guards, 33 Claude
+restart guards, 18 TUI guards, and 62 Python relay/state tests passed. Rust ran
+through `scripts/cm-test-isolated` with a private data-disk target. Non-test
+`cargo check --workspace` and compilation of every workspace test target passed.
+Python runtime tests ran on booked d7 lease `4e6ac1ab-1093-4551-bd40-ee2ef5cf4e46`;
+its environment was removed and the lease released. No live deployment occurred.
