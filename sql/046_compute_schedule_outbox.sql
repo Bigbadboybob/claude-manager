@@ -46,8 +46,9 @@ END $$;
 
 CREATE OR REPLACE FUNCTION compute_schedule_emit()
 RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE stamp timestamptz := clock_timestamp();
-DECLARE sequence bigint;
+DECLARE
+    stamp timestamptz := clock_timestamp();
+    sequence bigint;
 BEGIN
     INSERT INTO compute_schedule_outbox(event_id,event_time,schedule)
         VALUES ('cm-lease:' || gen_random_uuid()::text, stamp, compute_schedule_snapshot(stamp))

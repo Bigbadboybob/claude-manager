@@ -1,10 +1,13 @@
 """Delivery failure must retain an identical, ordered full-table event."""
 import asyncio
+import os
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+os.environ.setdefault('CM_DB_DSN', 'postgresql://unused')
+os.environ.setdefault('CM_API_TOKEN', 'unused')
 from api import compute_schedule as api
 
 
