@@ -91,6 +91,40 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                                 cpus=2, mem_gb=16, duration=300, priority='normal',
                                 purpose='test a job', **{'class': 'burst'})
 
+    async def test_every_new_grant_is_cpu_bound_even_when_caller_requests_loose(self):
+        body = self.body('loose')
+        self.assertFalse(body.pinned)
+        lease = await api.request_lease(body, self.request)
+        action = (await api.executor_poll(self.request))['action']
+        self.assertEqual(action['payload']['pin'], '0,8')
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow('SELECT cpuset,pinned FROM compute_leases WHERE id=$1', lease['lease_id'])
+        self.assertTrue(row['pinned'])
+        self.assertEqual(row['cpuset'], action['payload']['pin'])
+
+    async def test_pending_and_reclaimed_legacy_grants_use_authoritative_reserved_cpuset(self):
+        lease = await api.request_lease(self.body('legacy'), self.request)
+        async with self.pool.acquire() as conn:
+            action = await conn.fetchrow("SELECT id,payload FROM compute_lease_actions WHERE lease_id=$1 AND kind='grant'", lease['lease_id'])
+            payload = api._json_object(action['payload'])
+            payload['pin'] = None
+            await conn.execute('UPDATE compute_lease_actions SET payload=$2::jsonb WHERE id=$1', action['id'], payload)
+        first = (await api.executor_poll(self.request))['action']
+        self.assertEqual(first['payload']['pin'], '0,8')
+        async with self.pool.acquire() as conn:
+            payload['pin'] = '99'
+            await conn.execute("UPDATE compute_lease_actions SET payload=$2::jsonb,claimed_until=now()-interval '1 second' WHERE id=$1", action['id'], json.dumps(payload))
+        retry = (await api.executor_poll(self.request))['action']
+        self.assertEqual(retry['action_id'], first['action_id'])
+        self.assertEqual(retry['payload']['pin'], '0,8')
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE compute_lease_actions SET claimed_until=now()-interval '1 second' WHERE id=$1", action['id'])
+            await conn.execute('UPDATE compute_leases SET cpuset=NULL WHERE id=$1', lease['lease_id'])
+        with self.assertRaises(api.HTTPException) as exc:
+            await api.executor_poll(self.request)
+        self.assertEqual(exc.exception.status_code, 409)
+        self.assertIn('cannot run unbound', exc.exception.detail)
+
     async def test_schedule_contains_all_holders_and_recent_with_no_activity_poll_events(self):
         first_body, second_body = self.body('one'), self.body('two')
         first_body.actor.name, second_body.actor.name = 'First-Holder', 'Second-Holder'
