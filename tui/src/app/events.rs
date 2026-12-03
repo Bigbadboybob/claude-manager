@@ -3704,12 +3704,16 @@ mod apply_manifest_diff_tests {
         let mut app = build_app_with_session("ts-h");
         app.workspaces[0].sessions[0].session_type = "claude".into();
         let entry = serde_json::json!({"session_type": "codex", "model": "gpt-6-luna", "model_source": "explicit",
-                                       "effort": "high"});
+                                       "effort": "high", "starting_model":"claude-opus-5-5", "capacity_downgrade_owner_locked":true});
         assert!(app.apply_engine_from_diff("ts-h", &entry));
         let ts = &app.workspaces[0].sessions[0];
         assert_eq!((ts.session_type.as_str(), ts.model.as_deref(), ts.effort.as_deref()), ("codex", Some("gpt-6-luna"), Some("high")));
         assert_eq!(ts.model_source.as_deref(), Some("explicit"));
+        assert_eq!(ts.starting_model.as_deref(), Some("claude-opus-5-5"));
+        assert!(ts.capacity_downgrade_owner_locked);
         assert!(!app.apply_engine_from_diff("ts-h", &entry), "no change twice");
+        assert!(app.apply_engine_from_diff("ts-h", &serde_json::json!({"model":"gpt-6-luna","model_source":"capacity_downgrade"})));
+        assert_eq!(app.workspaces[0].sessions[0].model_source.as_deref(),Some("capacity_downgrade"));
         assert!(app.apply_engine_from_diff("ts-h", &serde_json::json!({"session_type": "claude-code"})));
         assert_eq!(app.workspaces[0].sessions[0].session_type, "claude");
         app.workspaces[0].sessions[0].session_type = "bash".into();
