@@ -176,11 +176,16 @@ else:
             raise RuntimeError('OWNER.md changed; cannot refresh safely')
     target.unlink()
 fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-with os.fdopen(fd, 'w') as f:
-    f.write('owner: %s\\nlease: %s\\nreleased: %s\\nkeep: retained lease files\\ndelete-after: owner review\\n' % (sys.argv[3], sys.argv[4], int(time.time())))
+content = ('owner: %s\\nlease: %s\\nreleased: %s\\nkeep: retained lease files\\ndelete-after: owner review\\n' % (sys.argv[3], sys.argv[4], int(time.time()))).encode()
+with os.fdopen(fd, 'wb') as f:
+    f.write(content); f.flush(); os.fsync(f.fileno())
+    info = os.fstat(f.fileno())
+work = p.stat()
+print(json.dumps(dict(device=info.st_dev, inode=info.st_ino, sha256=hashlib.sha256(content).hexdigest(), workdir=[work.st_dev, work.st_ino])))
 """
-    run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/python3', '-c', code,
-        str(path), json.dumps(row.get('owner_marker')), row['owner'], ident)
+    output = run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/python3', '-c', code,
+                 str(path), json.dumps(row.get('owner_marker')), row['owner'], ident)
+    return json.loads(output)
 
 
 def iteration_workdir(cfg, slug):
@@ -325,8 +330,9 @@ def release(ident, cfg):
             prepare_iteration_workdir(path, row['owner'], ident, row['user'])
             result.update(checkout_cleanup_state='retained_iteration', checkout_bytes_freed=0)
         else:
-            if not (path / 'OWNER.md').exists() and not (path / 'OWNER.md').is_symlink():
-                refresh_retained_owner(path, row, ident)
+            # Re-label every retained workdir, including when the job removed
+            # its marker. Preserve edited/replaced markers and skip cleanup.
+            job['retained_owner_marker'] = refresh_retained_owner(path, row, ident)
             job['identity'] = inspect_checkout(path, row['user'])
             result.update(checkout_cleanup_state='pending', checkout_bytes_freed=0,
                           checkout_accounting_complete=True,
@@ -500,11 +506,167 @@ def checkout_busy_processes(path):
     return busy
 
 
+# Run entirely as the lease user. Pin each directory by descriptor, refuse
+# mounts and foreign-owned directories, and never follow a symlink. Staging
+# makes a retry target the original inode rather than a replacement workdir.
+PURGE_IO = r'''
+import ctypes, fcntl, hashlib, json, os, stat, sys
+path, mode, raw, ident = sys.argv[1:5]
+marker = json.loads(raw)
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+def identity(info): return [info.st_dev, info.st_ino]
+def owned(info):
+    if info.st_uid != os.getuid() or info.st_dev != marker['workdir'][0]:
+        raise RuntimeError('purge refuses foreign-owned directories or filesystem boundaries')
+parent = os.open('/', flags)
+root = None
+try:
+    parts = path.split('/')[1:]
+    for part in parts[:-1]:
+        if not part or part in ('.', '..'): raise RuntimeError('invalid workdir component')
+        child = os.open(part, flags, dir_fd=parent)
+        os.close(parent); parent = child
+    name = parts[-1]
+    if name != ident: raise RuntimeError('purge requires the exact lease directory')
+    staged = '.cm-purge-' + ident
+    target = name
+    if mode == 'remove':
+        try: root = os.open(staged, flags, dir_fd=parent); target = staged
+        except FileNotFoundError: pass
+    if root is None:
+        try: root = os.open(name, flags, dir_fd=parent)
+        except FileNotFoundError:
+            if mode == 'inspect': raise RuntimeError('lease workdir is missing')
+            print(json.dumps(dict(complete=True, already_absent=True, freed=0))); sys.exit(0)
+    info = os.fstat(root)
+    if identity(info) != marker['workdir']: raise RuntimeError('lease workdir identity changed')
+    owned(info)
+    fcntl.flock(root, fcntl.LOCK_EX)
+    if os.fstat(root).st_nlink == 0:
+        print(json.dumps(dict(complete=True, already_absent=True, freed=0))); sys.exit(0)
+    try: fd = os.open('OWNER.md', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+    except FileNotFoundError:
+        # Only a staged retry can have lost its marker after removing content.
+        if target != staged or mode != 'remove': raise RuntimeError('OWNER.md is missing')
+    else:
+        with os.fdopen(fd, 'rb') as stream:
+            m = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(m.st_mode) or m.st_size > 65536 or m.st_uid != os.getuid()
+                    or m.st_dev != marker['device'] or m.st_ino != marker['inode']
+                    or hashlib.sha256(stream.read()).hexdigest() != marker['sha256']):
+                raise RuntimeError('OWNER.md does not match the release receipt')
+    def check(directory):
+        owned(os.fstat(directory))
+        for entry in os.listdir(directory):
+            st = os.stat(entry, dir_fd=directory, follow_symlinks=False)
+            if st.st_dev != info.st_dev: raise RuntimeError('purge crosses a filesystem boundary')
+            if stat.S_ISDIR(st.st_mode):
+                child = os.open(entry, flags, dir_fd=directory)
+                try:
+                    if identity(os.fstat(child)) != identity(st): raise RuntimeError('directory identity changed')
+                    check(child)
+                finally: os.close(child)
+    if mode == 'inspect':
+        check(root)
+        print(json.dumps(dict(checked=True))); sys.exit(0)
+    if target == name:
+        if identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != marker['workdir']:
+            raise RuntimeError('lease workdir identity changed')
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renameat2(parent, name.encode(), parent, staged.encode(), 1) != 0:
+            error = ctypes.get_errno(); raise OSError(error, os.strerror(error))
+        target = staged
+    if identity(os.stat(target, dir_fd=parent, follow_symlinks=False)) != marker['workdir']:
+        raise RuntimeError('staged workdir identity changed')
+    freed = 0
+    def remove(directory, top=False):
+        global freed
+        owned(os.fstat(directory))
+        # Keep the root marker until all other entries have been removed.
+        for entry in sorted(os.listdir(directory), key=lambda n: top and n == 'OWNER.md'):
+            st = os.stat(entry, dir_fd=directory, follow_symlinks=False)
+            if st.st_dev != info.st_dev: raise RuntimeError('purge crosses a filesystem boundary')
+            if stat.S_ISDIR(st.st_mode):
+                child = os.open(entry, flags, dir_fd=directory)
+                try:
+                    if identity(os.fstat(child)) != identity(st): raise RuntimeError('directory identity changed')
+                    remove(child)
+                    if identity(os.stat(entry, dir_fd=directory, follow_symlinks=False)) != identity(st):
+                        raise RuntimeError('directory identity changed')
+                    os.rmdir(entry, dir_fd=directory); freed += st.st_blocks * 512
+                finally: os.close(child)
+            else:
+                os.unlink(entry, dir_fd=directory)
+                if st.st_nlink == 1: freed += st.st_blocks * 512
+    remove(root, top=True)
+    if identity(os.stat(target, dir_fd=parent, follow_symlinks=False)) != marker['workdir']:
+        raise RuntimeError('staged workdir identity changed')
+    os.rmdir(target, dir_fd=parent); freed += info.st_blocks * 512
+    os.fsync(parent)
+    print(json.dumps(dict(complete=True, already_absent=False, freed=freed)))
+finally:
+    if root is not None: os.close(root)
+    os.close(parent)
+'''
+
+
+def purge(ident, cfg):
+    # Called under the node lock, just like grant/release. An absent active
+    # record alone never authorizes deletion: require a durable release row.
+    if load(ident):
+        raise Refused('purge refuses active leases')
+    job = load_cleanup(ident)
+    if not job or job['result'].get('released') is not True:
+        raise Refused('purge requires a released lease receipt')
+    row = job['row']
+    if row.get('iteration'):
+        raise Refused('purge refuses reusable iteration directories')
+    path = workdir_root(cfg) / ident
+    if row.get('workdir') != str(path) or path.is_symlink():
+        raise Refused('purge requires the exact lease directory under workdir_root')
+    for state in STATE.glob('*.json'):
+        if json.loads(state.read_text()).get('workdir') == str(path):
+            raise Refused('purge workdir is acquired by an active lease')
+    prior = job.get('purge')
+    if prior and prior.get('purged') is True:
+        return {**prior, 'already_purged': True}
+    probe(ident)  # fail closed if the slice is still active or uncertain
+    busy = checkout_busy_processes(path) + checkout_busy_processes(path.parent / ('.cm-purge-' + ident))
+    if busy:
+        raise Refused('purge workdir has live process cwds: ' + ','.join(map(str, sorted(set(busy)))))
+    marker = job.get('retained_owner_marker')
+    if not marker or not marker.get('workdir'):
+        raise Refused('purge requires an OWNER.md identity from release')
+    command = ['/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/python3', '-c',
+               PURGE_IO, str(path)]
+    if not prior:
+        json.loads(run(*command, 'inspect', json.dumps(marker), ident))
+    receipt = {'lease_id': ident, 'workdir': str(path), 'purged': False,
+               'purge_bytes_freed': 0, 'purge_accounting_complete': not bool(prior)}
+    job['purge'] = receipt
+    save_cleanup(ident, job)  # durable intent before any deletion
+    audit('purge-start', ident, receipt)
+    deleted = json.loads(run(*command, 'remove', json.dumps(marker), ident))
+    if deleted.get('complete') is not True:
+        raise Refused('node did not confirm purge completion')
+    receipt.update(purged=True, purged_at=int(time.time()),
+                   already_absent=deleted.get('already_absent', False),
+                   purge_bytes_freed=deleted['freed'])
+    job['result'].update(workdir_bytes=0, purge=receipt)
+    if job['result'].get('checkout_cleanup_state') == 'pending':
+        job['result'].update(checkout_cleanup_state='skipped', cleanup_skipped='workdir purged by operator')
+    save_cleanup(ident, job)
+    audit('purge', ident, receipt)
+    return receipt
+
+
 def cleanup_checkout(ident, cfg):
     job = load_cleanup(ident)
     if not job:
         raise Refused('no released lease cleanup receipt')
     result = job['result']
+    if job.get('purge'):
+        return result
     if result.get('checkout_cleanup_state') != 'pending':
         return result
     if load(ident):
@@ -714,7 +876,7 @@ def parser():
     g.add_argument('--iteration', action='store_true')
     g.add_argument('--owner-slug')
     g.add_argument('--expires-epoch', type=int, required=True)
-    for action in ('release', 'status', 'run', 'probe', 'cleanup'):
+    for action in ('release', 'status', 'run', 'probe', 'cleanup', 'purge'):
         q = sub.add_parser(action)
         q.add_argument('--lease-id', type=lease_id, required=True)
         if action == 'run':
@@ -770,6 +932,8 @@ def main():
             result = release(args.lease_id, cfg)
         elif args.action == 'cleanup':
             result = cleanup_checkout(args.lease_id, cfg)
+        elif args.action == 'purge':
+            result = purge(args.lease_id, cfg)
         elif args.action == 'reap':
             result = reap(cfg)
         elif args.action == 'probe':

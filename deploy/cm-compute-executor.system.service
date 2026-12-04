@@ -1,0 +1,27 @@
+[Unit]
+Description=Claude Manager compute lease executor (dedicated SSH identity)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cmlease-executor
+Group=cmlease-executor
+StateDirectory=cm-compute-executor
+StateDirectoryMode=0700
+RuntimeDirectory=cm-compute-executor
+RuntimeDirectoryMode=0700
+BindReadOnlyPaths=/home/lucas/.local/share/compute-manager/wm-wh-1119:/run/cm-compute-executor/lq
+EnvironmentFile=/etc/cm-compute-executor/environment
+ExecStart=/usr/local/bin/cm-compute-executor
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

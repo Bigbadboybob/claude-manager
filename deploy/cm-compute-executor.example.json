@@ -5,11 +5,14 @@
   "enable_retry_seconds": 300,
   "cutover_ready": false,
   "allow_queued_at_cutover": false,
-  "lq_directory": "/home/lucas/.local/share/compute-manager/wm-wh-1119",
+  "lq_directory": "/run/cm-compute-executor/lq",
   "routes": {
-    "d6": {"argv": ["gcloud", "compute", "ssh", "integ-devbox6-20261010", "--project=prediction-market-scalper", "--zone=us-east4-b", "--tunnel-through-iap"]},
-    "d7": {"argv": ["gcloud", "compute", "ssh", "integ-devbox7-20261028", "--project=prediction-market-scalper", "--zone=us-east4-b", "--tunnel-through-iap"]},
-    "df1": {"argv": ["gcloud", "compute", "ssh", "f-devbox1-20261029", "--project=prediction-market-scalper", "--zone=us-east4-b", "--tunnel-through-iap"]},
-    "df2": {"argv": ["gcloud", "compute", "ssh", "f-devbox2-20261029", "--project=prediction-market-scalper", "--zone=us-east4-b", "--tunnel-through-iap"]}
+    "d7": {
+      "style": "ssh",
+      "host": "integ-devbox7-20261028",
+      "user": "cmlease-executor",
+      "identity_file": "/var/lib/cm-compute-executor/ssh/id_ed25519",
+      "known_hosts_file": "/etc/cm-compute-executor/known_hosts"
+    }
   }
 }

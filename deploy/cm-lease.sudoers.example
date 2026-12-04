@@ -1,0 +1,5 @@
+# Review with visudo. Replace the old unrestricted cm-lease entry.
+# Shared agent account: the action is fixed before the wildcard.
+lucas ALL=(root) NOPASSWD: /usr/local/bin/cm-lease run --lease-id *
+# Dedicated management account: no run, shell, rm, or arbitrary systemctl.
+cmlease-executor ALL=(root) NOPASSWD: /usr/local/bin/cm-lease grant --lease-id *, /usr/local/bin/cm-lease extend --lease-id *, /usr/local/bin/cm-lease release --lease-id *, /usr/local/bin/cm-lease status --lease-id *, /usr/local/bin/cm-lease probe --lease-id *, /usr/local/bin/cm-lease cleanup --lease-id *, /usr/local/bin/cm-lease purge --lease-id *, /usr/local/bin/cm-lease drain-check

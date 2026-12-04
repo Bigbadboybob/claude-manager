@@ -8,6 +8,6 @@
   "min_free_gb": 15,
   "checkout_cleanup_grace_hours": 0,
   "process_isolation": "pid",
-  "workdir_root": "/home/lucas/ep-lanes/lease",
-  "user": "lucas"
+  "workdir_root": "/home/cmlease/work",
+  "user": "cmlease"
 }

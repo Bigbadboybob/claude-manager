@@ -20,6 +20,23 @@ PG = Path(os.environ.get('CM_TEST_PG_BIN', '/usr/lib/postgresql/17/bin'))
 
 
 class ComputeRequestValidationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_iteration_above_four_slots_requires_justification_and_keeps_session_cap(self):
+        policy = json.loads((ROOT / 'dispatch/compute-pool.example.json').read_text())['policy']
+        for cpus, mem_gb, justification, expected in [
+                (10, 80, '', 'justification'), (10, 80, '  ', 'justification'),
+                (2, 65, '', 'justification'), (18, 144, 'nine workers', 'per-session')]:
+            with self.subTest(cpus=cpus, mem_gb=mem_gb, justification=justification):
+                body = api.LeaseRequest(
+                    actor=api.Actor(pid='agent:d:booking', daemon_id='d', session_uid='booking'),
+                    cpus=cpus, mem_gb=mem_gb, duration=300, priority='normal', purpose='iteration tests',
+                    iteration=True, justification=justification, **{'class': 'burst'})
+                with patch.object(api, 'settings', return_value=(policy, [])), patch.object(api, '_pool') as pool:
+                    with self.assertRaises(api.HTTPException) as exc:
+                        await api.request_lease(body, SimpleNamespace())
+                self.assertEqual(exc.exception.status_code, 422)
+                self.assertIn(expected, exc.exception.detail)
+                pool.assert_not_called()
+
     async def test_invalid_priority_or_class_lists_allowed_values_before_reserving(self):
         for priority, lease_class in [('high', 'burst'), ('normal', 'gpu')]:
             with self.subTest(priority=priority, lease_class=lease_class):
@@ -1489,6 +1506,12 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('cannot fit any configured box', exc.exception.detail)
 
     async def test_real_request_requires_separate_justification_above_four_slots(self):
+        await self._assert_real_justification(False)
+
+    async def test_real_iteration_request_requires_separate_justification_above_four_slots(self):
+        await self._assert_real_justification(True)
+
+    async def _assert_real_justification(self, iteration):
         import httpx
         import uuid
         from fastapi import FastAPI
@@ -1503,7 +1526,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             app.dependency_overrides[api.verify_token] = lambda: None
             app.include_router(api.router)
             request = {'actor': self.body('large').actor.model_dump(), 'cpus': 10, 'mem_gb': 80,
-                       'duration': 300, 'priority': 'normal', 'purpose': 'tests', 'class': 'burst'}
+                       'duration': 300, 'priority': 'normal', 'purpose': 'tests', 'class': 'burst', 'iteration': iteration}
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
                 denied = await client.post('/compute/request', json=request)
                 self.assertEqual(denied.status_code, 422)

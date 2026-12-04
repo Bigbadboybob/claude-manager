@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Forced SSH command for the dedicated node management account. No shell."""
+import os
+import shlex
+import sys
+
+MANAGEMENT = frozenset({'grant', 'extend', 'release', 'status', 'probe', 'cleanup', 'purge', 'drain-check'})
+
+
+def command(original):
+    args = shlex.split(original)
+    if (len(args) < 4 or args[:3] != ['sudo', '-n', '/usr/local/bin/cm-lease']
+            or args[3] not in MANAGEMENT):
+        raise ValueError('executor SSH key permits only cm-lease management commands')
+    return ['/usr/bin/sudo', '-n', '/usr/local/bin/cm-lease', *args[3:]]
+
+
+def main():
+    try:
+        argv = command(os.environ.get('SSH_ORIGINAL_COMMAND', ''))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+    os.execv(argv[0], argv)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

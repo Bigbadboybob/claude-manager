@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Use compute leases from an existing CM session's shell, without reconnecting.
+
+Only the kernel parent chain supplies the session identity. No operator token,
+session selector, environment export, planning credential or MCP import is used.
+"""
+import argparse
+import json
+import os
+import socket
+import struct
+import sys
+import uuid
+from pathlib import Path
+
+FRAME_CAP = 4 * 1024 * 1024
+PROC = Path('/proc')
+
+
+class Refused(Exception):
+    pass
+
+
+def process_identity(path):
+    if path.stat().st_uid != os.getuid():
+        raise Refused('parent process does not belong to this user')
+    fields = (path / 'stat').read_text().rpartition(')')[2].split()
+    return int(fields[1]), int(fields[19])  # PPid and starttime; comm may contain spaces.
+
+
+def parent_session():
+    pid = os.getppid()
+    seen = set()
+    chosen = None
+    while pid > 1 and pid not in seen and len(seen) < 128:
+        seen.add(pid)
+        path = PROC / str(pid)
+        if path.stat().st_uid != os.getuid():
+            if chosen:
+                return chosen
+            raise Refused('parent process does not belong to this user')
+        before = process_identity(path)
+        # Never log or return the environment. Read only these two fields.
+        values = {}
+        for entry in (path / 'environ').read_bytes().split(b'\0'):
+            key, _, value = entry.partition(b'=')
+            if key in (b'CM_TUI_SESSION_ID', b'CM_DAEMON_SOCKET'):
+                values[key.decode()] = value.decode()
+        if process_identity(path) != before:
+            raise Refused('parent process changed while resolving the CM session')
+        ident = values.get('CM_TUI_SESSION_ID', '')
+        if ident:
+            endpoint = values.get('CM_DAEMON_SOCKET') or str(Path.home() / '.cm/daemon.sock')
+            if not Path(endpoint).is_absolute() or Path(endpoint).name == 'tui.sock':
+                raise Refused('parent CM_DAEMON_SOCKET must name an absolute daemon socket')
+            if chosen and chosen[:2] != (ident, endpoint):
+                raise Refused('parent chain contains conflicting CM session identities or sockets')
+            if chosen is None:
+                chosen = ident, endpoint, path, before
+        pid = before[0]
+    if pid in seen or len(seen) >= 128:
+        raise Refused('parent process chain is cyclic or too deep')
+    if chosen:
+        return chosen
+    raise Refused('no parent CM session found; run this helper inside a live CM session')
+
+
+def read_exact(sock, count):
+    data = bytearray()
+    while len(data) < count:
+        block = sock.recv(count - len(data))
+        if not block:
+            raise Refused('CM daemon closed the response early')
+        data.extend(block)
+    return bytes(data)
+
+
+def rpc(ident, endpoint, method, params):
+    request_id = uuid.uuid4().hex
+    request = {'id': request_id, 'caller': {'session_uid': ident}, 'method': method, 'params': params}
+    body = json.dumps(request).encode()
+    if len(body) > FRAME_CAP:
+        raise Refused('request exceeds the CM frame limit')
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(45)
+        sock.connect(endpoint)
+        sock.sendall(struct.pack('>I', len(body)) + body)
+        length, = struct.unpack('>I', read_exact(sock, 4))
+        if length > FRAME_CAP:
+            raise Refused('CM response exceeds the frame limit')
+        response = json.loads(read_exact(sock, length))
+    if not isinstance(response, dict) or response.get('id') != request_id:
+        raise Refused('CM daemon response does not match the request')
+    if response.get('ok') is not True:
+        error = response.get('error') or {}
+        raise Refused(str(error.get('code', 'error')) + ': ' + str(error.get('message', 'CM refused the request')))
+    return response.get('result')
+
+
+def lease_id(value):
+    try:
+        canonical = str(uuid.UUID(value))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('expected a canonical lease UUID') from exc
+    if canonical != value:
+        raise argparse.ArgumentTypeError('expected a canonical lease UUID')
+    return canonical
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    actions = p.add_subparsers(dest='action', required=True)
+    request = actions.add_parser('request')
+    request.add_argument('--cpus', type=int, required=True)
+    request.add_argument('--mem-gb', type=int, required=True)
+    request.add_argument('--duration', type=int, required=True, help='seconds')
+    request.add_argument('--purpose', required=True)
+    request.add_argument('--priority', choices=('v221-gate', 'normal', 'low'), default='normal',
+                         help='v221-gate requires EP/deploy-lead authorization; cite ruling ID in purpose')
+    request.add_argument('--class', choices=('burst', 'long'), default='burst')
+    request.add_argument('--justification', default='')
+    request.add_argument('--iteration', action='store_true')
+    request.add_argument('--fresh', action='store_true')
+    status = actions.add_parser('status')
+    status.add_argument('--lease-id', type=lease_id)
+    status.add_argument('--history', action='store_true')
+    status.add_argument('--limit', type=int)
+    status.add_argument('--cursor')
+    for name in ('extend', 'release'):
+        sub = actions.add_parser(name)
+        sub.add_argument('--lease-id', type=lease_id, required=True)
+        if name == 'extend':
+            sub.add_argument('--duration', type=int, required=True, help='additional seconds')
+    return p
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    params = {key: value for key, value in vars(args).items() if key != 'action' and value is not None}
+    if args.action == 'request':
+        params['pinned'] = True
+    ident, endpoint, parent, identity = parent_session()
+    registered = rpc(ident, endpoint, 'ping', {})
+    if (not isinstance(registered, dict) or registered.get('uid') != ident
+            or registered.get('caller_kind') != 'session'):
+        raise Refused('parent identity is not a registered CM session')
+    if process_identity(parent) != identity:
+        raise Refused('parent CM session changed before the lease call')
+    result = rpc(ident, endpoint, 'compute.' + args.action, params)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (Refused, OSError, ValueError, IndexError, UnicodeError) as exc:
+        print('cm-lease-client: ' + str(exc), file=sys.stderr)
+        sys.exit(3)

@@ -43,10 +43,44 @@ def command_for(action):
     return shlex.join(args)
 
 
+def remote_command(route, command):
+    """SSH uses a remote command argument; gcloud uses --command.
+
+    Legacy gcloud routes remain readable during cutover. New installations
+    use style=ssh and a private key belonging to the executor service user.
+    Never select the executor key through an agent's SSH config or agent.
+    """
+    style = route.get('style', 'gcloud')
+    if style == 'gcloud':
+        return [*route['argv'], '--command', command]
+    if style != 'ssh':
+        raise ValueError('route style must be ssh or gcloud')
+    key = Path(route['identity_file'])
+    if not key.is_absolute():
+        raise ValueError('executor identity_file must be absolute')
+    info = key.lstat()
+    if (key.is_symlink() or not key.is_file() or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077):
+        raise ValueError('executor identity_file must be private and owned by the executor user')
+    host = route['host']
+    user = route['user']
+    if (not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]+', host)
+            or host.startswith('-') or user != 'cmlease-executor'):
+        raise ValueError('SSH route requires a host and the cmlease-executor user')
+    known_hosts = Path(route['known_hosts_file'])
+    if not known_hosts.is_absolute():
+        raise ValueError('executor known_hosts_file must be absolute')
+    return ['ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+            '-o', 'IdentityAgent=none', '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes',
+            '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=20',
+            '-o', 'UserKnownHostsFile=' + str(known_hosts), '-i', str(key),
+            '-l', user, '--', host, command]
+
+
 def _execute(action, routes):
     route = routes[action['payload']['box']]
     # Routes are configured locally, not supplied by an agent or the API.
-    command = [*route['argv'], '--command', command_for(action)]
+    command = remote_command(route, command_for(action))
     try:
         completed = subprocess.run(command, check=True, text=True, capture_output=True, timeout=90)
     except subprocess.CalledProcessError as exc:
@@ -70,7 +104,7 @@ def _execute(action, routes):
         # successful, locked node probe must prove record and slice absence.
         probe = shlex.join(['sudo', '-n', '/usr/local/bin/cm-lease', 'probe',
                             '--lease-id', str(action['lease_id'])])
-        checked = subprocess.run([*route['argv'], '--command', probe], check=True,
+        checked = subprocess.run(remote_command(route, probe), check=True,
                                  text=True, capture_output=True, timeout=90)
         evidence = json.loads(checked.stdout)
         if (evidence.get('lease_id') != str(action['lease_id']) or
@@ -162,8 +196,8 @@ def enable_drained_boxes(cfg, enabled):
         try:
             if box in enabled or box in queued['quarantined_boxes'] or not local_drained(box, cfg['lq_directory']):
                 continue
-            remote = subprocess.run([*route['argv'], '--command',
-                                     'sudo -n /usr/local/bin/cm-lease drain-check'],
+            remote = subprocess.run(remote_command(route,
+                                     'sudo -n /usr/local/bin/cm-lease drain-check'),
                                     check=True, text=True, capture_output=True, timeout=90)
             evidence = json.loads(remote.stdout)
             if evidence.get('drained') is True:
@@ -182,7 +216,7 @@ def sample_leases(cfg):
         command = shlex.join(['sudo', '-n', '/usr/local/bin/cm-lease', 'status',
                               '--lease-id', str(target['lease_id'])])
         try:
-            completed = subprocess.run([*route['argv'], '--command', command], check=True,
+            completed = subprocess.run(remote_command(route, command), check=True,
                                        text=True, capture_output=True, timeout=90)
             result = json.loads(completed.stdout)
             if result.get('lease_id') != str(target['lease_id']):
