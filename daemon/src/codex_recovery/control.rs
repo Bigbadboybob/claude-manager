@@ -26,7 +26,9 @@ pub(super) fn call(
         return Err(io::Error::other("oversized relay registry"));
     }
     let endpoint: Value = serde_json::from_slice(&bytes)?;
-    if endpoint["capacity_fork_override"] != 1 {
+    // Version 1 reused the daemon counter as a relay counter, including when
+    // checking submission evidence. Never arm that incompatible protocol.
+    if endpoint["capacity_fork_override"] != 2 {
         return Ok(None);
     }
     let socket = endpoint["socket"]
@@ -81,6 +83,7 @@ pub(super) fn request(target: &super::Target, receipt: &super::Receipt, action: 
         "pid":target.pid, "incarnation":target.incarnation,
         "thread_id":crate::session::transcript_id_from_path(&receipt.source_transcript),
         "model":receipt.requested_model, "turn_seq":receipt.turn_seq,
+        "relay_turn_seq":receipt.relay_turn_seq,
         "failure_at":receipt.failure_at, "receipt_path":target.receipt})
 }
 
@@ -97,11 +100,15 @@ mod tests {
         std::fs::create_dir_all(&registry).unwrap();
         std::fs::write(registry.join("interrupt-control"), "{}").unwrap();
         assert!(call(dir.path(), "uid", 0, &json!({})).unwrap().is_none());
+        std::fs::write(registry.join("interrupt-control"),
+            json!({"socket":"must-not-connect", "capacity_fork_override":1}).to_string()).unwrap();
+        assert!(call(dir.path(), "uid", 0, &json!({})).unwrap().is_none(),
+            "v1 relays retain same-model fallback without an incompatible arm");
         let socket = dir.path().join("relay.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         std::fs::write(
             registry.join("interrupt-control"),
-            json!({"socket":socket,"capacity_fork_override":1}).to_string(),
+            json!({"socket":socket,"capacity_fork_override":2}).to_string(),
         )
         .unwrap();
         assert!(call(dir.path(), "uid", 0, &json!({}))

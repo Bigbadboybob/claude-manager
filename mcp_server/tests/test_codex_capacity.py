@@ -31,14 +31,16 @@ class CapacityForkTests(unittest.IsolatedAsyncioTestCase):
         self.daemon_receipt = Path(self.tmp.name) / "recovery.json"
         self.request = {"request_id": "cap-1", "session_uid": "uid", "pid": 10,
                         "incarnation": 1, "thread_id": "source", "model": "gpt-6.1-sol",
-                        "turn_seq": 7, "failure_at": 90,
+                        "turn_seq": 8, "relay_turn_seq": 7, "failure_at": 90,
                         "receipt_path": str(self.daemon_receipt)}
 
     def arm(self, phase="submitted"):
         result = self.fork.request({**self.request, "action": "arm"}, self.relay)
         self.assertEqual(result["status"], "armed")
         atomic_write(self.daemon_receipt, {
-            "model_request_id": "cap-1", "requested_model": "gpt-6.1-sol", "turn_seq": 7,
+            "model_request_id": "cap-1", "requested_model": "gpt-6.1-sol", "turn_seq": 8,
+            "relay_turn_seq": 7,
+            "failure_at": 90,
             "model_phase": "armed", "phase": phase})
         return result
 
@@ -99,13 +101,40 @@ class CapacityForkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.relay.launch_model, "gpt-6-astra")
 
     async def test_changed_turn_thread_or_background_refuses_arm(self):
-        for update in ({"turn_seq": 8}, {"failure_at": 91}, {"thread_id": "other"},
+        for update in ({"relay_turn_seq": 8}, {"relay_turn_seq": None}, {"failure_at": 91}, {"thread_id": "other"},
                        {"session_uid": "other"}):
             result = self.fork.request({**self.request, **update, "action": "arm"}, self.relay)
             self.assertEqual(result["status"], "refused")
         self.snapshot["background"]["jobs"] = [{"pid": 10}]
         self.assertEqual(self.fork.request({**self.request, "action": "arm"}, self.relay)["status"], "refused")
         self.assertIsNone(self.fork.read("cap-1"))
+
+    async def test_daemon_input_counter_can_differ_without_weakening_relay_boundary(self):
+        armed = self.arm()
+        self.assertEqual(armed["identity"]["turn_seq"], 8)
+        self.assertEqual(armed["identity"]["relay_turn_seq"], 7)
+        params = {"threadId": "source", "model": "gpt-6-astra"}
+        self.assertEqual((await self.fork.prepare(1, params, self.relay))["model"], "gpt-6.1-sol")
+
+    async def test_refusal_reports_observed_relay_counter(self):
+        self.relay.state.turn_seq = 9
+        result = self.fork.request({**self.request, "action": "arm"}, self.relay)
+        self.assertEqual(result, {"status": "refused", "reason": "failed_boundary_changed",
+                                  "observed_relay_turn_seq": 9})
+        self.assertIsNone(self.fork.read("cap-1"))
+
+    async def test_submission_requires_both_counters_to_match_armed_identity(self):
+        for field in ("turn_seq", "relay_turn_seq", "failure_at"):
+            with self.subTest(field=field):
+                self.fork = CapacityFork(self.queue, clock=lambda: 100)
+                self.fork.path("cap-1").unlink(missing_ok=True)
+                self.arm()
+                receipt = json.loads(self.daemon_receipt.read_text())
+                receipt[field] += 1
+                atomic_write(self.daemon_receipt, receipt)
+                params = {"threadId": "source", "model": "gpt-6-astra"}
+                self.assertEqual(await self.fork.prepare(1, params, self.relay), params)
+                self.assertEqual(self.fork.read("cap-1")["reason"], "command_submission_not_proven")
 
     async def test_duplicate_id_must_match_and_cannot_rearm_consumption(self):
         armed = self.arm()

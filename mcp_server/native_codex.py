@@ -1194,7 +1194,7 @@ async def launch(args):
             )
             await relay.connect()
             interrupt_server = await asyncio.start_unix_server(relay.serve_interrupt, interrupt_socket)
-            atomic_write(queue.path / "interrupt-control", {"socket": interrupt_socket, "pid": os.getpid(), "capacity_fork_override": 1})
+            atomic_write(queue.path / "interrupt-control", {"socket": interrupt_socket, "pid": os.getpid(), "capacity_fork_override": 2})
             async with unix_serve(
                 relay.serve_frontend,
                 frontend_socket,

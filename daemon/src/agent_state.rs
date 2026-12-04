@@ -867,6 +867,18 @@ impl StateCell {
         self.inputs.previous = Some(state.clone());
         state
     }
+    /// Keep the daemon's accepted-input counter separate from the relay's
+    /// engine-start counter, captured under the same state-cell lock.
+    pub(crate) fn recovery_snapshot(&mut self, now: f64, transcript: Option<&str>) -> (AgentState, Option<u64>) {
+        let agent = self.recompute(now);
+        let relay_turn_seq = self.inputs.relay.as_ref().filter(|relay|
+            agent.source == Source::Relay && transcript.is_some()
+                && relay.transcript_path.as_deref() == transcript
+                && relay.last_turn == agent.last_turn
+                && relay.error_kind == agent.detail.error_kind
+        ).map(|relay| relay.turn_seq);
+        (agent, relay_turn_seq)
+    }
     pub fn apply(&mut self, report: Report, now: f64) -> Result<Applied, String> {
         validate_report_bounds(&report)?;
         let mut applied = Applied::default();
@@ -1190,6 +1202,14 @@ pub fn current(session: &DaemonSession) -> AgentState {
     cell.inputs.exited = session.last_exit.kernel_set();
     check_presence_binding(&mut cell.inputs, session.transcript_path.as_deref());
     cell.recompute(unix_now())
+}
+pub(crate) fn current_recovery_snapshot(session: &DaemonSession) -> (AgentState, Option<u64>) {
+    let legacy = legacy(session);
+    let mut cell = session.agent_state.lock().unwrap_or_else(|p| p.into_inner());
+    cell.inputs.legacy = legacy;
+    cell.inputs.exited = session.last_exit.kernel_set();
+    check_presence_binding(&mut cell.inputs, session.transcript_path.as_deref());
+    cell.recovery_snapshot(unix_now(), session.transcript_path.as_deref())
 }
 pub(crate) fn check_presence_binding(inputs: &mut Inputs, transcript: Option<&str>) {
     if let Some(presence) = &mut inputs.presence {
@@ -1752,6 +1772,32 @@ mod tests {
             seq,
             snapshot,
         }
+    }
+
+    #[test]
+    fn recovery_snapshot_separates_accepted_inputs_from_relay_starts() {
+        let mut cell = StateCell::new(100.0, None);
+        cell.note_input(110.0);
+        cell.note_input(111.0);
+        let snapshot = RelaySnapshot {
+            backend_connected:true, foreground:RelayStatus::Idle, turn_seq:1,
+            transcript_path:Some("source.jsonl".into()), turn_started_at:Some(120.0),
+            last_turn:LastTurn { ended_at:Some(130.0), status:Some(TurnStatus::Failed) },
+            error_kind:Some("serverOverloaded".into()),
+            background:Background { complete:true, ..Default::default() },
+            ..Default::default()
+        };
+        cell.apply(report(&uuid::Uuid::new_v4().to_string(), 1, snapshot), 131.0).unwrap();
+        let (agent, relay_turn_seq) = cell.recovery_snapshot(132.0, Some("source.jsonl"));
+        assert_eq!(agent.state, State::Errored);
+        assert_eq!(agent.turn_seq, 2, "both accepted inputs remain in the daemon counter");
+        assert_eq!(relay_turn_seq, Some(1), "only one engine start reached the relay");
+        assert_eq!(cell.recovery_snapshot(132.0, Some("other.jsonl")).1, None,
+            "a raw counter cannot drift to another transcript");
+        cell.inputs.hooks.failure_at = Some(131.5);
+        // A source other than this relay cannot supply its recovery identity.
+        cell.inputs.relay = None;
+        assert_eq!(cell.recovery_snapshot(132.0, Some("source.jsonl")).1, None);
     }
 
     #[test]

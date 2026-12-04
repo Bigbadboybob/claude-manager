@@ -41,7 +41,8 @@ class CapacityFork:
                 and thread and thread.last_status == "failed"
                 and thread.error_kind in {"serverOverloaded", "other"}
                 and not thread.retrying and thread.ended_at == identity["failure_at"]
-                and relay.state.turn_seq == identity["turn_seq"]
+                and type(identity["relay_turn_seq"]) is int
+                and relay.state.turn_seq == identity["relay_turn_seq"]
                 and not state.get("pending_requests") and not state.get("child_active")
                 and background.get("complete") and not background.get("jobs")
                 and not background.get("crons")
@@ -55,7 +56,7 @@ class CapacityFork:
         action = request.get("action")
         identity = {k: request.get(k) for k in (
             "request_id", "session_uid", "pid", "incarnation", "thread_id", "model",
-            "turn_seq", "failure_at",
+            "turn_seq", "relay_turn_seq", "failure_at",
             "receipt_path",
         )}
         if identity["session_uid"] != self.queue.uid:
@@ -77,7 +78,8 @@ class CapacityFork:
         if not isinstance(model, str) or not model or len(model) > 128:
             return {"status": "refused", "reason": "invalid_model"}
         if not self.valid_boundary(identity, relay):
-            return {"status": "refused", "reason": "failed_boundary_changed"}
+            return {"status": "refused", "reason": "failed_boundary_changed",
+                    "observed_relay_turn_seq": relay.state.turn_seq}
         if self.armed is not None:
             return {"status": "refused", "reason": "another_override_armed"}
         record = {"identity": identity, "status": "armed", "expires_at": self.clock() + 30}
@@ -110,6 +112,8 @@ class CapacityFork:
             matched = (receipt.get("model_request_id") == record["identity"]["request_id"]
                        and receipt.get("requested_model") == record["identity"]["model"]
                        and receipt.get("turn_seq") == record["identity"]["turn_seq"]
+                       and receipt.get("relay_turn_seq") == record["identity"]["relay_turn_seq"]
+                       and receipt.get("failure_at") == record["identity"]["failure_at"]
                        and receipt.get("model_phase") == "armed")
             if matched and receipt.get("phase") == "submitted":
                 break

@@ -149,6 +149,12 @@ struct Receipt {
     #[serde(default)]
     turn_seq: u64,
     #[serde(default)]
+    relay_turn_seq: Option<u64>,
+    #[serde(default)]
+    refusal_reason: Option<String>,
+    #[serde(default)]
+    observed_relay_turn_seq: Option<u64>,
+    #[serde(default)]
     model_changes: Vec<ModelChange>,
 }
 
@@ -180,7 +186,7 @@ fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
     match std::fs::read(path) {
         Ok(bytes) => {
             let receipt: Receipt = serde_json::from_slice(&bytes)?;
-            if !matches!(receipt.version, 1 | 2 | 3) || !receipt.claimed_at.is_finite()
+            if !matches!(receipt.version, 1 | 2 | 3 | 4) || !receipt.claimed_at.is_finite()
                 || !(1..=3).contains(&receipt.attempts)
                 || receipt.failure_at.is_some_and(|at| !at.is_finite())
             {
@@ -204,6 +210,8 @@ pub(crate) fn status(base: &Path, uid: &str) -> Option<serde_json::Value> {
         "reason": receipt.reason, "error_kind": receipt.error_kind,
         "current_model":receipt.current_model, "starting_model":receipt.starting_model,
         "requested_model":receipt.requested_model, "model_phase":receipt.model_phase,
+        "turn_seq":receipt.turn_seq, "relay_turn_seq":receipt.relay_turn_seq,
+        "refusal_reason":receipt.refusal_reason, "observed_relay_turn_seq":receipt.observed_relay_turn_seq,
         "model_changes":receipt.model_changes}))
 }
 
@@ -265,6 +273,7 @@ struct Target {
     receipt: PathBuf,
     transcript: String,
     agent: AgentState,
+    relay_turn_seq: Option<u64>,
     input: crate::session::InputHandle,
     fanout: Arc<crate::session::PtyByteFanout>,
     cols: u16,
@@ -298,7 +307,7 @@ pub(crate) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 || crate::claude_recovery::admission_blocked(uid)
                 || in_progress(uid)
             { return None; }
-            let agent = crate::agent_state::current(s);
+            let (agent, relay_turn_seq) = crate::agent_state::current_recovery_snapshot(s);
             // Successful turns also visit the receipt to rearm it. Idle after
             // a fork visits it to verify the new binding and queue continuation.
             if agent.source != Source::Relay { return None; }
@@ -310,7 +319,7 @@ pub(crate) fn tick(state: &Arc<Mutex<DaemonState>>) {
             active().lock().unwrap_or_else(|p| p.into_inner()).insert(uid.clone());
             Some(Target {
                 uid: uid.clone(), receipt,
-                transcript, agent,
+                transcript, agent, relay_turn_seq,
                 input: s.input_handle(), fanout: Arc::clone(&s.fanout),
                 cols: s.last_cols, rows: s.last_rows, captured: Instant::now(),
                 messaging_root: st.messaging_root.clone(),
@@ -574,14 +583,15 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         else if target.model.as_deref().is_none_or(|m| !crate::models::CODEX_CAPACITY_LADDER.contains(&m))
             || target.starting_model.as_deref().is_none_or(|m| !crate::models::CODEX_CAPACITY_LADDER.contains(&m)) { "unknown_model" }
         else { "unchanged_floor" };
-    let mut receipt = Receipt { version: 3, source_transcript: target.transcript.clone(),
+    let mut receipt = Receipt { version: 4, source_transcript: target.transcript.clone(),
         claimed_at: now, phase: "claimed".into(), target_transcript: None,
         attempts: attempts + 1, reason: cause, error_kind: target.agent.detail.error_kind.clone(),
         failure_at: target.agent.last_turn.ended_at, alert_reason: None, alert_id: None,
         model_request_id:requested_model.as_ref().map(|_|format!("capacity-{}-{}",target.uid,(now*1e6) as u64)),
         requested_model, model_phase:model_phase.into(), current_model:target.model.clone(),
         starting_model:target.starting_model.clone(), prior_model_source:target.model_source.clone(),
-        model_changes, turn_seq:target.agent.turn_seq };
+        model_changes, turn_seq:target.agent.turn_seq, relay_turn_seq:target.relay_turn_seq,
+        refusal_reason:None, observed_relay_turn_seq:None };
     if let Some(state) = target.state.upgrade() {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         if st.restarting || !st.config.codex_recovery.enabled || crate::handoff::pending(&target.uid)
@@ -614,7 +624,13 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
                     match control::call(&target.messaging_root, &uid, target.pid, &control::request(&target, &receipt, "arm")) {
                         Ok(None) => receipt.model_phase = "downgrade_unavailable".into(),
                         Ok(Some(reply)) if reply["status"] == "armed" => receipt.model_phase = "armed".into(),
-                        Ok(Some(_)) => { receipt.model_phase = "refused".into(); save(&path, &receipt)?; return Ok(false); },
+                        Ok(Some(reply)) => {
+                            receipt.model_phase = "refused".into();
+                            receipt.refusal_reason = reply["reason"].as_str().map(str::to_owned);
+                            receipt.observed_relay_turn_seq = reply["observed_relay_turn_seq"].as_u64();
+                            save(&path, &receipt)?;
+                            return Ok(false);
+                        },
                         Err(error) => { receipt.model_phase = "arm_uncertain".into(); save(&path, &receipt)?; return Err(error); },
                     }
                     save(&path, &receipt)?;
@@ -698,6 +714,24 @@ mod tests {
     }
 
     #[test]
+    fn failure_timestamp_retains_exact_identity_across_json_roundtrips() {
+        let at = 1796409984.9433517_f64;
+        let relay: crate::agent_state::LastTurn = serde_json::from_str(
+            r#"{"ended_at":1796409984.9433517,"status":"failed"}"#).unwrap();
+        assert_eq!(relay.ended_at, Some(at));
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("receipt.json");
+        let receipt = Receipt { version:4, source_transcript:"source".into(),
+            claimed_at:at + 1.0, phase:"claimed".into(), attempts:1,
+            failure_at:relay.ended_at, ..Receipt::default() };
+        save(&path, &receipt).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().failure_at, Some(at));
+        let request: serde_json::Value = serde_json::from_str(
+            &json!({"failure_at":receipt.failure_at}).to_string()).unwrap();
+        assert_eq!(request["failure_at"].as_f64(), Some(at));
+    }
+
+    #[test]
     fn old_relays_require_exact_rendered_error_at_the_composer() {
         let error = "■ stream disconnected before completion: Previous response was not found; retry without previous_response_id.";
         assert!(legacy_error_screen(&format!("{error}\n› Ask Codex to do anything")));
@@ -728,7 +762,7 @@ mod tests {
         let fanout = Arc::new(crate::session::PtyByteFanout::new(4096));
         fanout.push("\x1b[>1u\x1b[?25h\x1b[H■ stream disconnected before completion: Previous response was not found; retry without previous_response_id.\r\n› Ask Codex to do anything\x1b[2;3H".as_bytes());
         (Target { uid:"test-1".into(), receipt:dir.join("receipt.json"),
-            transcript:"old.jsonl".into(), agent, input, fanout,
+            transcript:"old.jsonl".into(), agent, relay_turn_seq:Some(1), input, fanout,
             cols:160, rows:24,captured:Instant::now(),messaging_root:dir.into(),
             label:"Capacity test".into(), config:Config { backoff_secs:[0,0,0], ..Config::default() },
             model:None, starting_model:None, model_source:None, owner_locked:false, pid:0, incarnation:None,
@@ -752,7 +786,7 @@ mod tests {
         std::fs::create_dir_all(&registry).unwrap();
         let path = d.path().join("relay.sock");
         let listener = UnixListener::bind(&path).unwrap();
-        std::fs::write(registry.join("interrupt-control"), json!({"socket":path,"capacity_fork_override":1}).to_string()).unwrap();
+        std::fs::write(registry.join("interrupt-control"), json!({"socket":path,"capacity_fork_override":2}).to_string()).unwrap();
         let server = std::thread::spawn(move || {
             for (model, thread) in [("wrong", "11111111-2222-3333-4444-555555555555"),
                                     ("gpt-6.1-sol", "wrong"),
@@ -811,6 +845,93 @@ mod tests {
         assert_eq!(receipt.model_phase, "downgrade_unavailable");
         assert!(receipt.model_changes.is_empty(), "unavailable is not a confirmed model change");
         assert_eq!(writes.lock().unwrap().len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn counter_override(uid: &str, reply: serde_json::Value, change_daemon_counter: bool) -> (Receipt, Vec<u8>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, writes) = capacity_fixture(d.path(), uid);
+        target.pid = std::process::id() as libc::pid_t;
+        target.model = Some("gpt-6.1-sol".into());
+        target.starting_model = target.model.clone();
+        target.transcript = d.path().join("11111111-2222-3333-4444-555555555555.jsonl").to_string_lossy().into_owned();
+        {
+            let cell = target.input.test_agent_state();
+            let mut cell = cell.lock().unwrap();
+            cell.inputs.turn_seq = 2;
+            cell.inputs.relay.as_mut().unwrap().transcript_path = Some(target.transcript.clone());
+            (target.agent, target.relay_turn_seq) = cell.recovery_snapshot(
+                crate::agent_state::unix_now(), Some(&target.transcript));
+            assert_eq!(target.agent.turn_seq, 2);
+            assert_eq!(target.relay_turn_seq, Some(1));
+            if change_daemon_counter { cell.inputs.turn_seq += 1; }
+        }
+        let failure_at = target.agent.last_turn.ended_at;
+        let registry = crate::notifications::directory(d.path(), uid);
+        std::fs::create_dir_all(&registry).unwrap();
+        let socket = d.path().join("relay.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::write(registry.join("interrupt-control"),
+            json!({"socket":socket,"capacity_fork_override":2}).to_string()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["turn_seq"], 2);
+            assert_eq!(request["relay_turn_seq"], 1);
+            assert_eq!(request["thread_id"], "11111111-2222-3333-4444-555555555555");
+            assert_eq!(request["failure_at"], json!(failure_at));
+            writeln!(reader.get_mut(), "{reply}").unwrap();
+        });
+        step(target).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let receipt = loop {
+            let receipt = load(&d.path().join("receipt.json")).unwrap().unwrap();
+            if receipt.phase != "claimed" { break receipt; }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        server.join().unwrap();
+        let bytes = writes.lock().unwrap().iter().flat_map(|(_, bytes)| bytes.clone()).collect();
+        (receipt, bytes)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn separate_relay_counter_arms_without_changing_the_daemon_pty_guard() {
+        let (receipt, bytes) = counter_override("counter-arm", json!({"status":"armed"}), false);
+        assert_eq!(receipt.phase, "submitted");
+        assert_eq!(receipt.model_phase, "armed");
+        assert_eq!(receipt.turn_seq, 2);
+        assert_eq!(receipt.relay_turn_seq, Some(1));
+        assert_eq!(bytes, b"/fork\x1b[13u");
+        let (receipt, bytes) = counter_override("counter-daemon-changed", json!({"status":"armed"}), true);
+        assert_eq!(receipt.phase, "cancelled_input_or_state_changed");
+        assert!(bytes.is_empty(), "a changed daemon counter still prevents all PTY input");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn relay_refusal_persists_reason_and_requested_and_observed_counters() {
+        let (receipt, bytes) = counter_override("counter-refused",
+            json!({"status":"refused","reason":"failed_boundary_changed","observed_relay_turn_seq":3}), false);
+        assert_eq!(receipt.phase, "cancelled_input_or_state_changed");
+        assert_eq!(receipt.model_phase, "refused");
+        assert_eq!(receipt.refusal_reason.as_deref(), Some("failed_boundary_changed"));
+        assert_eq!(receipt.turn_seq, 2);
+        assert_eq!(receipt.relay_turn_seq, Some(1));
+        assert_eq!(receipt.observed_relay_turn_seq, Some(3));
+        assert!(bytes.is_empty());
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("receipt.json");
+        save(&path, &receipt).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.refusal_reason, receipt.refusal_reason);
+        assert_eq!(loaded.observed_relay_turn_seq, Some(3));
     }
 
     #[test]

@@ -70,8 +70,19 @@ Only then persist the session's current model/source and queue the continue
 notice. Keep existing draft/input, background, keyboard and lifecycle guards;
 never replay an uncertain fork or create a second app-server writer.
 
+The model-override control capability is version 2. The daemon retains its
+accepted-input `turn_seq` for the PTY guard and separately captures the relay's
+raw `relay_turn_seq`, bound to the same transcript and failed-turn identity.
+The relay checks its raw counter; submission evidence must match both counters
+and the failure time. Version-4 recovery receipts preserve both requested
+counters, the refusal reason, and the relay's observed counter on a boundary
+refusal. A refused arm sends no `/fork`.
+The daemon uses exact JSON float parsing so the relay's failure timestamp
+survives the Rust/Python round trip without a one-ULP identity change; the
+failure-time equality guard remains exact.
+
 An old launcher cannot be modified by installing a new MCP payload. If the
-control capability is absent, retain the existing bounded same-model recovery,
+control capability is absent or still version 1, retain the existing bounded same-model recovery,
 record `downgrade_unavailable`, and explain that a subsequent normal
 restart/resume is needed to load the new launcher. Never report a downgrade that
 was not applied. This therefore needs daemon **and launcher** rollout later;
