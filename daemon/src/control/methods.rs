@@ -671,6 +671,23 @@ fn start_session_with_origin(
 ) -> MethodResult {
     let p: StartSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("params: {}", e)))?;
+    // Uid sanity check (10c-e-3b-fix): the TUI is the source of
+    // truth for uid identity. We sanity-check the format here so a
+    // malformed uid fails fast rather than landing in the registry
+    // as a corruption hazard. This is NOT a security boundary —
+    // the daemon socket is local + 0600 and any caller could
+    // forge a uid; the check is "did the producer match the
+    // documented format" so a typo / off-by-one bug surfaces
+    // loudly. Format: `ts-<hex>-<hex>` (see
+    // `tui/src/app.rs::new_session_uid`).
+    // Validate before recovery receipt lookup: an invalid UID cannot name a
+    // receipt and must report InvalidParams rather than a recovery Conflict.
+    if !is_valid_session_uid(&p.uid) {
+        return Err((
+            ErrorCode::InvalidParams,
+            format!("uid must match TUI format ts-<hex>-<hex>, got '{}'", p.uid),
+        ));
+    }
     let recovery_gate = crate::claude_recovery::lifecycle_gate(&p.uid);
     let _recovery_read = (!crate::claude_recovery::internal_active(&p.uid)
         && !crate::claude_recovery::read_context_active(&p.uid))
@@ -704,15 +721,6 @@ fn start_session_with_origin(
         ));
     }
 
-    // Uid sanity check (10c-e-3b-fix): the TUI is the source of
-    // truth for uid identity. We sanity-check the format here so a
-    // malformed uid fails fast rather than landing in the registry
-    // as a corruption hazard. This is NOT a security boundary —
-    // the daemon socket is local + 0600 and any caller could
-    // forge a uid; the check is "did the producer match the
-    // documented format" so a typo / off-by-one bug surfaces
-    // loudly. Format: `ts-<hex>-<hex>` (see
-    // `tui/src/app.rs::new_session_uid`).
     if p.session_type == "antigravity" {
         let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
         crate::antigravity::require_enabled(&config).map_err(|e| (ErrorCode::InvalidParams, e))?;
@@ -725,16 +733,6 @@ fn start_session_with_origin(
             format!(
                 "session_type must be one of \"claude-code\", \"codex\", \"bash\"; got '{}'",
                 p.session_type
-            ),
-        ));
-    }
-
-    if !is_valid_session_uid(&p.uid) {
-        return Err((
-            ErrorCode::InvalidParams,
-            format!(
-                "uid must match TUI format ts-<hex>-<hex>, got '{}'",
-                p.uid
             ),
         ));
     }
@@ -27521,31 +27519,48 @@ while True:
     #[test]
     fn concurrent_kill_session_yields_consistent_outcomes() {
         use std::sync::Barrier;
+        // 1385fc74 serializes lifecycle changes with a nonblocking gate.
+        // Contention is a typed retry, not a completed kill. Keep the
+        // original Ok/NotFound invariant for both completed requests.
+        fn kill_after_contention(state: &Arc<Mutex<DaemonState>>, caller: &str) -> MethodResult {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let result = kill_session(state, &json!({"session_uid": "ts-victim"}), Some(caller));
+                match &result {
+                    Err((ErrorCode::Conflict, message))
+                        if message == "session lifecycle is reserved for background recovery" => {
+                        assert!(std::time::Instant::now() < deadline, "lifecycle reservation never cleared");
+                        std::thread::yield_now();
+                    }
+                    _ => return result,
+                }
+            }
+        }
         let state = Arc::new(Mutex::new(DaemonState::new()));
         state.lock().unwrap().config.session_scope = crate::config::SessionScope::TaskTree;
         insert_session(&state, "ts-caller-a", "ws-shared");
         insert_session(&state, "ts-caller-b", "ws-shared");
         insert_session(&state, "ts-victim", "ws-shared");
+        let lifecycle = crate::claude_recovery::lifecycle_gate("ts-victim");
+        let reservation = lifecycle.write().unwrap();
+        assert_eq!(
+            kill_session(&state, &json!({"session_uid": "ts-victim"}), Some("ts-caller-a")).unwrap_err(),
+            (ErrorCode::Conflict, "session lifecycle is reserved for background recovery".into()),
+        );
+        assert!(!state.lock().unwrap().sessions["ts-victim"].last_exit.kernel_set(), "a refused kill must not signal the target");
+        drop(reservation);
         let barrier = Arc::new(Barrier::new(2));
         let s1 = state.clone();
         let b1 = barrier.clone();
         let t1 = std::thread::spawn(move || {
             b1.wait();
-            kill_session(
-                &s1,
-                &json!({ "session_uid": "ts-victim" }),
-                Some("ts-caller-a"),
-            )
+            kill_after_contention(&s1, "ts-caller-a")
         });
         let s2 = state.clone();
         let b2 = barrier.clone();
         let t2 = std::thread::spawn(move || {
             b2.wait();
-            kill_session(
-                &s2,
-                &json!({ "session_uid": "ts-victim" }),
-                Some("ts-caller-b"),
-            )
+            kill_after_contention(&s2, "ts-caller-b")
         });
         let r1 = t1.join().expect("t1 panic");
         let r2 = t2.join().expect("t2 panic");
@@ -39443,6 +39458,7 @@ while True:
     #[test]
     fn create_subtask_branch_mode_builds_worktree_registers_and_forwards_parent_id() {
         with_home_and_repo("subtaskrepo", |home, name| {
+            let _hostname = crate::test_support::EnvVarGuard::set("HOSTNAME", "filer-test-host");
             let repo = home.join("code/projects").join(name);
             let state = make_state_arc();
             {
@@ -39564,7 +39580,7 @@ while True:
             assert_eq!(filer["workflow_role"], "orchestrator");
             assert_eq!(filer["managed_by_session_id"], "manager-1");
             assert_eq!(filer["submitted_via"], "mcp.create_subtask");
-            assert!(filer["machine"].as_str().is_some_and(|s| !s.is_empty()));
+            assert_eq!(filer["machine"], "filer-test-host");
             let slug = body["slug"].as_str().unwrap();
             assert!(slug.starts_with("parent-task-branchy-"), "slug: {}", slug);
             let wip = body["wip_branch"].as_str().unwrap();
@@ -42284,6 +42300,8 @@ printf ran > "$MAIN_REPO/setup-ran"
     /// unknown caller uid record nothing — propose-only, today's shape.
     #[test]
     fn propose_task_records_creator_edge_for_tasked_session_caller() {
+        let _env = crate::test_support::env_lock();
+        let _hostname = crate::test_support::EnvVarGuard::set("HOSTNAME", "filer-test-host");
         let state = make_state_arc();
         // Route the API call through the stub via config overrides (not
         // env) so this test can't race the env-mutating tests.
@@ -42361,7 +42379,7 @@ printf ran > "$MAIN_REPO/setup-ran"
         assert_eq!(filer["task_id"], "task-orch");
         assert_eq!(filer["workspace_id"], "ws-orch");
         assert_eq!(filer["submitted_via"], "mcp.propose_task");
-        assert!(filer["machine"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(filer["machine"], "filer-test-host");
         drop(requests);
 
         kill_all_sessions(&state);

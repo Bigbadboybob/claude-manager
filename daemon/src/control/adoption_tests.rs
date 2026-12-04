@@ -1035,7 +1035,7 @@ fn adoption_personal_native_control(pending_intent: bool) {
         assert!(adoption_native_events(&state, "ts-adopt") > 0);
         let actor = handle.lock().unwrap().as_ref().unwrap().participant_id("ts-adopt");
         let personal = adoption_chat_call(&state, "ts-adopt", "monitor",
-            json!({"scope":{"channel":"general"},"mode":"continuous","notify":"wake","request_id":"personal-native-monitor"}));
+            json!({"scope":{"channel":"general"},"mode":"continuous","notify":"wake","request_id":"personal-native-monitor","confirm":true,"reason":"Exercise personal native wakes while adoption authority is deferred"}));
         assert!(personal.ok, "{:?}", personal.error);
         let personal_id = personal.result.unwrap()["id"].clone();
         let lifecycle;

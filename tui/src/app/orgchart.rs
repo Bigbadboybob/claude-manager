@@ -3391,7 +3391,7 @@ mod tests {
         // Engines and hosts are one-cell symbols, not words.
         assert!(row("root-a").contains("\u{273b} \u{2302}"), "claude, local host: {}", row("root-a"));
         assert!(row("mid-1").contains("\u{2b21} s"), "codex, sessions host: {}", row("mid-1"));
-        assert!(row("leaf-1").contains("\u{2b21} m"), "codex, manager host: {}", row("leaf-1"));
+        assert!(row("leaf-1").contains("\u{2b21} \u{267b}"), "codex, manager host: {}", row("leaf-1"));
         assert!(!row("root-a").contains("claude") && !row("mid-1").contains("codex"), "{s}");
         // A held board item puts its mark before the engine: a flag wins.
         app.orgchart.boards.items.insert(
@@ -3404,7 +3404,7 @@ mod tests {
         let s = screen(&mut app, 200, 40);
         let row = |label: &str| s.lines().find(|l| l.contains(label)).unwrap().to_owned();
         assert!(row("mid-1").contains("\u{2298} \u{2b21} s"), "blocked item: {}", row("mid-1"));
-        assert!(row("leaf-1").contains("\u{2691} \u{2b21} m"), "flagged item: {}", row("leaf-1"));
+        assert!(row("leaf-1").contains("\u{2691} \u{2b21} \u{267b}"), "flagged item: {}", row("leaf-1"));
     }
 
     #[test]

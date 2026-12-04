@@ -12211,6 +12211,7 @@ mod tests {
     #[test]
     fn backtest_submit_session_task_becomes_parent() {
         let _g = crate::planning_client::test_env_lock();
+        let _hostname = crate::test_support::EnvVarGuard::set("HOSTNAME", "filer-test-host");
         unsafe {
             std::env::remove_var("CM_API_URL");
             std::env::remove_var("CM_API_TOKEN");
@@ -12269,7 +12270,7 @@ mod tests {
         assert_eq!(filer["workflow_role"], "worker");
         assert_eq!(filer["managed_by_session_id"], "orchestrator-2");
         assert_eq!(filer["submitted_via"], "mcp.submit_backtest");
-        assert!(filer["machine"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(filer["machine"], "filer-test-host");
     }
 
     /// Validation failures are rejected BEFORE any HTTP: with no valid

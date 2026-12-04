@@ -3287,6 +3287,8 @@ mod tests {
 
     #[test]
     fn tui_task_filer_uses_authenticated_session_context() {
+        let _env = crate::test_support::home_lock();
+        let _hostname = crate::test_support::EnvVarGuard::set("HOSTNAME", "filer-test-host");
         let mut session = live_ts("ts-filer", Some("task-parent"));
         session.session_type = "codex".into();
         session.workflow_run_id = Some("workflow-1".into());
@@ -3308,7 +3310,7 @@ mod tests {
         assert_eq!(filer["workflow_role"], "worker");
         assert_eq!(filer["managed_by_session_id"], "manager-1");
         assert_eq!(filer["submitted_via"], "mcp.create_subtask");
-        assert!(filer["machine"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(filer["machine"], "filer-test-host");
     }
 
     fn make_tombstone(uid: &str) -> SessionTombstone {

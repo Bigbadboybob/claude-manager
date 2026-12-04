@@ -29,6 +29,26 @@ pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Restore an environment fixture even if the test panics. Hold env_lock.
+pub(crate) struct EnvVarGuard(&'static str, Option<std::ffi::OsString>);
+
+impl EnvVarGuard {
+    pub(crate) fn set(key: &'static str, value: &str) -> Self {
+        let old = std::env::var_os(key);
+        unsafe { std::env::set_var(key, value); }
+        Self(key, old)
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.1 {
+            Some(value) => unsafe { std::env::set_var(self.0, value); },
+            None => unsafe { std::env::remove_var(self.0); },
+        }
+    }
+}
+
 /// Requested allocation totals on this test thread only (not RSS, live bytes,
 /// allocator capacity or allocations on spawned threads). System remains the
 /// allocator; disabled outside an explicitly measured fixture closure.

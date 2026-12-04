@@ -7064,9 +7064,9 @@ mod migrate_tui_local_tests {
             .unwrap_or(rest.len());
         let body = &rest[..end];
         assert!(
-            body.contains("self.try_spawn_via_daemon("),
+            body.contains("super::lifecycle::try_spawn_via_daemon_with_deps("),
             "spawn_restored_session MUST route claude/codex \
-             through self.try_spawn_via_daemon so restored \
+             through try_spawn_via_daemon_with_deps so restored \
              sessions are daemon-owned; body:\n{}",
             body,
         );
@@ -7226,8 +7226,8 @@ mod migrate_tui_local_tests {
             .find("try_attach_via_daemon_with_deps(")
             .expect("missing try_attach_via_daemon_with_deps() call");
         let spawn_idx = body
-            .find("self.try_spawn_via_daemon(")
-            .expect("missing self.try_spawn_via_daemon() fallback");
+            .find("super::lifecycle::try_spawn_via_daemon_with_deps(")
+            .expect("missing super::lifecycle::try_spawn_via_daemon_with_deps() fallback");
         assert!(
             gate_idx < attach_idx,
             "the live-UID gate MUST precede the attach call (Issue 1); \
@@ -7604,9 +7604,11 @@ mod migrate_tui_local_tests {
         };
 
         // (1) restore / revive respawn carries the persisted grant.
+        // 4da3156d moved restore to the shared helper so model selection
+        // and the persisted manifest entry travel with both spawn arms.
         let restore = fn_body("fn spawn_restored_session(");
         assert_eq!(
-            restore.matches("self.try_spawn_via_daemon(").count(),
+            restore.matches("super::lifecycle::try_spawn_via_daemon_with_deps(").count(),
             2,
             "spawn_restored_session has two spawn arms (attach-raced + not-live)",
         );
@@ -7748,7 +7750,7 @@ mod migrate_tui_local_tests {
         );
 
         // The attach-failure arm (`Some(Err(...))`) MUST call
-        // `self.try_spawn_via_daemon(` — not just propagate
+        // `super::lifecycle::try_spawn_via_daemon_with_deps(` — not just propagate
         // Err. The "UID not in live set" arm (`None`) also
         // calls the same helper, but in a separate match arm.
         // Count: spawn helper called TWICE inside the match —
@@ -7758,11 +7760,11 @@ mod migrate_tui_local_tests {
             .map(|i| match_idx + i)
             .unwrap_or(body.len());
         let match_slice = &body[match_idx..match_end];
-        let spawn_calls = match_slice.matches("self.try_spawn_via_daemon(").count();
+        let spawn_calls = match_slice.matches("super::lifecycle::try_spawn_via_daemon_with_deps(").count();
         assert_eq!(
             spawn_calls, 2,
             "spawn_restored_session's attach-result match MUST \
-             call `self.try_spawn_via_daemon(` in TWO separate \
+             call `super::lifecycle::try_spawn_via_daemon_with_deps(` in TWO separate \
              arms — `Some(Err(...))` (attach raced) and `None` \
              (UID not in live set). Pre-fix the Err arm used \
              `result.ok()?` and dropped the manifest entry. \
@@ -8512,11 +8514,11 @@ pub(crate) mod revive_session_tests {
         let started = Instant::now();
         app.revive_active_session();
         assert!(started.elapsed() < Duration::from_millis(500), "A-R blocked input for {:?}", started.elapsed());
-        assert!(status_text(&app).starts_with("Reviving"), "{}", status_text(&app));
+        assert!(status_text(&app).starts_with("Checking claude"), "{}", status_text(&app));
         app.revive_active_session();
         assert!(status_text(&app).contains("already in progress"), "{}", status_text(&app));
         settle_restarts(&mut app);
-        assert!(status_text(&app).starts_with("Revive failed"), "{}", status_text(&app));
+        assert!(status_text(&app).starts_with("Recovery needs attention: Background preflight failed; session was not stopped:"), "{}", status_text(&app));
         assert!(app.workspaces[0].sessions[0].session.exited);
         assert!(app.pending_remote_reattach.is_empty());
     }
@@ -8573,6 +8575,9 @@ pub(crate) mod revive_session_tests {
     fn live_app_on(socket: std::path::PathBuf, uid: &str) -> App {
         let host = cm_daemon::host_id::HostId::new("scripted");
         let mut app = app_with_session(dummy_ts(uid, false, host.clone()));
+        // 8db86a7d moved Claude restarts to preflight/confirm. Codex still
+        // exercises the kill/list/revive path and its lost-reply handling.
+        app.workspaces[0].sessions[0].session_type = "codex".into();
         app.workspaces[0].host_id = host.clone();
         app.workspaces[0].sessions[0].session.daemon_session_uid = Some(uid.into());
         app.host_pool = std::sync::Arc::new(
@@ -9076,7 +9081,7 @@ pub(crate) mod revive_session_tests {
         app.revive_active_session();
         settle_restarts(&mut app);
         assert!(
-            status_text(&app).starts_with("Revive failed"),
+            status_text(&app).starts_with("Recovery needs attention: Background preflight failed; session was not stopped:"),
             "RPC failure surfaced, got: {}",
             status_text(&app),
         );

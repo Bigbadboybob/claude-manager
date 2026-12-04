@@ -1164,8 +1164,13 @@ mod tests {
         // mutex is only held briefly during the Arc-clone-out
         // step.
         let state = Arc::new(Mutex::new(DaemonState::new()));
-        let p_a = SpawnParams::new("ts-a", "cat-a", "/bin/cat");
-        let p_b = SpawnParams::new("ts-b", "cat-b", "/bin/cat");
+        let mut p_a = SpawnParams::new("ts-a", "cat-a", "/bin/cat");
+        let mut p_b = SpawnParams::new("ts-b", "cat-b", "/bin/cat");
+        // These are raw cat PTYs, not kitty agents. Agent input is queued
+        // asynchronously and deliberately fences kills until delivery ends
+        // (1385fc74); this fixture exercises the synchronous writer path.
+        p_a.session_type = "bash".into();
+        p_b.session_type = "bash".into();
         let session_a = DaemonSession::spawn(p_a).expect("spawn a");
         let session_b = DaemonSession::spawn(p_b).expect("spawn b");
         let writer_a_clone = Arc::clone(&session_a.writer);
