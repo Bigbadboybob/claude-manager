@@ -96,7 +96,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -182,6 +182,31 @@ impl ReachabilityCache {
 /// generous without growing without bound for chatty key-debug
 /// sessions.
 const STDERR_RING_CAP: usize = 32;
+
+/// A failed SSH child can leave descendants holding its stderr pipe open.
+/// Give the reader time to capture the final diagnostics without waiting
+/// indefinitely for those descendants to close the pipe.
+const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct StderrCompletion {
+    complete: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl StderrCompletion {
+    fn finish(&self) {
+        *self.complete.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) {
+        let complete = self.complete.lock().unwrap_or_else(|p| p.into_inner());
+        drop(self.changed
+            .wait_timeout_while(complete, STDERR_DRAIN_WAIT, |complete| !*complete)
+            .unwrap_or_else(|p| p.into_inner()));
+    }
+}
 
 /// How long `SshTunnel::spawn` waits for the local socket to
 /// appear before declaring the tunnel a failure. Matches the
@@ -759,10 +784,10 @@ pub struct SshTunnel {
     /// "timed out".
     #[allow(dead_code)]
     recent_stderr: Arc<Mutex<VecDeque<String>>>,
-    /// Stderr-reader thread handle. Joined-on-Drop via the
-    /// child's stderr pipe closing when the child dies; we
-    /// don't explicitly join here (best-effort cleanup).
+    /// Failure diagnostics wait briefly for this reader to finish. Drop
+    /// never joins it: descendants may retain the stderr pipe after SSH exits.
     _stderr_thread: Option<JoinHandle<()>>,
+    stderr_completion: Option<Arc<StderrCompletion>>,
 }
 
 fn spawn_tunnel_child(
@@ -948,9 +973,12 @@ impl SshTunnel {
             local_socket,
             recent_stderr: Arc::clone(&recent_stderr),
             _stderr_thread: None,
+            stderr_completion: None,
         };
         tunnel._stderr_thread = if let Some(stderr) = tunnel.child.stderr.take() {
             let buf = Arc::clone(&recent_stderr);
+            let completion = Arc::new(StderrCompletion::default());
+            tunnel.stderr_completion = Some(Arc::clone(&completion));
             let t = std::thread::Builder::new()
                 .name("cm-tui-ssh-stderr".to_string())
                 .spawn(move || {
@@ -965,6 +993,7 @@ impl SshTunnel {
                         }
                         buf.push_back(line);
                     }
+                    completion.finish();
                 })?;
             Some(t)
         } else {
@@ -982,6 +1011,11 @@ impl SshTunnel {
         let deadline = Instant::now() + SPAWN_SOCKET_WAIT;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = tunnel.child.try_wait() {
+                // Reaping the child doesn't mean its stderr reader has run
+                // yet. Snapshot only after EOF or the bounded drain budget.
+                if let Some(completion) = &tunnel.stderr_completion {
+                    completion.wait();
+                }
                 let stderr_dump = format_stderr_dump(&recent_stderr);
                 return Err(io::Error::other(format!(
                     "ssh tunnel exited prematurely with status {} \
@@ -1029,6 +1063,7 @@ impl SshTunnel {
             local_socket,
             recent_stderr: Arc::new(Mutex::new(VecDeque::new())),
             _stderr_thread: None,
+            stderr_completion: None,
         }
     }
 
@@ -1054,9 +1089,8 @@ impl Drop for SshTunnel {
         // path moved into per-spawn `SshTunnel` state the
         // unlink belongs here.
         let _ = std::fs::remove_file(&self.local_socket);
-        // stderr_thread joins when the child's stderr pipe
-        // closes (which happens on child death); we don't
-        // explicitly join — best-effort cleanup on Drop.
+        // The reader exits once all stderr writers close. Do not join here:
+        // a surviving descendant can keep the pipe open after child death.
     }
 }
 
@@ -3380,6 +3414,81 @@ remote_socket = "/home/lucas/.cm/daemon.sock"
             }
             Ok(_) => panic!("spawn should have errored on early exit"),
         }
+    }
+
+    #[test]
+    fn descendant_held_stderr_cannot_block_early_exit_diagnostics() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("release");
+        let ready = tmp.path().join("ready");
+        let released = tmp.path().join("released");
+        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // Keep a writer open until the assertion completes. Closing this
+        // guard also releases the descendant if the assertion panics.
+        // SAFETY: fifo_name is NUL-terminated and lives across the syscall.
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0,
+            "mkfifo: {}", io::Error::last_os_error());
+        let control = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        let spec = SshTunnelSpec::with_explicit_socket(
+            "held-stderr".into(),
+            None,
+            tmp.path().join("never-bound.sock"),
+            tmp.path().join("remote.sock"),
+            PathBuf::from("bash"),
+            vec![
+                "-c".into(),
+                r#"
+(
+    exec 3< "$1"
+    : > "$2"
+    IFS= read -r unused <&3 || true
+    : > "$3"
+) &
+held=$!
+for ((attempt=0; attempt<200; attempt++)); do
+    [[ -e "$2" ]] && break
+    sleep 0.01
+done
+if [[ ! -e "$2" ]]; then
+    kill "$held"
+    wait "$held" 2>/dev/null
+    exit 9
+fi
+echo 'Permission denied while descendant holds stderr' >&2
+exit 255
+"#.into(),
+                "ssh-fixture".into(),
+                fifo.into_os_string(),
+                ready.clone().into_os_string(),
+                released.clone().into_os_string(),
+            ],
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = SshTunnel::spawn(&spec).map(drop);
+            let _ = tx.send(result);
+        });
+        let error = rx.recv_timeout(Duration::from_secs(2))
+            .expect("a descendant-held stderr pipe must not block tunnel failure")
+            .expect_err("fixture never creates a listening tunnel socket");
+        assert!(ready.exists(), "the descendant opened its control pipe");
+        assert!(!released.exists(), "stderr must still be held open when spawn returns");
+        let message = error.to_string();
+        assert!(message.contains("exited prematurely"), "{message}");
+        assert!(message.contains("Permission denied"), "{message}");
+        drop(control);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !released.exists() {
+            assert!(Instant::now() < deadline, "descendant did not exit after release");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.join().unwrap();
     }
 
     /// A failed spawn is cached for `SPAWN_FAILURE_COOLDOWN`: the next
