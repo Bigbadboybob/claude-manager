@@ -42,6 +42,15 @@ def test_compute_tools_use_daemon_proxy_and_never_send_caller_identity():
         call.assert_called_with('compute.release', {'lease_id': 'lease-id'})
 
 
+def test_compute_request_description_names_values_and_gate_policy():
+    description = server.mcp._tool_manager.get_tool('compute_request').description
+    assert 'Priority: v221-gate, normal, or low.' in description
+    assert 'Class: burst or long' in description
+    assert 'use v221-gate only for work named by EP or the deploy lead' in description
+    assert 'authorizing ruling ID in purpose' in description
+    assert 'does not verify that authorization' in description
+
+
 def test_compute_request_preserves_no_enabled_box_error():
     message = 'no compute box is enabled for this request yet; use lq until cutover'
     error = control_client.ControlError('conflict', message)

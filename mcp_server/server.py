@@ -5683,7 +5683,7 @@ def compute_request(cpus: int, mem_gb: int, duration: int, priority: str, purpos
                     lease_class: Annotated[str, Field(alias="class")] = "burst",
                     pinned: bool = False, justification: str = "",
                     iteration: bool = False, fresh: bool = False) -> dict:
-    """Request compute for duration seconds. Priority: normal, low, or v221-gate (only for EP/deploy-lead named work, with the authorizing ruling ID in purpose). Class: burst or long (default burst). Requests above the per-lease slot limit (four by default) require justification. Iteration reuses the owner workspace; fresh starts a new one. Poll compute_status for a queued grant."""
+    """Request compute for duration seconds. Priority: v221-gate, normal, or low. Policy: use v221-gate only for work named by EP or the deploy lead, and put the authorizing ruling ID in purpose; the API validates the value but does not verify that authorization. Class: burst or long (default burst). Requests above the per-lease slot limit (four by default) require justification. Iteration reuses the owner workspace; fresh starts a new one. Poll compute_status for a queued grant."""
     params = {"cpus": cpus, "mem_gb": mem_gb,
         "duration": duration, "priority": priority, "purpose": purpose,
         "class": lease_class, "pinned": pinned}
