@@ -51,7 +51,13 @@ impl App {
                         let key = format!("member:{}", m.id);
                         (m.id.clone(), PublishedMember {
                             choice: self.member_sections.get(&m.id).cloned(),
-                            effective_section_id: super::sections::member_section(snap, &self.member_sections, &self.sections, &m.id),
+                            effective_section_id: m.main.as_ref().and_then(|main| {
+                                self.workspaces.iter().enumerate().find_map(|(wi, ws)| {
+                                    ws.sessions.iter().any(|ts| main.session_uid.as_deref() == Some(ts.uid.as_str())
+                                        && main.daemon_id.as_deref() == snap.host_daemons.get(ts.host_id.as_str()).map(String::as_str))
+                                        .then(|| self.section_of_workspace_in(&lookup, wi))
+                                }).flatten()
+                            }),
                             receipt: self.sidebar_receipts.get(&receipt_key(&h.id, &key)).cloned(),
                         })
                     }).collect())

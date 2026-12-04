@@ -175,6 +175,7 @@ impl App {
             folded_org: self.folded_org.iter().cloned().collect(),
             sections: self.sections.clone(),
             workspace_sections: self.workspace_sections.clone(),
+            workspace_display_anchors: self.sidebar_plan().anchors,
             member_sections: self.member_sections.clone(),
             member_section_migration_done: self.member_section_migration_done,
             member_section_migration_issues: self.member_section_migration_issues.clone(),
@@ -200,6 +201,8 @@ impl App {
             eprintln!("failed to write session manifest at {}: {}", path.display(), e);
             return false;
         }
+
+        self.workspace_display_anchors.replace(manifest.workspace_display_anchors.clone());
 
         // 10d-1: every session-list mutation site is required by
         // the convention at the top of the helper section to
@@ -1958,7 +1961,7 @@ mod adopt_daemon_session_tests {
         assert!(!app.workspaces[wi].is_closed, "follow-up adoption reopens the same workspace");
         app.apply_submit_action(crate::app::input::SubmitAction::SaveWorkspaceSettings {
             workspace_id: wid.clone(), name: "keep this investigation".into(),
-            color: None, pinned: false, section: None, tasks: vec![],
+            color: None, pinned: false, section: None, anchor: None, tasks: vec![],
         });
         assert!(!app.auto_close_workspaces.contains(&wid), "rename claims the wrapper");
         assert!(!app.close_agent_marker_if_empty(wi));

@@ -2515,7 +2515,6 @@ impl App {
         self.workspaces.push(ws);
         if let Some(sid) = inherit_section {
             // Persisted by the manifest save further down this path.
-            self.pending_member_sections.insert(new_ws_id.clone(), sid.clone());
             self.workspace_sections.insert(new_ws_id, sid);
         }
         // Sub-2b-1 review-r#2 #3: seeded sessions have a known
@@ -6305,6 +6304,7 @@ mod slice_12e_tests {
             hide_keybinding_helper: false,
             sections: Vec::new(),
             workspace_sections: HashMap::new(),
+            workspace_display_anchors: HashMap::new(),
             member_sections: HashMap::new(),
             member_section_migration_done: false,
             member_section_migration_issues: Vec::new(),
@@ -6510,6 +6510,7 @@ remote_socket = "/remote/manager.sock"
             hide_keybinding_helper: false,
             sections: Vec::new(),
             workspace_sections: HashMap::new(),
+            workspace_display_anchors: HashMap::new(),
             member_sections: HashMap::new(),
             member_section_migration_done: false,
             member_section_migration_issues: Vec::new(),

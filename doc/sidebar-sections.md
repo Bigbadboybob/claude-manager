@@ -2,26 +2,17 @@
 
 ## Sessions sidebar
 
-The Workspaces (`Task`) sub-view draws org member blocks. Each block has the member's main row, assistants and workers, with reports nested under their manager. Team labels group members, and continuous teams appear in boxes with their member subtrees. Leader marks follow the manager hierarchy. Space or Enter folds synthetic headers; Alt+Space folds a member block on its main row. When `org.snapshot` is unavailable, the sidebar uses the old workspace tree.
+The Workspaces (Task) sub-view uses one workspace placement plan. A workspace has one header and keeps all its agent, bash and watch sessions together. A member's main workspace follows its manager/team; an assistant workspace follows its spawner's workspace. Task parentage, filer provenance, names and repository paths do not place workspace blocks. Workflow headers and role order stay inside their workspace. Cloud backtest records remain a separate final group.
 
-Bash shells and watch views follow the agent rows in their own workspace for display, including checkout continuations and continuous boxes. A workspace with only shells or watches keeps its normal workspace header and section (or loose placement). Repository paths, task ancestry and shell spawners do not move those rows into another workspace or a separate Owner block. These rows remain outside org membership and assistant attribution ([org model](org-model.md), §3 and §9.4).
+A shared checkout uses one saved **Display anchor**. Open workspace settings with Ctrl+Alt+e from any session, or Alt+e on its workspace header. Choose the anchor agent, **Top level**, or **Auto**. Auto resolves an unambiguous workspace root; an ambiguous new shared workspace stays top-level with a “choose display anchor” hint. This choice affects display only: each agent retains its actual org membership and authority. An empty or shell-only workspace keeps its saved anchor, or stays top-level when none is known. Cached anchors preserve placement while a host or org service is unavailable.
 
-Inside a block, and inside a continuous box, an assistant or worker nests under the session that spawned it when that session is in the same block, at any depth, so a sub-lead's workers sit under the sub-lead. Sessions spawned by the main session, by a session shown in another block or continuation, or by no live spawner stay directly under the main row. A nested session in a different checkout from its spawner shows its checkout name after its label. Alt+Space on a sub-lead's row folds what it spawned and shows the hidden count with running/idle totals, as a folded workspace header does:
+Sections group top-level workspace blocks in saved section order, followed by loose blocks. A nested workspace follows its root's section. Explicit workspace section overrides, including **none**, remain saved; they never detach or reparent a nested workspace. Its override applies when the workspace becomes top-level. Member section choices supply an automatic root section, following the nearest manager with a choice. Deleted section IDs act as auto. Old workspace and member choices remain in the manifest; the new planner does not rewrite them or move org members.
 
-```
-▾ ● EP                         ▾ ● EP
-  ● Notes                        ● Notes
-  ▾ ● MNX-Lead                   ▸ ● MNX-Lead  (4) ⠿2 ●2
-    ● Broker-Desk · broker       ● Report
-    ▾ ● HL-Adapter-Lead
-      ● MNX-SilentBook
-    ● PerpsFutures-Lead
-  ● Report
-```
+Continuous teams stay in boxes in the main sidebar. Their complete workspace subtrees, including shells and watches, stay together. A shared workspace has one destination determined by its display anchor. Nested continuous teams use the outer lead's box so sessions cannot be emitted twice. The retired continuous column stays off.
 
-Owner creates sections with Alt+N. On a member's main row, Alt+e offers **Section (member)**: `auto` follows the manager's section, `none` leaves the member loose, and an explicit section assigns the member. Assistants and workers follow their member. Alt+n inside a section assigns the new member there. Section headers support Space/Enter to fold, Alt+e to edit, Alt+x to delete, and Alt+J/Alt+K to reorder.
+Space/Enter on a workspace header folds its child workspaces while retaining its own sessions. Alt+Space on a session in a workspace with children does the same. Team headings fold their group; section headings fold their contents. Rollups, focus strips, navigation and section controls read the same workspace graph. Known legacy member/spawn fold keys migrate to their anchored workspace; unresolved keys remain available for a later restore.
 
-Ctrl+Alt+e on any session row opens its checkout's workspace settings, which offer **Section override (this checkout)** (Alt+e on that row stays the session/member form). A checkout assigned to a different section appears there as a `↳ M · <checkout>` continuation. Overrides that would split a block—on the checkout holding a member's main or inside a continuous box—are ignored and shown on the one-time conflict list. Migration copied the old workspace sections: main checkouts supply member assignments, unambiguous other checkouts become overrides, and unresolved choices appear on the conflict list.
+Owner creates sections with Alt+N. Section headings support Space/Enter to fold, Alt+e to edit, Alt+x to delete and Alt+J/Alt+K to reorder. Alt+n inside a section saves that section on the new workspace. Alt+e on a member's main session still offers **Section (member)**; assistants follow their workspace's display placement.
 
 ## Agent tools: remote section assignment
 

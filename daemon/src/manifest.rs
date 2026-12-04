@@ -663,6 +663,10 @@ pub struct Manifest {
     /// renders under its parent's section) or renders loose.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub workspace_sections: HashMap<String, String>,
+    /// Viewer display anchors. These never confer org membership or authority.
+    /// Cached placement keeps empty/shell-only checkouts and offline hosts stable.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub workspace_display_anchors: HashMap<String, WorkspaceDisplayAnchor>,
     /// Stable org member id → explicit section choice (empty means loose).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub member_sections: HashMap<String, String>,
@@ -695,6 +699,20 @@ pub struct Manifest {
     /// wrapper preserves its tasks, checkout and transcript tombstones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_close_workspaces: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WorkspaceDisplayAnchor {
+    pub host: String,
+    pub session: Option<String>,
+    pub member: Option<String>,
+    pub parent: Option<(String, String)>,
+    pub team: Option<String>,
+    pub continuous: Option<String>,
+    pub section: Option<String>,
+    /// Owner selected this anchor (an absent session means explicit top level).
+    pub explicit: bool,
 }
 
 fn is_false(value: &bool) -> bool { !*value }

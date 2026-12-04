@@ -1311,6 +1311,7 @@ impl DaemonState {
             folded_org: Default::default(),
             sections: Vec::new(),
             workspace_sections: HashMap::new(),
+            workspace_display_anchors: HashMap::new(),
             member_sections: HashMap::new(),
             member_section_migration_done: false,
             member_section_migration_issues: Vec::new(),

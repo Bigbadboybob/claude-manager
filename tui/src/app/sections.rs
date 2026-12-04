@@ -1,18 +1,6 @@
-//! Sidebar sections (doc/sidebar-sections.md): Owner-created, collapsible
-//! groups of workspaces in the Sessions view's Task sub-view.
-//!
-//! A section is pure display state — it lives in the manifest sidecar
-//! (`Manifest::sections` + `Manifest::workspace_sections`), separate from the
-//! planning API. `sidebar_remote` publishes discovery and accepts scoped,
-//! durable agent assignment requests from the daemon. Membership is explicit per
-//! workspace; a workspace with no explicit assignment INHERITS its section
-//! through the task tree (a subtask renders under its parent task's
-//! section, a `propose_task` row under its proposer's), and otherwise
-//! renders loose below every section. In the nested work tree, an explicit
-//! assignment that differs from the block's inherited root section detaches
-//! that workspace as a new top-level block; an explicit loose assignment
-//! detaches it into the loose list. An explicit assignment equal to the root
-//! section leaves the block nested.
+//! Owner-created section choices. Effective sections come from SidebarPlan;
+//! nested overrides remain saved without changing workspace parent edges.
+//! Remote assignment receipts and old manifest fields remain compatible.
 
 use super::*;
 use ratatui::style::Color;
@@ -20,8 +8,8 @@ use ratatui::style::Color;
 pub(crate) use cm_daemon::manifest::SidebarSection;
 
 /// Sentinel stored in `workspace_sections` meaning "explicitly loose": the
-/// Owner pulled this workspace OUT of the section it would otherwise
-/// inherit. Distinct from an absent key, which means "auto / inherit".
+/// Empty means loose when top-level; absent means auto. Nested choices are
+/// retained until the workspace is top-level, without detaching its block.
 pub(crate) const SECTION_NONE: &str = "";
 
 /// Resolve an explicit member assignment, then its manager's, with the
@@ -42,67 +30,6 @@ pub(super) fn member_section(
         current = snap.member(id).and_then(|m| m.manager_member_id.as_deref());
     }
     None
-}
-
-/// Evidence for a legacy workspace assignment. `complete` is false if even
-/// one session could not be attributed, including an offline host.
-struct MigrationWorkspace {
-    mains: HashSet<String>,
-    members: HashSet<String>,
-    boxed_members: HashSet<String>,
-    complete: bool,
-}
-
-#[derive(Default)]
-struct SectionMigration {
-    members: HashMap<String, String>,
-    overrides: HashMap<String, String>,
-    /// (workspace id, old choice, explanation), in deterministic order.
-    unresolved: Vec<(String, String, String)>,
-}
-
-fn migrate_sections(
-    old: &HashMap<String, String>,
-    existing: &HashMap<String, String>,
-    evidence: &HashMap<String, MigrationWorkspace>,
-) -> SectionMigration {
-    let mut result = SectionMigration { members: existing.clone(), ..Default::default() };
-    let mut candidates: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
-    for (ws, choice) in old {
-        let Some(info) = evidence.get(ws) else {
-            result.unresolved.push((ws.clone(), choice.clone(), "workspace unavailable".into()));
-            continue;
-        };
-        if !info.mains.is_empty() {
-            for member in &info.mains {
-                candidates.entry(member).or_default().push((ws, choice));
-            }
-        } else if info.complete && info.members.len() == 1 {
-            result.overrides.insert(ws.clone(), choice.clone());
-            for member in &info.boxed_members {
-                result.unresolved.push((ws.clone(), choice.clone(), format!("member {member}: kept in continuous box")));
-            }
-        } else {
-            result.unresolved.push((ws.clone(), choice.clone(), "workspace membership is ambiguous".into()));
-        }
-    }
-    for (member, rows) in candidates {
-        if let Some(current) = existing.get(member) {
-            for (ws, choice) in rows {
-                if choice != current {
-                    result.unresolved.push((ws.into(), choice.into(), format!("member {member} already has an assignment")));
-                }
-            }
-        } else if rows.iter().all(|(_, choice)| *choice == rows[0].1) {
-            result.members.insert(member.into(), rows[0].1.into());
-        } else {
-            for (ws, choice) in rows {
-                result.unresolved.push((ws.into(), choice.into(), format!("conflicting assignments for member {member}")));
-            }
-        }
-    }
-    result.unresolved.sort();
-    result
 }
 
 /// Generate a fresh section id — same collision-avoidance idiom as
@@ -141,74 +68,31 @@ pub(crate) fn cycle_section_choice(
     }
 }
 
-/// The parent task a workspace inherits its section from, for one task
-/// bound to it: the subtask edge first, then the `propose_task` filer
-/// provenance (the proposer's task id), which is how an agent-proposed
-/// top-level task still groups under the proposer's project.
-fn inherited_parent_task(task: &TaskEntry) -> Option<String> {
-    if let Some(p) = task.parent_task_id.as_deref() {
-        return Some(p.to_string());
-    }
-    task.metadata
-        .as_ref()
-        .and_then(|m| m.get("filer"))
-        .and_then(|f| f.get("task_id"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-}
-
-/// What section inheritance reads, indexed once ([`App::section_lookup`])
-/// so that resolving a workspace costs its task chain rather than a scan of
-/// every workspace: the laptop keeps thousands of closed ones, and the
-/// sidebar resolves a section for each visible block.
-pub(crate) struct SectionLookup<'a> {
-    /// The first workspace with each id.
-    workspace: HashMap<&'a str, usize>,
-    /// Work-list rows (indices into `App::tasks`) bound to each workspace.
-    tasks_by_workspace: HashMap<&'a str, Vec<usize>>,
-    /// Work-list rows by task id, in list order.
-    tasks_by_id: HashMap<&'a str, Vec<usize>>,
-    /// Workspaces with a session on each task, in workspace order.
-    session_workspaces: HashMap<&'a str, Vec<usize>>,
-}
+/// Precomputed effective sections from the same placement plan used to draw.
+pub(crate) struct SectionLookup { sections: HashMap<usize, String> }
 
 impl App {
     pub(super) fn workspace_override_conflicts(&self, ws: &str, choice: Option<&str>) -> Vec<(String, String, String)> {
-        let (Some(snap), Some(choice)) = (self.sidebar_org_live(), choice) else { return Vec::new(); };
-        let evidence = self.section_migration_evidence(snap);
-        let Some(info) = evidence.get(ws) else { return Vec::new(); };
+        let Some(choice) = choice else { return Vec::new(); };
+        let Some(wi) = self.workspaces.iter().position(|w| w.id == ws) else { return Vec::new(); };
+        let plan = self.sidebar_plan();
+        let Some(place) = plan.workspaces.get(&wi) else { return Vec::new(); };
         let wanted = (!choice.is_empty()).then_some(choice);
-        let mut issues = Vec::new();
-        for id in &info.mains {
-            let effective = member_section(snap, &self.member_sections, &self.sections, id);
-            if effective.as_deref() != wanted {
-                issues.push((ws.into(), choice.into(), format!("override ignored: home checkout of member {id}")));
-            }
-        }
-        let box_owners = self.org_placement(snap).box_owners(snap);
-        for id in &info.boxed_members {
-            if let Some(lead) = box_owners.get(id).and_then(|team| snap.team(team))
-                .and_then(|team| team.continuous.as_ref()?.lead_member_id.as_deref()) {
-                if member_section(snap, &self.member_sections, &self.sections, lead).as_deref() != wanted {
-                    issues.push((ws.into(), choice.into(), format!("member {id}: kept in continuous box")));
-                }
-            }
-        }
-        issues.sort();
-        issues.dedup();
-        issues
+        if (place.parent.is_some() || place.continuous.is_some()) && place.section.as_deref() != wanted {
+            vec![(ws.into(), choice.into(), "saved override; nested workspace keeps its root's section".into())]
+        } else { Vec::new() }
     }
 
     pub(super) fn member_section_form(&self, wi: usize, si: usize) -> Option<super::input::MemberSectionForm> {
         let snap = self.sidebar_org_live()?;
-        let placement = self.org_placement(snap);
-        let (id, _) = placement.members.iter().find(|(_, rows)| rows.contains(&(wi, si)))?;
+        let tree = self.task_tree_shared();
+        let id = tree.session_members.get(&(wi, si))?;
         let member = snap.member(id)?;
         let ts = self.workspaces.get(wi)?.sessions.get(si)?;
-        let editable = member.main.as_ref().is_some_and(|main|
+        let editable = tree::is_agent_engine(&ts.session_type) && member.main.as_ref().is_some_and(|main|
             main.session_uid.as_deref() == Some(ts.uid.as_str())
                 && main.daemon_id.as_deref() == snap.host_daemons.get(ts.host_id.as_str()).map(String::as_str));
-        let effective = member_section(snap, &self.member_sections, &self.sections, id);
+        let effective = tree.section_of.get(&wi).cloned();
         Some(super::input::MemberSectionForm {
             member_id: id.clone(),
             choice: self.member_sections.get(id).cloned(),
@@ -217,129 +101,37 @@ impl App {
         })
     }
 
-    /// Apply the legacy migration once a complete org/host view and restored
-    /// sessions are available. Persist the results and the Owner's unresolved
-    /// list atomically; a failed save leaves the old assignments in place.
+    /// Persist unambiguous workspace anchors once they become known. Old
+    /// section choices stay intact; no migration rewrites hierarchy or membership.
     pub(super) fn member_section_migration_tick(&mut self) {
         if !self.sessions_restored || self.defer_manifest_save.get() { return; }
-        if self.member_section_migration_open && !matches!(self.input_mode, InputMode::TaskPeek { .. }) {
-            let issues = std::mem::take(&mut self.member_section_migration_issues);
-            if !self.try_save_session_manifest() { self.member_section_migration_issues = issues; }
-            self.member_section_migration_open = false;
-        }
-        if !self.member_section_migration_done || !self.pending_member_sections.is_empty() {
-            if let Some(snap) = self.sidebar_org_live().cloned() {
-                let complete_hosts = self.workspaces.iter().filter(|w| !w.is_closed)
-                    .flat_map(|w| &w.sessions).filter(|s| super::tree::is_agent_engine(&s.session_type))
-                    .all(|s| snap.host_daemons.contains_key(s.host_id.as_str()));
-                if complete_hosts {
-                    let evidence = self.section_migration_evidence(&snap);
-                    let old_workspaces = self.workspace_sections.clone();
-                    let old_members = self.member_sections.clone();
-                    let old_pending = self.pending_member_sections.clone();
-                    let old_fallback = self.fallback_only_workspace_sections.clone();
-                    let old_issues = self.member_section_migration_issues.clone();
-                    let old_done = self.member_section_migration_done;
-                    let mut changed = false;
-                    if !self.member_section_migration_done {
-                        // A-n workspaces awaiting their main's stamp are new,
-                        // not legacy assignments; keep their temporary choices
-                        // until the member is known.
-                        let mut legacy = self.workspace_sections.clone();
-                        for ws in self.pending_member_sections.keys() { legacy.remove(ws); }
-                        let mut migrated = migrate_sections(&legacy, &self.member_sections, &evidence);
-                        for ws in self.pending_member_sections.keys() {
-                            if let Some(choice) = self.workspace_sections.get(ws) {
-                                migrated.overrides.insert(ws.clone(), choice.clone());
-                            }
-                        }
-                        self.member_sections = migrated.members;
-                        // Retain migrated choices for offline/old-viewer fallback;
-                        // only the genuine single-member stream overrides stay live.
-                        self.fallback_only_workspace_sections.extend(legacy.keys()
-                            .filter(|ws| !migrated.overrides.contains_key(*ws)).cloned());
-                        self.member_section_migration_issues.extend(migrated.unresolved);
-                        self.member_section_migration_done = true;
-                        changed = true;
-                    }
-                    for (ws, choice) in old_pending.iter() {
-                        if old_workspaces.get(ws) != Some(choice) {
-                            self.pending_member_sections.remove(ws);
-                            changed = true;
-                            continue;
-                        }
-                        let Some(info) = evidence.get(ws).filter(|info| !info.mains.is_empty()) else { continue; };
-                        for member in &info.mains {
-                            if let Some(existing) = self.member_sections.get(member) {
-                                if existing != choice {
-                                    self.member_section_migration_issues.push((ws.clone(), choice.clone(), format!("member {member} already has an assignment")));
-                                }
-                            } else {
-                                self.member_sections.insert(member.clone(), choice.clone());
-                            }
-                        }
-                        // Keep the original choice for offline and old-viewer
-                        // fallback, but never treat it as a live override.
-                        self.fallback_only_workspace_sections.insert(ws.clone());
-                        self.pending_member_sections.remove(ws);
-                        changed = true;
-                    }
-                    if changed {
-                        self.member_section_migration_issues.sort();
-                        self.member_section_migration_issues.dedup();
-                        if !self.try_save_session_manifest() {
-                            self.workspace_sections = old_workspaces;
-                            self.member_sections = old_members;
-                            self.pending_member_sections = old_pending;
-                            self.fallback_only_workspace_sections = old_fallback;
-                            self.member_section_migration_issues = old_issues;
-                            self.member_section_migration_done = old_done;
-                        } else { self.needs_redraw = true; }
+        let plan = self.sidebar_plan();
+        let old_anchors = self.workspace_display_anchors.borrow().clone();
+        let old_folds = self.folded_workspaces.clone();
+        let old_org_folds = self.folded_org.clone();
+        // Translate only legacy member/spawn fold keys with an identified
+        // workspace anchor. Unresolved keys remain intact for a later restore.
+        for &wi in &plan.order {
+            let ws = &self.workspaces[wi];
+            let Some(anchor) = plan.anchors.get(&ws.id) else { continue; };
+            if let Some(uid) = &anchor.session {
+                let key = tree::spawn_fold_key(&anchor.host, uid);
+                if self.folded_org.remove(&key) { self.folded_workspaces.insert(ws.id.clone()); }
+                if let Some(member) = anchor.member.as_deref().and_then(|id| self.org_live().and_then(|s| s.member(id))) {
+                    if member.main_uid() == Some(uid.as_str()) {
+                        let key = tree::member_fold_key(&member.id);
+                        if self.folded_org.remove(&key) { self.folded_workspaces.insert(ws.id.clone()); }
                     }
                 }
             }
         }
-        if !self.member_section_migration_open && !self.member_section_migration_issues.is_empty()
-            && self.focused && self.view_mode == ViewMode::Sessions && matches!(self.input_mode, InputMode::Normal)
-        {
-            let mut lines = vec![PeekLine::Title("Sidebar section assignments needing review".into()), PeekLine::Blank];
-            for (workspace, choice, reason) in &self.member_section_migration_issues {
-                let name = self.workspaces.iter().find(|ws| ws.id == *workspace).map_or(workspace.as_str(), |ws| ws.name.as_str());
-                lines.push(PeekLine::Text(format!("{name} ({workspace}) · {} · {reason}", self.section_choice_label(Some(choice)))));
-            }
-            self.input_mode = InputMode::TaskPeek { lines, scroll: 0, max_scroll: 0 };
-            self.member_section_migration_open = true;
-            self.needs_redraw = true;
+        if plan.anchors == old_anchors && self.folded_workspaces == old_folds && self.folded_org == old_org_folds { return; }
+        self.workspace_display_anchors.replace(plan.anchors);
+        if !self.try_save_session_manifest() {
+            self.workspace_display_anchors.replace(old_anchors);
+            self.folded_workspaces = old_folds;
+            self.folded_org = old_org_folds;
         }
-    }
-
-    /// Evidence is tied to the daemon UUID, not the viewer's host alias.
-    /// Shells follow the workspace's agent member and do not themselves
-    /// become members. Missing identities make an override ambiguous.
-    fn section_migration_evidence(&self, snap: &super::org_model::OrgSnapshot) -> HashMap<String, MigrationWorkspace> {
-        let mut result = HashMap::new();
-        for ws in &self.workspaces {
-            let mut info = MigrationWorkspace { mains: HashSet::new(), members: HashSet::new(), boxed_members: HashSet::new(), complete: true };
-            for ts in &ws.sessions {
-                if !super::tree::is_agent_engine(&ts.session_type) { continue; }
-                let member = snap.host_daemons.get(ts.host_id.as_str())
-                    .and_then(|daemon| snap.member_by_session(daemon, &ts.uid));
-                let Some(member) = member else { info.complete = false; continue; };
-                info.members.insert(member.id.clone());
-                if snap.teams.iter().filter(|team| !team.archived()).filter_map(|team|
-                    team.continuous.as_ref()?.lead_member_id.as_deref()).any(|lead|
-                    snap.in_member_subtree(&member.id, lead)) {
-                    info.boxed_members.insert(member.id.clone());
-                }
-                if member.main.as_ref().is_some_and(|main|
-                    main.session_uid.as_deref() == Some(ts.uid.as_str())
-                        && main.daemon_id.as_deref() == snap.host_daemons.get(ts.host_id.as_str()).map(String::as_str)) {
-                    info.mains.insert(member.id.clone());
-                }
-            }
-            result.insert(ws.id.clone(), info);
-        }
-        result
     }
 
     /// Resolve each displayed row independently so filtering or scrolling away
@@ -427,124 +219,13 @@ impl App {
         self.section_of_workspace_in(&self.section_lookup(), wi)
     }
 
-    /// [`App::section_of_workspace`] against a prebuilt index.
-    pub(crate) fn section_of_workspace_in(&self, lookup: &SectionLookup<'_>, wi: usize) -> Option<String> {
-        let ws = self.workspaces.get(wi)?;
-        let mut seen = HashSet::new();
-        self.section_of_workspace_id(lookup, &ws.id, &mut seen)
+    pub(crate) fn section_of_workspace_in(&self, lookup: &SectionLookup, wi: usize) -> Option<String> {
+        lookup.sections.get(&wi).cloned()
     }
 
-    /// Index what section inheritance reads: one pass over the workspaces
-    /// and the work list.
-    pub(crate) fn section_lookup(&self) -> SectionLookup<'_> {
-        let mut lookup = SectionLookup {
-            workspace: HashMap::new(),
-            tasks_by_workspace: HashMap::new(),
-            tasks_by_id: HashMap::new(),
-            session_workspaces: HashMap::new(),
-        };
-        for (wi, ws) in self.workspaces.iter().enumerate() {
-            // Only a workspace's sessions are read once it is found, so a
-            // closed one without sessions (thousands, kept for A-O) resolves
-            // exactly as a missing one.
-            if ws.is_closed && ws.sessions.is_empty() {
-                continue;
-            }
-            lookup.workspace.entry(ws.id.as_str()).or_insert(wi);
-            for tid in ws.sessions.iter().filter_map(|s| s.task_id.as_deref()) {
-                let homes = lookup.session_workspaces.entry(tid).or_default();
-                if homes.last() != Some(&wi) {
-                    homes.push(wi);
-                }
-            }
-        }
-        for (i, t) in self.tasks.iter().enumerate() {
-            if let Some(ws) = t.workspace_id.as_deref() {
-                lookup.tasks_by_workspace.entry(ws).or_default().push(i);
-            }
-            if let Some(id) = t.task_id.as_deref() {
-                lookup.tasks_by_id.entry(id).or_default().push(i);
-            }
-        }
-        lookup
-    }
-
-    fn section_of_workspace_id(
-        &self,
-        lookup: &SectionLookup<'_>,
-        ws_id: &str,
-        seen: &mut HashSet<String>,
-    ) -> Option<String> {
-        if !seen.insert(ws_id.to_string()) {
-            return None; // cycle guard
-        }
-        if let Some(sid) = self.workspace_sections.get(ws_id) {
-            if sid == SECTION_NONE {
-                return None;
-            }
-            if self.section_index(sid).is_some() {
-                return Some(sid.clone());
-            }
-            // Dangling assignment (section deleted out from under it) —
-            // fall through to inheritance.
-        }
-        // A cloud session can be adopted before the planning task's workspace
-        // binding arrives; its retained task_id is still a valid membership
-        // edge.
-        let workspace = lookup.workspace.get(ws_id).map(|&wi| &self.workspaces[wi]);
-        let session_tasks: Vec<&str> = workspace
-            .into_iter()
-            .flat_map(|w| &w.sessions)
-            .filter_map(|s| s.task_id.as_deref())
-            .collect();
-        // The work-list rows bound to the workspace or to one of its
-        // sessions' tasks, in list order.
-        let mut rows: Vec<usize> = lookup.tasks_by_workspace.get(ws_id).cloned().unwrap_or_default();
-        for tid in &session_tasks {
-            rows.extend(lookup.tasks_by_id.get(tid).into_iter().flatten());
-        }
-        rows.sort_unstable();
-        rows.dedup();
-        let mut parent_ids: Vec<String> =
-            rows.iter().filter_map(|&i| inherited_parent_task(&self.tasks[i])).collect();
-        // `self.tasks` drops terminal tasks. A live session bound to a done
-        // task (a long-lived lead, e.g. F-Lead on "F-Plan-Lead") inherits
-        // through the planning snapshot's parent edge instead, so its block
-        // keeps its section after a viewer restart.
-        for tid in session_tasks {
-            if lookup.tasks_by_id.contains_key(tid) {
-                continue;
-            }
-            if let Some(Some(parent)) = self.planning_task_parent(tid) {
-                if !parent_ids.contains(&parent) {
-                    parent_ids.push(parent);
-                }
-            }
-        }
-        for parent_id in parent_ids {
-            let bound_parent = lookup
-                .tasks_by_id
-                .get(parent_id.as_str())
-                .and_then(|rows| rows.first())
-                .and_then(|&i| self.tasks[i].workspace_id.as_deref());
-            let parent_workspaces = bound_parent.into_iter().chain(
-                lookup
-                    .session_workspaces
-                    .get(parent_id.as_str())
-                    .into_iter()
-                    .flatten()
-                    .map(|&wi| self.workspaces[wi].id.as_str()),
-            );
-            for parent_ws in parent_workspaces {
-                if parent_ws == ws_id {
-                    continue;
-                }
-                if let Some(sid) = self.section_of_workspace_id(lookup, parent_ws, seen) {
-                    return Some(sid);
-                }
-            }
-        }
-        None
+    pub(crate) fn section_lookup(&self) -> SectionLookup {
+        SectionLookup { sections: self.sidebar_plan().workspaces.into_iter()
+            .filter_map(|(wi, p)| Some((wi, p.section?))).collect() }
     }
 
     /// The section the cursor is "inside": the header itself, or the
@@ -729,43 +410,6 @@ mod section_choice_tests {
     }
 
     #[test]
-    fn migration_keeps_unambiguous_choices_and_lists_conflicts() {
-        let old = HashMap::from([
-            ("mains".into(), "a".into()), ("stream".into(), "b".into()),
-            ("mixed".into(), "a".into()), ("conflict1".into(), "a".into()),
-            ("conflict2".into(), "b".into()), ("existing".into(), "b".into()),
-        ]);
-        let info = |mains: &[&str], members: &[&str], complete| MigrationWorkspace {
-            mains: mains.iter().map(|s| (*s).into()).collect(),
-            members: members.iter().map(|s| (*s).into()).collect(), boxed_members: HashSet::new(), complete,
-        };
-        let evidence = HashMap::from([
-            ("mains".into(), info(&["one", "two"], &["one", "two"], true)),
-            ("stream".into(), info(&[], &["one"], true)),
-            ("mixed".into(), info(&[], &["one", "two"], true)),
-            ("conflict1".into(), info(&["three"], &["three"], true)),
-            ("conflict2".into(), info(&["three"], &["three"], true)),
-            ("existing".into(), info(&["four"], &["four"], true)),
-        ]);
-        let existing = HashMap::from([("four".into(), "a".into())]);
-        let result = migrate_sections(&old, &existing, &evidence);
-        assert_eq!(result.members.get("one").map(String::as_str), Some("a"));
-        assert_eq!(result.members.get("two").map(String::as_str), Some("a"));
-        assert_eq!(result.members.get("four").map(String::as_str), Some("a"));
-        assert!(!result.members.contains_key("three"));
-        assert_eq!(result.overrides.get("stream").map(String::as_str), Some("b"));
-        assert_eq!(result.unresolved.iter().map(|(ws, _, _)| ws.as_str()).collect::<Vec<_>>(),
-            ["conflict1", "conflict2", "existing", "mixed"]);
-
-        let mut boxed_evidence = evidence;
-        boxed_evidence.get_mut("stream").unwrap().boxed_members.insert("one".into());
-        let boxed = migrate_sections(&old, &existing, &boxed_evidence);
-        assert_eq!(boxed.overrides.get("stream").map(String::as_str), Some("b"));
-        assert!(boxed.unresolved.iter().any(|(ws, choice, reason)|
-            ws == "stream" && choice == "b" && reason == "member one: kept in continuous box"));
-    }
-
-    #[test]
     fn cycle_walks_auto_none_sections_and_wraps() {
         let ids = vec!["s1".to_string(), "s2".to_string()];
         let a = cycle_section_choice(None, &ids, true);
@@ -917,6 +561,10 @@ pub(crate) mod layout_tests {
             folded: false,
         });
         app.workspace_sections.insert("a".into(), "s1".into());
+        let host = app.workspaces[0].host_id.as_str().to_owned();
+        app.workspace_display_anchors.borrow_mut().insert("b".into(), cm_daemon::manifest::WorkspaceDisplayAnchor {
+            host: host.clone(), parent: Some((host, "a".into())), ..Default::default()
+        });
         app.workspace_sections.insert("c".into(), SECTION_NONE.into());
         app
     }
@@ -940,6 +588,7 @@ pub(crate) mod layout_tests {
             t.parent_task_id = None;
         }
         app.workspace_sections.insert("b".into(), "s1".into());
+        app.workspace_display_anchors.borrow_mut().remove("b");
         app
     }
 
@@ -1085,13 +734,14 @@ pub(crate) mod layout_tests {
     }
 
     #[test]
-    fn adopted_child_inherits_when_both_task_bindings_are_missing() {
+    fn missing_task_bindings_do_not_invent_workspace_ownership() {
         let mut app = sectioned_app();
+        app.workspace_display_anchors.borrow_mut().remove("b");
         app.tasks[0].workspace_id = None;
         app.tasks[1].workspace_id = None;
         add_task_session(&mut app, 0, "ta");
         add_task_session(&mut app, 1, "tb");
-        assert_eq!(app.section_of_workspace(1).as_deref(), Some("s1"));
+        assert_eq!(app.section_of_workspace(1), None);
         app.workspace_sections.insert("b".into(), SECTION_NONE.into());
         assert_eq!(app.section_of_workspace(1), None);
     }
@@ -1101,7 +751,7 @@ pub(crate) mod layout_tests {
     /// restart its block lost the section it inherits through that task's
     /// parent. The planning snapshot's parent edge carries it.
     #[test]
-    fn a_live_session_on_a_done_task_inherits_through_its_planning_parent() {
+    fn done_task_parent_does_not_reparent_a_live_workspace() {
         let mut app = sectioned_app();
         let mut f = bare_ws("f");
         f.host_id = cm_daemon::host_id::HostId::new("f");
@@ -1111,8 +761,8 @@ pub(crate) mod layout_tests {
         // The full planning snapshot (done tasks included) names tb as the
         // parent; b inherits s1 through ta.
         app.sidebar_task_parents.insert("t-done".into(), Some("tb".into()));
-        assert_eq!(app.section_of_workspace(4).as_deref(), Some("s1"));
-        assert_eq!(layout(&app), ["#s1", "a", "b", "f", "c", "d"]);
+        assert_eq!(app.section_of_workspace(4), None);
+        assert_eq!(layout(&app), ["#s1", "a", "b", "c", "d", "f"]);
         app.workspace_sections.insert("f".into(), SECTION_NONE.into());
         assert_eq!(app.section_of_workspace(4), None, "an explicit choice still wins");
     }
