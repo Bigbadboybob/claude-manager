@@ -89,9 +89,9 @@ pub(super) struct TaskTree {
     /// Each section's visible workspaces, in workspace order.
     pub section_members: HashMap<String, Vec<usize>>,
     pub section_sessions: HashMap<String, Vec<(usize, usize)>>,
-    /// Labels for synthetic member, team, and checkout rows.
+    /// Labels for the plan's team headings.
     pub org_labels: HashMap<String, String>,
-    /// Org rows can share a workspace across sections, so section is per row.
+    /// Effective section per row, shared with drawing and navigation.
     pub row_sections: HashMap<VisualItem, String>,
     pub team_labels: HashMap<VisualItem, String>,
     pub boxed_rows: HashSet<VisualItem>,
@@ -209,8 +209,8 @@ fn hash_unordered<T: std::hash::Hash>(items: impl IntoIterator<Item = T>, h: &mu
     (n, sum, mix).hash(h);
 }
 
-/// The snapshot's host-qualified placement, before sections or folding.
-/// Sessions from older or unreachable hosts remain in the legacy forest.
+/// Host-qualified attribution for F6 and badges. It never determines a
+/// workspace's display parent; unknown attribution stays explicit.
 #[derive(Default)]
 pub(super) struct OrgPlacement {
     pub(super) members: HashMap<String, Vec<(usize, usize)>>,

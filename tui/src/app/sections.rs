@@ -44,8 +44,7 @@ pub(crate) fn new_section_id() -> String {
 }
 
 /// Step a section CHOICE one slot for the ←/→ picker on the workspace
-/// settings form. The cycle is `None` (auto: inherit through the task
-/// tree) → `Some("")` (explicitly loose) → each section id in display
+/// settings form. The cycle is `None` (auto: follow the display root) → `Some("")` (explicitly loose) → each section id in display
 /// order → back to `None`. An unknown stored id behaves like `None` so the
 /// picker recovers from a deleted section.
 pub(crate) fn cycle_section_choice(
@@ -543,7 +542,7 @@ pub(crate) mod layout_tests {
             .collect()
     }
 
-    /// a: explicit member. b: inherits via its task's parent (bound to a).
+    /// a: explicit section. b: has a saved display parent pointing at a.
     /// c: is explicitly detached into the loose list. d: loose.
     fn sectioned_app() -> App {
         let mut app = test_app();
@@ -573,7 +572,7 @@ pub(crate) mod layout_tests {
     fn layout_groups_explicit_and_inherited_members_then_loose() {
         let app = sectioned_app();
         assert_eq!(layout(&app), ["#s1", "a", "b", "c", "d"]);
-        assert_eq!(app.section_of_workspace(1).as_deref(), Some("s1"), "b inherits via tb→ta");
+        assert_eq!(app.section_of_workspace(1).as_deref(), Some("s1"), "b follows its saved workspace parent");
         assert_eq!(app.section_of_workspace(2), None, "explicit none beats inheritance");
         // c's explicit none detaches its block from a, so only a and b are
         // section members.

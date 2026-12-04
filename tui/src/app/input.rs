@@ -126,7 +126,7 @@ pub(super) enum InputMode {
         /// Pinned workspaces sort to the top of the sidebar.
         pinned: bool,
         /// Sidebar section choice (see `cycle_section_choice`): `None` =
-        /// auto (inherit through the task tree), `Some("")` = loose,
+        /// auto (follow the display root), `Some("")` = loose when top-level,
         /// `Some(id)` = that section.
         section: Option<String>,
         /// The tasks the workspace row stands for (`App::workspace_tasks`);

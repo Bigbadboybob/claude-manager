@@ -777,6 +777,21 @@ mod tests {
             "RL-Lead",
         ]);
         session(&mut a, 0, "neural-bash", "bash", None);
+        a.workspaces[0].sessions[0].task_id = Some("neural-task".into());
+        a.tasks
+            .push(task("neural-task", "Neural-Exchange-Perf", None));
+        a.planning
+            .update_from_api(vec![serde_json::from_value(json!({
+            "id":"neural-task", "slug":"neural-task", "created_at":"2026-12-04T00:00:00Z",
+            "repo_url":"", "repo_branch":"main", "status":"running", "project":"p",
+            "initiative_id":"legacy-pipeline",
+            "initiative":{"id":"legacy-pipeline", "name":"Execution Pipeline", "kind":"division",
+                "coordinator_task_id":"unopened-division-lead"}
+        })).unwrap()]);
+        assert_eq!(
+            a.planning.divisions_by_task()["neural-task"].name,
+            "Execution Pipeline"
+        );
         let mut members = Vec::new();
         for (wi, uid) in ["policy", "arb", "review", "rm", "rl"].iter().enumerate() {
             session(&mut a, wi + 1, uid, "codex", None);

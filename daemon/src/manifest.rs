@@ -659,8 +659,8 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<SidebarSection>,
     /// Explicit `workspace_id` → `section_id` assignments. A workspace
-    /// absent here inherits its section through the task tree (a subtask
-    /// renders under its parent's section) or renders loose.
+    /// absent here uses its display root's automatic section. A nested
+    /// override stays saved without changing workspace parentage.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub workspace_sections: HashMap<String, String>,
     /// Viewer display anchors. These never confer org membership or authority.
