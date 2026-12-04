@@ -10,12 +10,18 @@ POLICY = Policy(cpus_per_slot=2, mem_gb_per_slot=16, max_slots_per_session=8,
 BOX = Box("lane", "lane-alias", ("0,8", "1,9", "2,10", "3,11"))
 
 
-def test_pool_example_uses_executor_iap_routes():
+def test_pool_keeps_agent_iap_routes_separate_from_executor_key():
     root = Path(__file__).resolve().parents[1]
     pool = json.loads((root / 'dispatch/compute-pool.example.json').read_text())
     executor = json.loads((root / 'deploy/cm-compute-executor.example.json').read_text())
     for box in pool['boxes']:
-        assert box['run_argv'] == executor['routes'][box['name']]['argv']
+        assert box['run_argv'][:3] == ['gcloud', 'compute', 'ssh']
+        assert '--tunnel-through-iap' in box['run_argv']
+        assert all('cmlease-executor' not in arg for arg in box['run_argv'])
+    for name, route in executor['routes'].items():
+        assert name in {box['name'] for box in pool['boxes']}
+        assert route['style'] == 'ssh' and route['user'] == 'cmlease-executor'
+        assert route['identity_file'] not in next(box['run_argv'] for box in pool['boxes'] if box['name'] == name)
 
 
 def lease(ident, **overrides):

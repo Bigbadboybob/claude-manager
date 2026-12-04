@@ -11,6 +11,50 @@ executor = importlib.util.module_from_spec(spec)
 loader.exec_module(executor)
 
 
+def test_ssh_route_uses_dedicated_key_without_gcloud_or_agent_config(tmp_path):
+    import os
+    key = tmp_path / 'executor-key'
+    key.write_text('test fixture only')
+    key.chmod(0o600)
+    route = dict(style='ssh', host='10.0.0.7', user='cmlease-executor', identity_file=str(key),
+                 known_hosts_file=str(tmp_path / 'known_hosts'))
+    remote = 'sudo -n /usr/local/bin/cm-lease status --lease-id id'
+    argv = executor.remote_command(route, remote)
+    assert argv[:3] == ['ssh', '-F', '/dev/null']
+    assert argv[-5:] == ['-l', 'cmlease-executor', '--', '10.0.0.7', remote]
+    assert argv[argv.index('-i') + 1] == str(key)
+    assert 'IdentitiesOnly=yes' in argv and 'IdentityAgent=none' in argv
+    assert 'ForwardAgent=no' in argv and 'StrictHostKeyChecking=yes' in argv
+    assert '--command' not in argv and os.environ.get('SSH_AUTH_SOCK', '') not in argv
+    key.chmod(0o644)
+    with pytest.raises(ValueError, match='private'):
+        executor.remote_command(route, remote)
+    key.chmod(0o600)
+    link = tmp_path / 'link'
+    link.symlink_to(key)
+    with pytest.raises(ValueError, match='private'):
+        executor.remote_command(dict(route, identity_file=str(link)), remote)
+    with pytest.raises(ValueError, match='cmlease-executor'):
+        executor.remote_command(dict(route, user='lucas'), remote)
+    with pytest.raises(ValueError, match='style'):
+        executor.remote_command(dict(route, style='unknown'), remote)
+
+
+def test_forced_executor_ssh_command_has_no_shell_or_run():
+    loader = importlib.machinery.SourceFileLoader('cm_lease_executor_ssh', 'scripts/cm-lease-executor-ssh')
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    forced = importlib.util.module_from_spec(spec)
+    loader.exec_module(forced)
+    assert forced.command('sudo -n /usr/local/bin/cm-lease purge --lease-id uuid') == [
+        '/usr/bin/sudo', '-n', '/usr/local/bin/cm-lease', 'purge', '--lease-id', 'uuid']
+    for value in ('', 'bash', 'rm -rf /tmp/x', 'sudo -n /usr/local/bin/cm-lease run --lease-id id -- true',
+                  '/usr/bin/sudo -n /usr/local/bin/cm-lease reap'):
+        with pytest.raises(ValueError, match='management'):
+            forced.command(value)
+    # Metacharacters remain literal arguments, never a second shell command.
+    assert forced.command('sudo -n /usr/local/bin/cm-lease status --lease-id "id; touch /bad"')[-1] == 'id; touch /bad'
+
+
 def test_node_command_keeps_owner_as_single_argument():
     action = {'kind': 'grant', 'lease_id': 'id', 'payload': {'owner': 'agent:d:s;echo bad',
               'slots': 2, 'mem_gb': 32, 'expires_epoch': 123, 'pin': '0,8,1,9'}}

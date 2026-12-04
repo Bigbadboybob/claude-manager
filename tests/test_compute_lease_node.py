@@ -1065,3 +1065,171 @@ def test_invalid_free_floor_does_not_block_existing_owner_directory_check(contex
     cfg['min_free_gb'] = False
     monkeypatch.setattr(node, 'run', lambda *args: '100 directory')
     node.check_owner_dir_cap(tmp_path, cfg)
+
+
+def _released_for_purge(context, monkeypatch):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    row = node.grant(args, cfg)
+    path = node.Path(row['workdir'])
+    (path / 'evidence.log').write_text('retained for review')
+    node.release(LEASE, cfg)
+    monkeypatch.setattr(node, 'probe', lambda ident: {'lease_id': ident, 'exists': False, 'unit_inactive': True})
+    return cfg, path
+
+
+def test_release_refreshes_generated_marker_and_saves_purge_identity(context, monkeypatch):
+    cfg, path = _released_for_purge(context, monkeypatch)
+    job = node.load_cleanup(LEASE)
+    assert 'released:' in (path / 'OWNER.md').read_text()
+    marker = job['retained_owner_marker']
+    assert marker['inode'] == (path / 'OWNER.md').stat().st_ino
+    assert marker['workdir'] == [path.stat().st_dev, path.stat().st_ino]
+    assert job['result']['released'] is True
+
+
+def test_purge_deletes_only_released_directory_and_keeps_durable_receipt(context, monkeypatch, tmp_path):
+    cfg, path = _released_for_purge(context, monkeypatch)
+    outside = tmp_path / 'keep'
+    outside.mkdir()
+    (outside / 'file').write_text('external')
+    (path / 'external-link').symlink_to(outside, target_is_directory=True)
+    (path / 'hardlink').hardlink_to(outside / 'file')
+    nested = path / 'nested'
+    nested.mkdir()
+    (nested / 'file').write_text('delete')
+    result = node.purge(LEASE, cfg)
+    assert result['purged'] and result['workdir'] == str(path)
+    assert result['purged_at'] == 1000 and result['purge_bytes_freed'] > 0
+    assert result['purge_accounting_complete'] and not path.exists()
+    assert (outside / 'file').read_text() == 'external'
+    assert node.load_cleanup(LEASE)['purge'] == result
+    audit = [json.loads(line) for line in node.LOG.read_text().splitlines()]
+    assert audit[-1]['action'] == 'purge' and audit[-1]['detail'] == result
+    # A replacement at the same name is never a retry target.
+    path.mkdir()
+    (path / 'new').write_text('keep')
+    assert node.purge(LEASE, cfg)['already_purged']
+    assert (path / 'new').read_text() == 'keep'
+
+
+def test_purge_refuses_active_or_unknown_lease(context):
+    cfg, args, _ = context
+    with pytest.raises(node.Refused, match='released lease receipt'):
+        node.purge(LEASE, cfg)
+    node.grant(args, cfg)
+    with pytest.raises(node.Refused, match='active leases'):
+        node.purge(LEASE, cfg)
+    assert node.load(LEASE) is not None
+
+
+def test_purge_refuses_same_device_bind_mount_before_deleting(context, monkeypatch):
+    cfg, path = _released_for_purge(context, monkeypatch)
+    foreign = path / 'foreign'
+    foreign.mkdir()
+    (foreign / 'keep').write_text('must survive')
+    # Simulate the kernel's differing mount ID for a same-device bind mount.
+    # Unprivileged test lanes cannot mount; st_dev alone would miss this case.
+    prefix = r'''import builtins, io, os
+real_open = builtins.open
+def mount_open(name, *args, **kwargs):
+    if isinstance(name, str) and name.startswith('/proc/self/fdinfo/'):
+        fd = name.rsplit('/', 1)[1]
+        if os.readlink('/proc/self/fd/' + fd).endswith('/foreign'):
+            return io.StringIO('mnt_id:\t999999999\n')
+    return real_open(name, *args, **kwargs)
+builtins.open = mount_open
+'''
+    monkeypatch.setattr(node, 'PURGE_IO', prefix + node.PURGE_IO)
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        node.purge(LEASE, cfg)
+    assert 'mount boundary' in exc.value.stderr
+    assert (foreign / 'keep').read_text() == 'must survive'
+    assert (path / 'evidence.log').is_file()
+
+
+@pytest.mark.parametrize('change', ['edited', 'symlink', 'missing', 'replaced-workdir', 'symlink-workdir', 'outside-receipt', 'no-identity'])
+def test_purge_refuses_changed_marker_or_directory(context, monkeypatch, tmp_path, change):
+    cfg, path = _released_for_purge(context, monkeypatch)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'keep').write_text('safe')
+    if change == 'edited':
+        (path / 'OWNER.md').write_text('owner: someone else')
+    elif change == 'symlink':
+        (path / 'OWNER.md').unlink()
+        (path / 'OWNER.md').symlink_to(outside / 'keep')
+    elif change == 'missing':
+        (path / 'OWNER.md').unlink()
+    elif change in ('replaced-workdir', 'symlink-workdir'):
+        old = path.with_name('original')
+        path.rename(old)
+        if change == 'replaced-workdir':
+            path.mkdir()
+            (path / 'OWNER.md').write_bytes((old / 'OWNER.md').read_bytes())
+        else:
+            path.symlink_to(outside, target_is_directory=True)
+    else:
+        job = node.load_cleanup(LEASE)
+        if change == 'outside-receipt':
+            job['row']['workdir'] = str(outside)
+        else:
+            job.pop('retained_owner_marker')
+        node.save_cleanup(LEASE, job)
+    with pytest.raises((node.Refused, subprocess.CalledProcessError)):
+        node.purge(LEASE, cfg)
+    assert path.exists() and (outside / 'keep').read_text() == 'safe'
+    assert not node.load_cleanup(LEASE).get('purge', {}).get('purged')
+
+
+def test_purge_refuses_active_reuse_live_cwd_and_uncertain_slice(context, monkeypatch):
+    cfg, path = _released_for_purge(context, monkeypatch)
+    other = '00000000-0000-4000-8000-000000000001'
+    node.save(other, {'workdir': str(path)})
+    with pytest.raises(node.Refused, match='acquired by an active lease'):
+        node.purge(LEASE, cfg)
+    node.record_path(other).unlink()
+    monkeypatch.setattr(node, 'checkout_busy_processes', lambda _: [123])
+    with pytest.raises(node.Refused, match='live process cwds'):
+        node.purge(LEASE, cfg)
+    monkeypatch.setattr(node, 'checkout_busy_processes', lambda _: [])
+    def uncertain(ident): raise node.Refused('cannot confirm the lease slice is absent')
+    monkeypatch.setattr(node, 'probe', uncertain)
+    with pytest.raises(node.Refused, match='cannot confirm'):
+        node.purge(LEASE, cfg)
+    assert path.exists()
+
+
+def test_purge_refuses_iteration_workspace(context, monkeypatch):
+    cfg, path = _released_for_purge(context, monkeypatch)
+    job = node.load_cleanup(LEASE)
+    job['row']['iteration'] = True
+    node.save_cleanup(LEASE, job)
+    with pytest.raises(node.Refused, match='iteration'):
+        node.purge(LEASE, cfg)
+    assert path.exists()
+
+
+def test_purge_lost_completion_retries_original_inode_with_incomplete_accounting(context, monkeypatch):
+    cfg, path = _released_for_purge(context, monkeypatch)
+    original_run = node.run
+    def lost(*args):
+        result = original_run(*args)
+        if node.PURGE_IO in args and 'remove' in args:
+            raise OSError('lost completion')
+        return result
+    monkeypatch.setattr(node, 'run', lost)
+    with pytest.raises(OSError, match='lost completion'):
+        node.purge(LEASE, cfg)
+    assert not path.exists() and node.load_cleanup(LEASE)['purge']['purged'] is False
+    monkeypatch.setattr(node, 'run', original_run)
+    result = node.purge(LEASE, cfg)
+    assert result['purged'] and result['already_absent']
+    assert not result['purge_accounting_complete']
+
+
+def test_purge_parser_accepts_only_canonical_lease_id():
+    assert node.parser().parse_args(['purge', '--lease-id', LEASE]).lease_id == LEASE
+    for extra in (['--path', '/tmp'], ['--lease-id', '*'], ['--lease-id', LEASE.upper()]):
+        with pytest.raises(SystemExit):
+            node.parser().parse_args(['purge', '--lease-id', LEASE, *extra])

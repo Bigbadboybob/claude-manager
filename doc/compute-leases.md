@@ -15,6 +15,12 @@ Pending legacy grant actions also receive their authoritative reserved cpuset
 at executor poll. Active pre-cutover loose leases are unchanged until they end
 or an operator separately approves rebinding. Release
 with `compute_release`.
+Shells in older sessions can use `scripts/cm-lease-client` without reconnecting:
+`cm-lease-client request --cpus 2 --mem-gb 16 --duration 300 --purpose 'tests'`.
+Its `status`, `extend` and `release` commands accept `--lease-id`; request
+supports `--iteration`, `--fresh` and `--justification`. It recovers only its
+parent CM session identity and checks the daemon's live ping. See the
+[helper and key-install runbook](compute-lease-key-install.md).
 Current pool configuration allows 1800 seconds for the default `burst` class,
 14400 seconds for `long`, and 43200 seconds total across extensions. A 60-minute
 run should request `class="long", duration=3600`; extensions are refused when
@@ -38,9 +44,11 @@ prevent smaller requests from their team from running or count as opposing
 waiters for the team soft cap.
 
 The planning API persists reservations and queues node actions. The separate
-user service on cm-sessions invokes the node script through configured gcloud
-IAP routes. Each pool box may specify `run_argv`, the command arguments before
-gcloud's `--command`; the example uses the same IAP routes as the executor.
+executor service on cm-sessions invokes the node script through configured
+routes. New installations use a dedicated Unix account and `style: "ssh"`
+with its own private key; legacy gcloud IAP routes remain supported for cutover.
+Each pool box may specify `run_argv`, the command arguments before
+gcloud's `--command`; this agent route must not use the executor key.
 The returned prefix uses local Python 3 and quotes each appended job argument
 for the remote command. Callers need Python 3, gcloud and the existing approved
 IAP access. Without `run_argv`, the prefix uses the configured SSH alias.
@@ -114,8 +122,9 @@ This branch does not change `lq`.
 
 Extensions are refused while another session has a queued request that can fit
 the lease's box. The configured total-duration cap is strict in v1;
-longer work must request a fresh lease. The `lucas` Unix account is shared: anyone who can
-use the privileged script can run in or release another known lease ID.
+longer work must request a fresh lease. The `lucas` Unix account is shared: its
+run permission can address any known active lease ID. The dedicated executor
+identity holds management permissions after the separate install.
 Agents must use the prefix for work to be accounted and protected by the slice.
 
 Managed run commands require private PID/mount namespaces and a private proc
@@ -158,14 +167,15 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now cm-lease-reap.timer
 ```
 
-The sudoers entry is `lucas ALL=(root) NOPASSWD: /usr/local/bin/cm-lease *`.
-This grants that shared Unix account access to every `cm-lease` subcommand;
-it does not distinguish individual agents. The deployer must create the
-workdir root first and set each node's `max_slots` to its reviewed pool limit.
-Install `scripts/cm-compute-executor` as `~/.local/bin/cm-compute-executor`
-and `deploy/cm-compute-executor.service` as a user unit. Its private
-environment file supplies `CM_API_URL`, `CM_API_TOKEN`, and
-`CM_COMPUTE_EXECUTOR_CONFIG`. Install the pool JSON on the API host and set
+Review `deploy/cm-lease.sudoers.example`: replace the unrestricted shared-user
+entry with run-only agent access and enumerated management access for the
+dedicated executor. The deployer must create the workdir root first and set
+each node's `max_slots` to its reviewed pool limit. Install the executor using
+`deploy/cm-compute-executor.system.service` and the
+[key-install runbook](compute-lease-key-install.md). Its private environment
+file supplies `CM_API_URL`, `CM_API_TOKEN`, and `CM_COMPUTE_EXECUTOR_CONFIG`.
+The older user unit remains only for a coordinated rollback.
+Install the pool JSON on the API host and set
 `CM_COMPUTE_POOL_CONFIG`. Leave `cutover_ready` false and boxes disabled until
 the freeze and drain checks above have been completed.
 Install the updated node script before the executor: recovery from a lost
@@ -193,15 +203,27 @@ state are retained on the lease row and action history. See
 [checkout cleanup](compute-lease-checkout-cleanup.md) for the durable receipt,
 cwd, inode and symlink guards, delayed retry and accounting semantics.
 
+`sudo -n /usr/local/bin/cm-lease purge --lease-id UUID` is an explicit
+management operation after owner review. It deletes the whole released
+one-off workdir, including retained evidence, and requires the durable release
+receipt plus the matching OWNER.md and directory inode. It accepts no path or
+glob. Active leases, live process cwds, changed markers, symlink workdirs,
+foreign-owned directories, filesystem boundaries and reusable iteration dirs
+are refused. A stopped slice alone does not prove release. Old workdirs with
+no durable release/marker receipt require separate operator review; purge
+cannot infer ownership from their names. Traversal drops to the lease user
+and uses directory descriptors without following symlinks. Receipts remain
+under `/var/lib/cm-lease/checkout-cleanup` and in `/var/log/cm-lease.log`;
+lost-completion retries report incomplete byte accounting rather than claiming
+all freed space was measured. There is no agent sudo or compute MCP purge
+surface, and release never automatically purges retained evidence.
+
 ## Access decisions before widening
 
-- **Separate executor identity:** With Owner approval, provision a distinct
-  executor Unix/IAP identity and access route, give it sudo permission for the
-  management subcommands, and limit agent sudo permission to `cm-lease run`.
-  Update the executor service and route configuration, then verify both that
-  management operations work for the executor and that agents cannot invoke
-  them. This requires an approved identity/key or equivalent access path; it
-  is not installed by this branch.
+- **Separate executor identity:** Code and configuration are prepared; follow
+  the [install runbook](compute-lease-key-install.md) in a separately approved
+  deployment. Nothing has been installed. The d7 IAP/OS Login changes remain
+  [a plan only](d7-lease-access-plan.md).
 - **Separate executor API token:** Introduce a distinct executor credential,
   authenticate `/compute/executor/*` with it rather than the shared planning
   token, provision it only to the executor, and add authorization and rotation
