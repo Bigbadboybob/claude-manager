@@ -365,6 +365,8 @@ impl App {
                     color,
                     pinned,
                     section,
+                    anchor,
+                    anchor_choices,
                     tasks,
                     task_at,
                     active_field,
@@ -377,6 +379,8 @@ impl App {
                         color.as_deref(),
                         *pinned,
                         section.as_deref(),
+                        anchor.as_deref(),
+                        anchor_choices,
                         tasks,
                         *task_at,
                         *active_field,
@@ -1143,6 +1147,8 @@ impl App {
         color: Option<&str>,
         pinned: bool,
         section: Option<&str>,
+        anchor: Option<&str>,
+        anchor_choices: &[(String, String)],
         tasks: &[super::input::WorkspaceTaskEdit],
         task_at: usize,
         active_field: u8,
@@ -1150,7 +1156,7 @@ impl App {
         let width = 60u16.min(area.width.saturating_sub(4));
         // The workspace's task adds its name, lead and default models.
         let conflict = !self.workspace_override_conflicts(workspace_id, section).is_empty();
-        let height = (if tasks.is_empty() { 11u16 } else { 16u16 }).saturating_add(u16::from(conflict));
+        let height = (if tasks.is_empty() { 13u16 } else { 18u16 }).saturating_add(u16::from(conflict));
         let x = (area.width.saturating_sub(width)) / 2;
         let y = (area.height.saturating_sub(height)) / 2;
         let dialog_area = Rect::new(x, y, width, height);
@@ -1199,10 +1205,13 @@ impl App {
                 ),
             ]),
             Line::from(""),
-            self.section_picker_line(if self.sidebar_org_live().is_some() { "Section override (this checkout): " } else { " Section: " }, section, active_field == 3),
+            self.section_picker_line(" Section: ", section, active_field == 3),
+            Line::from(""),
+            Line::from(vec![Span::styled(" Display anchor: ", if active_field == 8 { white } else { dim }),
+                Span::styled(anchor.map_or("Auto", |key| anchor_choices.iter().find(|(k, _)| k == key).map_or("Saved anchor", |(_, label)| label.as_str())), white)]),
             Line::from(""),
         ];
-        if conflict { lines.push(Line::from(Span::styled("This override will appear on the conflict list", Style::default().fg(theme::ATTN)))); }
+        if conflict { lines.push(Line::from(Span::styled("Saved override; workspace stays with its group", Style::default().fg(theme::ATTN)))); }
         if let Some(task) = tasks.get(task_at.min(tasks.len().saturating_sub(1))) {
             let field = |n: u8| if active_field == n { white } else { dim };
             let mut name_line = vec![
@@ -2007,7 +2016,7 @@ impl App {
             };
             let row = tree.as_ref().and_then(|t| t.rows.get(vi));
             let depth = row.map_or(0, |r| r.cells.iter()
-                .filter(|n| matches!(n, super::tree::Node::Member(_) | super::tree::Node::Spawn(_))).count());
+                .filter(|n| matches!(n, super::tree::Node::Workspace(_))).count());
             let section_pad = if let Some(section) = tree.as_ref().and_then(|t| t.row_sections.get(vi)) {
                 if section.is_empty() { "" } else { " " }
             } else { indent(wi) };
@@ -2031,11 +2040,8 @@ impl App {
         };
         // Leader marks: the lead of each task with subtasks, by level.
         let marks = tree.as_ref().map_or_else(HashMap::new, |t| self.leader_marks(&t.org));
-        let org_placement = tree.as_ref().and_then(|_| self.sidebar_org_live()).map(|snap| self.org_placement(snap));
-        let org_marks = self.sidebar_org_live().zip(org_placement.as_ref())
-            .map_or_else(HashMap::new, |(snap, placement)| self.org_member_marks(snap, placement));
-        let org_rows: HashSet<_> = org_placement.as_ref().into_iter()
-            .flat_map(|placement| placement.members.values().flatten().copied()).collect();
+        let org_marks = tree.as_ref().map(|t| &t.org_marks);
+        let org_rows: HashSet<_> = tree.as_ref().into_iter().flat_map(|t| t.session_members.keys().copied()).collect();
         // Owner-led tasks (pinned, or standing in for a division root): their
         // workspace header carries the level's leader mark with Owner's ♔
         // beside it.
@@ -2127,6 +2133,9 @@ impl App {
                     }
                     header_spans.push(Span::raw(initiative_marker));
                     header_spans.push(Span::raw(name));
+                    if tree.as_ref().is_some_and(|t| t.unresolved_anchors.contains(wi)) {
+                        header_spans.push(Span::styled(" · choose display anchor", Style::default().fg(theme::ATTN)));
+                    }
                     if ws_owner_blocked {
                         header_spans.push(super::owner_blocked::owner_tag());
                     }
@@ -2135,6 +2144,10 @@ impl App {
                     }
                     if !tail.is_empty() {
                         header_spans.push(Span::styled(tail, Style::default().fg(theme::DIM)));
+                    }
+                    if tree.as_ref().is_some_and(|t| t.boxed_rows.contains(vi)) {
+                        header_spans.insert(0, Span::styled("│ ", Style::default().fg(theme::HEADER)));
+                        header_spans.push(Span::styled(" │", Style::default().fg(theme::HEADER)));
                     }
                     let header_line = Line::from(header_spans);
 
@@ -2163,7 +2176,11 @@ impl App {
                         Style::default().fg(theme::MUTED)
                     };
 
-                    items.push(ListItem::new(header_line).style(base_style));
+                    let mut lines = vec![header_line];
+                    if tree.as_ref().is_some_and(|t| t.boxed_last.contains(vi)) {
+                        lines.push(Line::from(Span::styled(continuous_team_box_footer(), Style::default().fg(theme::HEADER))));
+                    }
+                    items.push(ListItem::new(lines).style(base_style));
                 }
                 VisualItem::Session(wi, si) | VisualItem::ContinuousTeamSession(wi, si) => {
                     let boxed = matches!(vi, VisualItem::ContinuousTeamSession(..));
@@ -2289,17 +2306,6 @@ impl App {
 
                     let mut spans = if tree.is_some() {
                         let mut spans = tree_prefix(vi, *wi);
-                        if let Some((t, member)) = tree.as_ref().and_then(|t|
-                            t.member_headers.get(&(*wi, *si)).map(|id| (t, id))) {
-                            if t.member_foldable.contains(member) {
-                                let node = super::tree::Node::Member(member.clone());
-                                spans.push(Span::raw(if self.tree_folded(&node) { "▸ " } else { "▾ " }));
-                            }
-                        } else if let Some(key) = tree.as_ref().and_then(|t| t.spawn_headers.get(&(*wi, *si))) {
-                            // A sub-lead: what it spawned nests under it.
-                            let node = super::tree::Node::Spawn(key.clone());
-                            spans.push(Span::raw(if self.tree_folded(&node) { "▸ " } else { "▾ " }));
-                        }
                         spans.push(Span::styled(format!("{} ", indicator), indicator_style));
                         spans
                     } else {
@@ -2311,7 +2317,7 @@ impl App {
                     // The lead of a task with subtasks carries its level's
                     // leader mark in front of its label (app/tree.rs).
                     let mark = if org_rows.contains(&(*wi, *si)) {
-                        org_marks.get(&(*wi, *si)).copied()
+                        org_marks.and_then(|m| m.get(&(*wi, *si))).copied()
                     } else {
                         marks.get(&ts.uid).copied()
                     };
@@ -2337,16 +2343,8 @@ impl App {
                         spans.push(Span::styled(format!("{glyph} "), style));
                     }
                     let mut tail: Vec<Span> = Vec::new();
-                    // A folded sub-lead rolls up what it spawned.
-                    if let Some(key) = tree.as_ref().and_then(|t| t.spawn_headers.get(&(*wi, *si))) {
-                        let rolled = fold_tail(&super::tree::Node::Spawn(key.clone()));
-                        if !rolled.is_empty() { tail.push(Span::styled(rolled, Style::default().fg(theme::DIM))); }
-                    }
                     if let Some(team) = tree.as_ref().and_then(|t| t.team_labels.get(vi)) {
                         tail.push(Span::styled(format!(" · {team}"), Style::default().fg(theme::DIM)));
-                    }
-                    if let Some(checkout) = tree.as_ref().and_then(|t| t.checkout_labels.get(vi)) {
-                        tail.push(Span::styled(format!(" · {checkout}"), Style::default().fg(theme::DIM)));
                     }
                     if owner_blocked {
                         tail.push(super::owner_blocked::owner_tag());
@@ -2489,6 +2487,10 @@ impl App {
                             format!("\u{256d}\u{2500} {}{}", name, paused_suffix),
                             Style::default().fg(theme::HEADER),
                         ));
+                        if tree.as_ref().is_some_and(|t| t.boxed_rows.contains(vi)) {
+                            lead_in.insert(0, Span::styled("│ ", Style::default().fg(theme::HEADER)));
+                            lead_in.push(Span::styled(" │", Style::default().fg(theme::HEADER)));
+                        }
                         lead_in
                     });
                     items.push(ListItem::new(line));
@@ -2593,10 +2595,7 @@ impl App {
                 }
                 VisualItem::OrgHeader { key, depth } => {
                     if let Some((t, label)) = tree.as_ref().and_then(|t| t.org_labels.get(key).map(|label| (t, label))) {
-                        let glyph = if key.starts_with("sidebar:member:") {
-                            let id = &key["sidebar:member:".len()..];
-                            if t.member_foldable.contains(id) { if self.tree_folded(&super::tree::Node::Member(id.into())) { "▸ " } else { "▾ " } } else { "" }
-                        } else if key.starts_with("sidebar:team:") {
+                        let glyph = if key.starts_with("sidebar:team:") {
                             if self.folded_org.contains(key) { "▸ ◆ " } else { "▾ ◆ " }
                         } else { "" };
                         let mut spans = tree_prefix(vi, usize::MAX);

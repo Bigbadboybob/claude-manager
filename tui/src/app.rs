@@ -35,6 +35,7 @@ mod sections;
 mod sidebar_remote;
 use sections::*;
 mod tree;
+mod sidebar_plan;
 
 mod model;
 use model::*;
@@ -431,6 +432,7 @@ pub struct App {
     /// out to loose). Absent = inherit through the task tree. Persisted as
     /// `Manifest::workspace_sections`.
     pub(crate) workspace_sections: HashMap<String, String>,
+    pub(crate) workspace_display_anchors: std::cell::RefCell<HashMap<String, cm_daemon::manifest::WorkspaceDisplayAnchor>>,
     /// Member assignments survive replacing a member's main session.
     pub(crate) member_sections: HashMap<String, String>,
     pub(crate) member_section_migration_done: bool,
@@ -1111,6 +1113,7 @@ impl App {
             last_drawn_cursor: None,
             sections,
             workspace_sections,
+            workspace_display_anchors: std::cell::RefCell::new(manifest.workspace_display_anchors.clone()),
             member_sections: manifest.member_sections.clone(),
             member_section_migration_done: manifest.member_section_migration_done,
             member_section_migration_issues: manifest.member_section_migration_issues.clone(),

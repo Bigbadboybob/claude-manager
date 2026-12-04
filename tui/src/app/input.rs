@@ -132,10 +132,13 @@ pub(super) enum InputMode {
         /// The tasks the workspace row stands for (`App::workspace_tasks`);
         /// empty for a taskless workspace.
         tasks: Vec<WorkspaceTaskEdit>,
+        anchor: Option<String>,
+        anchor_choices: Vec<(String, String)>,
         /// Which of `tasks` the task fields show (←/→ on the Task field).
         task_at: usize,
         /// 0 = name, 1 = color, 2 = pinned, 3 = section; with a task also
-        /// 4 = task name, 5 = lead, 6/7 = default claude/codex model
+        /// 4 = task name, 5 = lead, 6/7 = default claude/codex model;
+        /// 8 = display anchor (also available without a task).
         active_field: u8,
     },
     /// Create (`section_id == None`) or edit a sidebar section: name and
@@ -606,6 +609,7 @@ pub(crate) enum SubmitAction {
         color: Option<String>,
         pinned: bool,
         section: Option<String>,
+        anchor: Option<String>,
         /// Changes to the workspace's tasks (only those that changed).
         tasks: Vec<TaskSettingsSave>,
     },
@@ -737,6 +741,8 @@ pub(crate) struct WorkspaceSettingsMut<'a> {
     pub color: &'a mut Option<String>,
     pub pinned: &'a mut bool,
     pub section: &'a mut Option<String>,
+    pub anchor: &'a mut Option<String>,
+    pub anchor_choices: &'a [(String, String)],
     pub tasks: &'a mut Vec<WorkspaceTaskEdit>,
     pub task_at: &'a mut usize,
     pub active_field: &'a mut u8,
@@ -1549,7 +1555,7 @@ pub(crate) fn handle_workspace_settings(
     };
     // Fields 4-7 (task name, lead, default models) exist only when the
     // workspace has a task.
-    let fields: u8 = if state.tasks.is_empty() { 4 } else { 8 };
+    let fields: &[u8] = if state.tasks.is_empty() { &[0, 1, 2, 3, 8] } else { &[0, 1, 2, 3, 4, 5, 6, 7, 8] };
     let at = (*state.task_at).min(state.tasks.len().saturating_sub(1));
     if matches!(*state.active_field, 6 | 7) {
         if let Some(task) = state.tasks.get_mut(at) {
@@ -1561,11 +1567,11 @@ pub(crate) fn handle_workspace_settings(
     match key.code {
         KeyCode::Esc => InputOutcome::Cancel,
         KeyCode::Tab => {
-            *state.active_field = (*state.active_field + 1) % fields;
+            *state.active_field = fields[(fields.iter().position(|f| f == state.active_field).unwrap_or(0) + 1) % fields.len()];
             InputOutcome::Consumed
         }
         KeyCode::BackTab => {
-            *state.active_field = (*state.active_field + fields - 1) % fields;
+            *state.active_field = fields[(fields.iter().position(|f| f == state.active_field).unwrap_or(0) + fields.len() - 1) % fields.len()];
             InputOutcome::Consumed
         }
         KeyCode::Char(' ') | KeyCode::Right if *state.active_field == 3 => {
@@ -1604,6 +1610,13 @@ pub(crate) fn handle_workspace_settings(
             task.lead = next.checked_sub(1).map(|i| task.lead_choices[i].0.clone());
             InputOutcome::Consumed
         }
+        KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if *state.active_field == 8 => {
+            let n = state.anchor_choices.len() + 1;
+            let at = state.anchor.as_deref().and_then(|key| state.anchor_choices.iter().position(|(k, _)| k == key)).map_or(0, |i| i + 1);
+            let next = if key.code == KeyCode::Left { (at + n - 1) % n } else { (at + 1) % n };
+            *state.anchor = next.checked_sub(1).map(|i| state.anchor_choices[i].0.clone());
+            InputOutcome::Consumed
+        }
         KeyCode::Enter => {
             let mut tasks = Vec::new();
             for task in state.tasks.iter() {
@@ -1631,6 +1644,7 @@ pub(crate) fn handle_workspace_settings(
                 color: state.color.clone(),
                 pinned: *state.pinned,
                 section: state.section.clone(),
+                anchor: state.anchor.clone(),
                 tasks,
             })
         }
@@ -2955,9 +2969,9 @@ impl App {
             let tasks = task_ids.iter().map(|t| self.workspace_task_edit(t)).collect();
             self.input_mode = InputMode::WorkspaceSettings {
                 workspace_id: ws.id.clone(), name: ws.name.clone(), color, pinned: ws.pinned,
-                section: if self.sidebar_org_live().is_some() && self.fallback_only_workspace_sections.contains(&ws.id) {
-                    None
-                } else { self.workspace_sections.get(&ws.id).cloned() },
+                section: self.workspace_sections.get(&ws.id).cloned(),
+                anchor: self.saved_display_anchor_choice(wi),
+                anchor_choices: self.display_anchor_choices(wi),
                 tasks, task_at: 0, active_field: 0,
             };
         }
@@ -4228,11 +4242,15 @@ impl App {
                 color,
                 pinned,
                 section,
+                anchor,
+                anchor_choices,
                 tasks,
                 task_at,
                 active_field,
             } => handle_workspace_settings(
                 WorkspaceSettingsMut {
+                    anchor,
+                    anchor_choices,
                     workspace_id: workspace_id.as_str(),
                     name,
                     color,
@@ -4689,29 +4707,22 @@ impl App {
                     None => self.set_status_msg("Settings saved"),
                 }
             }
-            SubmitAction::SaveWorkspaceSettings { workspace_id, name, color, pinned, section, tasks } => {
+            SubmitAction::SaveWorkspaceSettings { workspace_id, name, color, pinned, section, anchor, tasks } => {
+                if let Some(wi) = self.workspaces.iter().position(|ws| ws.id == workspace_id) {
+                    if self.saved_display_anchor_choice(wi) != anchor {
+                        self.set_display_anchor_choice(&workspace_id, anchor.as_deref());
+                    }
+                }
                 let mut pinned_changed = false;
                 if self.workspaces.iter().any(|w| w.id == workspace_id) {
                     // Sidecar map, not a Workspace field — write it before
                     // the save below so one manifest write carries both.
-                    let keep_fallback = self.sidebar_org_live().is_some()
-                        && self.fallback_only_workspace_sections.contains(&workspace_id) && section.is_none();
-                    if !keep_fallback && self.workspace_sections.get(&workspace_id) != section.as_ref() {
-                        self.fallback_only_workspace_sections.remove(&workspace_id);
-                        self.pending_member_sections.remove(&workspace_id);
-                        let issues = self.workspace_override_conflicts(&workspace_id, section.as_deref());
-                        self.member_section_migration_issues.extend(issues);
-                        self.member_section_migration_issues.sort();
-                        self.member_section_migration_issues.dedup();
+                    self.fallback_only_workspace_sections.remove(&workspace_id);
+                    self.pending_member_sections.remove(&workspace_id);
+                    match section {
+                        Some(sid) => { self.workspace_sections.insert(workspace_id.clone(), sid); }
+                        None => { self.workspace_sections.remove(&workspace_id); }
                     }
-                    if !keep_fallback { match section {
-                        Some(sid) => {
-                            self.workspace_sections.insert(workspace_id.clone(), sid);
-                        }
-                        None => {
-                            self.workspace_sections.remove(&workspace_id);
-                        }
-                    } }
                 }
                 if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) {
                     // An emptied name keeps the old one (matches the old
@@ -7382,6 +7393,8 @@ mod input_handler_tests {
         let mut section: Option<String> = None;
         let outcome = handle_workspace_settings(
             WorkspaceSettingsMut {
+                    anchor: &mut None,
+                    anchor_choices: &[],
                 workspace_id: "ws-0",
                 name: &mut name,
                 color: &mut color,
@@ -7405,6 +7418,8 @@ mod input_handler_tests {
         let mut section: Option<String> = None;
         let outcome = handle_workspace_settings(
             WorkspaceSettingsMut {
+                    anchor: &mut None,
+                    anchor_choices: &[],
                 workspace_id: "ws-0",
                 name: &mut name,
                 color: &mut color,
@@ -7428,6 +7443,8 @@ mod input_handler_tests {
         let mut section: Option<String> = None;
         let outcome = handle_workspace_settings(
             WorkspaceSettingsMut {
+                    anchor: &mut None,
+                    anchor_choices: &[],
                 workspace_id: "ws-3",
                 name: &mut name,
                 color: &mut color,
@@ -7464,6 +7481,8 @@ mod input_handler_tests {
         let mut section: Option<String> = None;
         let outcome = handle_workspace_settings(
             WorkspaceSettingsMut {
+                    anchor: &mut None,
+                    anchor_choices: &[],
                 workspace_id: "ws-0",
                 name: &mut name,
                 color: &mut color,
@@ -8354,6 +8373,8 @@ mod input_handler_tests {
         for code in keys {
             outcome = handle_workspace_settings(
                 WorkspaceSettingsMut {
+                    anchor: &mut None,
+                    anchor_choices: &[],
                     workspace_id: "ws-task",
                     name: &mut name,
                     color: &mut color,
@@ -8374,13 +8395,15 @@ mod input_handler_tests {
     fn workspace_settings_tab_reaches_the_task_fields_only_with_a_task() {
         let (mut at, mut active) = (0usize, 3u8);
         workspace_form(&mut Vec::new(), &mut at, &mut active, &[KeyCode::Tab]);
-        assert_eq!(active, 0, "no task: four fields, wrapping");
+        assert_eq!(active, 8, "no task: display anchor follows the section");
+        workspace_form(&mut Vec::new(), &mut at, &mut active, &[KeyCode::Tab]);
+        assert_eq!(active, 0, "the display anchor wraps to the workspace name");
         let mut tasks = vec![task_edit("t1", "one")];
         let mut active = 3u8;
         workspace_form(&mut tasks, &mut at, &mut active, &[KeyCode::Tab]);
         assert_eq!(active, 4, "the task name follows the section");
-        workspace_form(&mut tasks, &mut at, &mut active, &[KeyCode::Tab; 4]);
-        assert_eq!(active, 0, "eight fields, wrapping");
+        workspace_form(&mut tasks, &mut at, &mut active, &[KeyCode::Tab; 5]);
+        assert_eq!(active, 0, "task fields plus display anchor, wrapping");
     }
 
     #[test]
