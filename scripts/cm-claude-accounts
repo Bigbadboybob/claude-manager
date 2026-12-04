@@ -3462,7 +3462,8 @@ def borrowed_copy_over_cap(hub: Hub, host: str, export: dict,
 
     A borrower can miss a usage poll while still having room.  The lender's
     fresh post-lend reading is useful evidence, but readings from before the
-    lend are deliberately ignored.
+    lend are deliberately ignored.  Projecting an older reading forward at
+    the default burn rate must not override a newer reading that shows room.
     """
     active = export.get("active")
     meta = hub.copies().get(active) or {}
@@ -3484,27 +3485,37 @@ def borrowed_copy_over_cap(hub: Hub, host: str, export: dict,
     if lend_copy_over_cap(borrower_reading, caps, now) \
             and borrower_reading.get("at", 0) >= lent_at:
         return active
+    borrower_at = borrower_reading.get("at") if isinstance(borrower_reading, dict) else None
+    if not isinstance(borrower_at, (int, float)) or borrower_at < lent_at or borrower_at > now \
+            or now - borrower_at > POOL_READING_STALE_SECONDS:
+        borrower_at = None
+
+    def post_lend(reading: object) -> bool:
+        at = reading.get("at") if isinstance(reading, dict) else None
+        return isinstance(at, (int, float)) and lent_at <= at <= now \
+            and now - at <= POOL_READING_STALE_SECONDS
+
     # The copy's lender may be the only host with a fresh reading.  A reading
     # from before the lend says nothing about what the borrower consumed.
+    # Usage only rises within a window, so any post-lend reading at the cap
+    # proves it; a projection is only a guess, so it comes from the newest
+    # reading alone and never overrides the borrower's own newer reading.
+    others = []
     for report_host, report in reports.items():
         if report_host in (POOL, host):
             continue
         account_info = host_accounts(report).get(active)
         reading = account_info.get("reading") if isinstance(account_info, dict) else None
-        if not isinstance(reading, dict) or reading.get("at", 0) < lent_at:
-            continue
-        if lend_copy_over_cap(reading, caps, now):
-            return active
-        if lend_copy_bound_over_cap(reading, caps, now, lent_at):
-            return active
+        if post_lend(reading):
+            others.append(reading)
     cached = load_json(hub.dir / "readings.json").get(active)
-    if isinstance(cached, dict) and cached.get("host") not in (None, host) \
-            and cached.get("at", 0) >= lent_at \
-            and lend_copy_over_cap(cached, caps, now):
+    if isinstance(cached, dict) and cached.get("host") not in (None, host) and post_lend(cached):
+        others.append(cached)
+    if any(lend_copy_over_cap(reading, caps, now) for reading in others):
         return active
-    if isinstance(cached, dict) and cached.get("host") not in (None, host) \
-            and cached.get("at", 0) >= lent_at \
-            and lend_copy_bound_over_cap(cached, caps, now, lent_at):
+    newest = max(others, key=lambda r: r["at"], default=None)
+    if newest is not None and (borrower_at is None or newest["at"] > borrower_at) \
+            and lend_copy_bound_over_cap(newest, caps, now, lent_at):
         return active
     return None
 

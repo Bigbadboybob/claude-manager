@@ -2380,6 +2380,35 @@ class LendCopyTests(HubHarness):
             self.assertEqual(accounts.borrowed_copy_over_cap(h, "borrower", borrower, reports,
                                                              time.time()), "bob-uuid-0000")
 
+    def test_older_lender_projection_does_not_override_fresher_borrower_reading(self):
+        # Live 2026-12-04: the borrower read 94% a minute ago, another holder's
+        # 18-minute-old 94% projected at the default burn rate crossed the 98
+        # cap, and the hub tried to evict a copy that still had room.
+        self.use_remote_holder(accounts.login_fingerprint(self.primary))
+        self.import_copy()
+        self.assertIn("lend", self.lend(self.borrower_export()))
+        borrower = self.borrower_export("bob", ["bob"], week=78)
+        holder = self.remote_holder(week=78, age=1200)
+        now = time.time()
+        with accounts.Hub(self.hub_paths) as h:
+            copies = h.copies()
+            copies["bob-uuid-0000"]["lent_at"] = int(now) - 3600
+            h.save_copies(copies)
+            reports = h.reports()
+            reports["holder"] = {"at": int(now), "export": holder}
+            accounts.atomic_write(h.dir / "readings.json", {})  # only these reports count
+            self.assertIsNone(accounts.borrowed_copy_over_cap(h, "borrower", borrower, reports, now))
+            # The same projection still evicts when the borrower's reading is older.
+            borrower["accounts"]["bob-uuid-0000"]["reading"]["at"] = int(now) - 1800
+            self.assertEqual(accounts.borrowed_copy_over_cap(h, "borrower", borrower, reports, now),
+                             "bob-uuid-0000")
+            # And with no borrower reading the newest other reading decides.
+            borrower["accounts"]["bob-uuid-0000"]["reading"] = None
+            reports["third"] = {"at": int(now),
+                                "export": host_export("third", saved=["bob"],
+                                                      bob=(1, ("weekly_all", None, 70, 86400, True)))}
+            self.assertIsNone(accounts.borrowed_copy_over_cap(h, "borrower", borrower, reports, now))
+
     def remote_holder(self, fingerprint=None, week=20, session=30, age=0):
         exp = host_export("holder", active="bob", saved=["bob"],
                           bob=(age, ("weekly_all", None, week, 86400, True),
