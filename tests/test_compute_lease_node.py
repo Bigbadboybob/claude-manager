@@ -1123,6 +1123,31 @@ def test_purge_refuses_active_or_unknown_lease(context):
     assert node.load(LEASE) is not None
 
 
+def test_purge_refuses_same_device_bind_mount_before_deleting(context, monkeypatch):
+    cfg, path = _released_for_purge(context, monkeypatch)
+    foreign = path / 'foreign'
+    foreign.mkdir()
+    (foreign / 'keep').write_text('must survive')
+    # Simulate the kernel's differing mount ID for a same-device bind mount.
+    # Unprivileged test lanes cannot mount; st_dev alone would miss this case.
+    prefix = r'''import builtins, io, os
+real_open = builtins.open
+def mount_open(name, *args, **kwargs):
+    if isinstance(name, str) and name.startswith('/proc/self/fdinfo/'):
+        fd = name.rsplit('/', 1)[1]
+        if os.readlink('/proc/self/fd/' + fd).endswith('/foreign'):
+            return io.StringIO('mnt_id:\t999999999\n')
+    return real_open(name, *args, **kwargs)
+builtins.open = mount_open
+'''
+    monkeypatch.setattr(node, 'PURGE_IO', prefix + node.PURGE_IO)
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        node.purge(LEASE, cfg)
+    assert 'mount boundary' in exc.value.stderr
+    assert (foreign / 'keep').read_text() == 'must survive'
+    assert (path / 'evidence.log').is_file()
+
+
 @pytest.mark.parametrize('change', ['edited', 'symlink', 'missing', 'replaced-workdir', 'symlink-workdir', 'outside-receipt', 'no-identity'])
 def test_purge_refuses_changed_marker_or_directory(context, monkeypatch, tmp_path, change):
     cfg, path = _released_for_purge(context, monkeypatch)

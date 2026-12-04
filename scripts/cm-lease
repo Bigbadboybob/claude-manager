@@ -515,6 +515,11 @@ path, mode, raw, ident = sys.argv[1:5]
 marker = json.loads(raw)
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 def identity(info): return [info.st_dev, info.st_ino]
+def mount_id(directory):
+    with open('/proc/self/fdinfo/' + str(directory)) as stream:
+        for line in stream:
+            if line.startswith('mnt_id:'): return int(line.split()[1])
+    raise RuntimeError('cannot verify directory mount identity')
 def owned(info):
     if info.st_uid != os.getuid() or info.st_dev != marker['workdir'][0]:
         raise RuntimeError('purge refuses foreign-owned directories or filesystem boundaries')
@@ -540,6 +545,8 @@ try:
             print(json.dumps(dict(complete=True, already_absent=True, freed=0))); sys.exit(0)
     info = os.fstat(root)
     if identity(info) != marker['workdir']: raise RuntimeError('lease workdir identity changed')
+    lease_mount = mount_id(parent)
+    if mount_id(root) != lease_mount: raise RuntimeError('lease workdir is a mount point')
     owned(info)
     fcntl.flock(root, fcntl.LOCK_EX)
     if os.fstat(root).st_nlink == 0:
@@ -557,6 +564,7 @@ try:
                 raise RuntimeError('OWNER.md does not match the release receipt')
     def check(directory):
         owned(os.fstat(directory))
+        if mount_id(directory) != lease_mount: raise RuntimeError('purge crosses a mount boundary')
         for entry in os.listdir(directory):
             st = os.stat(entry, dir_fd=directory, follow_symlinks=False)
             if st.st_dev != info.st_dev: raise RuntimeError('purge crosses a filesystem boundary')
@@ -582,6 +590,7 @@ try:
     def remove(directory, top=False):
         global freed
         owned(os.fstat(directory))
+        if mount_id(directory) != lease_mount: raise RuntimeError('purge crosses a mount boundary')
         # Keep the root marker until all other entries have been removed.
         for entry in sorted(os.listdir(directory), key=lambda n: top and n == 'OWNER.md'):
             st = os.stat(entry, dir_fd=directory, follow_symlinks=False)
