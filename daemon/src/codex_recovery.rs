@@ -36,6 +36,8 @@ impl Config {
 }
 
 const FORK_BIND_SECS: f64 = 30.0;
+const CAPACITY_FAILURE_WINDOW_SECS: f64 = 600.0;
+const CAPACITY_FAILURES_FOR_DOWNGRADE: usize = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,6 +158,20 @@ struct Receipt {
     observed_relay_turn_seq: Option<u64>,
     #[serde(default)]
     model_changes: Vec<ModelChange>,
+    #[serde(default)]
+    capacity_failures: Vec<CapacityFailure>,
+    #[serde(default)]
+    capacity_window_counted_failures: Vec<f64>,
+    #[serde(default)]
+    capacity_window_reset: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CapacityFailure {
+    failure_at: f64,
+    source_transcript: String,
+    same_model_fork_verified: bool,
+    target_transcript: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -186,9 +202,11 @@ fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
     match std::fs::read(path) {
         Ok(bytes) => {
             let receipt: Receipt = serde_json::from_slice(&bytes)?;
-            if !matches!(receipt.version, 1 | 2 | 3 | 4) || !receipt.claimed_at.is_finite()
+            if !matches!(receipt.version, 1 | 2 | 3 | 4 | 5) || !receipt.claimed_at.is_finite()
                 || !(1..=3).contains(&receipt.attempts)
                 || receipt.failure_at.is_some_and(|at| !at.is_finite())
+                || receipt.capacity_failures.iter().any(|f| !f.failure_at.is_finite())
+                || receipt.capacity_window_counted_failures.iter().any(|at| !at.is_finite())
             {
                 return Err(std::io::Error::other("unsupported Codex recovery receipt"));
             }
@@ -212,6 +230,9 @@ pub(crate) fn status(base: &Path, uid: &str) -> Option<serde_json::Value> {
         "requested_model":receipt.requested_model, "model_phase":receipt.model_phase,
         "turn_seq":receipt.turn_seq, "relay_turn_seq":receipt.relay_turn_seq,
         "refusal_reason":receipt.refusal_reason, "observed_relay_turn_seq":receipt.observed_relay_turn_seq,
+        "capacity_failures":receipt.capacity_failures,
+        "capacity_window_counted_failures":receipt.capacity_window_counted_failures,
+        "capacity_window_reset":receipt.capacity_window_reset,
         "model_changes":receipt.model_changes}))
 }
 
@@ -409,7 +430,25 @@ fn confirm_model(target: &Target, receipt: &mut Receipt) -> std::io::Result<bool
     }
     receipt.model_phase = "confirmed".into();
     receipt.current_model = Some(model);
+    receipt.capacity_failures.clear();
+    receipt.capacity_window_reset = true;
     Ok(true)
+}
+
+fn mark_same_model_fork_verified(receipt: &mut Receipt, transcript: &str) -> bool {
+    if receipt.reason != Reason::Capacity || receipt.model_phase == "confirmed" { return false; }
+    let Some(failure_at) = receipt.failure_at else { return false; };
+    if let Some(failure) = receipt.capacity_failures.iter_mut().find(|failure|
+        failure.failure_at == failure_at && failure.source_transcript == receipt.source_transcript)
+    {
+        if failure.same_model_fork_verified && failure.target_transcript.as_deref() == Some(transcript) {
+            return false;
+        }
+        failure.same_model_fork_verified = true;
+        failure.target_transcript = Some(transcript.to_owned());
+        return true;
+    }
+    false
 }
 
 fn model_notice(receipt: &Receipt, limit: u32) -> String {
@@ -424,19 +463,38 @@ fn model_notice(receipt: &Receipt, limit: u32) -> String {
             "owner_locked" => "a later manual model choice is protected",
             "unknown_model" => "unknown model tier",
             "downgrade_unavailable" => "launcher capability unavailable; a normal restart/resume loads the new launcher",
+            "same_model_window" => "not enough earlier verified same-model capacity forks in the rolling window",
+            "not_capacity_failure" => "this failed turn is not a new capacity failure",
             _ => "starting-model or Terra floor",
         };
         format!("model {current} unchanged ({why})")
     };
-    format!(" Capacity recovery attempt {}/{}: {outcome} (started on {starting}). Confirmed model changes persist; no automatic restoration.",receipt.attempts,limit)
+    let times = receipt.capacity_window_counted_failures.iter().map(|at|
+        chrono::DateTime::<chrono::Utc>::from_timestamp(*at as i64, 0)
+            .map(|time| time.format("%H:%M:%SZ").to_string()).unwrap_or_else(|| at.to_string())
+    ).collect::<Vec<_>>().join(", ");
+    let times = if times.is_empty() { "none" } else { times.as_str() };
+    let reset = if receipt.capacity_window_reset { " Window cleared after the confirmed downgrade." } else { "" };
+    format!(" Capacity recovery attempt {}/{}: {outcome} (started on {starting}). Window: {} earlier verified same-model capacity forks in the {:.0}s before this failure; {} required (failure times: {times}).{reset} Confirmed model changes persist; no automatic restoration.",receipt.attempts,limit,
+        receipt.capacity_window_counted_failures.len(),CAPACITY_FAILURE_WINDOW_SECS,CAPACITY_FAILURES_FOR_DOWNGRADE)
 }
 
 fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
     if !target.config.enabled { return Ok(()); }
     let mut previous = None;
     let mut model_changes = Vec::new();
+    let mut capacity_failures = Vec::new();
     if let Some(mut receipt) = load(&target.receipt)? {
-        model_changes = receipt.model_changes.clone();
+        // Late ancestry proof may establish an uncertain same-model fork even
+        // after its bind timeout. Preserve the stopped state and never replay it.
+        if receipt.phase == "stopped" && receipt.reason == Reason::Capacity
+            && (receipt.requested_model.is_none() || receipt.model_phase == "downgrade_unavailable")
+            && target.transcript != receipt.source_transcript
+            && fork_of(&receipt.source_transcript, &target.transcript)
+            && mark_same_model_fork_verified(&mut receipt, &target.transcript)
+        {
+            save(&target.receipt, &receipt)?;
+        }
         if matches!(receipt.phase.as_str(), "claimed" | "submitted" | "write_failed_or_uncertain")
             && target.transcript != receipt.source_transcript
             && fork_of(&receipt.source_transcript, &target.transcript)
@@ -450,6 +508,7 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
             }
             receipt.phase = "forked".into();
             receipt.target_transcript = Some(target.transcript.clone());
+            mark_same_model_fork_verified(&mut receipt, &target.transcript);
             save(&target.receipt, &receipt)?;
             eprintln!("cm-daemon: native Codex recovery fork verified for {} (attempt {})", target.uid, receipt.attempts);
         }
@@ -485,6 +544,8 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
                 save(&target.receipt, &receipt)?;
             }
         }
+        model_changes = receipt.model_changes.clone();
+        capacity_failures = receipt.capacity_failures.clone();
         if receipt.phase != "rearmed" {
             if receipt.phase == "stopped" {
                 stop_and_alert(&target, &mut receipt, "recovery stopped")?;
@@ -550,9 +611,10 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         scanned.insert(target.uid.clone(), (key, false));
         return Ok(());
     }
+    let current_cause = cause.unwrap();
     let cause = if previous.as_ref().is_some_and(|r| r.reason == Reason::Capacity) {
         Reason::Capacity
-    } else { cause.unwrap() };
+    } else { current_cause };
     if cause == Reason::Capacity {
         if attempts >= target.config.limit() {
             if let Some(mut receipt) = previous {
@@ -576,14 +638,32 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
     }
     // Do not wait out a draft: leave the error visible for the operator.
     if target.input.operator_quiet_for().is_some_and(|gap| gap.as_secs() < 2) { return Ok(()); }
-    let requested_model = (cause == Reason::Capacity && !target.owner_locked).then(|| {
+    let mut capacity_window_counted_failures = Vec::new();
+    if current_cause == Reason::Capacity {
+        let Some(failure_at) = target.agent.last_turn.ended_at else { return Ok(()); };
+        capacity_failures.retain(|failure| failure.failure_at >= failure_at - CAPACITY_FAILURE_WINDOW_SECS
+            && failure.failure_at <= failure_at);
+        capacity_window_counted_failures = capacity_failures.iter().filter(|failure|
+            failure.same_model_fork_verified && failure.failure_at < failure_at
+        ).map(|failure| failure.failure_at).collect();
+        if !capacity_failures.iter().any(|failure|
+            failure.failure_at == failure_at && failure.source_transcript == target.transcript)
+        {
+            capacity_failures.push(CapacityFailure { failure_at, source_transcript:target.transcript.clone(),
+                same_model_fork_verified:false, target_transcript:None });
+        }
+    }
+    let candidate = (current_cause == Reason::Capacity && !target.owner_locked).then(|| {
         crate::models::capacity_downgrade(target.model.as_deref()?, target.starting_model.as_deref()?).map(str::to_owned)
     }).flatten();
+    let requested_model = candidate.clone().filter(|_| capacity_window_counted_failures.len() >= CAPACITY_FAILURES_FOR_DOWNGRADE);
     let model_phase = if cause != Reason::Capacity { "not_capacity" } else if requested_model.is_some() { "claimed" } else if target.owner_locked { "owner_locked" }
+        else if current_cause != Reason::Capacity { "not_capacity_failure" }
         else if target.model.as_deref().is_none_or(|m| !crate::models::CODEX_CAPACITY_LADDER.contains(&m))
             || target.starting_model.as_deref().is_none_or(|m| !crate::models::CODEX_CAPACITY_LADDER.contains(&m)) { "unknown_model" }
+        else if candidate.is_some() { "same_model_window" }
         else { "unchanged_floor" };
-    let mut receipt = Receipt { version: 4, source_transcript: target.transcript.clone(),
+    let mut receipt = Receipt { version: 5, source_transcript: target.transcript.clone(),
         claimed_at: now, phase: "claimed".into(), target_transcript: None,
         attempts: attempts + 1, reason: cause, error_kind: target.agent.detail.error_kind.clone(),
         failure_at: target.agent.last_turn.ended_at, alert_reason: None, alert_id: None,
@@ -591,7 +671,8 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         requested_model, model_phase:model_phase.into(), current_model:target.model.clone(),
         starting_model:target.starting_model.clone(), prior_model_source:target.model_source.clone(),
         model_changes, turn_seq:target.agent.turn_seq, relay_turn_seq:target.relay_turn_seq,
-        refusal_reason:None, observed_relay_turn_seq:None };
+        refusal_reason:None, observed_relay_turn_seq:None,
+        capacity_failures, capacity_window_counted_failures, capacity_window_reset:false };
     if let Some(state) = target.state.upgrade() {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         if st.restarting || !st.config.codex_recovery.enabled || crate::handoff::pending(&target.uid)
@@ -830,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn first_capacity_attempt_requests_a_downgrade_and_old_launchers_record_fallback() {
+    fn first_capacity_failure_forks_on_the_same_model_and_records_window_evidence() {
         let d = tempfile::tempdir().unwrap();
         let (mut target, writes) = capacity_fixture(d.path(), "capacity-model-first");
         target.model = Some("gpt-6-astra".into());
@@ -839,11 +920,42 @@ mod tests {
         step(target).unwrap();
         let receipt = submitted(d.path());
         assert_eq!(receipt.attempts, 1);
-        assert_eq!(receipt.requested_model.as_deref(), Some("gpt-6.1-sol"));
+        assert!(receipt.requested_model.is_none());
         assert_eq!(receipt.current_model.as_deref(), Some("gpt-6-astra"));
         assert_eq!(receipt.prior_model_source.as_deref(), Some("explicit"));
-        assert_eq!(receipt.model_phase, "downgrade_unavailable");
+        assert_eq!(receipt.model_phase, "same_model_window");
+        assert!(receipt.capacity_window_counted_failures.is_empty());
+        assert_eq!(receipt.capacity_failures.len(), 1);
+        assert!(!receipt.capacity_failures[0].same_model_fork_verified);
+        assert!(model_notice(&receipt, 3).contains("0 earlier verified same-model"));
         assert!(receipt.model_changes.is_empty(), "unavailable is not a confirmed model change");
+        assert_eq!(writes.lock().unwrap().len(), 2);
+    }
+
+    fn seed_capacity_window(dir: &Path, failure_at: f64, offsets: &[f64]) {
+        let mut receipt = capacity_receipt("rearmed", 1, failure_at - 20.0);
+        receipt.version = 5;
+        receipt.capacity_failures = offsets.iter().enumerate().map(|(index, offset)| CapacityFailure {
+            failure_at:failure_at - offset,
+            source_transcript:format!("source-{index}"), target_transcript:Some(format!("fork-{index}")),
+            same_model_fork_verified:true,
+        }).collect();
+        save(&dir.join("receipt.json"), &receipt).unwrap();
+    }
+
+    #[test]
+    fn old_launchers_fall_back_without_clearing_a_qualifying_window() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, writes) = capacity_fixture(d.path(), "window-legacy");
+        target.model = Some("gpt-6.1-sol".into()); target.starting_model = target.model.clone();
+        seed_capacity_window(d.path(), target.agent.last_turn.ended_at.unwrap(), &[100.0,200.0]);
+        step(target).unwrap();
+        let receipt = submitted(d.path());
+        assert_eq!(receipt.requested_model.as_deref(), Some("gpt-6.1-terra"));
+        assert_eq!(receipt.model_phase, "downgrade_unavailable");
+        assert_eq!(receipt.capacity_window_counted_failures.len(), 2);
+        assert_eq!(receipt.capacity_failures.len(), 3);
+        assert!(!receipt.capacity_window_reset);
         assert_eq!(writes.lock().unwrap().len(), 2);
     }
 
@@ -869,6 +981,7 @@ mod tests {
             if change_daemon_counter { cell.inputs.turn_seq += 1; }
         }
         let failure_at = target.agent.last_turn.ended_at;
+        seed_capacity_window(d.path(), failure_at.unwrap(), &[100.0,200.0]);
         let registry = crate::notifications::directory(d.path(), uid);
         std::fs::create_dir_all(&registry).unwrap();
         let socket = d.path().join("relay.sock");
@@ -986,8 +1099,11 @@ mod tests {
 
     fn failure_at(target: &mut Target, at: f64) {
         target.agent.last_turn.ended_at = Some(at);
-        target.input.test_agent_state().lock().unwrap().inputs.relay.as_mut().unwrap()
-            .last_turn.ended_at = Some(at);
+        let cell = target.input.test_agent_state();
+        let mut cell = cell.lock().unwrap();
+        let relay = cell.inputs.relay.as_mut().unwrap();
+        relay.last_turn.ended_at = Some(at);
+        relay.turn_started_at = Some(at - 1.0);
     }
 
     fn submitted(dir: &Path) -> Receipt {
@@ -1008,6 +1124,203 @@ mod tests {
             phase:phase.into(), target_transcript:Some("fork.jsonl".into()), attempts,
             reason:Reason::Capacity, error_kind:Some("serverOverloaded".into()),
             failure_at:Some(claimed_at-1.0), alert_reason:None, alert_id:None, ..Receipt::default() }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rolling_capacity_episode(offsets: [f64;3], cancel_first: bool, expect_downgrade: bool) -> Vec<Receipt> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let d = tempfile::tempdir().unwrap();
+        let uid = format!("window-{}", uuid::Uuid::new_v4());
+        let ids:Vec<_> = (0..4).map(|_|uuid::Uuid::new_v4().to_string()).collect();
+        let paths:Vec<_> = ids.iter().map(|id|d.path().join(format!("{id}.jsonl"))).collect();
+        std::fs::write(&paths[0], json!({"type":"session_meta","payload":{"id":ids[0]}}).to_string()).unwrap();
+        let server = if expect_downgrade {
+            let registry = crate::notifications::directory(d.path(), &uid);
+            std::fs::create_dir_all(&registry).unwrap();
+            let socket = d.path().join("relay.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            std::fs::write(registry.join("interrupt-control"),
+                json!({"socket":socket,"capacity_fork_override":2}).to_string()).unwrap();
+            let target_thread = ids[3].clone();
+            Some(std::thread::spawn(move || {
+                for action in ["arm","status"] {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream); let mut line=String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let request:serde_json::Value=serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["action"], action);
+                    let reply = if action=="arm" { json!({"status":"armed"}) } else {
+                        json!({"status":"confirmed","model":"gpt-6.1-terra","thread_id":target_thread})
+                    };
+                    writeln!(reader.get_mut(),"{reply}").unwrap();
+                }
+            }))
+        } else { None };
+        let base = crate::agent_state::unix_now() - 1000.0;
+        let mut source=0;
+        let mut model="gpt-6.1-sol".to_owned();
+        let mut claims=Vec::new();
+        for (index, offset) in offsets.into_iter().enumerate() {
+            let failure=base+offset; let claimed=failure+60.0;
+            let (mut target,writes)=capacity_fixture(d.path(), &uid);
+            target.pid=std::process::id() as libc::pid_t;
+            target.transcript=paths[source].to_string_lossy().into_owned();
+            target.model=Some(model.clone()); target.starting_model=Some("gpt-6.1-sol".into());
+            failure_at(&mut target,failure);
+            if cancel_first && index==0 {
+                let now=Instant::now();
+                target.captured=now-std::time::Duration::from_secs(4);
+                target.input.stamp_operator_input_at(now-std::time::Duration::from_secs(3));
+            }
+            step_at(target,claimed).unwrap();
+            let deadline=Instant::now()+std::time::Duration::from_secs(5);
+            let receipt=loop {
+                let receipt=load(&d.path().join("receipt.json")).unwrap().unwrap();
+                if receipt.phase!="claimed" { break receipt; }
+                assert!(Instant::now()<deadline);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert_eq!(receipt.attempts,1,"success rearms the attempt budget, not the window");
+            claims.push(receipt.clone());
+            if cancel_first && index==0 {
+                assert_eq!(receipt.phase,"cancelled_input_or_state_changed");
+                assert!(writes.lock().unwrap().is_empty());
+                assert!(!receipt.capacity_failures[0].same_model_fork_verified);
+            } else {
+                assert_eq!(receipt.phase,"submitted");
+                std::fs::write(&paths[index+1],json!({"type":"session_meta","payload":{
+                    "id":ids[index+1],"forked_from_id":ids[source]}}).to_string()).unwrap();
+                source=index+1;
+                let (mut bound,no_writes)=capacity_fixture(d.path(),&uid);
+                bound.pid=std::process::id() as libc::pid_t;
+                bound.transcript=paths[source].to_string_lossy().into_owned();
+                bound.model=Some(model.clone()); bound.starting_model=Some("gpt-6.1-sol".into());
+                // Verify ancestry while the new frontend is still starting;
+                // the later completed turn below rearms without queuing a wake.
+                bound.agent.state=State::Starting;
+                step_at(bound,claimed+2.0).unwrap();
+                assert!(no_writes.lock().unwrap().is_empty());
+                let verified=load(&d.path().join("receipt.json")).unwrap().unwrap();
+                assert_eq!(verified.phase,"forked");
+                if expect_downgrade && index==2 {
+                    assert!(verified.capacity_failures.is_empty());
+                    assert!(verified.capacity_window_reset);
+                    assert_eq!(verified.capacity_window_counted_failures.len(),2);
+                    assert!(model_notice(&verified,3).contains("Window cleared"));
+                    model="gpt-6.1-terra".into();
+                } else {
+                    assert!(verified.capacity_failures.iter().any(|entry|
+                        entry.failure_at==failure && entry.same_model_fork_verified
+                            && entry.target_transcript.as_deref()==Some(paths[source].to_str().unwrap())));
+                }
+            }
+            let (mut success,_)=capacity_fixture(d.path(),&uid);
+            success.transcript=paths[source].to_string_lossy().into_owned();
+            success.agent.state=State::Idle;
+            success.agent.last_turn.status=Some(TurnStatus::Completed);
+            success.agent.last_turn.ended_at=Some(claimed+3.0);
+            step_at(success,claimed+3.0).unwrap();
+            assert_eq!(load(&d.path().join("receipt.json")).unwrap().unwrap().phase,"rearmed");
+        }
+        assert!(claims[0].requested_model.is_none());
+        assert!(claims[1].requested_model.is_none());
+        assert_eq!(claims[2].requested_model.as_deref(),expect_downgrade.then_some("gpt-6.1-terra"));
+        if let Some(server)=server { server.join().unwrap(); }
+        claims
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn three_capacity_failures_with_success_between_downgrade_on_the_third() {
+        let receipts=rolling_capacity_episode([0.0,200.0,400.0],false,true);
+        assert_eq!(receipts[2].capacity_window_counted_failures.len(),2);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn three_capacity_failures_spanning_eleven_minutes_keep_the_same_model() {
+        let receipts=rolling_capacity_episode([0.0,330.0,660.0],false,false);
+        assert_eq!(receipts[2].capacity_window_counted_failures.len(),1);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_cancelled_fork_does_not_count_toward_the_capacity_window() {
+        let receipts=rolling_capacity_episode([0.0,200.0,400.0],true,false);
+        assert_eq!(receipts[2].capacity_window_counted_failures.len(),1);
+    }
+
+    #[test]
+    fn restart_preserves_verified_window_and_measures_age_from_failure_not_retry_time() {
+        let d=tempfile::tempdir().unwrap();
+        let (mut target,_)=capacity_fixture(d.path(),"window-restart");
+        target.model=Some("gpt-6.1-sol".into()); target.starting_model=target.model.clone();
+        let failure=target.agent.last_turn.ended_at.unwrap();
+        seed_capacity_window(d.path(),failure,&[599.0,598.0]);
+        let persisted=load(&d.path().join("receipt.json")).unwrap().unwrap();
+        assert_eq!(persisted.capacity_failures.len(),2);
+        assert!(persisted.capacity_failures.iter().all(|entry|entry.same_model_fork_verified));
+        step_at(target,failure+CAPACITY_FAILURE_WINDOW_SECS+100.0).unwrap();
+        let receipt=submitted(d.path());
+        assert_eq!(receipt.requested_model.as_deref(),Some("gpt-6.1-terra"));
+        assert_eq!(receipt.capacity_window_counted_failures.len(),2);
+        assert!(!receipt.capacity_window_reset,"unavailable override is not a downgrade");
+    }
+
+    #[test]
+    fn late_ancestry_proof_counts_a_stopped_uncertain_same_model_fork_without_replay() {
+        let d=tempfile::tempdir().unwrap();
+        let source=d.path().join("source.jsonl");
+        let fork=d.path().join("fork.jsonl");
+        std::fs::write(&source,json!({"type":"session_meta","payload":{"id":"source"}}).to_string()).unwrap();
+        std::fs::write(&fork,json!({"type":"session_meta","payload":{"id":"fork","forked_from_id":"source"}}).to_string()).unwrap();
+        let now=crate::agent_state::unix_now();
+        let mut receipt=capacity_receipt("write_failed_or_uncertain",1,now-40.0);
+        receipt.version=5;
+        receipt.source_transcript=source.to_string_lossy().into_owned();
+        receipt.capacity_failures=vec![CapacityFailure { failure_at:receipt.failure_at.unwrap(),
+            source_transcript:receipt.source_transcript.clone(),same_model_fork_verified:false,target_transcript:None }];
+        save(&d.path().join("receipt.json"),&receipt).unwrap();
+        let (mut unbound,writes)=capacity_fixture(d.path(),"window-late-proof");
+        unbound.transcript=receipt.source_transcript.clone();
+        step_at(unbound,now).unwrap();
+        assert_eq!(load(&d.path().join("receipt.json")).unwrap().unwrap().phase,"stopped");
+        assert!(writes.lock().unwrap().is_empty());
+        let (mut bound,writes)=capacity_fixture(d.path(),"window-late-proof");
+        bound.transcript=fork.to_string_lossy().into_owned();
+        bound.agent.state=State::Starting;
+        step_at(bound,now+1.0).unwrap();
+        let verified=load(&d.path().join("receipt.json")).unwrap().unwrap();
+        assert_eq!(verified.phase,"stopped");
+        assert!(verified.capacity_failures[0].same_model_fork_verified);
+        assert_eq!(verified.capacity_failures[0].target_transcript.as_deref(),Some(fork.to_str().unwrap()));
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_qualifying_window_never_bypasses_floor_unknown_model_or_manual_lock() {
+        for (index,(current,starting,locked,phase)) in [
+            ("gpt-6.1-sol","gpt-6-astra",false,"unchanged_floor"),
+            ("gpt-6.1-terra","gpt-6.1-sol",false,"unchanged_floor"),
+            ("gpt-6-luna","gpt-6-astra",false,"unchanged_floor"),
+            ("gpt-6.1-sol","gpt-6.1-sol",true,"owner_locked"),
+            ("custom","gpt-6.1-sol",false,"unknown_model"),
+        ].into_iter().enumerate() {
+            let d=tempfile::tempdir().unwrap();
+            let (mut target,writes)=capacity_fixture(d.path(),&format!("window-floor-{index}"));
+            target.model=Some(current.into()); target.starting_model=Some(starting.into());
+            target.owner_locked=locked;
+            seed_capacity_window(d.path(),target.agent.last_turn.ended_at.unwrap(),&[100.0,200.0]);
+            step(target).unwrap();
+            let receipt=submitted(d.path());
+            assert!(receipt.requested_model.is_none());
+            assert_eq!(receipt.model_phase,phase);
+            assert_eq!(receipt.capacity_window_counted_failures.len(),2);
+            assert_eq!(receipt.capacity_failures.len(),3);
+            assert!(!receipt.capacity_window_reset);
+            assert_eq!(writes.lock().unwrap().len(),2);
+        }
     }
 
     #[test]

@@ -1,16 +1,16 @@
 # Codex capacity downgrade and manual model switching
 
-Status: implemented and validated; defaults confirmed by Swarm-Coord on 2026-12-03 at 21:34Z.
-Base: `ae4af3d102397520ef3c0f9dc42c447157d8cd97` (`origin/main`). No deployment is authorized.
+Status: rolling-window defaults confirmed by Owner via Swarm-Coord on 2026-12-04 at 21:19Z.
+Base: `e63b7ca12d734cbc167635306c72f5de3584103c` (`origin/main`). Activation follows the approved deployment workflow after validation and merge.
 
 ## Confirmed defaults
 
 | Question | Recommended default |
 |---|---|
-| First downgrade | Apply on the **first scheduled capacity recovery attempt**, after the existing 60-second wait. Keep the three-attempt ceiling and 60/180/600-second backoffs measured from each failed turn. |
+| First downgrade | Fork on the same model by default. Downgrade only when the current capacity failure has **at least two earlier capacity failures in the preceding 600 seconds whose same-model recovery forks were verified**. Successful turns between failures do not reset this window. Keep the existing three-attempt ceiling, rearming, 60/180/600-second backoffs, cancellation and uncertain-write handling. |
 | Switch mechanism | Native fork with a model override through the CM-owned Codex relay; keep the pane and CM identity. Do not invent an inline `/fork --model` syntax. See transport details below. |
 | Explicit or Owner launch model | No exemption based on the initial `model_source`: the Owner's capacity rule also covers an explicitly selected launch model. A **later manual model choice** is protected, as described below. |
-| Automatic restoration | None. A successful turn rearms the existing recovery budget, but does not restore the old model or reset the session's starting tier. |
+| Automatic restoration | None. A successful turn rearms the existing recovery budget, but does not restore the old model, reset the session's starting tier, or clear the rolling capacity-failure window. |
 | Visibility | Record old/new/starting model, prior source, attempt and outcome in the receipt; set `model_source=capacity_downgrade` only after the changed model is confirmed. Include the change in the recovery notice and stopped alert. |
 
 ## Ladder and bounds
@@ -51,6 +51,20 @@ starting model, attempt/time and submitted/confirmed/uncertain outcome. Preserve
 `capacity_downgrade` provenance through ordinary respawns instead of erasing it
 to `recorded`. A claimed command is not proof that the model changed.
 
+Keep a per-session rolling capacity-failure log in the recovery receipt across
+successful-turn rearming and brain restarts. Each entry records `failure_at`,
+the source transcript, and whether its same-model fork was verified by ancestry
+to a new target transcript. Cancelled, uncertain and unsubmitted recoveries do
+not count unless their fork is subsequently verified. The current recovery is
+eligible for a model override only if at least two **earlier** verified entries
+fall within 600 seconds measured back from its own `failure_at`, rather than
+from the later retry time. Age out older entries when evaluating a new capacity
+failure. Clear the log only after a downgrade is actually confirmed; preserve
+the counted failure times in that receipt to explain the decision. An unavailable
+launcher, refused arm or unconfirmed model change does not clear the window.
+The bounds use named constants `CAPACITY_FAILURE_WINDOW_SECS` and
+`CAPACITY_FAILURES_FOR_DOWNGRADE` in `daemon/src/codex_recovery.rs`.
+
 ## Transport and older launchers
 
 Official [Codex commands](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
@@ -76,7 +90,8 @@ raw `relay_turn_seq`, bound to the same transcript and failed-turn identity.
 The relay checks its raw counter; submission evidence must match both counters
 and the failure time. Version-4 recovery receipts preserve both requested
 counters, the refusal reason, and the relay's observed counter on a boundary
-refusal. A refused arm sends no `/fork`.
+refusal. Version-5 receipts add the persistent rolling-window history and its
+decision evidence. A refused arm sends no `/fork`.
 The daemon uses exact JSON float parsing so the relay's failure timestamp
 survives the Rust/Python round trip without a one-ULP identity change; the
 failure-time equality guard remains exact.
@@ -123,8 +138,11 @@ change does not set this flag. Initial explicit spawn models remain eligible.
 
 Continue notice: "Capacity recovery attempt N/3: model A → B (started on S).
 Conversation retained; this model change persists. Reconcile prior side effects
-before continuing." If unchanged, name the floor, Owner lock, unknown tier or
-missing launcher capability. Expose the same facts in `codex_recovery` status.
+before continuing. Window: two earlier verified same-model capacity forks in
+the 600 seconds before this failure (failure times: ...); window cleared after
+the confirmed downgrade." If unchanged, report the counted earlier failures
+and their times, the threshold of two, and the window/floor/Owner-lock/unknown-tier
+or missing-launcher reason. Expose the same facts in `codex_recovery` status.
 Keep the existing final Owner alert after exhaustion/uncertain binding, adding
 current/starting model, downgrade history and the stop reason. Do not add
 per-attempt Owner alerts.
@@ -138,6 +156,13 @@ Run Rust tests via `scripts/cm-test-isolated` with a labelled private data-disk
 target, plus non-test `cargo check --workspace` before merging. Python checks on
 CM hosts remain limited to ruff, py_compile and the pyclosure_git walker; any
 needed Python runtime/integration validation must use a booked build/test box.
+
+Window-policy regressions cover three failures inside ten minutes with
+successful turns between them, three failures spanning eleven minutes, a
+cancelled fork that must not count, persistence across a restart, age measured
+from failure time instead of delayed retry time, and the existing ladder/floor
+and manual-choice guards. These rules do not add retries: the thirty-second
+unbound-fork stop and never-replay policy remain in place.
 
 Implementation validation: 115 daemon recovery/model/state guards, 33 Claude
 restart guards, 18 TUI guards, and 62 Python relay/state tests passed. Rust ran
