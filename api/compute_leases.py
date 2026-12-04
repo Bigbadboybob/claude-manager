@@ -437,7 +437,7 @@ async def request_lease(body: LeaseRequest, request: Request):
     owner = body.actor.checked()
     p, boxes = settings()
     if body.priority not in ('v221-gate', 'normal', 'low') or body.lease_class not in ('burst', 'long'):
-        raise HTTPException(422, 'invalid priority or class')
+        raise HTTPException(422, 'invalid priority or class; priority must be v221-gate, normal, or low; class must be burst or long')
     if not body.purpose.strip() or body.duration > p[body.lease_class + '_max_seconds']:
         raise HTTPException(422, 'invalid purpose or duration')
     policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})

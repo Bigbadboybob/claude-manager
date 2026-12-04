@@ -19,6 +19,25 @@ ROOT = Path(__file__).resolve().parents[1]
 PG = Path(os.environ.get('CM_TEST_PG_BIN', '/usr/lib/postgresql/17/bin'))
 
 
+class ComputeRequestValidationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_priority_or_class_lists_allowed_values_before_reserving(self):
+        for priority, lease_class in [('high', 'burst'), ('normal', 'gpu')]:
+            with self.subTest(priority=priority, lease_class=lease_class):
+                body = api.LeaseRequest(
+                    actor=api.Actor(pid='agent:d:booking', daemon_id='d', session_uid='booking'),
+                    cpus=2, mem_gb=16, duration=300, priority=priority,
+                    purpose='unit test', **{'class': lease_class})
+                with patch.object(api, 'settings', return_value=({}, [])), \
+                     patch.object(api, '_pool') as pool:
+                    with self.assertRaises(api.HTTPException) as exc:
+                        await api.request_lease(body, SimpleNamespace())
+                self.assertEqual(exc.exception.status_code, 422)
+                self.assertEqual(exc.exception.detail,
+                    'invalid priority or class; priority must be v221-gate, normal, or low; '
+                    'class must be burst or long')
+                pool.assert_not_called()
+
+
 @unittest.skipUnless((PG / 'initdb').exists(), 'PostgreSQL test binaries required')
 class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
@@ -90,6 +109,19 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         return api.LeaseRequest(actor=api.Actor(pid=f'agent:d:{uid}', daemon_id='d', session_uid=uid),
                                 cpus=2, mem_gb=16, duration=300, priority='normal',
                                 purpose='test a job', **{'class': 'burst'})
+
+    async def test_all_documented_priorities_and_classes_are_accepted(self):
+        for priority in ('v221-gate', 'normal', 'low'):
+            for lease_class in ('burst', 'long'):
+                with self.subTest(priority=priority, lease_class=lease_class):
+                    body = self.body(f'{priority}-{lease_class}')
+                    body.priority, body.lease_class = priority, lease_class
+                    body.purpose = 'EP ruling booking-test: validate accepted values'
+                    lease = await api.request_lease(body, self.request)
+                    self.assertIn(lease['status'], ('granting', 'queued'))
+                    async with self.pool.acquire() as conn:
+                        row = await conn.fetchrow('SELECT priority,class FROM compute_leases WHERE id=$1', lease['lease_id'])
+                    self.assertEqual((row['priority'], row['class']), (priority, lease_class))
 
     async def test_every_new_grant_is_cpu_bound_even_when_caller_requests_loose(self):
         body = self.body('loose')
