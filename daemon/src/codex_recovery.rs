@@ -480,6 +480,16 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
     let mut model_changes = Vec::new();
     let mut capacity_failures = Vec::new();
     if let Some(mut receipt) = load(&target.receipt)? {
+        // Late ancestry proof may establish an uncertain same-model fork even
+        // after its bind timeout. Preserve the stopped state and never replay it.
+        if receipt.phase == "stopped" && receipt.reason == Reason::Capacity
+            && (receipt.requested_model.is_none() || receipt.model_phase == "downgrade_unavailable")
+            && target.transcript != receipt.source_transcript
+            && fork_of(&receipt.source_transcript, &target.transcript)
+        {
+            mark_same_model_fork_verified(&mut receipt, &target.transcript);
+            save(&target.receipt, &receipt)?;
+        }
         if matches!(receipt.phase.as_str(), "claimed" | "submitted" | "write_failed_or_uncertain")
             && target.transcript != receipt.source_transcript
             && fork_of(&receipt.source_transcript, &target.transcript)
@@ -1251,6 +1261,36 @@ mod tests {
         assert_eq!(receipt.requested_model.as_deref(),Some("gpt-6.1-terra"));
         assert_eq!(receipt.capacity_window_counted_failures.len(),2);
         assert!(!receipt.capacity_window_reset,"unavailable override is not a downgrade");
+    }
+
+    #[test]
+    fn late_ancestry_proof_counts_a_stopped_uncertain_same_model_fork_without_replay() {
+        let d=tempfile::tempdir().unwrap();
+        let source=d.path().join("source.jsonl");
+        let fork=d.path().join("fork.jsonl");
+        std::fs::write(&source,json!({"type":"session_meta","payload":{"id":"source"}}).to_string()).unwrap();
+        std::fs::write(&fork,json!({"type":"session_meta","payload":{"id":"fork","forked_from_id":"source"}}).to_string()).unwrap();
+        let now=crate::agent_state::unix_now();
+        let mut receipt=capacity_receipt("write_failed_or_uncertain",1,now-40.0);
+        receipt.version=5;
+        receipt.source_transcript=source.to_string_lossy().into_owned();
+        receipt.capacity_failures=vec![CapacityFailure { failure_at:receipt.failure_at.unwrap(),
+            source_transcript:receipt.source_transcript.clone(),same_model_fork_verified:false,target_transcript:None }];
+        save(&d.path().join("receipt.json"),&receipt).unwrap();
+        let (mut unbound,writes)=capacity_fixture(d.path(),"window-late-proof");
+        unbound.transcript=receipt.source_transcript.clone();
+        step_at(unbound,now).unwrap();
+        assert_eq!(load(&d.path().join("receipt.json")).unwrap().unwrap().phase,"stopped");
+        assert!(writes.lock().unwrap().is_empty());
+        let (mut bound,writes)=capacity_fixture(d.path(),"window-late-proof");
+        bound.transcript=fork.to_string_lossy().into_owned();
+        bound.agent.state=State::Starting;
+        step_at(bound,now+1.0).unwrap();
+        let verified=load(&d.path().join("receipt.json")).unwrap().unwrap();
+        assert_eq!(verified.phase,"stopped");
+        assert!(verified.capacity_failures[0].same_model_fork_verified);
+        assert_eq!(verified.capacity_failures[0].target_transcript.as_deref(),Some(fork.to_str().unwrap()));
+        assert!(writes.lock().unwrap().is_empty());
     }
 
     #[test]
