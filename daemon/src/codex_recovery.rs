@@ -435,15 +435,20 @@ fn confirm_model(target: &Target, receipt: &mut Receipt) -> std::io::Result<bool
     Ok(true)
 }
 
-fn mark_same_model_fork_verified(receipt: &mut Receipt, transcript: &str) {
-    if receipt.reason != Reason::Capacity || receipt.model_phase == "confirmed" { return; }
-    let Some(failure_at) = receipt.failure_at else { return; };
+fn mark_same_model_fork_verified(receipt: &mut Receipt, transcript: &str) -> bool {
+    if receipt.reason != Reason::Capacity || receipt.model_phase == "confirmed" { return false; }
+    let Some(failure_at) = receipt.failure_at else { return false; };
     if let Some(failure) = receipt.capacity_failures.iter_mut().find(|failure|
         failure.failure_at == failure_at && failure.source_transcript == receipt.source_transcript)
     {
+        if failure.same_model_fork_verified && failure.target_transcript.as_deref() == Some(transcript) {
+            return false;
+        }
         failure.same_model_fork_verified = true;
         failure.target_transcript = Some(transcript.to_owned());
+        return true;
     }
+    false
 }
 
 fn model_notice(receipt: &Receipt, limit: u32) -> String {
@@ -486,8 +491,8 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
             && (receipt.requested_model.is_none() || receipt.model_phase == "downgrade_unavailable")
             && target.transcript != receipt.source_transcript
             && fork_of(&receipt.source_transcript, &target.transcript)
+            && mark_same_model_fork_verified(&mut receipt, &target.transcript)
         {
-            mark_same_model_fork_verified(&mut receipt, &target.transcript);
             save(&target.receipt, &receipt)?;
         }
         if matches!(receipt.phase.as_str(), "claimed" | "submitted" | "write_failed_or_uncertain")
