@@ -11109,6 +11109,16 @@ fn start_agent_with_context(
         }
         None => (program, argv_tail),
     };
+    // MCP fixtures use the same thread-local fake-agent seam as workflow
+    // fixtures. Keep argv/config composition above real, but never launch an
+    // installed agent (or its native frontend) when the fixture requested a
+    // deterministic child. Bash keeps its real shell lifecycle.
+    #[cfg(test)]
+    let (final_program, final_argv_tail) = if matches!(p.type_.as_str(), "claude-code" | "codex") {
+        SPAWN_PROGRAM_OVERRIDE.with(|c| c.borrow().clone()).unwrap_or((final_program, final_argv_tail))
+    } else {
+        (final_program, final_argv_tail)
+    };
     let mut argv = Vec::with_capacity(final_argv_tail.len() + 1);
     argv.push(final_program);
     argv.extend(final_argv_tail);
