@@ -208,6 +208,14 @@ impl StderrCompletion {
     }
 }
 
+struct CompleteStderrOnDrop(Arc<StderrCompletion>);
+
+impl Drop for CompleteStderrOnDrop {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 /// How long `SshTunnel::spawn` waits for the local socket to
 /// appear before declaring the tunnel a failure. Matches the
 /// slice plan spec ("~3s").
@@ -982,6 +990,8 @@ impl SshTunnel {
             let t = std::thread::Builder::new()
                 .name("cm-tui-ssh-stderr".to_string())
                 .spawn(move || {
+                    // Also release the waiter on a read error or unwind.
+                    let _complete = CompleteStderrOnDrop(completion);
                     use std::io::BufRead;
                     let reader = std::io::BufReader::new(stderr);
                     for line in reader.lines().map_while(Result::ok) {
@@ -993,7 +1003,6 @@ impl SshTunnel {
                         }
                         buf.push_back(line);
                     }
-                    completion.finish();
                 })?;
             Some(t)
         } else {
