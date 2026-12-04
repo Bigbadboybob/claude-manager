@@ -10382,6 +10382,17 @@ mod tests {
     fn mcp_start_session_detector_spawn_failure_kills_session_and_returns_error() {
         let _g = crate::test_support::env_lock();
         let home = tempfile::tempdir().unwrap();
+        // Reach the injected detector failure on hosts without an installed
+        // Claude CLI. The fixture must spawn successfully before testing its
+        // fail-closed cleanup; no real agent is needed.
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let claude = bin.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let _path = crate::test_support::EnvVarGuard::set("PATH", &path);
         let prev_home = std::env::var_os("HOME");
         std::env::set_var("HOME", home.path());
         let worktree = home.path().join("spawn-fail-wt");
