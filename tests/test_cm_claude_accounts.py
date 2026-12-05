@@ -3647,6 +3647,23 @@ class SweepTests(AutoswitchHarness):
         self.poll()
         self.assertEqual(self.prompted(), ["w1", "w1"])
 
+    def test_a_full_history_does_not_repeat_the_reprompt(self):
+        # The history keeps the newest HISTORY_LIMIT entries. When its oldest entries are
+        # switches, each sweep's own entry pushes one out; the per-switch key must not change
+        # with it, or every check-in re-prompts the same sessions (cm-sessions, 12-05 17:22Z).
+        state = self.state()
+        history = state["history"]
+        start = history[0]["at"] - 3 * 86400
+        old = [{"at": start + i, "event": "switch", "account": "old"} for i in range(accounts.HISTORY_LIMIT)]
+        state["history"] = (old + history)[-accounts.HISTORY_LIMIT:]
+        self.paths.state.write_text(json.dumps(state))
+        self.session("w1", "error", offset=5)
+        self.poll()
+        self.session_error_again("w1")  # the re-prompt hit the limit again
+        self.poll()
+        self.poll()
+        self.assertEqual(self.prompted(), ["w1"])
+
     def session_error_again(self, uid):
         path = self.tdir / f"{uid}.jsonl"
         with open(path, "a") as f:

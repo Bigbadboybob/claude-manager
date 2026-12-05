@@ -2251,8 +2251,10 @@ def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
     for key in [k for k, at in done.items() if now - at > 2 * 86400]:
         del done[key]
     prompted, owner = [], []
-    # Two switches can share a second; the count tells them apart.
-    switch_count = sum(1 for h in state.get("history", []) if h.get("event") == "switch")
+    # Two switches can share a second; the count tells them apart. Count only that
+    # second's switches: they are the newest, so trimming the history never changes it.
+    switch_count = sum(1 for h in state.get("history", [])
+                       if h.get("event") == "switch" and h.get("at") == switched)
     for item in sessions:
         uid = item.get("session_uid")
         key = f"{uid}@{int(switched)}#{switch_count}"
