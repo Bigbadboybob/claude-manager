@@ -135,6 +135,12 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    stderr diagnostic records the unconfirmed count. A monolithic daemon
    retains its original default SIGTERM stop behavior and may lose queued
    audit rows or partial-hour counters on stop; it is the rollback path only.
+   Every checkpoint row records `checkpoint_at`. A writer startup emits
+   `type="coverage_resumed"`, `previous_checkpoint_at` (from the last row,
+   when available) and `started_at`; an aborted restart also emits a resume
+   marker when admission reopens. Observations between the checkpoint and
+   resume timestamps are not recorded. Include every such gap in the week's
+   review; a null previous checkpoint means its boundary is unknown.
 
    Deploy the API's read-only `GET /items/task-object-scope`, then the brain,
    MCP payload and laptop TUI. Item facts share the existing org-cache

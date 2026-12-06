@@ -42,6 +42,7 @@ struct Metrics {
 enum Event {
     Row(Value),
     Drain(SyncSender<()>),
+    Resume,
     #[cfg(test)]
     Flush(SyncSender<()>),
 }
@@ -104,6 +105,7 @@ impl Audit {
                 .name("task-object-audit".into())
                 .spawn(move || {
                     let path = root.join("task-object-scope.jsonl");
+                    coverage_resumed(&path, &metrics);
                     let mut next = Instant::now() + INTERVAL;
                     loop {
                         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -118,6 +120,7 @@ impl Audit {
                                 summary(&path, MAX_BYTES, &metrics, true);
                                 let _ = done.send(());
                             }
+                            Ok(Event::Resume) => coverage_resumed(&path, &metrics),
                             #[cfg(test)]
                             Ok(Event::Flush(done)) => {
                                 let _ = done.send(());
@@ -211,11 +214,19 @@ pub struct DrainGuard {
 }
 impl Drop for DrainGuard {
     fn drop(&mut self) {
-        *self
+        let mut paused = self
             .audit
             .admission
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) -= 1;
+            .unwrap_or_else(|p| p.into_inner());
+        *paused -= 1;
+        if *paused == 0 {
+            if let Some(sender) = self.audit.sender.get() {
+                if sender.try_send(Event::Resume).is_err() {
+                    self.audit.metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
     }
 }
 /// Clone under state, then wait without it. Keep the guard until exec/exit or
@@ -245,6 +256,28 @@ fn complete(metrics: &Metrics, n: u64) -> u64 {
     previous.min(n)
 }
 
+fn coverage_resumed(path: &Path, metrics: &Metrics) {
+    use std::io::BufRead;
+    let previous = std::fs::File::open(path)
+        .ok()
+        .and_then(|file| std::io::BufReader::new(file).lines().last())
+        .and_then(Result::ok)
+        .and_then(|line| serde_json::from_str::<Value>(&line).ok())
+        .and_then(|row| {
+            row["checkpoint_at"]
+                .as_str()
+                .or_else(|| row["previous_checkpoint_at"].as_str())
+                .map(str::to_owned)
+        });
+    let started_at = chrono::Utc::now().to_rfc3339();
+    write(
+        path,
+        &json!({"type":"coverage_resumed", "at":started_at,
+        "started_at":started_at,"previous_checkpoint_at":previous}),
+        MAX_BYTES,
+        metrics,
+    );
+}
 fn summary(path: &Path, max: u64, metrics: &Metrics, partial: bool) {
     let counts = {
         let mut c = metrics.counts.lock().unwrap_or_else(|p| p.into_inner());
@@ -252,11 +285,13 @@ fn summary(path: &Path, max: u64, metrics: &Metrics, partial: bool) {
             .into_values()
             .collect::<Vec<_>>()
     };
-    if !counts.is_empty() {
+    if !counts.is_empty() || partial {
         let agreements = counts.iter().map(|c| c.agreements).sum();
+        let at = chrono::Utc::now().to_rfc3339();
         let ok = write(
             path,
-            &json!({"type":"summary","at":chrono::Utc::now().to_rfc3339(),
+            &json!({"type":"summary","at":at,
+            "checkpoint_at":if partial { Some(&at) } else { None },
             "interval_seconds":if partial { None } else { Some(3600) },"partial":partial,"counts":counts,
             "dropped_total":metrics.dropped.load(Ordering::Relaxed),
             "write_errors_total":metrics.write_errors.load(Ordering::Relaxed)}),
@@ -321,7 +356,11 @@ mod tests {
         }
         audit.flush();
         let path = dir.path().join("task-object-scope.jsonl");
-        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            1,
+            "only the writer coverage marker, no per-agreement rows"
+        );
         assert_eq!(
             audit.health()["counts"][0]["no_item_fallback_agreements"],
             1000
@@ -329,8 +368,8 @@ mod tests {
         summary(&path, MAX_BYTES, &audit.metrics, false);
         summary(&path, MAX_BYTES, &audit.metrics, false);
         let rows = std::fs::read_to_string(path).unwrap();
-        assert_eq!(rows.lines().count(), 1);
-        let value: Value = serde_json::from_str(rows.trim()).unwrap();
+        assert_eq!(rows.lines().count(), 2);
+        let value: Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
         assert_eq!(value["type"], "summary");
         assert_eq!(value["counts"][0]["agreements"], 1000);
     }
@@ -373,7 +412,7 @@ mod tests {
         assert!(guard.completed);
         assert_eq!(audit.health()["undurable"], 0);
         let rows = std::fs::read_to_string(dir.path().join("task-object-scope.jsonl")).unwrap();
-        assert_eq!(rows.lines().count(), 2);
+        assert_eq!(rows.lines().count(), 3);
         let summary: Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
         assert_eq!(summary["counts"][0]["no_item_fallback_agreements"], 1);
         assert_eq!(summary["partial"], true);
@@ -381,6 +420,44 @@ mod tests {
         audit.observe(dir.path(), "update_task", "native", true, None);
         assert!(audit.quiesce(Duration::from_secs(1)).completed);
         assert_eq!(audit.health()["dropped"], 0);
+    }
+    #[test]
+    fn new_writer_records_previous_checkpoint_and_its_coverage_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Arc::new(Audit::default());
+        old.observe(dir.path(), "update_task", "native", true, None);
+        let stopped = old.quiesce(Duration::from_secs(1));
+        assert!(stopped.completed);
+        let path = dir.path().join("task-object-scope.jsonl");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let checkpoint: Value = serde_json::from_str(before.lines().last().unwrap()).unwrap();
+        assert!(checkpoint["checkpoint_at"].is_string());
+        let new = Audit::default();
+        new.observe(dir.path(), "update_task", "native", true, None);
+        new.flush();
+        let after = std::fs::read_to_string(&path).unwrap();
+        let resumed: Value = serde_json::from_str(after.lines().last().unwrap()).unwrap();
+        assert_eq!(resumed["type"], "coverage_resumed");
+        assert_eq!(
+            resumed["previous_checkpoint_at"],
+            checkpoint["checkpoint_at"]
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(resumed["started_at"].as_str().unwrap()).unwrap()
+                >= chrono::DateTime::parse_from_rfc3339(
+                    checkpoint["checkpoint_at"].as_str().unwrap()
+                )
+                .unwrap()
+        );
+        drop(stopped);
+        old.flush();
+        let after_abort = std::fs::read_to_string(&path).unwrap();
+        let resumed: Value = serde_json::from_str(after_abort.lines().last().unwrap()).unwrap();
+        assert_eq!(resumed["type"], "coverage_resumed");
+        assert_eq!(
+            resumed["previous_checkpoint_at"],
+            checkpoint["checkpoint_at"]
+        );
     }
     #[test]
     fn checkpoint_releases_state_mutex_while_waiting_for_writer() {

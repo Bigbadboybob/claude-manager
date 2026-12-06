@@ -325,7 +325,8 @@ mod tests {
         std::fs::read_to_string(root.join("task-object-scope.jsonl"))
             .unwrap_or_default()
             .lines()
-            .map(|s| serde_json::from_str(s).unwrap())
+            .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+            .filter(|row| row.get("old_answer").is_some())
             .collect()
     }
 
