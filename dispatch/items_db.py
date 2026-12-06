@@ -180,6 +180,7 @@ def _item_from_row(row) -> Item:
         group_id=_str_or_none(row.get("group_id")), team_id=_str_or_none(row.get("team_id")),
         task_id=_str_or_none(row.get("task_id")), link_archived_at=row.get("link_archived_at"),
         description=row.get("description"), description_rev=row.get("description_rev") or 0,
+        parent_task_id=_str_or_none(row.get("parent_task_id")),
     )
     # A placed item shows its task's title and description: one copy (§7.1).
     if it.task_id and row.get("task_name") is not None:
@@ -207,7 +208,7 @@ async def _load_items(conn, board_id: str, extra_ns=(), *, archived: bool = Fals
                  JOIN item_deps d ON d.blocker_id = i.id
                  JOIN base b ON b.id = d.item_id)
            SELECT r.*, t.name AS task_name, t.description AS task_description,
-                  t.description_rev AS task_description_rev
+                  t.description_rev AS task_description_rev, t.parent_task_id
              FROM rows r LEFT JOIN tasks t ON t.id = r.task_id""",
         uuid.UUID(board_id), list(extra_ns), archived,
     )

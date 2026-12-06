@@ -2419,6 +2419,15 @@ pub fn rpc_register_agent_subtask(
     worktree_path: Option<&Path>,
     workspace_kind: Option<&str>,
 ) -> anyhow::Result<()> {
+    rpc_register_agent_subtask_with_item(daemon_socket, operator_token_id, task_id,
+        parent_task_id, workspace_id, worktree_path, workspace_kind, None, None).map(|_| ())
+}
+
+pub fn rpc_register_agent_subtask_with_item(
+    daemon_socket: &Path, operator_token_id: &str, task_id: &str,
+    parent_task_id: &str, workspace_id: &str, worktree_path: Option<&Path>,
+    workspace_kind: Option<&str>, caller_uid: Option<&str>, create_options: Option<&serde_json::Value>,
+) -> anyhow::Result<serde_json::Value> {
     let req = Request {
         id: next_request_id(),
         caller: Caller::operator(operator_token_id),
@@ -2430,9 +2439,21 @@ pub fn rpc_register_agent_subtask(
             "worktree_path": worktree_path.map(|p| p.display().to_string()),
             // doc/org-model.md §12; an older daemon ignores it.
             "workspace_kind": workspace_kind,
+            "caller_uid": caller_uid,
+            "create_options": create_options,
         }),
     };
-    rpc_round_trip(daemon_socket, &req).map(|_| ())
+    // Placement makes several bounded API calls; item launch also mints a
+    // checkout and starts an agent. The ordinary five-second RPC budget is
+    // too short, and a timeout can hide an accepted worker.
+    let timeout = match create_options {
+        Some(options) if options["launch"] == true => Duration::from_secs(240),
+        Some(_) => Duration::from_secs(45),
+        None => DEFAULT_RPC_READ_TIMEOUT,
+    };
+    let response = rpc_round_trip_with_read_timeout(daemon_socket, &req, timeout)?;
+    if let Some(error) = response.error { anyhow::bail!("{}", error.message); }
+    Ok(response.result.unwrap_or_default())
 }
 
 /// `session.rotate_transcript` (#24): move a Claude session to a fresh
@@ -3637,6 +3658,21 @@ while True:
                 Some(std::path::PathBuf::from("/tmp/wt-sub")),
             );
         }
+        stop_test_daemon(&socket, stop, handle);
+    }
+
+    #[test]
+    fn rpc_register_agent_subtask_item_options_and_result_cross_the_wire() {
+        let (socket, _dir, state, stop, handle) = start_test_daemon("ws-subtask-item");
+        let result = rpc_register_agent_subtask_with_item(
+            &socket, "op-register", "child", "parent", "ws-child",
+            Some(Path::new("/tmp/child")), Some("ephemeral"), Some("caller"),
+            Some(&serde_json::json!({"name":"child","place":false,"launch":true})),
+        ).expect("registration retains task despite launch opt-out");
+        assert_eq!(result["item"], serde_json::Value::Null);
+        assert_eq!(result["launched"], false);
+        assert!(result["launch_warning"].as_str().unwrap().contains("place=false"));
+        assert_eq!(state.lock().unwrap().bindings["child"], "ws-child");
         stop_test_daemon(&socket, stop, handle);
     }
 

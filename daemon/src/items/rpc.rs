@@ -1116,6 +1116,26 @@ fn item_place(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, params: &Value) -> Rpc
     })
 }
 
+/// Shared post-create placement for the daemon and TUI registration routes.
+/// Read the actual parent's live link without resolving/creating a default board.
+pub(crate) fn place_subtask(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, task: &str) -> RpcResult {
+    require_task_scope(state, ctx, task)?;
+    let parent = ctx.api.get(&format!("/tasks/{task}/parent-item"), &[])?;
+    let Some(reference) = parent["item"]["board"].as_str() else {
+        return Ok(json!({"item": null}));
+    };
+    let params = json!({"board": reference});
+    let board = resolve_board(ctx, &params)?;
+    authorize_edit(ctx, &params, &board)?;
+    let placed = ctx.api.post(&format!("/tasks/{task}/inherit-item"),
+        &json!({"actor": ctx.actor(), "board": reference}))?;
+    if placed["item"].is_null() {
+        return Ok(json!({"item": null}));
+    }
+    Ok(json!({"item": {"board": placed["board"], "n": placed["n"]},
+              "placement_warnings": placed["warnings"]}))
+}
+
 fn item_unplace(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, params: &Value) -> RpcResult {
     let task = params.get("task_id").or_else(|| params.get("task")).and_then(Value::as_str)
         .filter(|t| !t.trim().is_empty())

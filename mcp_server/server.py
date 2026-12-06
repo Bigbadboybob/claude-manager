@@ -5024,10 +5024,11 @@ def create_subtask(
     model: str | None = None,
     model_engine: str | None = None,
     effort: str | None = None,
+    place: bool = True,
+    launch: bool = False,
 ) -> dict:
-    """Create a subtask under your current task. Creates the task (and,
-    in branch mode, its worktree) and STOPS — nothing is running until
-    you `start_session` on it.
+    """Create a subtask and inherit its parent's live board item placement.
+    Nothing is spawned unless launch=True.
 
     The new task gets `parent_task_id` set to your task. You must have
     a bound task (workflow- or planning-launched session). Taskless
@@ -5070,17 +5071,28 @@ def create_subtask(
             (`metadata.efforts.<engine>`): "low" | "medium" | "high" |
             "xhigh" | "max" (claude only). Same slot rule as `model`; an
             effort alone needs `model_engine`.
+        place: Default True. If your actual parent task has a live item,
+            place the subtask on that board in the same group/epic, active,
+            with you as owner and your member_id on the hold. False opts out.
+            No live parent item means item:null; no board is guessed.
+        launch: Default False. Spawn an assistant through start_session(item=)
+            using the item's brief and a member stream checkout. The legacy
+            task/worktree fields still describe the created task's checkout;
+            worker describes the assistant's separate checkout. Placement or
+            launch refusal returns a warning while retaining the created task.
 
     Returns: {"task_id": "<uuid>", "worktree_path": "<absolute path>",
     "base_sha": "<commit sha the checkout sits on, or null>",
-    "launched": false}. `launched` is always false — this tool never
-    spawns a session; call `start_session(task_id=<task_id>, prompt=...)`
-    next to actually put an agent on it.
+    "launched": false, "item": {"board": "...", "n": 1} or null}.
+    launch=True also returns session_uid and worker on success. Holder changes
+    are only the caller's owner hold; launching does not transfer it.
 
     """
     params: dict = {
         "name": name,
         "worktree_mode": worktree_mode,
+        "place": place,
+        "launch": launch,
     }
     if prompt:
         params["prompt"] = prompt
@@ -5094,7 +5106,16 @@ def create_subtask(
         params["effort"] = effort.strip()
     if model_engine:
         params["model_engine"] = model_engine
-    result = control_client.call("create_subtask", params)
+    # Leave room for task checkout creation, placement and optional stream mint.
+    result = control_client.call("create_subtask", params, timeout=360.0 if launch else 180.0)
+    if isinstance(result, dict) and "item" not in result:
+        result["item"] = None
+        result["placement_warning"] = (
+            "legacy create_subtask: this serving host predates subtask item placement; "
+            "the task was created with the existing checkout behavior. Update the brain "
+            "and TUI for placement and launch support."
+            + (" launch=True was ignored; no worker was started." if launch else "")
+        )
     # Version skew: a daemon predating `base` deserializes params
     # leniently, so it would ignore the argument and cut from the
     # parent's branch WITHOUT saying so. `base_sha` ships in the same

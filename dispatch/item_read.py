@@ -88,7 +88,7 @@ async def read(pool, ref, n, *, task_id=None, section="summary", field=None, ind
                 raise ItemsError(404, "not_found", "board not found")
             # Read a single indexed item, including closed and archived items.
             row = await conn.fetchrow("""
-                SELECT i.id, i.number, i.status, i.task_id, i.group_id, i.team_id,
+                SELECT i.id, i.number, i.status, i.task_id, t.parent_task_id, i.group_id, i.team_id,
                        i.link_archived_at, i.description_rev, i.check_back_at, i.eta_at,
                        i.waiting_set_at, i.actionable_at, i.launched_at, i.touched_at,
                        i.closed_at, i.archived_at,
@@ -136,7 +136,7 @@ async def read(pool, ref, n, *, task_id=None, section="summary", field=None, ind
                          "touched_at", "closed_at", "archived_at", "link_archived_at")}
                 item["n"] = item.pop("number")
                 item["group"] = row["grp"]
-                for key in ("task_id", "group_id", "team_id"):
+                for key in ("task_id", "parent_task_id", "group_id", "team_id"):
                     item[key] = str(row[key]) if row[key] else None
                 item["description_rev"] = row["effective_description_rev"]
                 item["truncated"] = {key: bool(row[key + "_truncated"])

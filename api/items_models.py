@@ -146,6 +146,12 @@ class PlaceBody(_Strict):
     team: Short | None = None
 
 
+class SubtaskItemBody(_Strict):
+    actor: AttributedActor
+    # The board the daemon authorized; rechecked against the live parent link.
+    board: Short
+
+
 class UnplaceBody(_Strict):
     actor: Actor
     reason: Reason | None = None

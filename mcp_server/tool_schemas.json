@@ -748,6 +748,9 @@
     "effort": {
      "type": "string"
     },
+    "launch": {
+     "type": "boolean"
+    },
     "model": {
      "type": "string"
     },
@@ -756,6 +759,9 @@
     },
     "name": {
      "type": "string"
+    },
+    "place": {
+     "type": "boolean"
     },
     "project": {
      "type": "string"
