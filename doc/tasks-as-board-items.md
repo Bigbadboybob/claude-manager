@@ -1,9 +1,11 @@
 # Tasks become board items only (S8)
 
-Status: design draft, 2026-11-25 (Swarm-Coord). Follows
+Status: design draft, 2026-11-25 (Swarm-Coord); re-checked against main
+55729fad on 2026-12-06 (S8-Lead, who owns it from now). Follows
 [one-session-hierarchy.md §9](one-session-hierarchy.md#9-after-this-tasks-become-board-items-only)
 and closes org-model close-out piece 5 (S7–S8,
-[org-model.md](org-model.md) §13). Nothing here is built yet.
+[org-model.md](org-model.md) §13). Steps 1–5 below are not built yet; §7
+has the plan and its owner.
 
 ## 1. Where we are
 
@@ -12,16 +14,30 @@ The one-session hierarchy shipped (98e77d55, then reassign in fa72f402 on
 org chart: member, manager, spawner. `session_scope = "manager_chain"` is the
 default on every host, and `task_tree` is the rollback.
 
-What still ties a session to a task is plumbing:
+What still ties a session to a task is plumbing (re-checked 2026-12-06):
 
 | Link | Used for today | Code |
 |---|---|---|
-| Task row → worktree | `start_session(task_id=…)`, `create_subtask` branch mode and `fork_session(task_name=…)` mint `cm-sub/<slug>-<task7>` | `daemon/src/worktree.rs::mint_task_worktree*` |
+| Task row → worktree | `start_session(task_id=…)`, `create_subtask` branch mode, `fork_session(task_name=…)` and `item_resolve(action="launch", task_id=…)` mint `cm-sub/<slug>-<task7>`. No `cm-ws/` branch exists yet | `daemon/src/worktree.rs::mint_task_worktree*` (:565–611) |
 | Task row → brief | Prompt auto-delivery when `task_id` is explicit and `prompt` is empty | `mcp_start_session` (`prompt_source="task"`) |
-| `agent_task_edges` | Lets a proposer spawn on the task it filed. The rollback scope's descendant check | `daemon/src/state.rs`, `control/auth.rs` |
-| Task-bound workspace | Reaped-worktree self-heal, terminal-task sweep (rollback mode only), Alt+d cleanup | `worktree::ensure_worktree_materialized`, `terminal_sweep.rs` |
-| Task sub-view | A second sidebar layout grouped by `parent_task_id` | `tui/src/app/tree.rs` |
-| Task-object auth | `update_task`, `create_subtask` and `mark_subtask_done` stay task-scoped in both modes | `control/auth.rs` |
+| `agent_task_edges` | Lets a proposer spawn on the task it filed, and keeps a just-made subtask authorized before the TUI's tree push lands. The rollback scope's descendant check | `daemon/src/state.rs`, `control/auth.rs:123` (`task_in_scope`), `control/methods.rs:4527–4648`, `:12106–12266` |
+| Task-bound workspace | Reaped-worktree self-heal and Alt+d cleanup. The terminal-task sweep closes sessions only under the `task_tree` rollback; under `manager_chain` it logs the sessions it keeps (`terminal_sweep.rs:223`), and `mark_subtask_done` returns `left_running` | `worktree::ensure_worktree_materialized` (:1196), `terminal_sweep.rs`, `methods.rs::sweep_task_sessions_scoped` |
+| Task sub-view | **Changed since the draft.** Since 2026-12-04 (328b9ff7) the "Task" value of Alt+v is the Workspaces tree, placed by workspace anchors (member, then spawner); task parentage no longer places blocks (doc/sidebar-sections.md). Two task-tree readers remain: leader marks and Owner's ♔ fall back to `OrgIndex` (`parent_task_id` depth and live reports) when the org isn't live, and F6 task/worker nodes use `OrgIndex::has_reports` | `tui/src/app/tree.rs:105–135, 836–949`, `draw.rs:2042–2051`, `orgchart.rs:919–923`, `sidebar_plan.rs` |
+| Task-object auth | `update_task`, `create_subtask`, `list_subtasks`, `set_subtask_status` and `mark_subtask_done` stay task-scoped in both modes | `control/auth.rs` |
+
+Already in place that the steps build on:
+
+- **Item launch.** `item_resolve(action="launch")` spawns a worker with the
+  item as its prompt and makes it the holder, in the caller's checkout or in a
+  named task's minted worktree (`daemon/src/items/rpc.rs::launch`, :665).
+- **Spawn-time setup (#28).** `start_session(name=, channels=, board=,
+  group=, epic=, items=, poc_of=, hire=)` runs with the caller's authority
+  before the child's first message (`daemon/src/spawn_setup.rs`).
+- **Workspace kinds.** Workspaces carry `org.workspace_kind`
+  (`home` / `stream` / `ephemeral`, else unclassified) and the lifecycle guard
+  honours it (`daemon/src/lifecycle_guard.rs:36`).
+- **Org stamps.** `assistants::stamp_spawn` and `fork_org` stamp member and
+  `acting_as` at spawn (`daemon/src/assistants.rs:233, 251`).
 
 ## 2. End state
 
@@ -50,14 +66,23 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    or the item holder's for a lead acting on its own board. The branch is
    `cm-ws/<handle>-<ws7>`, cut from the repo the item's project names. The
    brief comes from the item description. `task_id=` keeps working unchanged.
-   The result reports `workspace_kind` and `item`.
+   The result reports `workspace_kind` and `item`. `item_resolve(action=
+   "launch")` uses the same path instead of a task worktree. This is also
+   org-model S6's "member workspace records and `cm-ws/` branches;
+   `start_session(item=…)`" (close-out 4), and it reads the member at spawn
+   time (§5, mid-operation spawns).
 2. **`create_subtask` → item.** Branch mode creates an item under the
    parent's item (`part_of`) and, if asked, an assistant with a `stream`
    checkout. The task row is written through the existing adapter, so old
    clients and the Planning view still see it (§16.1 "adapter for old clients").
-3. **Task sub-view as filter.** Alt+v cycles Status → Org, and the old Task
-   layout goes. `/` or a picker selects an item or task and dims every row
-   that doesn't hold it. This is a laptop TUI release only.
+3. **Task sub-view as filter.** The task layout itself is already gone (the
+   Workspaces tree, 328b9ff7). What is left: a filter in the Workspaces and
+   Team views, where `/` or a picker selects an item or task and dims every
+   row that doesn't hold it or didn't work on it; the Alt+v label reads
+   "Workspaces" instead of "Task" (the persisted `"task"` value stays, so old
+   settings load); leader marks, Owner's ♔ and F6 leads read only org facts,
+   and the `OrgIndex` task-depth fallback is removed (§1). This is a laptop
+   TUI release only.
 4. **Item-scoped auth.** `update_task`, `mark_subtask_done` and
    `set_subtask_status` authorize on item holder, manager chain or board admin,
    and log where the old task check would have answered differently (shadow).
@@ -101,3 +126,52 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    fallback beside the filter?
 3. Is "a week of clean shadow logs, then Owner's go" the right gate for
    step 5, the same as S7?
+
+Swarm-Coord put these to Owner on 2026-12-06. Until Owner answers, the work
+proceeds on these defaults, each cheap to change before its step merges:
+(1) holder; (2) the Workspaces tree stays one more release beside the filter
+(nothing to remove now that the task layout is gone, §3 step 3); (3) yes.
+
+## 7. Plan (2026-12-06)
+
+Owner restarted this work on 2026-12-06 with a dedicated owner, S8-Lead
+(report to Swarm-Coord). Org-model close-out 3 (S5 profiles and `who`, board
+item #97) and close-out 4 (S6 members survive replacement, #98) ride with it:
+step 1 is S6's `cm-ws/` and `start_session(item=…)`, and step 4's holder
+check reads S6's member holds once they land.
+
+What close-out 3 and 4 still need (audit of main 55729fad):
+
+- **S5 (#97).** Profiles are hand-set only (`title`, `mandate`,
+  `focus_pinned`, `focus_note`; `dispatch/org_db.py:285` leaves `focus`
+  "derived from S5"). Missing: the derived profile (focus, past work from
+  items, epics, receipts, `report_done`, commits and tags), staleness
+  display, `who` and `org(view="directory")`, and F6's `/topic` highlight
+  (F6 `/` matches labels and handles only).
+- **S6 (#98).** Holds are still keyed by session pid (`item_holders`
+  primary key `(item_id, pid)`; `member_id` columns exist but stay unfilled),
+  and so are pushes, board orchestrator/steward and gate grantor/editor
+  allowlists. `rebind_main` hands holds over by hand. Missing: incarnations
+  on spawn, revive and Fresh fires; `occupancy_v1` fencing; member-keyed
+  holds with every consumer switched together; push retargeting; `@handle`
+  → the member's main session; the handover checklist; `cm-ws/` workspaces.
+  `start_session(hire=…)` is built.
+
+Lanes. Every lane is a Codex Sol worker in its own worktree; tests run on a
+compute lease; S8-Lead reviews and merges to main. Start times depend on
+Codex capacity on cm-sessions, which is thin until 2026-12-10 07:30Z.
+
+| Lane | Work | Start | Merged by |
+|---|---|---|---|
+| A | Step 1: `start_session(item=N)`, `fork_session(item=N)`, `item_resolve` launch on the same path; member workspace records and `cm-ws/<handle>-<ws7>` | 12-06 evening | 12-07 12:00Z |
+| B | Step 4: item-scoped auth for `update_task`, `mark_subtask_done`, `set_subtask_status`, in shadow, with a difference log | 12-06 evening | 12-07 06:00Z |
+| C | S6 (#98): incarnations and fencing, member-keyed holds with all consumers, push retargeting, `@handle`, handover checklist | 12-07 morning | 12-08 18:00Z |
+| D | S5 (#97), agent side: derived profiles, staleness, `who`, `org(view="directory")` | 12-07 morning | 12-08 12:00Z |
+| A (again) | Step 2: `create_subtask` → item, optional assistant with a `stream` checkout | after step 1 | 12-08 06:00Z |
+| E | Step 3 and S5's F6 part, one laptop TUI change: item/task filter, "Workspaces" label, org-only leader marks, F6 `/topic` via `who` | 12-08 | 12-09 06:00Z |
+
+Then one consolidated deploy with Owner's OK, hub first: cm-manager (API and
+brain), cm-sessions, f-sessions, then the laptop daemon and a TUI installer
+that Owner runs (doc/TUI_RELEASES.md). Target 12-09 18:00Z; it slips to 12-10
+if capacity does. Step 4's shadow week runs from that deploy; step 5 is
+2026-12-16 at the earliest, after Owner's go and a #cm-general notice.
