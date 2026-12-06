@@ -712,8 +712,11 @@ def item_resolve(
     - reassign: give it to `holder`;
     - launch: start a new session (`engine` codex or claude, default your
       own engine) with the item as its prompt and make it the holder. It
-      joins your task and checkout unless `task_id` names a task, whose own
-      worktree it then gets (minted if needed), as with start_session;
+      gets a member-owned stream checkout at the item's project repo trunk,
+      using the same path as start_session(item=n). With `task_id`, it gets
+      that task's checkout as before (minted if needed). The member is yours,
+      or the owning holder's when you are its lead. Title + description and
+      `message` are delivered. Launch keeps its existing holder reassignment;
     - block: blocked_by items, or blocked_on text with a check_back time;
     - drop: cancel it with a reason;
     - answer: record Owner's answer (`message`) to an item blocked on Owner,
@@ -729,11 +732,34 @@ def item_resolve(
     the item's open flags. A launch retried with the same request_id reassigns
     the already-spawned worker instead of starting another. Returns
     {item, flag_resolved, launched?: {uid, engine, worktree_path, warning?…}}.
+    A brain predating member checkouts keeps legacy launch placement and
+    returns a warning that the worker was spawned in your checkout.
     """
     params = dict(locals())
     if action == "launch":
         params["request_id"] = request_id or uuid.uuid4().hex
-        return _items_call("item.resolve", params, timeout=_ITEMS_LAUNCH_TIMEOUT_S)
+        # This existing action stays usable against an old brain. Make the
+        # legacy placement visible instead of promising a member checkout.
+        legacy = False
+        placement_warning = "legacy launch: this host's brain predates member checkouts; spawned in your checkout"
+        if not (task_id and task_id.strip()):
+            route = control_client.resolve_socket_for_method("item.resolve")
+            support = control_client.call("ping", {}, socket_path=route)
+            legacy = not isinstance(support, dict) or not support.get("item_spawn_v1")
+            if isinstance(support, dict) and support.get("worktree_path"):
+                placement_warning += f" ({support['worktree_path']})"
+        try:
+            result = _items_call("item.resolve", params, timeout=_ITEMS_LAUNCH_TIMEOUT_S)
+        except control_client.ControlError as exc:
+            # The old brain names the accepted running child in this error.
+            # Keep that detail and the error code; add the caller checkout
+            # from ping so a failed holder transfer cannot hide placement.
+            if legacy and "launched session " in exc.message and " is running" in exc.message:
+                raise control_client.ControlError(exc.code, f"{exc.message} — {placement_warning}") from exc
+            raise
+        if legacy and isinstance(result, dict) and result.get("launched"):
+            result["warning"] = f"{result['warning']}; {placement_warning}" if result.get("warning") else placement_warning
+        return result
     return _items_call("item.resolve", params)
 
 
@@ -2582,8 +2608,23 @@ async def start_session(
     items: list[int] | None = None,
     poc_of: str | None = None,
     hire: dict | None = None,
+    item: int | None = None,
+    request_id: str | None = None,
 ) -> dict:
-    """Spawn a new agent or shell session in your workspace.
+    """Spawn an agent by board item, task, or in your current workspace.
+
+    `item=N` mints a member-owned `stream` checkout at the item's project
+    repo trunk (`cm-ws/<handle>-<ws7>`). `board` defaults to your task's board.
+    The member is yours, or the owning holder's when your main session is
+    acting for a report. Membership is resolved centrally at spawn time.
+    With no `prompt`, the item title + description is delivered and the result
+    says `prompt_source="item"`. The result includes `item`, `board`, `branch`,
+    `workspace_kind` and `worktree_path`. Do not combine item with task_id,
+    isolated, allow_shared_workspace or bash. An API + brain deploy is required.
+    This does not change holders: use the existing `items=[...]` setup or
+    `item_resolve(action="launch")` to hand the item to the child.
+    `request_id` optionally reuses an item workspace reservation; it does not
+    deduplicate accepted start_session spawns. Inspect sessions after timeouts.
 
     With `wait=true` this is the one-call "spawn a worker, get its answer"
     primitive — the cm analogue of Claude Code's `Agent(prompt)`: it
@@ -2637,7 +2678,7 @@ async def start_session(
             label=..., task_id=<backlog task>)` is a complete launch;
             you don't have to fetch the task and re-type its prompt.
             The response's `prompt_source` tells you what happened
-            ("caller" / "task" / "none"). The lookup is best-effort: a
+            ("caller" / "task" / "item" / "none"). The task lookup is best-effort: a
             task with no stored prompt, or an unreachable planning API,
             just spawns the worker promptless — it never fails the
             spawn. Agents only: a `bash` session's prompt is a command
@@ -2759,7 +2800,7 @@ async def start_session(
             bound to one.
           - `prompt_source` — "caller" (your `prompt`), "task" (the
             bound task's stored prompt, auto-delivered because you
-            passed none), or "none" (spawned promptless).
+            passed none), "item" (the named item's brief), or "none" (spawned promptless).
           - `prompt_delivery` — on updated daemons, a receipt with status
             pending/confirmed/delivered/unconfirmed, attempt count, source and
             reason. `wait=false` usually returns pending; the auto-monitor
@@ -2805,6 +2846,10 @@ async def start_session(
           subtask and its fresh checkout, whatever `wait` is.
 
     """
+    if item is not None:
+        if item < 1 or task_id is not None or isolated or allow_shared_workspace or type == "bash":
+            return {"error": "invalid_params", "message": "item requires a positive item number and cannot be combined with task_id, isolated, allow_shared_workspace or bash"}
+        label = label or f"item-{item}"
     if type == "antigravity" and (wait or schema is not None or hire or poc_of):
         return {"error": "invalid_params", "message": "antigravity waits, schema and org setup are not supported in slice 1"}
     if type == "bash" and schema is not None:
@@ -2839,7 +2884,7 @@ async def start_session(
     body = prompt
     if schema is not None and prompt:
         body = prompt + _schema_instruction(schema)
-    elif schema is not None:
+    elif schema is not None and item is None:
         body = _schema_instruction(schema).lstrip("\n-")
 
     params: dict = {"label": label}
@@ -2851,6 +2896,14 @@ async def start_session(
         params["prompt"] = body
     if task_id:
         params["task_id"] = task_id
+    if item is not None:
+        params["item"] = item
+        if schema is not None and not prompt:
+            params["item_prompt_suffix"] = _schema_instruction(schema)
+        if board is not None:
+            params["board"] = board
+        if request_id is not None:
+            params["request_id"] = request_id
     if global_perms:
         params["global_perms"] = True
     # ux-1b: only send the co-tenancy opt-in when it was actually asked
@@ -2877,14 +2930,22 @@ async def start_session(
     # between the two resolutions would route the wrong
     # method shape to the wrong server.
     route = control_client.resolve_socket_route()
+    if item is not None:
+        unsupported = await asyncio.to_thread(_item_spawn_support, route.path)
+        if unsupported:
+            return unsupported
     method = "mcp_start_session" if route.chose_daemon else "start_session"
     if name and name.strip() and route.chose_daemon:
         # Claimed by the daemon right after the spawn and before the first
         # prompt is delivered, so the child cannot race its own first claim.
         params["name"] = name.strip()
-    spawn = await asyncio.to_thread(
-        control_client.call, method, params, socket_path=route.path
-    )
+    spawn_options = {"socket_path": route.path}
+    if item is not None:
+        # Reservation, filesystem setup and final settlement have multiple
+        # bounded API calls, like fork/item launch. Keep the client timeout
+        # longer than that chain so it does not hide an accepted child.
+        spawn_options["timeout"] = FORK_SESSION_TIMEOUT_S
+    spawn = await asyncio.to_thread(control_client.call, method, params, **spawn_options)
     spec = {key: value for key, value in {
         "name": name, "channels": channels, "board": board, "group": group, "epic": epic,
         "items": items, "poc_of": poc_of, "hire": hire,
@@ -2922,7 +2983,7 @@ async def start_session(
     # then fall back to what we sent, with the same blank-normalization.
     prompt_source = spawn.get("prompt_source") if isinstance(spawn, dict) else None
     if prompt_source is not None:
-        delivered_a_prompt = prompt_source in ("caller", "task")
+        delivered_a_prompt = prompt_source in ("caller", "task", "item")
     else:
         delivered_a_prompt = bool(prompt and prompt.strip())
 
@@ -2954,6 +3015,7 @@ async def start_session(
             for key in (
                 "staffing_note", "staffing_version", "session_type", "kind",
                 "worktree_path",
+                "item", "board", "branch", "workspace_id", "workspace_kind",
                 "task_id",
                 "prompt_source",
                 "submitted",
@@ -2963,6 +3025,7 @@ async def start_session(
                 "workspace_shared_with",
                 "worktree_recreated",
                 "worktree_warning",
+                "workspace_warning",
                 "model",
                 "model_source",
                 "effort",
@@ -3063,8 +3126,10 @@ async def fork_session(
     notify_until: str = "turn_end",
     model: str | None = None,
     effort: str | None = None,
+    item: int | None = None,
+    board: str | None = None,
 ) -> dict:
-    """Fork a Claude or Codex session's conversation into a task.
+    """Fork a Claude or Codex conversation into an item or task checkout.
 
     Starts a new session that continues from the source's retained
     conversation via the engine's native fork (`claude --resume <id>
@@ -3084,6 +3149,15 @@ async def fork_session(
 
     Pass exactly one of:
 
+    - `item`: an item number on `board` (default your task's board). Mints a
+      member-owned `stream` checkout (`cm-ws/<handle>-<ws7>`) at the item's
+      project repo trunk, regardless of `base`. The member is yours, or the
+      owning holder's for a main session acting for its report, read centrally
+      at spawn time. With no prompt, delivers item title + description
+      (`prompt_source="item"`). Returns `item`, `board`, `workspace_kind`,
+      `branch` and `worktree_path`; no task binding is created. Holders do not
+      change; use `items=[...]` via org setup, or item launch, to assign it.
+
     - `task_name`: a NEW task with its own `cm-sub/...` worktree. Parent
       defaults to the source session's task; `parent_task_id` overrides it
       (must be within your task tree) and `top_level=true` files it
@@ -3100,7 +3174,7 @@ async def fork_session(
         base: "source" (default) cuts new branches at the source worktree's
             committed HEAD; "trunk" at the project's main branch. Uncommitted
             source edits never come along (`uncommitted_left_behind`).
-        prompt: Optional first message for the fork. When blank NOTHING is
+        prompt: Optional first message for the fork. For task forks, when blank NOTHING is
             typed: the fork waits at its composer (a Claude fork writes its
             transcript only on its first message, so an unprompted fork
             cannot be resumed after a daemon restart). Where it came from is
@@ -3119,7 +3193,7 @@ async def fork_session(
     forked_from: {session_uid, label, branch, ...}, commits_not_carried
     (`git log --oneline` lines on the source the fork's checkout lacks,
     capped at 10; `commits_not_carried_truncated`), engine, target,
-    prompt_source ("caller" | "none"), uncommitted_left_behind, ...}`.
+    prompt_source ("caller" | "item" | "none"), uncommitted_left_behind, ...}`.
 
     """
     params: dict = {
@@ -3127,6 +3201,12 @@ async def fork_session(
         "base": base,
         "request_id": request_id or str(uuid.uuid4()),
     }
+    if item is not None:
+        if item < 1 or task_id is not None or task_name is not None or top_level or parent_task_id is not None:
+            return {"error": "invalid_params", "message": "pass item or task_id/task_name, never both; parent_task_id/top_level apply only to task_name"}
+        params["item"] = item
+        if board is not None:
+            params["board"] = board
     for key, value in (
         ("task_name", task_name), ("task_id", task_id),
         ("parent_task_id", parent_task_id), ("label", label),
@@ -3140,6 +3220,10 @@ async def fork_session(
     if prompt and prompt.strip():
         params["prompt"] = prompt
     socket_path = control_client.resolve_socket_for_method("session.fork")
+    if item is not None:
+        unsupported = await asyncio.to_thread(_item_spawn_support, socket_path)
+        if unsupported:
+            return unsupported
     try:
         res = await asyncio.to_thread(
             control_client.call, "session.fork", params,
@@ -3157,8 +3241,8 @@ async def fork_session(
     if isinstance(receipt, dict) and receipt.get("status") != "pending":
         res["submitted"] = receipt.get("submitted") is True
     fork_uid = res.get("session_uid")
-    name = task_name or res.get("task_name") or task_id
-    if notify_on_done and fork_uid and res.get("prompt_source") == "caller":
+    name = task_name or res.get("task_name") or task_id or (f"item-{item}" if item is not None else None)
+    if notify_on_done and fork_uid and res.get("prompt_source") in ("caller", "item"):
         try:
             res["monitor"] = async_monitor.register_monitor(
                 [fork_uid], mode="any", until=notify_until,
@@ -3178,6 +3262,21 @@ async def fork_session(
 
 
 FORK_SESSION_TIMEOUT_S = 180.0
+ITEM_SPAWN_UNSUPPORTED_MESSAGE = (
+    "The host daemon is too old for item-first spawning; it needs a brain deploy "
+    "with member workspace support (and the matching API migration)."
+)
+
+
+def _item_spawn_support(socket_path) -> dict | None:
+    # Old brains ignore unknown optional spawn fields: probe BEFORE mutation,
+    # so item=N can never silently spawn in the caller's checkout.
+    result = control_client.call("ping", {}, socket_path=socket_path)
+    if not isinstance(result, dict) or not result.get("item_spawn_v1"):
+        return {"error": "unsupported", "message": ITEM_SPAWN_UNSUPPORTED_MESSAGE}
+    return None
+
+
 FORK_UNSUPPORTED_MESSAGE = (
     "The host daemon is too old for fork_session (no session.fork method); "
     "it needs a brain deploy."

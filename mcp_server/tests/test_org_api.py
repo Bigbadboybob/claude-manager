@@ -222,6 +222,185 @@ class OrgApiDb(unittest.IsolatedAsyncioTestCase):
 
     # ---- schema --------------------------------------------------------------
 
+    async def workspace_fixture(self):
+        board = await self.swarm()
+        roster = await self.roster()
+        await self.apply([{'proposal_id': p['proposal_id']} for p in roster['proposals']])
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE tasks SET project='item-project', repo_url='item-repo' WHERE id=$1", uuid.UUID(self.root))
+        actor = {'pid': pid(self.coord), 'session_uid': self.coord, 'daemon_id': D1}
+        return board, actor
+
+    async def reserve_workspace(self, board, actor, key='workspace-1', n=1):
+        return await self.http.post('/org/workspaces/reserve', json={
+            'actor': actor, 'board': board['slug'], 'n': n, 'daemon_id': D1, 'request_id': key})
+
+    async def test_item_workspace_reservation_is_member_owned_idempotent_and_immutable(self):
+        board, actor = await self.workspace_fixture()
+        a, b = await asyncio.gather(self.reserve_workspace(board, actor), self.reserve_workspace(board, actor))
+        self.assertEqual(a.status_code, 200, a.text)
+        self.assertEqual(b.status_code, 200, b.text)
+        first = a.json()
+        self.assertEqual(first['id'], b.json()['id'])
+        self.assertEqual(first['state'], 'creating')
+        self.assertEqual((first['repo_url'], first['project'], first['kind']), ('item-repo', 'item-project', 'stream'))
+        self.assertEqual(first['branch'], f"cm-ws/org-{first['id'][:7]}")
+        self.assertEqual(first['acting_as'], 'assistant')
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE members SET handle='renamed-lane' WHERE id=$1", first['member_id'])
+        again = await self.reserve_workspace(board, actor)
+        self.assertEqual(again.json()['branch'], first['branch'], again.text)
+        another = await self.reserve_workspace(board, actor, key='workspace-2')
+        self.assertNotEqual(another.json()['id'], first['id'])
+        self.assertTrue(another.json()['branch'].startswith('cm-ws/renamed-lane-'))
+        conflict = await self.reserve_workspace(board, actor, n=2)
+        self.assertEqual((conflict.status_code, conflict.json()['detail']['code']), (409, 'request_conflict'))
+
+    async def test_item_workspace_selection_reads_reassignment_and_promotion_centrally(self):
+        board, actor = await self.workspace_fixture()
+        reserved = (await self.reserve_workspace(board, actor)).json()
+        async with self.pool.acquire() as conn:
+            # Stale spawn stamp would still name lane, but the fact now names
+            # the lead's member. Spawn must use the current central fact.
+            coord = await conn.fetchval("SELECT member_id FROM incarnations WHERE pid=$1 AND ended_at IS NULL", pid(self.coord))
+            await conn.execute("UPDATE org_session_facts SET member_id=$2, acting_as='assistant' WHERE pid=$1", pid(self.helper), coord)
+        assistant = {'pid': pid(self.helper), 'session_uid': self.helper, 'daemon_id': D1}
+        current = await self.reserve_workspace(board, assistant, key='assistant')
+        self.assertEqual(current.status_code, 200, current.text)
+        self.assertEqual(current.json()['member_id'], coord)
+        async with self.pool.acquire() as conn:
+            # Reassignment of the holder while creation was in progress.
+            await conn.execute("UPDATE item_holders SET pid=$2 WHERE item_id=(SELECT id FROM items WHERE board_id=$1 AND number=1)", uuid.UUID(board['id']), pid(self.coord))
+        settled = await self.http.post(f"/org/workspaces/{reserved['id']}/settle", json={
+            'actor': actor, 'daemon_id': D1, 'state': 'ready', 'path': '/work/stream', 'base_sha': 'a'*40})
+        self.assertEqual((settled.status_code, settled.json()['detail']['code']), (409, 'member_changed'))
+
+    async def test_item_workspace_state_records_failures_retries_and_preserves_base(self):
+        board, actor = await self.workspace_fixture()
+        reserved = (await self.reserve_workspace(board, actor)).json()
+        url = f"/org/workspaces/{reserved['id']}/settle"
+        body = {'actor': actor, 'daemon_id': D1, 'state': 'creating', 'path': '/work/stream', 'base_sha': 'a'*40}
+        self.assertEqual((await self.http.post(url, json=body)).status_code, 200)
+        body.update(state='failed', error='git failed')
+        self.assertEqual((await self.http.post(url, json=body)).status_code, 200)
+        again = (await self.reserve_workspace(board, actor)).json()
+        self.assertEqual((again['state'], again['base_sha'], again['path']), ('failed', 'a'*40, '/work/stream'))
+        body.update(state='ready', error=None)
+        self.assertEqual((await self.http.post(url, json=body)).status_code, 200)
+        body['base_sha'] = 'b'*40
+        changed = await self.http.post(url, json=body)
+        self.assertEqual((changed.status_code, changed.json()['detail']['code']), (409, 'workspace_changed'))
+        body.update(state='failed', base_sha='a'*40)
+        failed = await self.http.post(url, json=body)
+        self.assertEqual(failed.json()['detail']['code'], 'already_ready')
+        body.update(actor={'pid': pid(self.helper)}, state='ready')
+        self.assertEqual((await self.http.post(url, json=body)).status_code, 403)
+
+    async def test_item_workspace_validation_does_not_complete_creation(self):
+        board, actor = await self.workspace_fixture()
+        actor['attribution'] = {'provenance': 'o5-spawn-stamp', 'member_id': 'stale-parent-stamp'}
+        reservation = (await self.reserve_workspace(board, actor)).json()
+        url = f"/org/workspaces/{reservation['id']}/settle"
+        body = {'actor': actor, 'daemon_id': D1, 'state': 'creating', 'path': '/work/stream', 'base_sha': 'a'*40}
+        self.assertEqual((await self.http.post(url, json=body)).status_code, 200)
+        body['state'] = 'validate'
+        checked = await self.http.post(url, json=body)
+        self.assertEqual(checked.status_code, 200, checked.text)
+        self.assertEqual(checked.json()['state'], 'creating')
+        self.assertEqual((await self.reserve_workspace(board, actor)).json()['state'], 'creating')
+
+    async def test_item_workspace_reconcile_is_host_scoped_skips_live_mints_and_recovers_live_spawns(self):
+        board, actor = await self.workspace_fixture()
+        records = {}
+        for key in ('fresh', 'abandoned', 'active-mint', 'live-spawn', 'foreign'):
+            records[key] = (await self.reserve_workspace(board, actor, key=key)).json()
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE member_workspaces SET updated_at=now()-interval '20 minutes' WHERE request_id <> 'fresh'")
+            await conn.execute("UPDATE member_workspaces SET base_sha=$2,path='/work/live' WHERE id=$1", records['live-spawn']['id'], 'a'*40)
+            await conn.execute("UPDATE member_workspaces SET daemon_id='d2' WHERE id=$1", records['foreign']['id'])
+        body = {'daemon_id': D1, 'active_workspace_ids': [records['active-mint']['id']],
+                'live_workspace_ids': [records['live-spawn']['id']], 'older_than_seconds': 600}
+        result = await self.http.post('/org/workspaces/reconcile', json=body)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual({row['id']: row['state'] for row in result.json()['reconciled']}, {
+            records['abandoned']['id']: 'failed', records['live-spawn']['id']: 'ready'})
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch('SELECT request_id,state,error FROM member_workspaces')
+        states = {r['request_id']: r['state'] for r in rows}
+        self.assertEqual(states, {'fresh': 'creating', 'abandoned': 'failed', 'active-mint': 'creating',
+                                  'live-spawn': 'ready', 'foreign': 'creating'})
+        self.assertIn('abandoned', next(r['error'] for r in rows if r['request_id'] == 'abandoned'))
+        again = await self.http.post('/org/workspaces/reconcile', json=body)
+        self.assertEqual(again.json()['reconciled'], [])
+
+    async def test_item_workspace_lost_settle_reply_is_recovered_from_current_central_state(self):
+        board, actor = await self.workspace_fixture()
+        ready = (await self.reserve_workspace(board, actor, key='lost-settle')).json()
+        fresh = (await self.reserve_workspace(board, actor, key='still-creating')).json()
+        body = {'actor': actor, 'daemon_id': D1, 'state': 'creating', 'path': '/work/settled', 'base_sha': 'a'*40}
+        url = f"/org/workspaces/{ready['id']}/settle"
+        self.assertEqual((await self.http.post(url, json=body)).status_code, 200)
+        body['state'] = 'ready'
+        # The API committed ready, but the daemon lost this reply and still
+        # considers both IDs creating. No timeout should rewrite central ready.
+        await self.http.post(url, json=body)
+        result = await self.http.post('/org/workspaces/reconcile', json={
+            'daemon_id': D1, 'local_creating_workspace_ids': [ready['id'], fresh['id']]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()['reconciled'], [])
+        self.assertEqual({r['id']: r['state'] for r in result.json()['states']}, {
+            ready['id']: 'ready', fresh['id']: 'creating'})
+
+    async def test_item_workspace_lost_reconcile_reply_is_returned_again_as_central_failed(self):
+        board, actor = await self.workspace_fixture()
+        row = (await self.reserve_workspace(board, actor, key='lost-reconcile')).json()
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE member_workspaces SET updated_at=now()-interval '20 minutes' WHERE id=$1", row['id'])
+        body = {'daemon_id': D1, 'local_creating_workspace_ids': [row['id']]}
+        # Discard the first response after its transaction changes the row.
+        await self.http.post('/org/workspaces/reconcile', json=body)
+        retry = await self.http.post('/org/workspaces/reconcile', json=body)
+        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertEqual(retry.json()['reconciled'], [])
+        self.assertEqual(retry.json()['states'], [{'id': row['id'], 'state': 'failed'}])
+
+    async def test_item_workspace_reads_promoted_caller_over_stale_assistant_fact(self):
+        board, _ = await self.workspace_fixture()
+        async with self.pool.acquire() as conn:
+            lane = await conn.fetchval("SELECT member_id FROM incarnations WHERE pid=$1 AND ended_at IS NULL", pid(self.lane))
+            await conn.execute("INSERT INTO members(id,handle,kind,manager_member_id) VALUES('mem_promoted','promoted','agent',$1)", lane)
+            await conn.execute("INSERT INTO incarnations(member_id,role,pid,daemon_id,session_uid) VALUES('mem_promoted','main',$1,$2,$3)", pid(self.helper), D1, self.helper)
+            # This deliberately preserves the pre-promotion assistant fact.
+            await conn.execute("UPDATE org_session_facts SET member_id=$2, acting_as='assistant' WHERE pid=$1", pid(self.helper), lane)
+        assistant = {'pid': pid(self.helper), 'session_uid': self.helper, 'daemon_id': D1}
+        result = await self.reserve_workspace(board, assistant)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()['member_id'], 'mem_promoted')
+        self.assertTrue(result.json()['branch'].startswith('cm-ws/promoted-'))
+
+    async def test_item_workspace_linked_project_and_description_override_board_anchor(self):
+        board, actor = await self.workspace_fixture()
+        linked = await self.task('Linked title')
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE tasks SET project='other-project', repo_url='other-repo', description='Full item brief' WHERE id=$1", uuid.UUID(linked))
+            await conn.execute("UPDATE items SET task_id=$2 WHERE board_id=$1 AND number=1", uuid.UUID(board['id']), uuid.UUID(linked))
+        result = await self.reserve_workspace(board, actor)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual((result.json()['project'], result.json()['repo_url']), ('other-project', 'other-repo'))
+        self.assertEqual((result.json()['title'], result.json()['description']), ('Linked title', 'Full item brief'))
+
+    async def test_item_workspace_missing_member_or_project_does_not_reserve(self):
+        board, actor = await self.workspace_fixture()
+        missing = await self.reserve_workspace(board, {'pid': pid('unknown')})
+        self.assertEqual((missing.status_code, missing.json()['detail']['code']), (403, 'not_member'))
+        async with self.pool.acquire() as conn:
+            await conn.execute('UPDATE tasks SET project=NULL WHERE id=$1', uuid.UUID(self.root))
+            await conn.execute('UPDATE initiatives SET coordinator_project=NULL WHERE id=$1', uuid.UUID(self.init_id))
+        missing = await self.reserve_workspace(board, actor)
+        self.assertEqual((missing.status_code, missing.json()['detail']['code']), (422, 'project_required'))
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM member_workspaces'), 0)
+
     async def test_owner_seed_team_kind_and_nullable_coordinator(self):
         snap = await self.snapshot()
         owner = next(m for m in snap["members"] if m["id"] == "mem_owner")

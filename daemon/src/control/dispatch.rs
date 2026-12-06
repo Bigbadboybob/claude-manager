@@ -4117,6 +4117,7 @@ fn dispatch_ping(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
             let maintenance = crate::maintenance::field_for(state);
             let mut body = serde_json::json!({
                     "pong": true,
+                    "item_spawn_v1": true,
                     "uid": s.session_uid,
                     "caller_kind": "session",
                     "global_perms": global_perms,

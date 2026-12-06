@@ -1185,6 +1185,10 @@ pub fn propose_task(app: &App, caller_uid: &str, params: &Value) -> MethodResult
 }
 
 pub fn start_session(app: &mut App, caller_uid: &str, params: &Value) -> MethodResult {
+    if params.get("item").is_some_and(|v| !v.is_null()) {
+        return Err((ErrorCode::InvalidParams,
+            "item-first spawning requires the host daemon's member workspace support; it needs a brain deploy and daemon socket routing".into()));
+    }
     let p: StartSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("params: {}", e)))?;
     if !matches!(p.type_.as_str(), "claude-code" | "codex" | "bash") {

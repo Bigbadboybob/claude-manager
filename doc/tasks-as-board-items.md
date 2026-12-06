@@ -4,8 +4,9 @@ Status: design draft, 2026-11-25 (Swarm-Coord); re-checked against main
 55729fad on 2026-12-06 (S8-Lead, who owns it from now). Follows
 [one-session-hierarchy.md §9](one-session-hierarchy.md#9-after-this-tasks-become-board-items-only)
 and closes org-model close-out piece 5 (S7–S8,
-[org-model.md](org-model.md) §13). Step 4 is implemented in shadow (see below);
-§7 has the remaining plan and its owner.
+[org-model.md](org-model.md) §13). Step 1 is built (edc64458; lifecycle fixes
+in 53d0fcb7), and step 4 is implemented in shadow (see below). Steps 2, 3
+and 5 are not built yet; §7 has the remaining plan and its owner.
 
 ## 1. Where we are
 
@@ -71,6 +72,32 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    org-model S6's "member workspace records and `cm-ws/` branches;
    `start_session(item=…)`" (close-out 4), and it reads the member at spawn
    time (§5, mid-operation spawns).
+
+   **Built in edc64458 (2026-12-06).** Item spawns and item launch without
+   `task_id` reserve a central `member_workspaces` row before filesystem work,
+   persist the matching local manifest record, and move `creating → ready |
+   failed`. These assistant checkouts are `stream`: closing an item does not
+   close the assistant or reap its checkout. The API resolves caller/holder
+   membership again immediately before spawn; a changed member refuses the
+   spawn. Stored branch/base/path/daemon identity survive retries and handle
+   changes, and recovery uses the workspace record before naming inference.
+   Native items currently have no project field: a linked task's project wins,
+   otherwise the board's root/coordinator project supplies the repo. Missing
+   project/repo is an error. Item forks always cut at that repo's trunk;
+   legacy task forks retain their source/base and attribution behavior.
+   Holder changes remain solely in existing `items=[…]` setup/item launch.
+   A reservation stays `creating` through argument preparation and spawn,
+   then settles `ready` only after a successful spawn. Failure retains the
+   checkout/branch for an explicit retry. Same-ID operations serialize in the
+   brain; startup reconciliation retries each minute, failing reservations
+   older than 10 minutes without an active mint or completing a restored live
+   spawn. It also adopts current central states for local `creating` records,
+   so a lost settle or reconciliation reply converges on the next check.
+   An old brain keeps the existing taskless item-launch behavior; the new MCP
+   payload attaches a legacy-checkout warning to both accepted launches and
+   errors reporting a running child whose holder transfer failed.
+   Rollout needs SQL 048 + API first, then brain and complete MCP payload;
+   `item_spawn_v1` probing refuses old brains before any item spawn mutation.
 2. **`create_subtask` → item.** Branch mode creates an item under the
    parent's item (`part_of`) and, if asked, an assistant with a `stream`
    checkout. The task row is written through the existing adapter, so old

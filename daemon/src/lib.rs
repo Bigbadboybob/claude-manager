@@ -89,6 +89,7 @@ pub mod usage;
 pub mod worktree_watch;
 pub mod maintenance;
 pub mod manifest;
+pub mod member_workspaces;
 pub mod messaging;
 mod memory_snapshot;
 mod usage_snapshot;
@@ -1266,6 +1267,7 @@ pub fn run() -> anyhow::Result<()> {
         eprintln!("cm-daemon: could not ensure #continuous channel: {e}");
     }
     items::start(&state);
+    member_workspaces::start(&state);
     // #24: a rotation the previous brain left between stop and respawn
     // resumes its original transcript (after restore and adoption, so a
     // session that did come back is seen as live).

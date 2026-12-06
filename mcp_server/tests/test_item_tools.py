@@ -9,7 +9,9 @@ from mcp_server import control_client, server
 
 class ItemToolsTests(unittest.TestCase):
     def call(self, tool, *args, **kwargs):
-        with mock.patch.object(control_client, "call", return_value={"ok": 1}) as call:
+        def response(method, *args, **kwargs):
+            return {"item_spawn_v1": True} if method == "ping" else {"ok": 1}
+        with mock.patch.object(control_client, "call", side_effect=response) as call:
             self.assertEqual(tool(*args, **kwargs), {"ok": 1})
         (method, params), opts = call.call_args
         self.assertNotIn("socket_path", opts)  # routed like other daemon methods
@@ -136,6 +138,45 @@ class ItemToolsTests(unittest.TestCase):
         self.assertEqual(set(params), {"n", "action", "request_id"})
         _, params = self.call(server.item_resolve, 14, "nudge")
         self.assertEqual(params, {"n": 14, "action": "nudge"})
+
+    def test_legacy_item_launch_preserves_behavior_and_warns_about_caller_checkout(self):
+        calls = []
+        def response(method, params, **kwargs):
+            calls.append(method)
+            return {"pong": True} if method == "ping" else {"launched": {"uid": "legacy-worker"}, "warning": "prior warning"}
+        with mock.patch.object(control_client, "call", side_effect=response):
+            result = server.item_resolve(14, "launch")
+        self.assertEqual(calls, ["ping", "item.resolve"])
+        self.assertEqual(result["launched"]["uid"], "legacy-worker")
+        self.assertIn("prior warning; legacy launch:", result["warning"])
+        self.assertIn("spawned in your checkout", result["warning"])
+
+    def test_legacy_partial_launch_error_names_running_child_and_checkout(self):
+        message = ('holder transfer refused — the launched session ts-running-child is running '
+                   'but is not yet the holder; retry with the same request_id')
+        def response(method, params, **kwargs):
+            if method == "ping":
+                return {"pong": True, "worktree_path": "/work/caller-checkout"}
+            raise control_client.ControlError("unauthorized", message)
+        with mock.patch.object(control_client, "call", side_effect=response):
+            with self.assertRaises(control_client.ControlError) as caught:
+                server.item_resolve(14, "launch", request_id="same-launch")
+        self.assertEqual(caught.exception.code, "unauthorized")
+        self.assertIn(message, caught.exception.message)
+        self.assertIn("legacy launch:", caught.exception.message)
+        self.assertIn("ts-running-child", caught.exception.message)
+        self.assertIn("/work/caller-checkout", caught.exception.message)
+
+    def test_legacy_refusal_before_spawn_does_not_claim_a_child_exists(self):
+        error = control_client.ControlError("unauthorized", "board editing refused")
+        def response(method, params, **kwargs):
+            if method == "ping":
+                return {"pong": True, "worktree_path": "/work/caller-checkout"}
+            raise error
+        with mock.patch.object(control_client, "call", side_effect=response):
+            with self.assertRaises(control_client.ControlError) as caught:
+                server.item_resolve(14, "launch")
+        self.assertIs(caught.exception, error)
 
     def test_timeouts_exceed_the_worst_case_chain(self):
         with mock.patch.object(control_client, "call", return_value={}) as call:
