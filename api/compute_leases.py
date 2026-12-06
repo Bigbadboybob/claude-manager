@@ -19,7 +19,7 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api.auth import verify_token
-from dispatch.compute_scheduler import Box, Policy, box_admits, duration_exceeded, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, select_box, session_cap_blocked, slots_needed
+from dispatch.compute_scheduler import Box, Policy, box_admits, duration_exceeded, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
 from dispatch.compute_idle import Sample, idle_average, next_idle_action
 
 router = APIRouter(prefix='/compute', dependencies=[Depends(verify_token)])
@@ -217,6 +217,21 @@ def _fits_any_box(row, policy, boxes, *, check_justification=True):
     return any(box_admits(row, box, policy, check_justification=check_justification) for box in boxes)
 
 
+def _check_admission(body, requested, policy, boxes):
+    candidates = [effective_policy(policy, b) for b in boxes] or [policy]
+    candidates = [candidate for candidate in candidates if not duration_exceeded(requested, candidate)]
+    if not body.purpose.strip() or not candidates:
+        raise HTTPException(422, 'invalid purpose or duration')
+    candidates = [candidate for candidate in candidates
+                  if slots_needed(requested, candidate) <= candidate.max_slots_per_session]
+    if not candidates:
+        raise HTTPException(422, 'request exceeds the configured per-session limit')
+    if all(justification_missing(requested, candidate) for candidate in candidates):
+        raise HTTPException(422, 'justification is required for requests above the per-lease slot cap')
+    if not _fits_any_box(requested, policy, boxes):
+        raise HTTPException(422, 'request cannot fit any configured box')
+
+
 def _justification_missing(row, policy, boxes):
     candidates = [b for b in boxes if box_admits(row, b, policy, check_justification=False)]
     return (all(justification_missing(row, effective_policy(policy, b)) for b in candidates)
@@ -382,9 +397,9 @@ async def _notice_action(conn, row, kind, extra=None):
 
 
 async def _schedule(conn, policy_data, boxes):
+    policy = scheduling_policy(Policy(**{k: policy_data[k] for k in Policy.__dataclass_fields__}), boxes)
     enabled = {r['name'] for r in await conn.fetch('SELECT name FROM compute_boxes WHERE enabled')}
     boxes = [box for box in boxes if box.configured_enabled and box.name in enabled]
-    policy = Policy(**{k: policy_data[k] for k in Policy.__dataclass_fields__})
     rows = await _rows(conn)
     held_boxes = set()
     deferred_teams = set()
@@ -459,18 +474,7 @@ async def request_lease(body: LeaseRequest, request: Request):
         raise HTTPException(422, 'invalid priority or class; priority must be v221-gate, normal, or low; class must be burst or long')
     policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
     requested = body.model_dump()
-    candidates = [effective_policy(policy, b) for b in boxes] or [policy]
-    candidates = [candidate for candidate in candidates if not duration_exceeded(requested, candidate)]
-    if not body.purpose.strip() or not candidates:
-        raise HTTPException(422, 'invalid purpose or duration')
-    candidates = [candidate for candidate in candidates
-                  if slots_needed(requested, candidate) <= candidate.max_slots_per_session]
-    if not candidates:
-        raise HTTPException(422, 'request exceeds the configured per-session limit')
-    if all(justification_missing(requested, candidate) for candidate in candidates):
-        raise HTTPException(422, 'justification is required for requests above the per-lease slot cap')
-    if not _fits_any_box(requested, policy, boxes):
-        raise HTTPException(422, 'request cannot fit any configured box')
+    _check_admission(body, requested, policy, boxes)
     if body.fresh and not body.iteration:
         raise HTTPException(422, 'fresh requires iteration=true')
     ident = uuid.uuid4()
@@ -479,6 +483,9 @@ async def request_lease(body: LeaseRequest, request: Request):
         enabled = {r['name'] for r in await conn.fetch('SELECT name FROM compute_boxes WHERE enabled')}
         enabled_boxes = [b for b in boxes if b.configured_enabled and b.name in enabled]
         preexisting = await conn.fetchrow('SELECT * FROM compute_iteration_affinity WHERE owner=$1', owner) if body.iteration and not body.fresh else None
+        if preexisting and preexisting['box']:
+            requested['iteration_affinity_box'] = preexisting['box']
+            _check_admission(body, requested, policy, [b for b in boxes if b.name == preexisting['box']])
         if not _fits_any_box(requested, policy, enabled_boxes) and not preexisting:
             raise HTTPException(409, 'no enabled box fits this request')
         iteration_slug = None
@@ -563,7 +570,7 @@ async def status(body: StatusRequest, request: Request):
         box_state = {r['name']: r for r in box_rows}
         enabled = {r['name'] for r in box_rows if r['enabled']}
         enabled_boxes = [b for b in boxes if b.configured_enabled and b.name in enabled]
-        policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
+        policy = scheduling_policy(Policy(**{k: p[k] for k in Policy.__dataclass_fields__}), boxes)
         no_fit = {r['id'] for r in rows if r['status'] == 'queued' and
                   not _fits_any_box(r, policy, enabled_boxes, check_justification=False)}
         unjustified = {r['id'] for r in rows if r['status'] == 'queued' and
@@ -732,7 +739,8 @@ async def extend(body: LeaseChange, request: Request):
             raise HTTPException(503, 'lease box is missing from the pool configuration')
         policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
         target_policy = effective_policy(policy, target)
-        if any(r['status'] == 'queued' and r['owner'] != owner and box_admits(r, target, policy) and
+        queue_policy = scheduling_policy(policy, boxes)
+        if any(r['status'] == 'queued' and r['owner'] != owner and box_admits(r, target, queue_policy) and
                not session_cap_blocked(r, rows, target_policy) for r in rows):
             raise HTTPException(409, 'other sessions are waiting')
         if duration_exceeded({'class': row['class'], 'duration': body.duration}, target_policy):
@@ -794,7 +802,7 @@ class BoxEnable(BaseModel):
 async def executor_pre_enable(request: Request):
     """Read-only inventory of queued work before the first box is enabled."""
     p, boxes = settings()
-    policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
+    policy = scheduling_policy(Policy(**{k: p[k] for k in Policy.__dataclass_fields__}), boxes)
     async with _pool(request).acquire() as conn, conn.transaction(isolation='repeatable_read', readonly=True):
         rows = await _rows(conn)
         box_rows = await conn.fetch('SELECT name,enabled,ever_enabled,evidence FROM compute_boxes')
@@ -1159,7 +1167,7 @@ async def _idle_decision(conn, row, p, boxes, now):
     enabled = {r['name'] for r in await conn.fetch('SELECT name FROM compute_boxes WHERE enabled')}
     enabled_boxes = [b for b in boxes if b.configured_enabled and b.name in enabled]
     target = next((b for b in enabled_boxes if b.name == row['box']), None)
-    policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
+    policy = scheduling_policy(Policy(**{k: p[k] for k in Policy.__dataclass_fields__}), boxes)
     without = [r for r in rows if r['id'] != row['id']]
     fits = bool(target and any(select_box(q, without, [target], policy, enabled_boxes=enabled_boxes)
                                for q in queue_order(without)))

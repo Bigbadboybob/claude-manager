@@ -40,6 +40,13 @@ def effective_policy(policy: Policy, box: Box) -> Policy:
     return replace(policy, **box.policy_overrides)
 
 
+def scheduling_policy(policy: Policy, boxes: Sequence[Box]) -> Policy:
+    # Without overrides, preserve admission-time duration checks for queued
+    # work even if the operator later lowers a global class maximum.
+    return policy if any(box.policy_overrides for box in boxes) else replace(
+        policy, burst_max_seconds=None, long_max_seconds=None)
+
+
 def duration_exceeded(lease: Mapping, policy: Policy) -> bool:
     lease_class = lease.get('class', lease.get('lease_class'))
     maximum = {'burst': policy.burst_max_seconds, 'long': policy.long_max_seconds}.get(lease_class)
@@ -73,9 +80,23 @@ def session_cap_blocked(lease: Mapping, leases: Sequence[Mapping], policy: Polic
 
 def _occupied_slots(lease: Mapping, policy: Policy) -> int:
     # Reservations retain their source box's slot count even when the target
-    # box uses a different memory size per slot. Legacy missing claims fall
-    # back to the resource request, retaining the previous accounting.
-    return len(lease['slot_ids']) if lease.get('slot_ids') else slots_needed(lease, policy)
+    # box uses a different memory size per slot. A legacy missing slot list
+    # can still have an immutable CPU binding; never size it with target memory.
+    if lease.get('slot_ids'):
+        return len(lease['slot_ids'])
+    cpuset = lease.get('cpuset')
+    if isinstance(cpuset, str):
+        try:
+            cpus = [int(cpu) for cpu in cpuset.split(',')]
+        except ValueError:
+            pass
+        else:
+            if (all(cpu >= 0 for cpu in cpus) and len(cpus) >= lease['cpus'] and len(set(cpus)) == len(cpus)
+                    and len(cpus) % policy.cpus_per_slot == 0):
+                return len(cpus) // policy.cpus_per_slot
+    # Unknown occupying claims retain enough capacity to block another grant
+    # for their owner/team until reconciliation establishes the reservation.
+    return max(policy.max_slots_per_session, policy.max_slots_per_team)
 
 
 def justification_missing(lease: Mapping, policy: Policy) -> bool:
@@ -116,11 +137,10 @@ def limit_reason(lease: Mapping, leases: Sequence[Mapping], policy: Policy,
 
 def reservation_state(box: Box, leases: Sequence[Mapping], policy: Policy) -> tuple[set[str], str | None]:
     used: set[str] = set()
-    policy = effective_policy(policy, box)
     for current in leases:
         if current['status'] in OCCUPYING and current.get('box') == box.name:
             reservation = current.get('slot_ids')
-            if (not reservation or len(reservation) != slots_needed(current, policy)
+            if (not reservation
                     or len(set(reservation)) != len(reservation)
                     or not set(reservation).issubset(set(box.slots)) or used.intersection(reservation)):
                 return used, f"reservation {current.get('id')} does not match configured slots"

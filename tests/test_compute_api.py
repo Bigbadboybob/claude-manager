@@ -356,6 +356,112 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(target['occupied_slots'], 2)
             self.assertFalse(target['quarantined'])
 
+    async def test_active_reservations_survive_adding_memory_override_without_recounting(self):
+        slots = [f'{i},{i+8}' for i in range(8)]
+        boxes = [{'name': 'box', 'ssh_target': 'box', 'enabled': True, 'slots': slots}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            body = self.body('same-owner')
+            body.mem_gb = 48
+            first = await api.request_lease(body, self.request)
+            action = (await api.executor_poll(self.request))['action']
+            await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+                'lease_id': str(first['lease_id']), 'configured': True, 'workdir': '/work/box'}), self.request)
+            path = self.root / 'pool.json'
+            cfg = json.loads(path.read_text())
+            cfg['boxes'][0]['policy_overrides'] = {'mem_gb_per_slot': 7}
+            path.write_text(json.dumps(cfg))
+            status = await api.status(api.StatusRequest(actor=body.actor), self.request)
+            self.assertEqual(status['pool'][0]['occupied_slots'], 3)
+            self.assertFalse(status['pool'][0]['quarantined'])
+            self.assertEqual((await api.executor_pre_enable(self.request))['enabled_boxes'], ['box'])
+            body.mem_gb = 28  # four new slots, plus the three already recorded
+            second = await api.request_lease(body, self.request)
+            body.mem_gb = 7
+            third = await api.request_lease(body, self.request)
+            fourth = await api.request_lease(body, self.request)
+            self.assertEqual((second['status'], third['status'], fourth['status']), ('granting', 'granting', 'queued'))
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch("SELECT slot_ids FROM compute_leases WHERE status IN ('active','granting')")
+                self.assertEqual(sorted(len(row['slot_ids']) for row in rows), [1, 3, 4])
+                self.assertEqual(await conn.fetchval('SELECT slot_ids FROM compute_leases WHERE id=$1', first['lease_id']), slots[:3])
+                reserved = [slot for row in rows for slot in row['slot_ids']]
+                self.assertEqual(len(reserved), len(set(reserved)))
+                self.assertEqual(set(reserved), set(slots))
+            status = await api.status(api.StatusRequest(actor=body.actor), self.request)
+            self.assertEqual(status['pool'][0]['occupied_slots'], 8)
+            self.assertFalse(status['pool'][0]['quarantined'])
+
+    async def test_resumed_iteration_admission_uses_only_saved_affinity_box(self):
+        slots = [f'{i},{i+8}' for i in range(8)]
+        boxes = [{'name': 'pinned', 'ssh_target': 'pinned', 'enabled': False, 'slots': slots,
+                  'policy_overrides': {'mem_gb_per_slot': 7}},
+                 {'name': 'raised', 'ssh_target': 'raised', 'enabled': True, 'slots': slots,
+                  'policy_overrides': {'long_max_seconds': 18000, 'max_slots_per_lease': 8, 'mem_gb_per_slot': 32}}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            body = self.body('iteration-owner')
+            body.iteration = True
+            async with self.pool.acquire() as conn:
+                await conn.execute("INSERT INTO compute_iteration_affinity(owner,slug,box) VALUES ($1,'saved','pinned')", body.actor.pid)
+            for cpus, mem, duration, lease_class, justification, detail in [
+                    (2, 7, 18000, 'long', '', 'invalid purpose or duration'),
+                    (16, 48, 300, 'burst', '', 'justification'),
+                    (16, 64, 300, 'burst', 'whole-box test', 'per-session')]:
+                with self.subTest(detail=detail):
+                    body.cpus, body.mem_gb, body.duration = cpus, mem, duration
+                    body.lease_class, body.justification = lease_class, justification
+                    with self.assertRaises(api.HTTPException) as exc:
+                        await api.request_lease(body, self.request)
+                    self.assertEqual(exc.exception.status_code, 422)
+                    self.assertIn(detail, exc.exception.detail)
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT count(*) FROM compute_leases'), 0)
+            # A valid resume can still wait for its temporarily disabled box.
+            body.cpus, body.mem_gb, body.duration = 2, 7, 300
+            waiting = await api.request_lease(body, self.request)
+            self.assertEqual(waiting['status'], 'queued')
+            await api.release(api.LeaseChange(actor=body.actor, lease_id=waiting['lease_id']), self.request)
+            body.fresh, body.duration, body.lease_class = True, 18000, 'long'
+            fresh = await api.request_lease(body, self.request)
+            self.assertEqual(fresh['status'], 'granting')
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT box FROM compute_leases WHERE id=$1', fresh['lease_id']), 'raised')
+
+    async def test_no_override_queue_keeps_admission_duration_after_global_limit_changes(self):
+        boxes = [{'name': 'box', 'ssh_target': 'box', 'enabled': True, 'slots': ['0,8']}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            busy_body = self.body('busy')
+            busy = await api.request_lease(busy_body, self.request)
+            action = (await api.executor_poll(self.request))['action']
+            await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+                'lease_id': str(busy['lease_id']), 'configured': True, 'workdir': '/work/box'}), self.request)
+            body = self.body('waiting')
+            body.duration, body.lease_class = 7200, 'long'
+            waiting = await api.request_lease(body, self.request)
+            self.assertEqual(waiting['status'], 'queued')
+            path = self.root / 'pool.json'
+            cfg = json.loads(path.read_text())
+            cfg['policy']['long_max_seconds'] = 3600
+            path.write_text(json.dumps(cfg))
+            status = await api.status(api.StatusRequest(actor=body.actor), self.request)
+            self.assertNotIn('waiting', status['queue'][0])
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.extend(api.LeaseChange(actor=busy_body.actor, lease_id=busy['lease_id'], duration=60), self.request)
+            self.assertEqual(exc.exception.detail, 'other sessions are waiting')
+            fresh = self.body('fresh')
+            fresh.duration, fresh.lease_class = 7200, 'long'
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(fresh, self.request)
+            self.assertEqual(exc.exception.detail, 'invalid purpose or duration')
+            await api.release(api.LeaseChange(actor=busy_body.actor, lease_id=busy['lease_id']), self.request)
+            action = (await api.executor_poll(self.request))['action']
+            await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+                'lease_id': str(busy['lease_id']), 'released': True}), self.request)
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', waiting['lease_id']), 'granting')
+
     async def test_all_documented_priorities_and_classes_are_accepted(self):
         for priority in ('v221-gate', 'normal', 'low'):
             for lease_class in ('burst', 'long'):
