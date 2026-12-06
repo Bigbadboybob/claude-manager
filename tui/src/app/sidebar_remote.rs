@@ -10,6 +10,12 @@ fn receipt_key(host: &HostId, workspace: &str) -> String {
     serde_json::to_string(&(host, workspace)).expect("sidebar receipt key")
 }
 impl App {
+    fn durable_sidebar_receipt(&self, key: &str) -> Option<Receipt> {
+        let writer = self.manifest_writer.borrow();
+        writer.receipts.get(key).filter(|saved| self.sidebar_receipts.get(key)
+            .is_some_and(|current| current.request_id == saved.request_id && current.status == saved.status)).cloned()
+    }
+
     pub(crate) fn sidebar_publications(&self) -> HashMap<HostId, Publication> {
         // Every manifest save publishes: index once, not per workspace.
         let lookup = self.section_lookup();
@@ -34,10 +40,7 @@ impl App {
                                     .collect(),
                                 choice: self.workspace_sections.get(&w.id).cloned(),
                                 effective_section_id: self.section_of_workspace_in(&lookup, wi),
-                                receipt: self
-                                    .sidebar_receipts
-                                    .get(&receipt_key(&h.id, &w.id))
-                                    .cloned(),
+                                receipt: self.durable_sidebar_receipt(&receipt_key(&h.id, &w.id)),
                             },
                         )
                     })
@@ -58,7 +61,7 @@ impl App {
                                         .then(|| self.section_of_workspace_in(&lookup, wi))
                                 }).flatten()
                             }),
-                            receipt: self.sidebar_receipts.get(&receipt_key(&h.id, &key)).cloned(),
+                            receipt: self.durable_sidebar_receipt(&receipt_key(&h.id, &key)),
                         })
                     }).collect())
                 });
@@ -111,8 +114,10 @@ impl App {
                 let Some(member) = a.member_id.as_ref() else { continue; };
                 let receipt_key = receipt_key(&host, &key);
                 if self.sidebar_receipts.get(&receipt_key).is_some_and(|r| r.request_id == a.id) {
-                    self.push_sidebar_to_daemon();
-                    self.sidebar_pending.remove(&(host, key));
+                    if self.durable_sidebar_receipt(&receipt_key).is_some() {
+                        self.push_sidebar_to_daemon();
+                        self.sidebar_pending.remove(&(host, key));
+                    }
                     continue;
                 }
                 let valid = a.choice.as_deref().is_none_or(|s| s.is_empty() || self.section_index(s).is_some());
@@ -128,7 +133,6 @@ impl App {
                     request_id: a.id.clone(), status: if valid { "applied" } else { "section_deleted" }.into(),
                 });
                 if self.try_save_session_manifest() {
-                    self.sidebar_pending.remove(&(host, key));
                     self.clamp_cursor();
                     self.needs_redraw = true;
                 } else {
@@ -163,8 +167,10 @@ impl App {
                 .get(&receipt_key)
                 .is_some_and(|r| r.request_id == a.id)
             {
-                self.push_sidebar_to_daemon();
-                self.sidebar_pending.remove(&(host, key));
+                if self.durable_sidebar_receipt(&receipt_key).is_some() {
+                    self.push_sidebar_to_daemon();
+                    self.sidebar_pending.remove(&(host, key));
+                }
                 continue;
             }
             let valid = a
@@ -198,11 +204,11 @@ impl App {
                     status: if valid { "applied" } else { "section_deleted" }.into(),
                 },
             );
-            // Assignment and replay receipt must reach disk together BEFORE ack.
+            // Assignment and replay receipt reach disk together before the
+            // background completion permits publication of the ack.
             // Otherwise a viewer crash could lose an acknowledged move, or replay
             // an old move over a later Owner edit.
             if self.try_save_session_manifest() {
-                self.sidebar_pending.remove(&(host, key));
                 self.clamp_cursor();
                 self.needs_redraw = true;
             } else {
@@ -296,6 +302,9 @@ mod tests {
             for (id, choice) in [("1", Some("s1")), ("2", Some("")), ("3", None)] {
                 app.receive_sidebar_assignment(&HostId::local(), assignment(id, choice));
                 assert_eq!(app.workspace_sections.get("ws").map(String::as_str), choice);
+                assert!(app.sidebar_publications()[&HostId::local()].workspaces["ws"].receipt.is_none(), "ack waits for durability");
+                app.flush_session_manifest().unwrap();
+                app.apply_pending_sidebar_assignments();
                 assert!(app.sidebar_pending.is_empty());
                 let manifest = App::load_manifest();
                 assert_eq!(
@@ -328,6 +337,7 @@ mod tests {
             app.receive_sidebar_assignment(&HostId::local(), request);
             assert_eq!(app.member_sections.get("member-1").map(String::as_str), Some("s1"));
             assert_eq!(app.workspace_sections.get("ws").map(String::as_str), Some(""));
+            app.flush_session_manifest().unwrap();
             let manifest = App::load_manifest();
             assert_eq!(manifest.member_sections.get("member-1").map(String::as_str), Some("s1"));
             assert!(manifest.sidebar_receipts.values().any(|r| r.request_id == "member-request" && r.status == "applied"));
@@ -340,6 +350,7 @@ mod tests {
             app.receive_sidebar_assignment(&HostId::local(), request.clone());
             app.workspace_sections.insert("ws".into(), String::new()); // Owner changed to None
             app.save_session_manifest();
+            app.flush_session_manifest().unwrap();
             app.sidebar_receipts = App::load_manifest().sidebar_receipts;
             app.receive_sidebar_snapshot(
                 &HostId::local(),
@@ -360,6 +371,7 @@ mod tests {
                 app.workspace_sections.get("ws").map(String::as_str),
                 Some("")
             );
+            app.flush_session_manifest().unwrap();
             assert_eq!(
                 app.sidebar_publications()[&HostId::local()].workspaces["ws"]
                     .receipt
@@ -395,11 +407,15 @@ mod tests {
                 PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cm/tui-sessions.json");
             std::fs::create_dir_all(&path).unwrap(); // fail atomic rename
             app.receive_sidebar_assignment(&HostId::local(), assignment("1", Some("s1")));
-            assert!(app.sidebar_receipts.is_empty());
-            assert!(app.workspace_sections.is_empty());
+            assert!(app.flush_session_manifest().is_err());
+            assert!(app.sidebar_publications()[&HostId::local()].workspaces["ws"].receipt.is_none());
+            assert_eq!(app.workspace_sections["ws"], "s1");
+            assert!(app.manifest_save_pending.get());
             assert_eq!(app.sidebar_pending.len(), 1);
             std::fs::remove_dir(&path).unwrap();
             app.sidebar_retry_at = Instant::now();
+            app.apply_pending_sidebar_assignments();
+            app.flush_session_manifest().unwrap();
             app.apply_pending_sidebar_assignments();
             assert_eq!(App::load_manifest().workspace_sections["ws"], "s1");
         });
@@ -441,6 +457,9 @@ mod tests {
             assert_eq!(response.result.unwrap()["status"], "queued");
             let pending = cm_daemon::sidebar::snapshot(&state.lock().unwrap()).unwrap();
             app.receive_sidebar_snapshot(&HostId::local(), &pending);
+            assert!(app.sidebar_publications()[&HostId::local()].workspaces["ws"].receipt.is_none());
+            app.flush_session_manifest().unwrap();
+            app.apply_pending_sidebar_assignments();
             wait_for(
                 || {
                     cm_daemon::sidebar::snapshot(&state.lock().unwrap())

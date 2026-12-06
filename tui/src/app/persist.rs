@@ -55,12 +55,14 @@ impl App {
     /// either sees the old complete file or the new complete file — never
     /// a truncated/partial one. The fsync before rename ensures the new
     /// content has hit disk before the directory entry flips.
-    fn atomic_write_manifest(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    pub(super) fn atomic_write_manifest(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
         let tmp = match path.file_name() {
             Some(name) => {
                 let mut s = name.to_os_string();
-                s.push(".tmp");
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                s.push(format!(".tmp-{}-{serial}", std::process::id()));
                 path.with_file_name(s)
             }
             None => {
@@ -70,41 +72,33 @@ impl App {
                 ));
             }
         };
-        {
-            let mut f = std::fs::File::create(&tmp)?;
+        let result = (|| {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
-        Ok(())
+            std::fs::rename(&tmp, path)?;
+            if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
+            Ok(())
+        })();
+        if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+        result
     }
 
-    /// Save session manifest to disk.
-    pub(crate) fn save_session_manifest(&self) {
-        self.try_save_session_manifest();
-    }
+    /// Mark a mutation dirty. Snapshot at most once per second in the tick;
+    /// equality checks, serialization and durable IO run on the worker.
+    pub(crate) fn save_session_manifest(&self) { self.try_save_session_manifest(); }
 
+    /// True means accepted for persistence, not durable. Sidebar acknowledgments
+    /// are gated separately on the writer's completed receipt set.
     pub(crate) fn try_save_session_manifest(&self) -> bool {
-        // Refuse to persist before the on-disk manifest has been hydrated
-        // into `self.workspaces` by `restore_sessions`. This writer does a
-        // FULL REPLACE of `~/.cm/tui-sessions.json` from `self.workspaces`
-        // (no merge with disk), so a save while that map is still a partial
-        // startup view — empty, or only the live agent sessions adoption
-        // surfaced — silently drops every workspace/session not yet
-        // restored. That is exactly the "lost sessions / lost workspaces on
-        // restart" clobber: adoption (or any RPC-triggered save) firing
-        // before restore overwrote a 14-workspace manifest down to the
-        // 3 live agent sessions. `maybe_restore_sessions` flips
-        // `sessions_restored` to true before `restore_sessions` runs its own
-        // internal save, so the hydrated write still goes through.
-        if !self.sessions_restored {
-            return false;
-        }
-        if self.defer_manifest_save.get() {
-            self.manifest_save_pending.set(true);
-            return false;
-        }
+        // Full replacement is safe only after startup hydrated every saved
+        // workspace, including remote entries skipped by this viewer.
+        if !self.sessions_restored { return false; }
+        self.manifest_save_pending.set(true);
+        true
+    }
+
+    fn session_manifest_snapshot(&self) -> Manifest {
         let mut workspaces: HashMap<String, ManifestWorkspace> = HashMap::new();
         for ws in &self.workspaces {
             let mut entries: Vec<ManifestEntry> = ws
@@ -151,6 +145,9 @@ impl App {
             }
         }
 
+        let mut auto_close_workspaces: Vec<_> = self.auto_close_workspaces.iter()
+            .filter(|id| self.workspaces.iter().any(|ws| &ws.id == *id)).cloned().collect();
+        auto_close_workspaces.sort();
         let view = match self.sidebar_view {
             SidebarView::Status => "status",
             SidebarView::Task => "task",
@@ -182,44 +179,52 @@ impl App {
             pending_member_sections: self.pending_member_sections.clone(),
             fallback_only_workspace_sections: self.fallback_only_workspace_sections.iter().cloned().collect(),
             sidebar_receipts: self.sidebar_receipts.clone(),
-            auto_close_workspaces: self.auto_close_workspaces.iter()
-                .filter(|id| self.workspaces.iter().any(|ws| &ws.id == *id))
-                .cloned().collect(),
+            auto_close_workspaces,
         };
 
-        let path = Self::manifest_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // Compact (#109): every reader is a JSON parser, and pretty-printing
-        // added ~25% to the bytes serialized and fsynced on the main thread
-        // at every save.
-        let saved = serde_json::to_vec(&manifest)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| Self::atomic_write_manifest(&path, &bytes));
-        if let Err(e) = saved {
-            eprintln!("failed to write session manifest at {}: {}", path.display(), e);
-            return false;
-        }
-
         self.workspace_display_anchors.replace(manifest.workspace_display_anchors.clone());
+        manifest
+    }
 
-        // 10d-1: every session-list mutation site is required by
-        // the convention at the top of the helper section to
-        // call `save_session_manifest` before returning Ok (see
-        // the doc comment on the `start_session_for_new_task`
-        // family). That makes this the single canonical funnel
-        // for "session list / per-session fields changed";
-        // pushing the snapshot to the daemon here gives the
-        // 10d-2 auth consumer universal coverage without a
-        // call-site audit. Cost: one extra local UDS round-trip
-        // per save (opt-in gated; sub-ms vs. the disk write
-        // above). Failure surfaces via the helper's own
-        // `eprintln!` (round-11 invariant: don't silently
-        // swallow under opt-in).
-        self.push_tui_sessions_to_daemon();
-        self.push_sidebar_to_daemon();
-        true
+    pub(super) fn complete_manifest_write(&self, wait: bool) -> std::io::Result<()> {
+        let result = self.manifest_writer.borrow_mut().poll(wait);
+        match result {
+            Some(Ok(_)) => {
+                self.push_tui_sessions_to_daemon();
+                self.push_sidebar_to_daemon();
+            }
+            Some(Err(e)) => {
+                self.manifest_save_pending.set(true);
+                return Err(e);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    pub fn tick_session_manifest(&self) {
+        if let Err(e) = self.complete_manifest_write(false) {
+            eprintln!("failed to write session manifest: {e}");
+        }
+        let now = Instant::now();
+        if !self.sessions_restored || self.defer_manifest_save.get()
+            || !self.manifest_save_pending.get() || !self.manifest_writer.borrow().ready(now) { return; }
+        let snapshot = self.session_manifest_snapshot();
+        self.manifest_save_pending.set(false);
+        self.manifest_writer.borrow_mut().start(Self::manifest_path(), snapshot, now);
+    }
+
+    /// Quit drains the in-flight write, then persists the latest dirty state.
+    /// Disk errors reach the caller; a failed write stays dirty for retry.
+    pub fn flush_session_manifest(&self) -> std::io::Result<()> {
+        self.complete_manifest_write(true)?;
+        if self.sessions_restored && self.manifest_save_pending.get() {
+            let snapshot = self.session_manifest_snapshot();
+            self.manifest_save_pending.set(false);
+            self.manifest_writer.borrow_mut().start(Self::manifest_path(), snapshot, Instant::now());
+            self.complete_manifest_write(true)?;
+        }
+        Ok(())
     }
 
     /// Load session manifest from disk. On parse failure, the corrupt file is
@@ -1950,6 +1955,7 @@ mod adopt_daemon_session_tests {
         assert_eq!(app.workspaces[wi].name, worker.label);
         app.sessions_restored = true;
         assert!(app.close_agent_marker_if_empty(wi));
+        app.flush_session_manifest().unwrap();
         let disk = App::load_manifest();
         assert!(disk.auto_close_workspaces.contains(&wid));
         assert!(disk.workspaces[&wid].is_closed);
@@ -1965,6 +1971,7 @@ mod adopt_daemon_session_tests {
         });
         assert!(!app.auto_close_workspaces.contains(&wid), "rename claims the wrapper");
         assert!(!app.close_agent_marker_if_empty(wi));
+        app.flush_session_manifest().unwrap();
         assert!(!App::load_manifest().auto_close_workspaces.contains(&wid));
     }
 
@@ -1987,6 +1994,7 @@ mod adopt_daemon_session_tests {
         app.workspaces[wi].org = org.as_object().cloned();
         app.sessions_restored = true;
         assert!(app.try_save_session_manifest());
+        app.flush_session_manifest().unwrap();
         let disk = App::load_manifest();
         assert_eq!(disk.workspaces[&wid].org, org.as_object().cloned());
     }

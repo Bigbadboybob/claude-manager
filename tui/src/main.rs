@@ -291,6 +291,15 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, config: Config) ->
         );
     }
 
+    let result = run_app_loop(terminal, &mut app);
+    app.flush_session_manifest()?;
+    result
+}
+
+fn run_app_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+) -> anyhow::Result<()> {
     let mut last_draw = std::time::Instant::now();
 
     loop {
@@ -439,6 +448,8 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, config: Config) ->
         app.owner_blocked_tick();
         app.maintenance_tick();
         app.unread_tick();
+        app.tick_session_manifest();
+        app.apply_pending_sidebar_assignments();
 
         // Kitty graphics passthrough: answer pane queries and send image
         // bytes. Runs every tick (replies must not wait for a redraw), and

@@ -6379,6 +6379,7 @@ remote_socket = "/remote/manager.sock"
         // pass spuriously off the still-present original file.
         app.sessions_restored = true;
         app.save_session_manifest();
+        app.flush_session_manifest().unwrap();
 
         // Re-load and verify the remote entry is intact.
         let reloaded_bytes = std::fs::read_to_string(
@@ -6561,6 +6562,7 @@ remote_socket = "/remote/manager.sock"
             tombstones: vec![],
         });
         app.save_session_manifest();
+        app.flush_session_manifest().unwrap();
 
         // The on-disk manifest MUST be untouched — the two real workspaces
         // survive, the phantom did NOT replace them.
@@ -6583,6 +6585,7 @@ remote_socket = "/remote/manager.sock"
         // resume and persist live state.
         app.sessions_restored = true;
         app.save_session_manifest();
+        app.flush_session_manifest().unwrap();
         let reloaded2: Manifest = serde_json::from_str(
             &std::fs::read_to_string(cm_dir.join("tui-sessions.json")).expect("read2"),
         )
