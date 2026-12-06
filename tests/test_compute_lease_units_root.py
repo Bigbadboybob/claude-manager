@@ -172,6 +172,15 @@ class DisposableNode(unittest.TestCase):
         if cls.created_user:
             cmd('/usr/sbin/userdel', cls.user, check=False)
         if cls.unitstate.exists():
+            reader_root = cls.unitstate / 'readers'
+            if reader_root.exists():
+                leftovers = list(reader_root.iterdir())
+                if leftovers:
+                    cleanup_failed = True
+                    print('reader slots retained:', leftovers, flush=True)
+                else:
+                    reader_root.rmdir()
+            (cls.unitstate / '.readers.lock').unlink(missing_ok=True)
             try: cls.unitstate.rmdir()
             except OSError as exc: print('unit state retained:', exc, flush=True)
         # The exact self-created subtree is never under another user's home.
@@ -316,14 +325,17 @@ while True: time.sleep(1)
         node.run = fixture_run
         if race:
             def swap_parent(lease, name, fds):
-                (cwd / 'pin-marker').write_text('pinned')
-                os.chown(cwd / 'pin-marker', self.account.pw_uid, self.account.pw_gid)
+                namespace = Path(node.load(lease)['units'][-1]['namespace'])
+                physical_rundir = namespace / rundir.relative_to(self.out)
+                physical_cwd = namespace / cwd.relative_to(self.out)
+                (physical_cwd / 'pin-marker').write_text('pinned')
+                os.chown(physical_cwd / 'pin-marker', self.account.pw_uid, self.account.pw_gid)
                 mounts = original_mounts(lease, name, fds)
-                rundir.rename(rundir.with_name(rundir.name + '-moved'))
-                rundir.mkdir(mode=0o700); os.chown(rundir, self.account.pw_uid, self.account.pw_gid)
-                cwd.mkdir(mode=0o700); os.chown(cwd, self.account.pw_uid, self.account.pw_gid)
-                (cwd / 'pin-marker').write_text('replacement')
-                os.chown(cwd / 'pin-marker', self.account.pw_uid, self.account.pw_gid)
+                physical_rundir.rename(physical_rundir.with_name(physical_rundir.name + '-moved'))
+                physical_rundir.mkdir(mode=0o700); os.chown(physical_rundir, self.account.pw_uid, self.account.pw_gid)
+                physical_cwd.mkdir(mode=0o700); os.chown(physical_cwd, self.account.pw_uid, self.account.pw_gid)
+                (physical_cwd / 'pin-marker').write_text('replacement')
+                os.chown(physical_cwd / 'pin-marker', self.account.pw_uid, self.account.pw_gid)
                 return mounts
             node.create_unit_mounts = swap_parent
         try:
