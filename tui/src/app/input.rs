@@ -3351,8 +3351,9 @@ impl App {
         if let CrosstermEvent::Key(key) = event {
             if key.modifiers.contains(KeyModifiers::ALT) {
                 match key.code {
-                    KeyCode::Char(' ') if self.tree_view() && matches!(self.cursor, Cursor::Session(..)) => {
-                        if self.toggle_tree_fold() { return true; }
+                    KeyCode::Char(' ') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.toggle_sidebar_fold();
+                        return true;
                     }
                     KeyCode::Char('q') => {
                         self.save_session_manifest();
@@ -3726,9 +3727,7 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
             {
-                if !self.toggle_backtest_fold() && !self.toggle_tree_fold() {
-                    self.toggle_section_fold();
-                }
+                self.toggle_sidebar_fold();
                 return true;
             }
         }
@@ -4889,6 +4888,226 @@ impl App {
                 }.as_str());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sidebar_fold_tests {
+    use super::*;
+    use crate::app::org_model::fixtures::{member, owner, snapshot, team};
+    use crate::app::sections::layout_tests::{bare_ws, test_app};
+    use crossterm::event::{Event, KeyEvent};
+
+    fn shared_checkout() -> App {
+        let mut app = test_app();
+        app.sidebar_view = SidebarView::Task;
+        app.workspaces = vec![bare_ws("shared")];
+        app.workspaces[0].host_id = cm_daemon::host_id::HostId::new("h1");
+        for (uid, spawner) in [("lead", None), ("assistant", Some("lead"))] {
+            let pty = crate::session::Session::new(
+                "/bin/true", &[], 80, 24, None, HashMap::new(), None,
+            ).unwrap();
+            let mut ts = super::super::model::make_simple_session_with_uid(
+                uid.into(), uid, "codex", pty, None,
+            );
+            ts.host_id = cm_daemon::host_id::HostId::new("h1");
+            ts.managed_by_uid = spawner.map(str::to_owned);
+            ts.session.exited = false;
+            app.workspaces[0].sessions.push(ts);
+        }
+        let mut lead = member("lead-member", "Lead", Some("mem-owner"), None, Some("lead"));
+        lead["assistants"] = serde_json::json!([
+            {"daemon_id":"d1", "session_uid":"assistant", "acting_as":"assistant"}
+        ]);
+        let mut org = snapshot(1, vec![owner(), lead], vec![]);
+        org["host_daemons"] = serde_json::json!({"h1":"d1"});
+        app.org.accept(org);
+        app.sections = vec![SidebarSection { id: "work".into(), name: "Work".into(), ..Default::default() }];
+        app.workspace_sections.insert("shared".into(), "work".into());
+        app.member_sections.insert("lead-member".into(), "work".into());
+        app.cursor = Cursor::Session(0, 0);
+        app
+    }
+
+    fn space(app: &mut App, modifiers: KeyModifiers) -> bool {
+        app.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(' '), modifiers)))
+    }
+
+    fn nested_checkouts() -> App {
+        let mut app = shared_checkout();
+        let mut child = bare_ws("child");
+        child.host_id = app.workspaces[0].host_id.clone();
+        child.sessions = app.workspaces[0].sessions.split_off(1);
+        app.workspaces.push(child);
+        assert!(app.task_tree_unfolded().foldable.contains(&0));
+        app
+    }
+
+    fn assert_cursor_visible(app: &App) {
+        assert!(app.sidebar_cursor_index(&app.visual_items()).is_some(), "hidden cursor: {:?}", app.cursor);
+    }
+
+    #[test]
+    fn alt_space_shared_checkout_folds_a_container() {
+        let mut app = shared_checkout();
+        assert!(space(&mut app, KeyModifiers::ALT));
+        assert!(
+            !app.folded_org.is_empty() || !app.folded_workspaces.is_empty() || app.sections[0].folded,
+            "Alt+Space must fold a container even when lead and assistant share one workspace",
+        );
+        assert!(app.sections[0].folded);
+        assert_eq!(app.cursor, Cursor::Section("work".into()));
+        assert_cursor_visible(&app);
+        assert!(!app.visual_items().contains(&VisualItem::Session(0, 0)));
+        assert!(space(&mut app, KeyModifiers::ALT));
+        assert!(!app.sections[0].folded);
+        assert!(app.visual_items().contains(&VisualItem::Session(0, 1)));
+    }
+
+    #[test]
+    fn alt_space_workspace_subtasks_take_priority_over_section() {
+        let mut app = nested_checkouts();
+        assert!(space(&mut app, KeyModifiers::ALT));
+        assert!(app.folded_workspaces.contains("shared"));
+        assert!(!app.sections[0].folded);
+        assert_eq!(app.cursor, Cursor::Workspace(0));
+        assert_cursor_visible(&app);
+        assert!(!app.visual_items().contains(&VisualItem::Session(1, 0)));
+        assert!(app.visual_items().contains(&VisualItem::Session(0, 0)));
+        assert!(!app.reveal_cursor(), "drawing must not undo the collapse");
+        assert!(space(&mut app, KeyModifiers::ALT));
+        assert!(app.visual_items().contains(&VisualItem::Session(1, 0)));
+    }
+
+    #[test]
+    fn alt_space_nested_leaf_collapses_its_parent_and_selects_visible_header() {
+        let mut app = nested_checkouts();
+        app.cursor = Cursor::Session(1, 0);
+        assert!(space(&mut app, KeyModifiers::ALT));
+        assert_eq!(app.cursor, Cursor::Workspace(0));
+        assert!(app.folded_workspaces.contains("shared"));
+        assert!(!app.visual_items().contains(&VisualItem::Session(1, 0)));
+        assert_cursor_visible(&app);
+        assert!(!app.reveal_cursor());
+    }
+
+    #[test]
+    fn alt_space_headers_match_plain_space_and_enter() {
+        let division = DivisionKey { id: "legacy-division".into(), section: Some("work".into()) };
+        for cursor in [Cursor::Section("work".into()), Cursor::Workspace(0),
+            Cursor::Division(division.clone()), Cursor::Org("member:lead-member".into()),
+            Cursor::Backtest(BacktestCursor::Group), Cursor::Backtest(BacktestCursor::Fleet("fleet".into()))]
+        {
+            for (code, modifiers) in [(KeyCode::Char(' '), KeyModifiers::ALT),
+                (KeyCode::Char(' '), KeyModifiers::empty()), (KeyCode::Enter, KeyModifiers::empty())]
+            {
+                let mut app = nested_checkouts();
+                app.cursor = cursor.clone();
+                let event = Event::Key(KeyEvent::new(code, modifiers));
+                for folded in [true, false] {
+                    assert!(app.handle_event(&event), "{cursor:?} {event:?}");
+                    let actual = match &cursor {
+                        Cursor::Section(_) => app.sections[0].folded,
+                        Cursor::Workspace(_) => app.folded_workspaces.contains("shared"),
+                        Cursor::Division(key) => app.folded_divisions.contains(&key.fold_key()),
+                        Cursor::Org(key) => app.folded_org.contains(key),
+                        Cursor::Backtest(BacktestCursor::Group) => app.backtests_folded,
+                        Cursor::Backtest(BacktestCursor::Fleet(stem)) => app.backtest_unfolded_fleets.contains(stem),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(actual, folded, "{cursor:?} {event:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alt_space_session_uses_its_org_container_in_both_tree_and_team_views() {
+        for view in [SidebarView::Task, SidebarView::Team] {
+            let mut app = shared_checkout();
+            let snap = app.org.snapshot.as_mut().unwrap();
+            snap.members.iter_mut().find(|m| m.id == "lead-member").unwrap().primary_team_id = Some("group".into());
+            snap.teams.push(serde_json::from_value(team("group", "Group", None, Some("lead-member"), &[])).unwrap());
+            app.sidebar_view = view.clone();
+            let key = if view == SidebarView::Task {
+                app.visual_items().iter().find_map(|r| match r {
+                    VisualItem::OrgHeader { key, .. } => Some(key.clone()), _ => None,
+                }).unwrap()
+            } else { "member:lead-member".into() };
+            assert!(space(&mut app, KeyModifiers::ALT));
+            assert_eq!(app.cursor, Cursor::Org(key.clone()));
+            assert!(app.folded_org.contains(&key));
+            assert!(!app.sections[0].folded);
+            assert_cursor_visible(&app);
+            assert!(!app.visual_items().contains(&VisualItem::Session(0, 0)));
+        }
+    }
+
+    #[test]
+    fn alt_space_continuous_session_falls_back_to_its_section() {
+        let mut app = shared_checkout();
+        let snap = app.org.snapshot.as_mut().unwrap();
+        snap.members.iter_mut().find(|m| m.id == "lead-member").unwrap().primary_team_id = Some("continuous".into());
+        let mut t = team("continuous", "Continuous", None, Some("lead-member"), &[]);
+        t["continuous"] = serde_json::json!({"lead_member_id":"lead-member"});
+        snap.teams.push(serde_json::from_value(t).unwrap());
+        assert!(app.visual_items().contains(&VisualItem::ContinuousTeamSession(0, 0)));
+        assert!(space(&mut app, KeyModifiers::ALT));
+        assert_eq!(app.cursor, Cursor::Section("work".into()));
+        assert!(app.sections[0].folded);
+        assert_cursor_visible(&app);
+    }
+
+    #[test]
+    fn alt_space_filtered_session_keeps_collapse_header_visible() {
+        let mut app = shared_checkout();
+        app.sidebar_filter = Some("assistant".into());
+        app.cursor = Cursor::Session(0, 1);
+        assert!(space(&mut app, KeyModifiers::ALT));
+        assert_eq!(app.cursor, Cursor::Section("work".into()));
+        assert!(app.sidebar_filter.is_none());
+        assert_cursor_visible(&app);
+    }
+
+    #[test]
+    fn alt_space_backtest_runs_collapse_their_fleet_or_group() {
+        use crate::app::backtests::{BacktestRow, BacktestState};
+        for fleet in [true, false] {
+            let mut app = shared_checkout();
+            for i in 0..if fleet { 2 } else { 1 } {
+                app.backtest_rows.push(BacktestRow {
+                    task_id: format!("run-{i}"), label: format!("fleet-{i}"), branch: String::new(),
+                    state: BacktestState::Queued, run_key: None, filer: None, launched_ms: None,
+                    blocked_ms: None, first_seen_terminal: None, running_since: None,
+                });
+            }
+            app.backtest_unfolded_fleets.insert("fleet".into());
+            app.cursor = Cursor::Backtest(BacktestCursor::Run("run-0".into()));
+            assert_cursor_visible(&app);
+            assert!(space(&mut app, KeyModifiers::ALT));
+            assert_eq!(app.cursor, Cursor::Backtest(if fleet {
+                BacktestCursor::Fleet("fleet".into())
+            } else { BacktestCursor::Group }));
+            assert!(!app.visual_items().iter().any(|r| matches!(r, VisualItem::BacktestRun { .. })));
+            assert_cursor_visible(&app);
+            assert!(space(&mut app, KeyModifiers::ALT));
+            assert!(app.visual_items().iter().any(|r| matches!(r, VisualItem::BacktestRun { .. })));
+        }
+    }
+
+    #[test]
+    fn plain_space_session_writes_without_folding_and_alt_space_without_container_does_not_write() {
+        let mut app = shared_checkout();
+        assert!(app.workspaces[0].sessions[0].last_write_at.is_none());
+        assert!(space(&mut app, KeyModifiers::empty()));
+        assert!(app.workspaces[0].sessions[0].last_write_at.is_some());
+        assert!(!app.sections[0].folded);
+        assert_eq!(app.cursor, Cursor::Session(0, 0));
+        app.sections.clear();
+        app.workspaces[0].sessions[0].last_write_at = None;
+        assert!(space(&mut app, KeyModifiers::ALT));
+        assert!(app.workspaces[0].sessions[0].last_write_at.is_none());
+        assert_eq!(app.cursor, Cursor::Session(0, 0));
     }
 }
 

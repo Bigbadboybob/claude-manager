@@ -10,7 +10,7 @@ Sections group top-level workspace blocks in saved section order, followed by lo
 
 Continuous teams stay in boxes in the main sidebar. Their complete workspace subtrees, including shells and watches, stay together. A shared workspace has one destination determined by its display anchor. Nested continuous teams use the outer lead's box so sessions cannot be emitted twice. The retired continuous column stays off.
 
-Space/Enter on a workspace header folds its child workspaces while retaining its own sessions. Alt+Space on a session in a workspace with children does the same. Team headings fold their group; section headings fold their contents. Rollups, focus strips, navigation and section controls read the same workspace graph. Known legacy member/spawn fold keys migrate to their anchored workspace; unresolved keys remain available for a later restore.
+Space/Enter or Alt+Space on a header folds that group. Alt+Space on a session folds its workspace's child workspaces when present, otherwise the nearest enclosing workspace, team/division or section. The cursor moves to the folded header so it stays visible; plain Space in a session still reaches its terminal. Workspace folds retain their own sessions. Rollups, focus strips, navigation and section controls read the same workspace graph. Known legacy member/spawn fold keys migrate to their anchored workspace; unresolved keys remain available for a later restore.
 
 Owner creates sections with Alt+N. Section headings support Space/Enter to fold, Alt+e to edit, Alt+x to delete and Alt+J/Alt+K to reorder. Alt+n inside a section saves that section on the new workspace. Alt+e on a member's main session still offers **Section (member)**; assistants follow their workspace's display placement.
 
