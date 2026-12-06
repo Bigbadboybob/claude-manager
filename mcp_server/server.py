@@ -741,14 +741,24 @@ def item_resolve(
         # This existing action stays usable against an old brain. Make the
         # legacy placement visible instead of promising a member checkout.
         legacy = False
+        placement_warning = "legacy launch: this host's brain predates member checkouts; spawned in your checkout"
         if not (task_id and task_id.strip()):
             route = control_client.resolve_socket_for_method("item.resolve")
             support = control_client.call("ping", {}, socket_path=route)
             legacy = not isinstance(support, dict) or not support.get("item_spawn_v1")
-        result = _items_call("item.resolve", params, timeout=_ITEMS_LAUNCH_TIMEOUT_S)
+            if isinstance(support, dict) and support.get("worktree_path"):
+                placement_warning += f" ({support['worktree_path']})"
+        try:
+            result = _items_call("item.resolve", params, timeout=_ITEMS_LAUNCH_TIMEOUT_S)
+        except control_client.ControlError as exc:
+            # The old brain names the accepted running child in this error.
+            # Keep that detail and the error code; add the caller checkout
+            # from ping so a failed holder transfer cannot hide placement.
+            if legacy and "launched session " in exc.message and " is running" in exc.message:
+                raise control_client.ControlError(exc.code, f"{exc.message} — {placement_warning}") from exc
+            raise
         if legacy and isinstance(result, dict) and result.get("launched"):
-            warning = "legacy launch: this host's brain predates member checkouts; spawned in your checkout"
-            result["warning"] = f"{result['warning']}; {warning}" if result.get("warning") else warning
+            result["warning"] = f"{result['warning']}; {placement_warning}" if result.get("warning") else placement_warning
         return result
     return _items_call("item.resolve", params)
 

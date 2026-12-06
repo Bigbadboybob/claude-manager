@@ -139,6 +139,7 @@ class WorkspaceReconcileBody(_Strict):
     daemon_id: Annotated[str, Field(min_length=1, max_length=200)]
     active_workspace_ids: list[Short] = Field(default_factory=list, max_length=10000)
     live_workspace_ids: list[Short] = Field(default_factory=list, max_length=10000)
+    local_creating_workspace_ids: list[Short] = Field(default_factory=list, max_length=10000)
     older_than_seconds: int = Field(default=600, ge=60, le=86400)
 
 
@@ -305,6 +306,7 @@ async def reconcile_workspaces(body: WorkspaceReconcileBody, request: Request):
         _pool(request), daemon_id=body.daemon_id,
         active_workspace_ids=body.active_workspace_ids,
         live_workspace_ids=body.live_workspace_ids,
+        local_creating_workspace_ids=body.local_creating_workspace_ids,
         older_than_seconds=body.older_than_seconds))
 
 

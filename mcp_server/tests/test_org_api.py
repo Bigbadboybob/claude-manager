@@ -333,6 +333,37 @@ class OrgApiDb(unittest.IsolatedAsyncioTestCase):
         again = await self.http.post('/org/workspaces/reconcile', json=body)
         self.assertEqual(again.json()['reconciled'], [])
 
+    async def test_item_workspace_lost_settle_reply_is_recovered_from_current_central_state(self):
+        board, actor = await self.workspace_fixture()
+        ready = (await self.reserve_workspace(board, actor, key='lost-settle')).json()
+        fresh = (await self.reserve_workspace(board, actor, key='still-creating')).json()
+        body = {'actor': actor, 'daemon_id': D1, 'state': 'creating', 'path': '/work/settled', 'base_sha': 'a'*40}
+        url = f"/org/workspaces/{ready['id']}/settle"
+        self.assertEqual((await self.http.post(url, json=body)).status_code, 200)
+        body['state'] = 'ready'
+        # The API committed ready, but the daemon lost this reply and still
+        # considers both IDs creating. No timeout should rewrite central ready.
+        await self.http.post(url, json=body)
+        result = await self.http.post('/org/workspaces/reconcile', json={
+            'daemon_id': D1, 'local_creating_workspace_ids': [ready['id'], fresh['id']]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()['reconciled'], [])
+        self.assertEqual({r['id']: r['state'] for r in result.json()['states']}, {
+            ready['id']: 'ready', fresh['id']: 'creating'})
+
+    async def test_item_workspace_lost_reconcile_reply_is_returned_again_as_central_failed(self):
+        board, actor = await self.workspace_fixture()
+        row = (await self.reserve_workspace(board, actor, key='lost-reconcile')).json()
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE member_workspaces SET updated_at=now()-interval '20 minutes' WHERE id=$1", row['id'])
+        body = {'daemon_id': D1, 'local_creating_workspace_ids': [row['id']]}
+        # Discard the first response after its transaction changes the row.
+        await self.http.post('/org/workspaces/reconcile', json=body)
+        retry = await self.http.post('/org/workspaces/reconcile', json=body)
+        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertEqual(retry.json()['reconciled'], [])
+        self.assertEqual(retry.json()['states'], [{'id': row['id'], 'state': 'failed'}])
+
     async def test_item_workspace_reads_promoted_caller_over_stale_assistant_fact(self):
         board, _ = await self.workspace_fixture()
         async with self.pool.acquire() as conn:

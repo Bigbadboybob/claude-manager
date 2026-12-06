@@ -470,7 +470,7 @@ pub fn mint(
 /// a new local mint cannot start between the active snapshot and reconciliation.
 pub fn reconcile_once(state: &Arc<Mutex<DaemonState>>) -> RpcResult<()> {
     let active = gates().0.lock().unwrap_or_else(|p| p.into_inner());
-    let (url, token, messaging, live) = {
+    let (url, token, messaging, live, local_creating) = {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         (
             st.config.api_url.clone(),
@@ -480,6 +480,17 @@ pub fn reconcile_once(state: &Arc<Mutex<DaemonState>>) -> RpcResult<()> {
                 .values()
                 .map(|s| s.workspace_id.clone())
                 .collect::<HashSet<_>>(),
+            st.workspaces
+                .iter()
+                .filter(|(_, ws)| {
+                    ws.org
+                        .as_ref()
+                        .and_then(|org| org.get("workspace_state"))
+                        .and_then(Value::as_str)
+                        == Some("creating")
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>(),
         )
     };
     let daemon_id = messaging
@@ -492,11 +503,23 @@ pub fn reconcile_once(state: &Arc<Mutex<DaemonState>>) -> RpcResult<()> {
             "workspace reconciliation awaits messaging identity".into(),
         ))?;
     let api = crate::items::api::Api::from_config(&url, &token)?;
-    let result = api.post("/org/workspaces/reconcile",&json!({"daemon_id":daemon_id,
-        "active_workspace_ids":active.iter().collect::<Vec<_>>(),"live_workspace_ids":live,"older_than_seconds":600}))?;
+    let result = api.post(
+        "/org/workspaces/reconcile",
+        &json!({"daemon_id":daemon_id,
+        "active_workspace_ids":active.iter().collect::<Vec<_>>(),"live_workspace_ids":live,
+        "local_creating_workspace_ids":local_creating,"older_than_seconds":600}),
+    )?;
     let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
-    for row in result["reconciled"].as_array().into_iter().flatten() {
+    for row in result["reconciled"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(result["states"].as_array().into_iter().flatten())
+    {
         if let (Some(id), Some(next)) = (row["id"].as_str(), row["state"].as_str()) {
+            if !matches!(next, "ready" | "failed") {
+                continue;
+            }
             if let Some(ws) = st.workspaces.get_mut(id) {
                 if ws
                     .org
@@ -543,6 +566,163 @@ fn persist(state: &DaemonState) -> RpcResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reconciliation_fixture(root: &std::path::Path, id: &str) -> Arc<Mutex<DaemonState>> {
+        let state = Arc::new(Mutex::new(DaemonState::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.messaging_root = root.join("messaging");
+            let mut org = OrgObject::new();
+            org.insert("workspace_kind".into(), json!("stream"));
+            org.insert("workspace_state".into(), json!("creating"));
+            st.workspaces.insert(
+                id.into(),
+                crate::manifest::ManifestWorkspace {
+                    id: id.into(),
+                    org: Some(org),
+                    ..Default::default()
+                },
+            );
+        }
+        crate::messaging::startup::open_for_test(&state).unwrap();
+        state
+    }
+
+    #[test]
+    fn lost_settle_reply_recovers_local_creating_from_central_ready() {
+        let _env = crate::test_support::env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let state = reconciliation_fixture(root.path(), "lost-settle");
+        let central = Arc::new(Mutex::new("creating"));
+        let phase = Arc::clone(&central);
+        let (url, _) = crate::items::org::test_stub(move |_, path, body| {
+            match path {
+                "/org/workspaces/lost-settle/settle" => {
+                    assert_eq!(body["state"], "ready");
+                    *phase.lock().unwrap() = "ready";
+                    // Commit succeeded; the client cannot read the reply.
+                    (200, "{".into())
+                }
+                "/org/workspaces/reconcile" => {
+                    assert!(body["local_creating_workspace_ids"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("lost-settle")));
+                    assert!(body["live_workspace_ids"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("lost-settle")));
+                    (200,json!({"reconciled":[],"states":[{"id":"lost-settle","state":*phase.lock().unwrap()}]}).to_string())
+                }
+                _ => (404, "{}".into()),
+            }
+        });
+        {
+            let mut st = state.lock().unwrap();
+            st.config.api_url = url.clone();
+            st.config.api_token = "fixture".into();
+            let mut params =
+                crate::session::SpawnParams::new("ts-lost-child", "child", "/bin/sleep");
+            params.args = vec!["30".into()];
+            params.workspace_id = "lost-settle".into();
+            st.sessions.insert(
+                "ts-lost-child".into(),
+                crate::session::DaemonSession::spawn(params).unwrap(),
+            );
+        }
+        let mut workspace = ItemWorkspace {
+            id: "lost-settle".into(),
+            path: root.path().join("checkout"),
+            branch: "cm-ws/member-1234567".into(),
+            kind: "stream".into(),
+            member_id: "member".into(),
+            board: "work".into(),
+            title: "title".into(),
+            prompt: "brief".into(),
+            acting_as: "assistant".into(),
+            operation: Operation {
+                state: Arc::clone(&state),
+                api: crate::items::api::Api::from_config(&url, "fixture").unwrap(),
+                actor: json!({"pid":"caller"}),
+                daemon_id: "host".into(),
+                id: "lost-settle".into(),
+                path: root.path().join("checkout"),
+                was_ready: false,
+                spawned: false,
+                completed: false,
+                permit: None,
+            },
+        };
+        assert!(workspace
+            .spawned()
+            .unwrap()
+            .contains("settlement awaits reconciliation"));
+        assert_eq!(*central.lock().unwrap(), "ready");
+        assert_eq!(
+            state.lock().unwrap().workspaces["lost-settle"]
+                .org
+                .as_ref()
+                .unwrap()["workspace_state"],
+            "creating"
+        );
+        reconcile_once(&state).unwrap();
+        assert_eq!(
+            state.lock().unwrap().workspaces["lost-settle"]
+                .org
+                .as_ref()
+                .unwrap()["workspace_state"],
+            "ready"
+        );
+        state.lock().unwrap().sessions.clear();
+    }
+
+    #[test]
+    fn lost_reconcile_reply_recovers_local_creating_from_central_failed() {
+        let _env = crate::test_support::env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let state = reconciliation_fixture(root.path(), "lost-reconcile");
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = Arc::clone(&first);
+        let (url, _) = crate::items::org::test_stub(move |_, path, body| {
+            assert_eq!(path, "/org/workspaces/reconcile");
+            assert!(body["local_creating_workspace_ids"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("lost-reconcile")));
+            if flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                // Central failed was committed but this reconciliation reply
+                // was lost. The next call returns no newly changed rows.
+                (200, "{".into())
+            } else {
+                (
+                    200,
+                    json!({"reconciled":[],"states":[{"id":"lost-reconcile","state":"failed"}]})
+                        .to_string(),
+                )
+            }
+        });
+        {
+            let mut st = state.lock().unwrap();
+            st.config.api_url = url;
+            st.config.api_token = "fixture".into();
+        }
+        assert!(reconcile_once(&state).is_err());
+        assert_eq!(
+            state.lock().unwrap().workspaces["lost-reconcile"]
+                .org
+                .as_ref()
+                .unwrap()["workspace_state"],
+            "creating"
+        );
+        reconcile_once(&state).unwrap();
+        assert_eq!(
+            state.lock().unwrap().workspaces["lost-reconcile"]
+                .org
+                .as_ref()
+                .unwrap()["workspace_state"],
+            "failed"
+        );
+    }
 
     #[test]
     fn a_concurrent_winners_already_ready_reply_is_success_and_never_downgraded() {

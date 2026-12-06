@@ -134,13 +134,16 @@ async def settle(pool, actor, *, workspace_id, daemon_id, state, path, base_sha=
         return {'id': workspace_id, 'state': state, 'member_id': row['member_id']}
 
 
-async def reconcile(pool, *, daemon_id, active_workspace_ids, live_workspace_ids, older_than_seconds=600):
+async def reconcile(pool, *, daemon_id, active_workspace_ids, live_workspace_ids,
+                    local_creating_workspace_ids=(), older_than_seconds=600):
     """Host-scoped recovery, called after registry restore and retried on outages.
 
     No process-wide actor is invented: the trusted daemon reports its active
     mints and live workspace IDs, exactly as it reports session facts at heartbeat.
     A live restored spawn completes ready; an abandoned creation fails, keeping
-    its recorded branch and files for an explicit retry.
+    its recorded branch and files for an explicit retry. Always return current
+    central states for locally creating records, including terminal records
+    whose earlier settle/reconcile reply was lost.
     """
     active, live = set(active_workspace_ids), set(live_workspace_ids)
     changed = []
@@ -164,4 +167,7 @@ async def reconcile(pool, *, daemon_id, active_workspace_ids, live_workspace_ids
                 'UPDATE member_workspaces SET state=$2,error=$3,updated_at=now() WHERE id=$1',
                 row['id'], state, error)
             changed.append({'id': row['id'], 'state': state})
-    return {'reconciled': changed}
+        current = await conn.fetch(
+            'SELECT id,state FROM member_workspaces WHERE daemon_id=$1 AND id=ANY($2::text[])',
+            daemon_id, list(set(local_creating_workspace_ids)))
+    return {'reconciled': changed, 'states': [dict(row) for row in current]}

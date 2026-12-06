@@ -91,8 +91,11 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    checkout/branch for an explicit retry. Same-ID operations serialize in the
    brain; startup reconciliation retries each minute, failing reservations
    older than 10 minutes without an active mint or completing a restored live
-   spawn. An old brain keeps the existing taskless item-launch behavior and
-   the new MCP payload returns a legacy-checkout warning for that case.
+   spawn. It also adopts current central states for local `creating` records,
+   so a lost settle or reconciliation reply converges on the next check.
+   An old brain keeps the existing taskless item-launch behavior; the new MCP
+   payload attaches a legacy-checkout warning to both accepted launches and
+   errors reporting a running child whose holder transfer failed.
    Rollout needs SQL 048 + API first, then brain and complete MCP payload;
    `item_spawn_v1` probing refuses old brains before any item spawn mutation.
 2. **`create_subtask` → item.** Branch mode creates an item under the

@@ -151,6 +151,33 @@ class ItemToolsTests(unittest.TestCase):
         self.assertIn("prior warning; legacy launch:", result["warning"])
         self.assertIn("spawned in your checkout", result["warning"])
 
+    def test_legacy_partial_launch_error_names_running_child_and_checkout(self):
+        message = ('holder transfer refused — the launched session ts-running-child is running '
+                   'but is not yet the holder; retry with the same request_id')
+        def response(method, params, **kwargs):
+            if method == "ping":
+                return {"pong": True, "worktree_path": "/work/caller-checkout"}
+            raise control_client.ControlError("unauthorized", message)
+        with mock.patch.object(control_client, "call", side_effect=response):
+            with self.assertRaises(control_client.ControlError) as caught:
+                server.item_resolve(14, "launch", request_id="same-launch")
+        self.assertEqual(caught.exception.code, "unauthorized")
+        self.assertIn(message, caught.exception.message)
+        self.assertIn("legacy launch:", caught.exception.message)
+        self.assertIn("ts-running-child", caught.exception.message)
+        self.assertIn("/work/caller-checkout", caught.exception.message)
+
+    def test_legacy_refusal_before_spawn_does_not_claim_a_child_exists(self):
+        error = control_client.ControlError("unauthorized", "board editing refused")
+        def response(method, params, **kwargs):
+            if method == "ping":
+                return {"pong": True, "worktree_path": "/work/caller-checkout"}
+            raise error
+        with mock.patch.object(control_client, "call", side_effect=response):
+            with self.assertRaises(control_client.ControlError) as caught:
+                server.item_resolve(14, "launch")
+        self.assertIs(caught.exception, error)
+
     def test_timeouts_exceed_the_worst_case_chain(self):
         with mock.patch.object(control_client, "call", return_value={}) as call:
             server.item_resolve(14, "launch")
