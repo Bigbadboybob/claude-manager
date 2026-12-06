@@ -705,11 +705,20 @@ fn launch(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, params: &Value, slug: &str
         "\n\nYou hold this item. Keep it current with item_set({n}, ..., board=\"{slug}\"), \
          mark it waiting with an eta for long jobs, and close it with item_set({n}, \"done\", board=\"{slug}\")."
     ));
-    // Without task_id the worker joins the caller's task and checkout, as
-    // start_session does; a task_id gives it that task's own worktree.
+    // task_id keeps its legacy checkout semantics. Native item launch uses
+    // the same member stream mint as start_session(item=...). Holder changes
+    // remain in item_resolve's existing reassign step.
     let mut spawn_params = json!({"type": engine, "label": format!("item-{n}"), "prompt": prompt});
     if let Some(task_id) = params.get("task_id").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
         spawn_params["task_id"] = json!(task_id.trim());
+    } else {
+        spawn_params["item"] = json!(n);
+        spawn_params["board"] = json!(slug);
+        // Let the common path supply title + description. Launch's message
+        // and holder instructions are appended after that brief below.
+        spawn_params.as_object_mut().unwrap().remove("prompt");
+        spawn_params["item_prompt_suffix"] = json!(prompt.strip_prefix(&format!("item #{n} ({slug}): {title}")).unwrap_or_default());
+        if let Some(request_id) = request_id { spawn_params["request_id"] = json!(request_id); }
     }
     let spawn = crate::control::methods::mcp_start_session(state, &spawn_params, Some(uid))?;
     let new_uid = spawn["uid"]
@@ -722,7 +731,7 @@ fn launch(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, params: &Value, slug: &str
         "engine": engine,
         "pid": format!("agent:{}:{new_uid}", ctx.daemon_id),
     });
-    for key in ["worktree_path", "task_id", "shared_workspace", "workspace_shared_with", "warning", "worktree_warning", "worktree_recreated"] {
+    for key in ["item", "board", "workspace_id", "workspace_kind", "branch", "prompt_source", "worktree_path", "task_id", "shared_workspace", "workspace_shared_with", "warning", "worktree_warning", "worktree_recreated"] {
         if let Some(v) = spawn.get(key).filter(|v| !v.is_null()) {
             launched[key] = v.clone();
         }

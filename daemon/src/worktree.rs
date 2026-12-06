@@ -874,7 +874,7 @@ pub fn recover_worktree_path(repo_url: &str, branch: &str) -> Option<PathBuf> {
     let candidate = if let Some(slug) = branch.strip_prefix("cm/") {
         let name = repo_name(repo_url);
         base.join(format!("{}-{}", name, slug))
-    } else if branch.starts_with("cm-sub/") {
+    } else if branch.starts_with("cm-sub/") || branch.starts_with("cm-ws/") {
         // Same `/` → `-` mapping as `create_subtask_worktree`.
         base.join(branch.replace('/', "-"))
     } else {
@@ -1005,6 +1005,9 @@ pub fn registered_branch_for_path(main_repo: &Path, worktree_path: &Path) -> Opt
 /// `None` for anything else (not a CM-managed layout).
 pub fn branch_for_worktree_dir(main_repo: &Path, worktree_path: &Path) -> Option<String> {
     let dir = worktree_path.file_name()?.to_str()?;
+    if let Some(rest) = dir.strip_prefix("cm-ws-").filter(|s| !s.is_empty()) {
+        return Some(format!("cm-ws/{rest}"));
+    }
     if let Some(rest) = dir.strip_prefix("cm-sub-") {
         if !rest.is_empty() {
             return Some(format!("cm-sub/{}", rest));
@@ -1028,7 +1031,7 @@ pub fn worktree_dir_for_branch(main_repo: &Path, branch: &str) -> Option<PathBuf
         let repo = main_repo.file_name()?.to_str()?;
         return Some(base.join(format!("{}-{}", repo, slug)));
     }
-    if branch.starts_with("cm-sub/") {
+    if branch.starts_with("cm-sub/") || branch.starts_with("cm-ws/") {
         return Some(base.join(branch.replace('/', "-")));
     }
     None
@@ -1198,6 +1201,28 @@ pub fn ensure_worktree_materialized(
     worktree_path: &Path,
     wip_branch_hint: Option<&str>,
 ) -> anyhow::Result<WorktreeHealth> {
+    ensure_worktree_materialized_impl(main_repo, worktree_path, wip_branch_hint, None)
+}
+
+/// A member workspace's durable branch wins over registration, path naming
+/// and task hints. Missing branches fail closed rather than replacing work.
+pub fn ensure_worktree_materialized_from_record(
+    main_repo: &Path, worktree_path: &Path, branch: &str,
+) -> anyhow::Result<WorktreeHealth> {
+    let health = ensure_worktree_materialized_impl(main_repo, worktree_path, None, Some(branch))?;
+    if let WorktreeHealth::PresentUnmanaged(detail) = &health {
+        anyhow::bail!("member workspace is not a git checkout: {detail}");
+    }
+    verify_task_worktree_repo(main_repo, worktree_path)?;
+    if worktree_current_branch(worktree_path).as_deref() != Some(branch) {
+        anyhow::bail!("member workspace {} is not on its recorded branch {branch}", worktree_path.display());
+    }
+    Ok(health)
+}
+
+fn ensure_worktree_materialized_impl(
+    main_repo: &Path, worktree_path: &Path, wip_branch_hint: Option<&str>, recorded_branch: Option<&str>,
+) -> anyhow::Result<WorktreeHealth> {
     let mut pre_existing_empty_dir = false;
     if worktree_path.is_dir() {
         if is_git_worktree_root(worktree_path) {
@@ -1259,11 +1284,14 @@ pub fn ensure_worktree_materialized(
 
     let mut tried: Vec<String> = Vec::new();
     let mut candidates: Vec<(String, &'static str)> = Vec::new();
-    for (cand, source) in [
+    let sources = if let Some(branch) = recorded_branch {
+        vec![(Some(branch.to_string()), "workspace-record")]
+    } else { vec![
         (registered.clone(), "git-registration"),
         (from_dir.clone(), "dir-name"),
         (hint.clone(), "wip-branch"),
-    ] {
+    ] };
+    for (cand, source) in sources {
         let Some(b) = cand else { continue };
         tried.push(format!("{} '{}'", source, b));
         if candidates.iter().any(|(c, _)| *c == b) {

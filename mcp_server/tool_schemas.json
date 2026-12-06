@@ -725,17 +725,17 @@
   },
   "compute_status": {
    "params": {
-    "history": {
-     "type": "boolean"
-    },
-    "limit": {
-     "type": "integer"
-    },
     "cursor": {
      "type": "string"
     },
+    "history": {
+     "type": "boolean"
+    },
     "lease_id": {
      "type": "string"
+    },
+    "limit": {
+     "type": "integer"
     }
    },
    "required": []
@@ -851,8 +851,14 @@
     "base": {
      "type": "string"
     },
+    "board": {
+     "type": "string"
+    },
     "effort": {
      "type": "string"
+    },
+    "item": {
+     "type": "integer"
     },
     "label": {
      "type": "string"
@@ -1918,19 +1924,6 @@
    },
    "required": []
   },
-  "resource_update": {
-   "params": {
-    "category": {"type": "string"},
-    "id": {"type": "string"},
-    "notes": {"type": "string"},
-    "purpose": {"type": "string"}
-   },
-   "required": ["id"]
-  },
-  "resources": {
-   "params": {},
-   "required": []
-  },
   "resolve_stuck": {
    "params": {
     "action": {
@@ -1951,6 +1944,29 @@
     "seq",
     "task_id"
    ]
+  },
+  "resource_update": {
+   "params": {
+    "category": {
+     "type": "string"
+    },
+    "id": {
+     "type": "string"
+    },
+    "notes": {
+     "type": "string"
+    },
+    "purpose": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id"
+   ]
+  },
+  "resources": {
+   "params": {},
+   "required": []
   },
   "resume_claude_sessions": {
    "params": {
@@ -2213,6 +2229,9 @@
     "isolated": {
      "type": "boolean"
     },
+    "item": {
+     "type": "integer"
+    },
     "items": {
      "items": {
       "type": "integer"
@@ -2244,6 +2263,9 @@
      "type": "number"
     },
     "prompt": {
+     "type": "string"
+    },
+    "request_id": {
      "type": "string"
     },
     "schema": {

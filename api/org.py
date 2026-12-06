@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from api.auth import verify_token
 from api.items_models import Actor
-from dispatch import org_db
+from dispatch import member_workspaces, org_db
 from dispatch.items_rules import ItemsError
 
 router = APIRouter(prefix="/org", dependencies=[Depends(verify_token)])
@@ -116,6 +116,23 @@ class WorkspaceMarkBody(_Strict):
     kind: str = Field(pattern=r"^(home|stream)$")
     reason: Annotated[str, Field(min_length=1, max_length=500)]
     request_id: RequestId
+
+
+class WorkspaceReserveBody(_Strict):
+    actor: Actor
+    board: Annotated[str, Field(min_length=1, max_length=200)]
+    n: int = Field(ge=1, le=2**31 - 1)
+    daemon_id: Annotated[str, Field(min_length=1, max_length=200)]
+    request_id: RequestId
+
+
+class WorkspaceSettleBody(_Strict):
+    actor: Actor
+    daemon_id: Annotated[str, Field(min_length=1, max_length=200)]
+    state: str = Field(pattern=r"^(creating|ready|failed)$")
+    path: Annotated[str, Field(min_length=1, max_length=1000)]
+    base_sha: Annotated[str, Field(pattern=r"^[0-9a-f]{40,64}$")] | None = None
+    error: Annotated[str, Field(max_length=2000)] | None = None
 
 
 class MoveBody(_Strict):
@@ -257,6 +274,22 @@ async def changes(request: Request, since: int = Query(0, ge=0, le=2**63 - 1),
 async def member_by_pid(request: Request,
                         pid: str = Query(..., min_length=1, max_length=300)):
     return await _call(org_db.member_for_pid(_pool(request), pid))
+
+
+@router.post("/workspaces/reserve")
+async def reserve_workspace(body: WorkspaceReserveBody, request: Request):
+    from dispatch.config import REPOS
+    return await _call(member_workspaces.reserve(
+        _pool(request), body.actor.model_dump(), board=body.board, n=body.n,
+        daemon_id=body.daemon_id, request_id=body.request_id, repos=REPOS))
+
+
+@router.post("/workspaces/{workspace_id}/settle")
+async def settle_workspace(workspace_id: Ref, body: WorkspaceSettleBody, request: Request):
+    return await _call(member_workspaces.settle(
+        _pool(request), body.actor.model_dump(), workspace_id=workspace_id,
+        daemon_id=body.daemon_id, state=body.state, path=body.path,
+        base_sha=body.base_sha, error=body.error))
 
 
 @router.get("/members/{ref:path}")

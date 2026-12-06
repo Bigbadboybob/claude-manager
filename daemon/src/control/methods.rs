@@ -8280,6 +8280,16 @@ struct McpStartSessionParams {
     prompt: Option<String>,
     #[serde(default)]
     task_id: Option<String>,
+    #[serde(default)]
+    item: Option<i64>,
+    #[serde(default)]
+    board: Option<String>,
+    /// Idempotency of workspace reservation only; start_session still does
+    /// not deduplicate accepted session spawns.
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    item_prompt_suffix: Option<String>,
     /// Grant the spawned child global permissions. **Escalation
     /// guard**: honored only when the CALLER is itself global — a
     /// normal agent requesting `global_perms=true` here gets
@@ -9799,6 +9809,9 @@ fn spawn_persistent_prompt_delivery(
 /// the state lock. `Mint` defers the git + planning-API work to after the
 /// lock drops (see the `mint_task_workspace` call site).
 enum WorkspaceResolution {
+    /// An item has its own central member workspace reservation, independent
+    /// of the caller's task binding and checkout.
+    Item,
     /// A workspace already exists for the target.
     Ready {
         workspace_id: String,
@@ -10212,6 +10225,21 @@ fn ensure_ready_worktree(
     working_dir: &std::path::Path,
     task_id: Option<&str>,
 ) -> Result<WorktreeCheckReport, (ErrorCode, String)> {
+    // Member workspace recovery is independent of legacy task hints. Stored
+    // branch identity survives handle edits and checkout directory renames.
+    let recorded = {
+        let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        state.workspaces.get(workspace_id).and_then(|ws| {
+            let org = ws.org.as_ref()?;
+            let branch = org.get("branch")?.as_str()?.to_string();
+            branch.starts_with("cm-ws/").then(|| (ws.main_repo_path.clone(), branch))
+        })
+    };
+    if let Some((Some(repo), branch)) = recorded {
+        return crate::worktree::ensure_worktree_materialized_from_record(&repo, working_dir, &branch)
+            .map(WorktreeCheckReport::from_health)
+            .map_err(|e| (ErrorCode::Conflict, format!("cannot recover member workspace '{workspace_id}': {e}")));
+    }
     if working_dir.is_dir() && crate::worktree::is_git_worktree_root(working_dir) {
         return Ok(WorktreeCheckReport::default());
     }
@@ -10463,6 +10491,9 @@ fn start_agent_with_context(
 ) -> MethodResult {
     let mut p: McpStartSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("mcp_start_session params: {}", e)))?;
+    if p.item.is_some() && (p.task_id.is_some() || operator_launch.is_some() || p.allow_shared_workspace) {
+        return Err((ErrorCode::InvalidParams, "pass item or task_id, never both".into()));
+    }
     let staffing = {
         let s = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = s.staffing.lock().unwrap_or_else(|p| p.into_inner())
@@ -10683,7 +10714,10 @@ fn start_agent_with_context(
         // creator edge — the task-auth check above already established
         // the caller may spawn on this task, and an operator who asks for
         // co-tenancy in so many words gets it.
-        let resolution = match (bound_workspace_id, descendant_task_target) {
+        // Resolve member workspaces outside the state lock.
+        let resolution = if p.item.is_some() {
+            WorkspaceResolution::Item
+        } else { match (bound_workspace_id, descendant_task_target) {
             (Some(ws_id), _) => {
                 let ws = state.workspaces.get(&ws_id).ok_or((
                     ErrorCode::NotFound,
@@ -10758,7 +10792,7 @@ fn start_agent_with_context(
                      (no target task and no caller workspace)".into(),
                 ));
             }
-        };
+        }};
         // Sub-2b-3 review-fix #1: inherit cap from caller.
         //
         // Sub-2b-3 review-4 #1: fail closed on partial cap
@@ -10827,8 +10861,18 @@ fn start_agent_with_context(
     // anything is spawned into it (`ensure_ready_worktree`): a reaped
     // worktree is re-created from its branch, an unrecoverable one fails
     // the call. Pre-fix this arm trusted state's `worktree_path` blindly.
+    let item_workspace = if let Some(n) = p.item {
+        if p.type_ == "bash" {
+            return Err((ErrorCode::InvalidParams, "item-first spawn requires an agent, not bash".into()));
+        }
+        Some(crate::member_workspaces::mint(state_arc, caller_uid.unwrap(), n, p.board.as_deref(), p.request_id.as_deref())?)
+    } else { None };
     let (target_workspace_id, working_dir, shared_with_caller, minted_task_row, worktree_report) =
+        if let Some(ws) = item_workspace.as_ref() {
+            (ws.id.clone(), ws.path.clone(), false, None, WorktreeCheckReport::default())
+        } else {
         match workspace_resolution {
+            WorkspaceResolution::Item => return Err((ErrorCode::Internal, "item workspace was not minted".into())),
             WorkspaceResolution::Ready { workspace_id, working_dir, shared_with_caller } => {
                 let report = ensure_ready_worktree(
                     state_arc,
@@ -10848,7 +10892,7 @@ fn start_agent_with_context(
                     minted.worktree_report,
                 )
             }
-        };
+        }};
 
     if let Some(context) = operator_launch {
         crate::worktree::verify_task_worktree_repo(&context.repo_path, &working_dir)
@@ -10858,7 +10902,7 @@ fn start_agent_with_context(
     // ux-5c: resolve the task binding BEFORE the spawn so the
     // auto-delivery lookup and the response can both use it.
     // (`start_session` gets the same value via `full_params`.)
-    let task_id_for_spawn = p.task_id.clone().or(caller_task_id);
+    let task_id_for_spawn = if p.item.is_some() { None } else { p.task_id.clone().or(caller_task_id) };
 
     // ux-5c: effective prompt + its provenance.
     //
@@ -10893,8 +10937,9 @@ fn start_agent_with_context(
     // task. Auto-delivery is for the propose-then-launch flow, where
     // the caller names the task it wants run.
     let autodelivery_eligible = matches!(p.type_.as_str(), "claude-code" | "codex" | "antigravity");
-    let (effective_prompt, prompt_source): (Option<String>, &'static str) = match caller_prompt {
+    let (mut effective_prompt, prompt_source): (Option<String>, &'static str) = match caller_prompt {
         Some(text) => (Some(text), "caller"),
+        None if item_workspace.is_some() => (Some(item_workspace.as_ref().unwrap().prompt.clone()), "item"),
         None => match p.task_id.as_deref().filter(|_| autodelivery_eligible) {
             // ux-1a: a minted spawn already read this exact row to learn
             // the task's repo. Composing from it keeps auto-delivery
@@ -10916,6 +10961,12 @@ fn start_agent_with_context(
             None => (None, "none"),
         },
     };
+    if let (Some(text), Some(suffix)) = (effective_prompt.as_mut(), p.item_prompt_suffix.as_ref().filter(|_| p.item.is_some())) {
+        text.push_str(suffix);
+    }
+    if effective_prompt.as_ref().is_some_and(|text| text.len() > MAX_SEND_INPUT_BYTES) {
+        return Err((ErrorCode::InvalidParams, format!("resolved prompt exceeds cap of {} bytes", MAX_SEND_INPUT_BYTES)));
+    }
 
     // Explicit model → task default → staffing rule → config default.
     // Effort keeps its existing resolution order. Like the
@@ -11137,6 +11188,9 @@ fn start_agent_with_context(
     // pipeline in one place (validation, two-phase spawn,
     // reaper, registry insert).
     let mut full_params = serde_json::Map::new();
+    if let Some(ws) = item_workspace.as_ref() {
+        full_params.insert("org".into(), Value::Object(ws.org()));
+    }
     if let Some(executable) = antigravity_executable {
         full_params.insert("antigravity_executable".into(), serde_json::to_value(executable).unwrap());
     }
@@ -11212,6 +11266,7 @@ fn start_agent_with_context(
         );
     }
 
+    if let Some(ws) = item_workspace.as_ref() { ws.validate()?; }
     let start_result = start_session_with_origin(state_arc, &Value::Object(full_params),
         crate::session_watch::default_watcher_spawn_fn(), s4_supported_caller)?;
 
@@ -11378,6 +11433,9 @@ fn start_agent_with_context(
     // (`session_uid` + optional `cgroup_path`) is untouched — this
     // decorates only the value `mcp_start_session` hands back.
     let mut response = start_result;
+    if let (Some(ws), Some(n)) = (item_workspace.as_ref(), p.item) {
+        ws.decorate(&mut response, n);
+    }
     if let Some(named) = name_setup {
         response["name_setup"] = named;
     }
@@ -19601,6 +19659,12 @@ struct ForkSessionParams {
     /// never ran), like `start_session(task_id=…)`.
     #[serde(default)]
     task_id: Option<String>,
+    #[serde(default)]
+    item: Option<i64>,
+    #[serde(default)]
+    board: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
     /// New task only: make it top-level (same project as the source's
     /// task) instead of a subtask.
     #[serde(default)]
@@ -19825,9 +19889,10 @@ fn session_fork_once(
     let p: ForkSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("session.fork params: {}", e)))?;
     refuse_if_draining(state_arc, "session.fork")?;
-    let use_trunk = fork_base_choice(p.base.as_deref())?;
+    let use_trunk = fork_base_choice(p.base.as_deref())? || p.item.is_some();
     let target = fork_target(&p)?;
-    let prompt = p.prompt.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_string);
+    let mut prompt = p.prompt.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_string);
+    let mut prompt_source = if prompt.is_some() { "caller" } else { "none" };
     if let Some(m) = p.model.as_deref().filter(|m| !m.trim().is_empty()) {
         crate::models::validate_model(m).map_err(|e| (ErrorCode::InvalidParams, e))?;
     }
@@ -19925,6 +19990,12 @@ fn session_fork_once(
             }
         };
         let plan = match &target {
+            ForkTarget::Item(_) => {
+                if caller_uid.is_none() {
+                    return Err((ErrorCode::InvalidParams, "item-first forks require a session caller".into()));
+                }
+                ForkPlan::Item
+            }
             ForkTarget::New { top_level, parent_task_id, .. } => {
                 let parent = if *top_level {
                     None
@@ -20001,7 +20072,11 @@ fn session_fork_once(
 
     // ---- base commit (used by every path that cuts a branch) ----
     let source_head = crate::worktree::worktree_head_sha(&source.worktree_path);
-    let base_sha = if use_trunk {
+    let base_sha = if p.item.is_some() {
+        // The item project chooses its own repository/trunk below. A fork's
+        // source needs a retained transcript, not a resolvable local trunk.
+        String::new()
+    } else if use_trunk {
         crate::worktree::resolve_project_main(&source.worktree_path)
             .map(|(_, sha)| sha)
             .map_err(|e| (ErrorCode::Conflict, e.to_string()))?
@@ -20028,8 +20103,18 @@ fn session_fork_once(
     // then cut at that repo's trunk and say so.
     let mut base_downgraded = false;
     let mut rollback_new: Option<(String, String)> = None; // (task_id, workspace_id)
+    let mut item_workspace = None;
     let (task_id, task_name, parent_task_id, workspace_id, worktree_path, created_base_sha) =
         match (&target, plan) {
+            (ForkTarget::Item(n), ForkPlan::Item) => {
+                let ws = crate::member_workspaces::mint(state_arc, caller_uid.unwrap(), *n, p.board.as_deref(), p.request_id.as_deref())?;
+                if prompt.is_none() { prompt = Some(ws.prompt.clone()); prompt_source = "item"; }
+                base_downgraded = crate::worktree::main_checkout_of(&source.worktree_path)
+                    != crate::worktree::main_checkout_of(&ws.path);
+                let result = (String::new(), ws.title.clone(), None, ws.id.clone(), ws.path.clone(), Value::Null);
+                item_workspace = Some(ws);
+                result
+            }
             (ForkTarget::New { task_name, .. }, ForkPlan::New { parent }) => {
                 // "Top-level in the same project": no parent row to inherit
                 // the project from, so carry the source task's.
@@ -20189,7 +20274,7 @@ fn session_fork_once(
         source.model.as_deref().map(|m| (m, source.model_source.as_deref())),
         source.effort.as_deref().map(|e| (e, source.effort_source.as_deref())),
         Some(source.transcript_file.as_deref()),
-        &mut || task_defaults(state_arc, Some(task_id.as_str()), &source.engine),
+        &mut || task_defaults(state_arc, Some(task_id.as_str()).filter(|_| item_workspace.is_none()), &source.engine),
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -20218,6 +20303,10 @@ fn session_fork_once(
             return Err(e);
         }
     };
+    if let Some(ws) = item_workspace.as_ref() {
+        full.as_object_mut().unwrap().remove("task_id");
+        full["org"] = Value::Object(ws.org());
+    }
     let forked_transcript_id = full
         .get("transcript_path")
         .and_then(Value::as_str)
@@ -20231,10 +20320,11 @@ fn session_fork_once(
     // continuous member's worker), not the caller's.
     {
         let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(org) = crate::assistants::fork_org(&state, &p.source_uid, &source.engine) {
+        if let Some(org) = item_workspace.is_none().then(|| crate::assistants::fork_org(&state, &p.source_uid, &source.engine)).flatten() {
             full["org"] = Value::Object(org);
         }
     }
+    if let Some(ws) = item_workspace.as_ref() { ws.validate()?; }
     let start_result = match start_session(state_arc, &full) {
         Ok(v) => v,
         Err(e) => {
@@ -20342,10 +20432,16 @@ fn session_fork_once(
         "commits_not_carried": missing,
         "commits_not_carried_truncated": missing_truncated,
         "base_downgraded": if base_downgraded && !use_trunk { json!("trunk") } else { Value::Null },
-        "prompt_source": if prompt.is_some() { "caller" } else { "none" },
+        "prompt_source": prompt_source,
         "uncommitted_left_behind": uncommitted_files > 0,
         "uncommitted_files": uncommitted_files,
     });
+    if let (Some(ws), Some(n)) = (item_workspace.as_ref(), p.item) {
+        out.as_object_mut().unwrap().remove("task_id");
+        out.as_object_mut().unwrap().remove("task_name");
+        out["target"] = json!("item");
+        ws.decorate(&mut out, n);
+    }
     if !co_tenants.is_empty() {
         out["workspace_shared_with"] = json!(co_tenants);
     }
@@ -20377,10 +20473,12 @@ fn session_fork_once(
 enum ForkTarget {
     New { task_name: String, parent_task_id: Option<String>, top_level: bool },
     Existing(String),
+    Item(i64),
 }
 
 /// What the lock-time resolution decided to do for that target.
 enum ForkPlan {
+    Item,
     New { parent: Option<String> },
     Join { workspace_id: String, worktree_path: PathBuf },
     Mint { recover_existing: bool },
@@ -20389,6 +20487,13 @@ enum ForkPlan {
 /// Exactly one of `task_name` (a new task) / `task_id` (an existing one).
 fn fork_target(p: &ForkSessionParams) -> Result<ForkTarget, (ErrorCode, String)> {
     let trimmed = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if let Some(n) = p.item {
+        if n < 1 || n > i32::MAX as i64 || trimmed(&p.task_name).is_some() || trimmed(&p.task_id).is_some()
+            || p.top_level || trimmed(&p.parent_task_id).is_some() {
+            return Err((ErrorCode::InvalidParams, "item requires a positive item number and cannot be combined with task_id/task_name/parent_task_id/top_level".into()));
+        }
+        return Ok(ForkTarget::Item(n));
+    }
     match (trimmed(&p.task_name), trimmed(&p.task_id)) {
         (Some(task_name), None) => Ok(ForkTarget::New {
             task_name,
@@ -40886,6 +40991,195 @@ while True:
         }
         seed_tasked_caller(state, "ts-orch", "ws-parent", "task-parent");
         repo.to_path_buf()
+    }
+
+    fn item_workspace_stub(repo_url: &str, fail_mint: bool) -> StubApi {
+        let repo_url = repo_url.to_owned();
+        spawn_routed_stub(move |method, path, body| {
+            match (method, path) {
+                ("POST", "/boards/resolve") => (200, json!({"slug":"work", "id":"board"}).to_string()),
+                ("GET", "/boards/work") => (200, json!({"items":[{"n":7,"title":"Item title"}]}).to_string()),
+                ("POST", "/boards/work/items/7/resolve") => (200, json!({"item":{"n":7,"title":"Item title"},"flags_resolved":[]}).to_string()),
+                ("POST", "/org/workspaces/reserve") => (200, json!({
+                    "id":"a123456789abcdef", "member_id":"member-current", "branch":"cm-ws/current-a123456",
+                    "repo_url":if fail_mint { "missing-repo" } else { &repo_url }, "kind":"stream", "state":"creating",
+                    "base_sha":null, "path":null, "title":"Item title", "description":"Item description",
+                    "board":"work", "acting_as":"assistant"
+                }).to_string()),
+                ("POST", "/org/workspaces/a123456789abcdef/settle") => {
+                    let body: Value = serde_json::from_str(body).unwrap();
+                    (200, json!({"state":body["state"], "member_id":"member-current"}).to_string())
+                }
+                _ => (404, "{}".into()),
+            }
+        })
+    }
+
+    #[test]
+    fn item_spawn_uses_current_member_stream_and_survives_terminal_work() {
+        with_home_and_repo("itemrepo", |home, name| {
+            let repo = home.join("code/projects").join(name);
+            let state = make_state_arc();
+            seed_mint_fixture(&state, &repo, name, "task-unused");
+            crate::messaging::startup::open_for_test(&state).unwrap();
+            let stub = item_workspace_stub(name, false);
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "fixture".into();
+                let caller = s.sessions.get_mut("ts-orch").unwrap();
+                crate::assistants::stamp(&mut caller.org, "member-stale", "assistant", "old-parent");
+                s.daemon_sessions_path = Some(home.join("member-manifest.json"));
+            }
+            set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["120".into()])));
+            let result = mcp_start_session(&state, &json!({"type":"codex", "label":"item worker", "item":7}), Some("ts-orch")).unwrap();
+            set_spawn_program_override_for_test(None);
+            assert_eq!(result["item"], 7);
+            assert_eq!(result["workspace_kind"], "stream");
+            assert_eq!(result["branch"], "cm-ws/current-a123456");
+            assert_eq!(result["prompt_source"], "item");
+            assert!(result.get("task_id").is_none());
+            let uid = result["session_uid"].as_str().unwrap();
+            {
+                let mut s = state.lock().unwrap();
+                let child = s.sessions.get_mut(uid).unwrap();
+                assert_eq!(child.org.as_ref().unwrap()["member_id"], "member-current");
+                assert_eq!(child.managed_by_uid.as_deref(), Some("ts-orch"));
+                // Even an old task association cannot turn work completion
+                // into an assistant close under the task-tree rollback.
+                child.task_id = Some("task-unused".into());
+                s.config.session_scope = crate::config::SessionScope::TaskTree;
+                let ws = &s.workspaces["a123456789abcdef"];
+                assert_eq!(crate::lifecycle_guard::protected_workspace(ws), Some("stream"));
+                assert_eq!(crate::assistants::workspace_kept(&s, &ws.id), Some("stream"));
+            }
+            sweep_task_sessions(&state, "task-unused", "item closed");
+            assert!(!state.lock().unwrap().sessions[uid].last_exit.kernel_set());
+            // A reaped checkout heals from its workspace record even at a
+            // path whose name no longer encodes the branch/handle.
+            let old = PathBuf::from(result["worktree_path"].as_str().unwrap());
+            kill_all_sessions(&state);
+            std::fs::remove_dir_all(&old).unwrap();
+            let renamed = old.with_file_name("renamed-member-office");
+            state.lock().unwrap().workspaces.get_mut("a123456789abcdef").unwrap().worktree_path = Some(renamed.clone());
+            let healed = ensure_ready_worktree(&state, "a123456789abcdef", &renamed, None).unwrap();
+            assert_eq!(healed.recreated.unwrap().branch_source, "workspace-record");
+            assert_eq!(crate::worktree::worktree_current_branch(&renamed).as_deref(), Some("cm-ws/current-a123456"));
+            state.lock().unwrap().persist_sessions_best_effort();
+            let saved: Value = serde_json::from_slice(&std::fs::read(home.join("member-manifest.json")).unwrap()).unwrap();
+            let org = &saved["workspaces"]["a123456789abcdef"]["org"];
+            assert_eq!(org["office_of"], "member-current");
+            assert_eq!(org["workspace_state"], "ready");
+            assert!(org["base_sha"].as_str().is_some());
+            assert!(org["daemon_id"].as_str().is_some());
+        });
+    }
+
+    #[test]
+    fn item_spawn_records_mint_failure_without_spawning_or_task_bindings() {
+        with_home_and_repo("itemfail", |home, name| {
+            let repo = home.join("code/projects").join(name);
+            let state = make_state_arc();
+            seed_mint_fixture(&state, &repo, name, "task-unused");
+            crate::messaging::startup::open_for_test(&state).unwrap();
+            let stub = item_workspace_stub(name, true);
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "fixture".into();
+            }
+            let result = mcp_start_session(&state, &json!({"type":"codex", "label":"item worker", "item":7}), Some("ts-orch"));
+            assert!(result.is_err());
+            let s = state.lock().unwrap();
+            assert_eq!(s.sessions.len(), 1);
+            assert_eq!(s.workspaces["a123456789abcdef"].org.as_ref().unwrap()["workspace_state"], "failed");
+            assert!(!s.bindings.values().any(|id| id == "a123456789abcdef"));
+            drop(s);
+            assert!(stub.requests.lock().unwrap().iter().any(|r| r.body.contains("\"failed\"")));
+            kill_all_sessions(&state);
+        });
+    }
+
+    #[test]
+    fn item_spawn_launch_uses_member_workspace_and_keeps_existing_reassignment() {
+        with_home_and_repo("itemlaunch", |home, name| {
+            let repo = home.join("code/projects").join(name);
+            let state = make_state_arc();
+            seed_mint_fixture(&state, &repo, name, "task-unused");
+            crate::messaging::startup::open_for_test(&state).unwrap();
+            let stub = item_workspace_stub(name, false);
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "fixture".into();
+            }
+            set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["120".into()])));
+            let req = crate::control::protocol::Request {
+                id:"launch".into(), caller: crate::control::protocol::Caller::session("ts-orch"),
+                method:"item.resolve".into(), params:json!({"n":7,"action":"launch","message":"Extra instructions","request_id":"item-launch"}),
+            };
+            let result = crate::items::rpc::dispatch(&state, &req);
+            set_spawn_program_override_for_test(None);
+            assert!(result.ok, "{:?}", result.error);
+            let result = result.result.unwrap();
+            assert_eq!(result["launched"]["workspace_kind"], "stream");
+            assert_eq!(result["launched"]["item"], 7);
+            assert_eq!(result["launched"]["branch"], "cm-ws/current-a123456");
+            let uid = result["launched"]["uid"].as_str().unwrap();
+            let requests = stub.requests.lock().unwrap();
+            let reassign = requests.iter().find(|r| r.path == "/boards/work/items/7/resolve").unwrap();
+            let body: Value = serde_json::from_str(&reassign.body).unwrap();
+            assert_eq!(body["action"], "reassign");
+            assert!(body["holders"][0]["pid"].as_str().unwrap().ends_with(uid));
+            drop(requests);
+            kill_all_sessions(&state);
+        });
+    }
+
+    #[test]
+    fn item_spawn_and_fork_reject_task_conflicts_before_any_side_effect() {
+        let state = make_state_arc();
+        let result = mcp_start_session(&state, &json!({"label":"bad", "item":7, "task_id":"task"}), None).unwrap_err();
+        assert_eq!(result.0, ErrorCode::InvalidParams);
+        let result = session_fork(&state, &json!({"source_uid":"ts-source", "item":7, "task_id":"task"}), Some("ts-caller")).unwrap_err();
+        assert_eq!(result.0, ErrorCode::InvalidParams);
+        assert!(state.lock().unwrap().workspaces.is_empty());
+    }
+
+    #[test]
+    fn item_fork_uses_item_brief_current_member_and_repo_trunk() {
+        with_home_and_repo("itemfork", |home, name| {
+            let repo = home.join("code/projects").join(name);
+            let trunk = git_sha(&repo, "HEAD");
+            run_git(&repo, &["checkout", "-b", "source-work"]);
+            std::fs::write(repo.join("source-only"), "commit not carried").unwrap();
+            run_git(&repo, &["add", "-A"]);
+            run_git(&repo, &["commit", "-qm", "source commit"]);
+            let state = make_state_arc();
+            seed_fork_source(&state, &repo, name);
+            crate::messaging::startup::open_for_test(&state).unwrap();
+            let stub = item_workspace_stub(name, false);
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "fixture".into();
+                crate::assistants::stamp(&mut s.sessions.get_mut("ts-src").unwrap().org, "member-stale", "assistant", "old-source");
+            }
+            let old_path = fake_claude_on_path(home);
+            let result = session_fork(&state, &json!({"source_uid":"ts-src", "item":7, "board":"work"}), Some("ts-src"));
+            unsafe { std::env::set_var("PATH", old_path) };
+            let result = result.expect("item fork");
+            assert_eq!(result["target"], "item");
+            assert_eq!(result["prompt_source"], "item");
+            assert_eq!(result["workspace_kind"], "stream");
+            assert_eq!(result["base"], "trunk");
+            assert_eq!(result["base_sha"], trunk);
+            assert!(result.get("task_id").is_none());
+            assert_eq!(result["commits_not_carried"].as_array().unwrap().len(), 1);
+            let uid = result["session_uid"].as_str().unwrap();
+            assert_eq!(state.lock().unwrap().sessions[uid].org.as_ref().unwrap()["member_id"], "member-current");
+            kill_all_sessions(&state);
+        });
     }
 
     #[test]
