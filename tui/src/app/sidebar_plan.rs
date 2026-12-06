@@ -1127,6 +1127,7 @@ mod tests {
         );
         assert!(a.sidebar_plan().unresolved.is_empty());
         assert!(a.try_save_session_manifest());
+        a.flush_session_manifest().unwrap();
         let saved = App::load_manifest();
         assert!(saved.workspace_display_anchors["shared"].explicit);
         assert_eq!(
@@ -1153,6 +1154,7 @@ mod tests {
         let _home = crate::test_support::home_lock();
         a.sessions_restored = true;
         assert!(a.try_save_session_manifest());
+        a.flush_session_manifest().unwrap();
         a.workspaces[2].sessions.remove(0);
         assert_eq!(a.sidebar_plan().workspaces[&2].parent, Some(1));
         let old: cm_daemon::manifest::Manifest =
@@ -1223,6 +1225,7 @@ mod tests {
                 .unwrap()
                 .explicit
         );
+        a.flush_session_manifest().unwrap();
         assert_eq!(
             App::load_manifest().workspace_display_anchors["shared"]
                 .session

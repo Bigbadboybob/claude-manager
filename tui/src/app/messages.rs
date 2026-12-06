@@ -1967,20 +1967,25 @@ impl App {
         {
             return;
         }
+        let name_changed = self.messages.saved.names.get(uid)
+            .is_none_or(|(old_rev, old_name)| *old_rev != rev || old_name != name);
+        let mut row_changed = false;
         for ws in &mut self.workspaces {
             for ts in &mut ws.sessions {
-                if ts.uid == uid && ts.host_id == *host {
+                if ts.uid == uid && ts.host_id == *host && ts.label != name {
                     ts.label = name.to_string();
+                    row_changed = true;
                 }
             }
         }
-        self.messages
-            .saved
-            .names
-            .insert(uid.into(), (rev, name.into()));
-        self.messages.persist();
-        self.save_session_manifest();
-        self.needs_redraw = true;
+        if name_changed {
+            self.messages.saved.names.insert(uid.into(), (rev, name.into()));
+            self.messages.persist();
+        }
+        if name_changed || row_changed {
+            self.save_session_manifest();
+            self.needs_redraw = true;
+        }
     }
     pub(super) fn draw_messages(&mut self, frame: &mut Frame) {
         self.messages.open_alerts = self.open_owner_alerts();
@@ -2961,6 +2966,13 @@ mod tests {
         assert_eq!(ts.workflow_role.as_deref(), Some("worker"));
         assert_eq!(ts.continuous_task_id.as_deref(), Some("continuous"));
         assert_eq!(ts.task_id.as_deref(), Some("task"));
+        app.manifest_save_pending.set(false);
+        app.needs_redraw = false;
+        app.apply_messaging_name(&host, "a", &json!({"name_revision":2,"label":"Gardener"}));
+        assert!(!app.manifest_save_pending.get(), "identical name replay is not a mutation");
+        assert!(!app.needs_redraw);
+        app.save_session_manifest();
+        app.flush_session_manifest().unwrap();
         let mut manifest = App::load_manifest();
         app.overlay_messaging_names(&mut manifest);
         assert_eq!(manifest.workspaces["w"].sessions[0].label, "Gardener");

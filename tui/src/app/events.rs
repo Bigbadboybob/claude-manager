@@ -1854,11 +1854,6 @@ impl App {
             if Instant::now() >= deadline { break; }
         }
         self.defer_manifest_save.set(false);
-        if self.manifest_save_pending.replace(false) {
-            // A reconnect sends many name/session diffs. Clone/serialize/fsync
-            // the full manifest once for this tick, with all applied changes.
-            self.save_session_manifest();
-        }
     }
 
     /// Seamless-restart audit gap 3: a host's `manifest.watch`

@@ -45,6 +45,7 @@ use nav::*;
 mod workflow_ui;
 use workflow_ui::*;
 mod persist;
+mod manifest_writer;
 mod remote;
 use remote::*;
 mod events;
@@ -368,10 +369,11 @@ pub struct App {
     /// pushes; the main loop pops + replies. See `tui/src/control/`.
     control_queue: crate::control::queue::Queue,
     subtask_flight: Option<events::SubtaskFlight>,
-    // Manifest-watch bursts persist their final state once before returning
-    // to input. Control-request acknowledgments keep synchronous persistence.
+    // Mutations only set dirty. Ticks snapshot at <=1 Hz; worker completion
+    // gates durable sidebar receipts. Watch drains defer snapshot creation.
     defer_manifest_save: std::cell::Cell<bool>,
     manifest_save_pending: std::cell::Cell<bool>,
+    manifest_writer: std::cell::RefCell<manifest_writer::ManifestWriter>,
     /// Whether THIS TUI currently owns the control socket (`tui.sock`).
     /// False when another instance held it at bind time. Drives the
     /// degraded-mode banner in the status bar and gates the rebind retry.
@@ -1096,6 +1098,7 @@ impl App {
             subtask_flight: None,
             defer_manifest_save: std::cell::Cell::new(false),
             manifest_save_pending: std::cell::Cell::new(false),
+            manifest_writer: std::cell::RefCell::new(manifest_writer::ManifestWriter::new(manifest.sidebar_receipts.clone())),
             control_bound,
             control_conflict_pid,
             control_socket_path,
