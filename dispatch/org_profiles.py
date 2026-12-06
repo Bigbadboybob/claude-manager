@@ -7,6 +7,7 @@ the identity of the person who happened to click Done.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 
 COMMIT_REF_CAP = 10.0  # Provisional: five matching authored commits per repo/ref.
@@ -43,46 +44,60 @@ async def member_at_time(conn, pid, at):
     This is attribution evidence only; it is intentionally separate from the
     current-role privacy checks in ``projection``.
     """
-    if pid == "owner":
-        return "mem_owner"
-    main = await conn.fetchval(
-        """SELECT member_id FROM incarnations WHERE pid=$1 AND role='main'
-           AND started_at <= $2 AND (ended_at IS NULL OR ended_at >= $2)
-           ORDER BY started_at DESC LIMIT 1""", pid, at)
-    if main:
-        return main
+    return (await members_at_times(conn, [(pid, at)]))[0]
+
+
+async def members_at_times(conn, requests):
+    """Resolve many historical pids with one batch of SQL reads."""
+    if not requests:
+        return []
+    pids = sorted({pid for pid, _ in requests if pid != "owner"})
+    incarnations = await conn.fetch(
+        """SELECT pid, member_id, started_at, ended_at FROM incarnations
+           WHERE pid=ANY($1::text[]) ORDER BY pid,started_at""", pids) if pids else []
+    facts = await conn.fetch(
+        """SELECT pid, member_id, acting_as, spawned_at FROM org_session_facts
+           WHERE pid=ANY($1::text[])""", pids) if pids else []
     events = await conn.fetch(
-        """SELECT type, subject_id, prev, new FROM org_events
+        """SELECT type, subject_id, prev, new, at FROM org_events
            WHERE type IN ('assistant_joined','assistant_reassigned','assistant_promoted',
                           'close_assistant','assistant_killed')
-             AND (new->>'pid'=$1 OR prev->>'assistant'=$1 OR prev->>'pid'=$1)
-             AND at <= $2 ORDER BY at,id""", pid, at)
-    member = None
-    for event in events:
-        new = event["new"] or {}
-        if event["type"] in ("assistant_joined", "assistant_reassigned"):
-            member = new.get("member_id") or event["subject_id"]
-        elif event["type"] == "assistant_promoted":
-            member = new.get("member_id")
-        else:
-            member = None
-    if member:
-        return member
-    future = await conn.fetchrow(
-        """SELECT type, subject_id, prev FROM org_events
-           WHERE type IN ('assistant_joined','assistant_reassigned','assistant_promoted',
-                          'close_assistant','assistant_killed')
-             AND (new->>'pid'=$1 OR prev->>'assistant'=$1 OR prev->>'pid'=$1)
-             AND at > $2 ORDER BY at,id LIMIT 1""", pid, at)
-    if future:
-        if future["type"] == "assistant_reassigned":
-            return (future["prev"] or {}).get("member_id") or future["subject_id"]
-        if future["type"] != "assistant_joined":
-            return future["subject_id"]
-    return await conn.fetchval(
-        """SELECT member_id FROM org_session_facts
-           WHERE pid=$1 AND acting_as IN ('assistant','worker')
-             AND spawned_at <= $2""", pid, at)
+             AND (new->>'pid'=ANY($1::text[]) OR prev->>'assistant'=ANY($1::text[])
+                  OR prev->>'pid'=ANY($1::text[])) ORDER BY at,id""", pids) if pids else []
+    by_inc, by_fact, by_event = defaultdict(list), defaultdict(list), defaultdict(list)
+    for row in incarnations: by_inc[row["pid"]].append(row)
+    for row in facts: by_fact[row["pid"]].append(row)
+    for row in events:
+        payload = row["new"] or {}
+        pid = payload.get("pid") or (row["prev"] or {}).get("assistant") or (row["prev"] or {}).get("pid")
+        if pid: by_event[pid].append(row)
+    out = []
+    for pid, at in requests:
+        if pid == "owner":
+            out.append("mem_owner"); continue
+        member = next((r["member_id"] for r in by_inc[pid]
+                       if r["started_at"] <= at and (r["ended_at"] is None or r["ended_at"] >= at)), None)
+        if member is None:
+            for event in by_event[pid]:
+                if event["at"] > at: break
+                payload = event["new"] or {}
+                if event["type"] in ("assistant_joined", "assistant_reassigned"):
+                    member = payload.get("member_id") or event["subject_id"]
+                elif event["type"] == "assistant_promoted":
+                    member = payload.get("member_id")
+                else:
+                    member = None
+        if member is None:
+            future = next((e for e in by_event[pid] if e["at"] > at), None)
+            if future:
+                member = ((future["prev"] or {}).get("member_id") or future["subject_id"]
+                          if future["type"] == "assistant_reassigned" else
+                          future["subject_id"] if future["type"] != "assistant_joined" else None)
+        if member is None:
+            member = next((r["member_id"] for r in by_fact[pid]
+                           if r["acting_as"] in ("assistant", "worker") and r["spawned_at"] <= at), None)
+        out.append(member)
+    return out
 
 
 async def put(conn, *, key, role, member, kind, at, title, ref, weight=0,

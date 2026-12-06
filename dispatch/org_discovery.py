@@ -64,7 +64,7 @@ async def candidates(pool, actor, *, mode="who", intent="explain", scope="team",
             next_arg += 1
         if project:
             team_project = (f" OR EXISTS (SELECT 1 FROM initiatives ti WHERE ti.id=ANY($1::uuid[]) AND ti.coordinator_project=${next_arg} AND (ti.lead_member_id=m.id OR EXISTS (SELECT 1 FROM team_memberships tpm WHERE tpm.team_id=ti.id AND tpm.member_id=m.id AND tpm.until IS NULL)))" if team_filter else "")
-            member_where += f" AND (EXISTS (SELECT 1 FROM member_workspaces mw WHERE mw.member_id=m.id AND mw.project=${next_arg} AND mw.state='ready') OR EXISTS (SELECT 1 FROM item_holders ph JOIN items pi ON pi.id=ph.item_id WHERE coalesce(pi.job,'') ILIKE '%'||${next_arg}||'%' OR pi.links::text ILIKE '%'||${next_arg}||'%') OR EXISTS (SELECT 1 FROM initiatives ti WHERE ti.id=m.primary_team_id AND ti.coordinator_project=${next_arg}){team_project})"
+            member_where += f" AND (EXISTS (SELECT 1 FROM member_workspaces mw WHERE mw.member_id=m.id AND mw.project=${next_arg} AND mw.state='ready') OR EXISTS (SELECT 1 FROM item_holders ph JOIN items pi ON pi.id=ph.item_id WHERE (ph.member_id=m.id OR ph.attribution->>'member_id'=m.id OR ph.pid IN (SELECT ii.pid FROM incarnations ii WHERE ii.member_id=m.id AND ii.ended_at IS NULL) OR ph.pid IN (SELECT ff.pid FROM org_session_facts ff WHERE ff.member_id=m.id)) AND (coalesce(pi.job,'') ILIKE '%'||${next_arg}||'%' OR pi.links::text ILIKE '%'||${next_arg}||'%')) OR EXISTS (SELECT 1 FROM initiatives ti WHERE ti.id=m.primary_team_id AND ti.coordinator_project=${next_arg}){team_project})"
             member_args.append(project)
         members = await org_db._members(conn, member_where, *member_args, limit=MEMBER_SCAN_LIMIT)
         if scope == "team" and selected_team and selected_team not in caller_teams:
@@ -115,15 +115,14 @@ async def candidates(pool, actor, *, mode="who", intent="explain", scope="team",
         profiles = {r["id"]: r["profile"] or {} for r in await conn.fetch("SELECT id,profile FROM members WHERE id=ANY($1::text[])", ids)}
         states = {r["pid"]: dict(r) for r in await conn.fetch("SELECT * FROM session_states WHERE pid=ANY($1::text[])", [m["main"]["pid"] for m in members if m["main"]])}
         epics = await conn.fetch("""SELECT g.*, b.slug FROM groups g JOIN boards b ON b.id=g.board_id
-            JOIN items i ON i.board_id=b.id
-            WHERE g.kind='epic' AND g.closed_at IS NULL AND i.status NOT IN ('done','dropped')
+            WHERE g.kind='epic' AND g.closed_at IS NULL
             ORDER BY g.created_at DESC LIMIT $1""", EPIC_SCAN_LIMIT)
         grants = await conn.fetch("""SELECT g.*, i.number, i.title, i.job, i.links, b.slug
             FROM item_grants g JOIN items i ON i.id=g.item_id JOIN boards b ON b.id=g.board_id
             WHERE g.revoked_at IS NULL AND i.status NOT IN ('done','dropped')
             ORDER BY g.id DESC LIMIT $1""", GRANT_SCAN_LIMIT)
-        grant_members = {g["id"]: await org_profiles.member_at_time(conn, g["grantor_pid"], g["created_at"])
-                         for g in grants}
+        grant_pids = [(g["grantor_pid"], g["created_at"]) for g in grants]
+        grant_members = dict(zip((g["id"] for g in grants), await org_profiles.members_at_times(conn, grant_pids)))
         docs, rows = [], []
         def add(mid, body, weight, ref, bucket, *, paths=(), source_repo=None, source="evidence", verified=True):
             if repo and source_repo != repo:
@@ -146,7 +145,7 @@ async def candidates(pool, actor, *, mode="who", intent="explain", scope="team",
             deputy_source = None
             if availability == "vacant" and m.get("stand_in"):
                 deputy, deputy_source = m["stand_in"], "stand_in"
-            elif availability not in ("idle", "working", "reported") and m.get("manager_member_id"):
+            elif availability not in ("idle", "awaiting_input", "working", "reported") and m.get("manager_member_id"):
                 deputy, deputy_source = m["manager_member_id"], "manager"
             rows.append({"member": mid, "handle": m["handle"], "title": m["title"], "mandate": m["mandate"],
                          "team": ({k: team_map[m["primary_team_id"]][k] for k in ("id", "slug", "name")} if m["primary_team_id"] in team_map else None),
