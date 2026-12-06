@@ -9,5 +9,12 @@
   "checkout_cleanup_grace_hours": 0,
   "process_isolation": "pid",
   "workdir_root": "/home/cmlease/work",
-  "user": "cmlease"
+  "user": "cmlease",
+  "_unit_example_note": "Box-specific: enable unit only on regen2b after approval; remove this note and example on all other boxes.",
+  "unit": {
+    "user": "lucas",
+    "credentials": {"replica_ro": "/etc/cm-lease/credentials/replica_ro.env"},
+    "output_roots": ["/data", "/home/lucas/.cm-full-start"],
+    "max_units_per_lease": 4
+  }
 }
