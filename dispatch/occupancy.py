@@ -108,8 +108,10 @@ async def claim(pool, actor, ref, *, daemon_id, session_uid, workspace_id,
             # the durable fire token.  UID and its derived pid identify the
             # original claim, not a changed intent; every admission field is
             # still compared strictly.
-            same_intent = {k: v for k, v in prior_request.items() if k not in ("session_uid", "pid")} == {
-                k: v for k, v in request.items() if k not in ("session_uid", "pid")}
+            same_intent = {k: v for k, v in prior_request.items()
+                           if k not in ("session_uid", "pid", "expected_generation")} == {
+                k: v for k, v in request.items()
+                if k not in ("session_uid", "pid", "expected_generation")}
             if stored["actor_pid"] != actor["pid"] or not same_intent:
                 raise org_db._err(409, "request_conflict", "occupancy request_id already names a different claim")
             response = stored["response"]
