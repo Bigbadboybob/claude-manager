@@ -119,12 +119,17 @@ def test_environment_scrub_encoding_setup_and_socket_only_options(fake_cluster, 
         monkeypatch.setenv(key, 'must-not-reach-command')
     monkeypatch.setenv('POSTGRES_CONNECTION_STRING', 'must-not-reach-command')
     monkeypatch.setenv('LOCAL_POSTGRES_CONNECTION_STRING', 'must-not-reach-command')
+    monkeypatch.setenv('DATABASE_URL', 'PostgreSQL://user:secret@db.example/real')
+    monkeypatch.setenv('FOO', 'host=real-db dbname=real_database user=real_user')
+    monkeypatch.setenv('SAFE_TEXT', 'host=only-no-database-name')
     monkeypatch.setenv('UNRELATED_SETTING', 'preserved')
     script = 'import os,json; open("child-env.json","w").write(json.dumps(dict(os.environ)))'
     assert pg.main(['--db', 'db /?&=é', '--timescaledb', '--setup-sql', 'a.sql',
                     '--setup-sql', 'b.sql', '--', sys.executable, '-c', script]) == 0
     env = json.loads((tmp_path / 'child-env.json').read_text())
     assert env['UNRELATED_SETTING'] == 'preserved'
+    assert 'DATABASE_URL' not in env and 'FOO' not in env
+    assert env['SAFE_TEXT'] == 'host=only-no-database-name'
     assert poisoned.intersection(env) == {'PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER'}
     assert env['POSTGRES_CONNECTION_STRING'] == env['LOCAL_POSTGRES_CONNECTION_STRING']
     uri = urlparse(env['POSTGRES_CONNECTION_STRING'])

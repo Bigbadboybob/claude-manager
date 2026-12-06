@@ -111,10 +111,17 @@ def dsn(user, database, sockdir, port):
     return f'postgresql://{quote(user, safe="")}@/{quote(database, safe="")}?{query}'
 
 
+def looks_like_database_connection(value):
+    lowered = value.strip().lower()
+    return (lowered.startswith(('postgres://', 'postgresql://'))
+            or ('host=' in lowered and 'dbname=' in lowered))
+
+
 def environment(user, database, sockdir, port, bindir):
     # PGHOSTADDR bypasses PGHOST; services/options/password files must not leak in.
     env = {key: value for key, value in os.environ.items()
-           if key not in SCRUB and not key.startswith('PG')}
+           if key not in SCRUB and not key.startswith('PG')
+           and not looks_like_database_connection(value)}
     connection = dsn(user, database, sockdir, port)
     env.update(POSTGRES_CONNECTION_STRING=connection, LOCAL_POSTGRES_CONNECTION_STRING=connection,
                PGHOST=str(sockdir), PGPORT=str(port), PGDATABASE=database, PGUSER=user)
