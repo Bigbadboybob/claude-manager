@@ -25,9 +25,14 @@ Separately, `max_slots_per_lease` (4), `max_slots_per_session` (8) and
 
 ### 1. Per-box policy (API, `compute-pool.json`)
 
+Status: per-box `policy_overrides` implemented for Phase 1; `unit_class` below
+remains Phase 2 design. Deployment requires independent review.
+
 A box entry may carry `policy_overrides` with any of `max_slots_per_lease`,
-`max_slots_per_session`, `max_slots_per_team` and `long_max_seconds`. Each
-slot value must be between 1 and the box's slot count. `long_max_seconds`
+`max_slots_per_session`, `max_slots_per_team`, `long_max_seconds` and
+`mem_gb_per_slot`. Each slot cap must be between 1 and the box's slot count;
+`mem_gb_per_slot` must be a positive integer. Request sizing uses the target
+box's memory value and the global `cpus_per_slot`. `long_max_seconds`
 must not exceed `absolute_max_seconds` or the node's `max_duration_seconds`.
 Run 4 needs about 18000 s. An override applies only to leases placed on that
 box. A request whose size fits only under an override is placed only on boxes

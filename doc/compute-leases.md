@@ -35,6 +35,17 @@ limit require a separate `justification`; the session limit still applies.
 Gate requests bypass the team soft cap, but still obey the session limit. When
 a request is deferred by the team cap, later requests from that team wait;
 other teams can use available capacity.
+Each box may set `policy_overrides` (empty in the example pool) for
+`max_slots_per_lease`, `max_slots_per_session`, `max_slots_per_team`,
+`long_max_seconds`, and `mem_gb_per_slot`; omitted values inherit the global
+policy. For a 44-slot box, `"policy_overrides": {"max_slots_per_lease": 44, "max_slots_per_session": 44,
+"max_slots_per_team": 44, "long_max_seconds": 18000}` permits a whole-box
+five-hour long lease. Slot caps must be integers in 1..the box's slot
+count, and the long duration must be a positive integer within the global
+absolute limit. Placement and extensions use the target box's limits;
+`mem_gb_per_slot` must be a positive integer (for example, 7 on jd-cpu),
+and slot sizing uses the target box's memory value with the global CPUs per
+slot. Session and team usage still counts reserved slots on every box.
 An ETA is the earliest known capacity change, not a promised start; it can be
 unknown. A queue position of zero means a grant is being installed.
 Requests too large for every configured box are rejected. If no enabled box
