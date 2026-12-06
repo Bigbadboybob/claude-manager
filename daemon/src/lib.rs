@@ -1267,6 +1267,7 @@ pub fn run() -> anyhow::Result<()> {
         eprintln!("cm-daemon: could not ensure #continuous channel: {e}");
     }
     items::start(&state);
+    member_workspaces::start(&state);
     // #24: a rotation the previous brain left between stop and respawn
     // resumes its original transcript (after restore and adoption, so a
     // session that did come back is seen as live).

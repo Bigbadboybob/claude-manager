@@ -732,11 +732,24 @@ def item_resolve(
     the item's open flags. A launch retried with the same request_id reassigns
     the already-spawned worker instead of starting another. Returns
     {item, flag_resolved, launched?: {uid, engine, worktree_path, warning?…}}.
+    A brain predating member checkouts keeps legacy launch placement and
+    returns a warning that the worker was spawned in your checkout.
     """
     params = dict(locals())
     if action == "launch":
         params["request_id"] = request_id or uuid.uuid4().hex
-        return _items_call("item.resolve", params, timeout=_ITEMS_LAUNCH_TIMEOUT_S)
+        # This existing action stays usable against an old brain. Make the
+        # legacy placement visible instead of promising a member checkout.
+        legacy = False
+        if not (task_id and task_id.strip()):
+            route = control_client.resolve_socket_for_method("item.resolve")
+            support = control_client.call("ping", {}, socket_path=route)
+            legacy = not isinstance(support, dict) or not support.get("item_spawn_v1")
+        result = _items_call("item.resolve", params, timeout=_ITEMS_LAUNCH_TIMEOUT_S)
+        if legacy and isinstance(result, dict) and result.get("launched"):
+            warning = "legacy launch: this host's brain predates member checkouts; spawned in your checkout"
+            result["warning"] = f"{result['warning']}; {warning}" if result.get("warning") else warning
+        return result
     return _items_call("item.resolve", params)
 
 
@@ -2902,9 +2915,13 @@ async def start_session(
         # Claimed by the daemon right after the spawn and before the first
         # prompt is delivered, so the child cannot race its own first claim.
         params["name"] = name.strip()
-    spawn = await asyncio.to_thread(
-        control_client.call, method, params, socket_path=route.path
-    )
+    spawn_options = {"socket_path": route.path}
+    if item is not None:
+        # Reservation, filesystem setup and final settlement have multiple
+        # bounded API calls, like fork/item launch. Keep the client timeout
+        # longer than that chain so it does not hide an accepted child.
+        spawn_options["timeout"] = FORK_SESSION_TIMEOUT_S
+    spawn = await asyncio.to_thread(control_client.call, method, params, **spawn_options)
     spec = {key: value for key, value in {
         "name": name, "channels": channels, "board": board, "group": group, "epic": epic,
         "items": items, "poc_of": poc_of, "hire": hire,
@@ -2984,6 +3001,7 @@ async def start_session(
                 "workspace_shared_with",
                 "worktree_recreated",
                 "worktree_warning",
+                "workspace_warning",
                 "model",
                 "model_source",
                 "effort",

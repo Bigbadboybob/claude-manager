@@ -731,7 +731,7 @@ fn launch(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, params: &Value, slug: &str
         "engine": engine,
         "pid": format!("agent:{}:{new_uid}", ctx.daemon_id),
     });
-    for key in ["item", "board", "workspace_id", "workspace_kind", "branch", "prompt_source", "worktree_path", "task_id", "shared_workspace", "workspace_shared_with", "warning", "worktree_warning", "worktree_recreated"] {
+    for key in ["item", "board", "workspace_id", "workspace_kind", "branch", "prompt_source", "worktree_path", "task_id", "shared_workspace", "workspace_shared_with", "warning", "workspace_warning", "worktree_warning", "worktree_recreated"] {
         if let Some(v) = spawn.get(key).filter(|v| !v.is_null()) {
             launched[key] = v.clone();
         }

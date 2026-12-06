@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.auth import verify_token
-from api.items_models import Actor
+from api.items_models import Actor, AttributedActor
 from dispatch import member_workspaces, org_db
 from dispatch.items_rules import ItemsError
 
@@ -119,7 +119,7 @@ class WorkspaceMarkBody(_Strict):
 
 
 class WorkspaceReserveBody(_Strict):
-    actor: Actor
+    actor: AttributedActor
     board: Annotated[str, Field(min_length=1, max_length=200)]
     n: int = Field(ge=1, le=2**31 - 1)
     daemon_id: Annotated[str, Field(min_length=1, max_length=200)]
@@ -127,12 +127,19 @@ class WorkspaceReserveBody(_Strict):
 
 
 class WorkspaceSettleBody(_Strict):
-    actor: Actor
+    actor: AttributedActor
     daemon_id: Annotated[str, Field(min_length=1, max_length=200)]
-    state: str = Field(pattern=r"^(creating|ready|failed)$")
+    state: str = Field(pattern=r"^(creating|ready|failed|validate)$")
     path: Annotated[str, Field(min_length=1, max_length=1000)]
     base_sha: Annotated[str, Field(pattern=r"^[0-9a-f]{40,64}$")] | None = None
     error: Annotated[str, Field(max_length=2000)] | None = None
+
+
+class WorkspaceReconcileBody(_Strict):
+    daemon_id: Annotated[str, Field(min_length=1, max_length=200)]
+    active_workspace_ids: list[Short] = Field(default_factory=list, max_length=10000)
+    live_workspace_ids: list[Short] = Field(default_factory=list, max_length=10000)
+    older_than_seconds: int = Field(default=600, ge=60, le=86400)
 
 
 class MoveBody(_Strict):
@@ -290,6 +297,15 @@ async def settle_workspace(workspace_id: Ref, body: WorkspaceSettleBody, request
         _pool(request), body.actor.model_dump(), workspace_id=workspace_id,
         daemon_id=body.daemon_id, state=body.state, path=body.path,
         base_sha=body.base_sha, error=body.error))
+
+
+@router.post("/workspaces/reconcile")
+async def reconcile_workspaces(body: WorkspaceReconcileBody, request: Request):
+    return await _call(member_workspaces.reconcile(
+        _pool(request), daemon_id=body.daemon_id,
+        active_workspace_ids=body.active_workspace_ids,
+        live_workspace_ids=body.live_workspace_ids,
+        older_than_seconds=body.older_than_seconds))
 
 
 @router.get("/members/{ref:path}")

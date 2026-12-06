@@ -296,6 +296,43 @@ class OrgApiDb(unittest.IsolatedAsyncioTestCase):
         body.update(actor={'pid': pid(self.helper)}, state='ready')
         self.assertEqual((await self.http.post(url, json=body)).status_code, 403)
 
+    async def test_item_workspace_validation_does_not_complete_creation(self):
+        board, actor = await self.workspace_fixture()
+        actor['attribution'] = {'provenance': 'o5-spawn-stamp', 'member_id': 'stale-parent-stamp'}
+        reservation = (await self.reserve_workspace(board, actor)).json()
+        url = f"/org/workspaces/{reservation['id']}/settle"
+        body = {'actor': actor, 'daemon_id': D1, 'state': 'creating', 'path': '/work/stream', 'base_sha': 'a'*40}
+        self.assertEqual((await self.http.post(url, json=body)).status_code, 200)
+        body['state'] = 'validate'
+        checked = await self.http.post(url, json=body)
+        self.assertEqual(checked.status_code, 200, checked.text)
+        self.assertEqual(checked.json()['state'], 'creating')
+        self.assertEqual((await self.reserve_workspace(board, actor)).json()['state'], 'creating')
+
+    async def test_item_workspace_reconcile_is_host_scoped_skips_live_mints_and_recovers_live_spawns(self):
+        board, actor = await self.workspace_fixture()
+        records = {}
+        for key in ('fresh', 'abandoned', 'active-mint', 'live-spawn', 'foreign'):
+            records[key] = (await self.reserve_workspace(board, actor, key=key)).json()
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE member_workspaces SET updated_at=now()-interval '20 minutes' WHERE request_id <> 'fresh'")
+            await conn.execute("UPDATE member_workspaces SET base_sha=$2,path='/work/live' WHERE id=$1", records['live-spawn']['id'], 'a'*40)
+            await conn.execute("UPDATE member_workspaces SET daemon_id='d2' WHERE id=$1", records['foreign']['id'])
+        body = {'daemon_id': D1, 'active_workspace_ids': [records['active-mint']['id']],
+                'live_workspace_ids': [records['live-spawn']['id']], 'older_than_seconds': 600}
+        result = await self.http.post('/org/workspaces/reconcile', json=body)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual({row['id']: row['state'] for row in result.json()['reconciled']}, {
+            records['abandoned']['id']: 'failed', records['live-spawn']['id']: 'ready'})
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch('SELECT request_id,state,error FROM member_workspaces')
+        states = {r['request_id']: r['state'] for r in rows}
+        self.assertEqual(states, {'fresh': 'creating', 'abandoned': 'failed', 'active-mint': 'creating',
+                                  'live-spawn': 'ready', 'foreign': 'creating'})
+        self.assertIn('abandoned', next(r['error'] for r in rows if r['request_id'] == 'abandoned'))
+        again = await self.http.post('/org/workspaces/reconcile', json=body)
+        self.assertEqual(again.json()['reconciled'], [])
+
     async def test_item_workspace_reads_promoted_caller_over_stale_assistant_fact(self):
         board, _ = await self.workspace_fixture()
         async with self.pool.acquire() as conn:

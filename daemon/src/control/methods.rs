@@ -10861,7 +10861,7 @@ fn start_agent_with_context(
     // anything is spawned into it (`ensure_ready_worktree`): a reaped
     // worktree is re-created from its branch, an unrecoverable one fails
     // the call. Pre-fix this arm trusted state's `worktree_path` blindly.
-    let item_workspace = if let Some(n) = p.item {
+    let mut item_workspace = if let Some(n) = p.item {
         if p.type_ == "bash" {
             return Err((ErrorCode::InvalidParams, "item-first spawn requires an agent, not bash".into()));
         }
@@ -11266,9 +11266,12 @@ fn start_agent_with_context(
         );
     }
 
-    if let Some(ws) = item_workspace.as_ref() { ws.validate()?; }
-    let start_result = start_session_with_origin(state_arc, &Value::Object(full_params),
+    if let Some(ws) = item_workspace.as_mut() { ws.validate()?; }
+    let mut start_result = start_session_with_origin(state_arc, &Value::Object(full_params),
         crate::session_watch::default_watcher_spawn_fn(), s4_supported_caller)?;
+    if let Some(warning) = item_workspace.as_mut().and_then(|ws| ws.spawned()) {
+        start_result["workspace_warning"] = json!(warning);
+    }
 
     // #28: the creator's name for the child lands before the child has a
     // prompt to act on, so its own first chat_send can never claim the same
@@ -20324,14 +20327,17 @@ fn session_fork_once(
             full["org"] = Value::Object(org);
         }
     }
-    if let Some(ws) = item_workspace.as_ref() { ws.validate()?; }
-    let start_result = match start_session(state_arc, &full) {
+    if let Some(ws) = item_workspace.as_mut() { ws.validate()?; }
+    let mut start_result = match start_session(state_arc, &full) {
         Ok(v) => v,
         Err(e) => {
             rollback(state_arc);
             return Err(e);
         }
     };
+    if let Some(warning) = item_workspace.as_mut().and_then(|ws| ws.spawned()) {
+        start_result["workspace_warning"] = json!(warning);
+    }
     // Codex mints the forked thread's rollout after start; bind it the same
     // way an MCP spawn is bound (claude's pin is already exact).
     if source.engine == "codex" {
@@ -20453,6 +20459,9 @@ fn session_fork_once(
     }
     if let Some(cgroup) = start_result.get("cgroup_path") {
         out["cgroup_path"] = cgroup.clone();
+    }
+    if let Some(warning) = start_result.get("workspace_warning") {
+        out["workspace_warning"] = warning.clone();
     }
     let staffing = {
         let s = state_arc.lock().unwrap_or_else(|p| p.into_inner());
@@ -41013,6 +41022,122 @@ while True:
                 _ => (404, "{}".into()),
             }
         })
+    }
+
+    fn item_spawn_lifecycle_stub(state: &Arc<Mutex<DaemonState>>, repo_url: &str) -> (StubApi, Arc<Mutex<Value>>) {
+        let record = Arc::new(Mutex::new(json!({
+            "id":"a123456789abcdef", "member_id":"member-current", "branch":"cm-ws/current-a123456",
+            "repo_url":repo_url,"kind":"stream","state":"creating","base_sha":null,"path":null,
+            "title":"Item title","description":"Item description","board":"work","acting_as":"assistant"
+        })));
+        let row = Arc::clone(&record);
+        let state = Arc::downgrade(state);
+        let stub = spawn_routed_stub(move |method,path,body| {
+            match (method,path) {
+                ("POST","/boards/resolve") => (200,json!({"slug":"work","id":"board"}).to_string()),
+                ("POST","/org/workspaces/reserve") => (200,row.lock().unwrap().to_string()),
+                ("POST","/org/workspaces/a123456789abcdef/settle") => {
+                    let body: Value = serde_json::from_str(body).unwrap();
+                    let mut row = row.lock().unwrap();
+                    let next = body["state"].as_str().unwrap();
+                    if row["state"] == "ready" && !matches!(next,"ready"|"validate") {
+                        return (409,json!({"detail":{"code":"already_ready","message":"a ready workspace cannot return to creating/failed"}}).to_string());
+                    }
+                    if next == "ready" {
+                        let state = state.upgrade().unwrap();
+                        assert!(state.lock().unwrap().sessions.values().any(|s|s.workspace_id == "a123456789abcdef"),"ready must follow a successful spawn");
+                    }
+                    if next != "validate" { row["state"] = json!(next); }
+                    if !body["base_sha"].is_null() { row["base_sha"] = body["base_sha"].clone(); }
+                    row["path"] = body["path"].clone();
+                    (200,json!({"state":row["state"],"member_id":"member-current"}).to_string())
+                }
+                _ => (404,"{}".into()),
+            }
+        });
+        (stub,record)
+    }
+
+    #[test]
+    fn item_spawn_stays_creating_until_spawn_and_guard_fails_argument_or_spawn_errors() {
+        with_home_and_repo("itemphases", |home,name| {
+            let repo = home.join("code/projects").join(name);
+            let state = make_state_arc();
+            seed_mint_fixture(&state,&repo,name,"unused");
+            crate::messaging::startup::open_for_test(&state).unwrap();
+            let (stub,row) = item_spawn_lifecycle_stub(&state,name);
+            { let mut s=state.lock().unwrap(); s.config.api_url=format!("http://127.0.0.1:{}",stub.port); s.config.api_token="fixture".into(); }
+            {
+                let mut ws=crate::member_workspaces::mint(&state,"ts-orch",7,None,Some("retry")).unwrap();
+                ws.validate().unwrap();
+                assert_eq!(row.lock().unwrap()["state"],"creating");
+                assert!(ws.path.is_dir());
+            }
+            assert_eq!(row.lock().unwrap()["state"],"failed","abandoned argument preparation settles failed");
+            let path=PathBuf::from(row.lock().unwrap()["path"].as_str().unwrap());
+            assert!(path.is_dir(),"failed checkout is retained for retry");
+            let bad_args=mcp_start_session(&state,&json!({"type":"codex","label":"bad args","item":7,"request_id":"retry","effort":"max"}),Some("ts-orch"));
+            assert!(bad_args.is_err());
+            assert_eq!(row.lock().unwrap()["state"],"failed");
+            set_spawn_program_override_for_test(Some(("/no-such-agent".into(),vec![])));
+            let bad_spawn=mcp_start_session(&state,&json!({"type":"codex","label":"bad spawn","item":7,"request_id":"retry"}),Some("ts-orch"));
+            set_spawn_program_override_for_test(None);
+            assert!(bad_spawn.is_err());
+            assert_eq!(row.lock().unwrap()["state"],"failed");
+            assert_eq!(state.lock().unwrap().sessions.len(),1);
+            kill_all_sessions(&state);
+        });
+    }
+
+    #[test]
+    fn item_spawn_first_persist_failure_settles_failed_before_git_or_spawn() {
+        with_home_and_repo("itempersist", |home,name| {
+            let repo=home.join("code/projects").join(name);
+            let state=make_state_arc();
+            seed_mint_fixture(&state,&repo,name,"unused");
+            crate::messaging::startup::open_for_test(&state).unwrap();
+            let (stub,row)=item_spawn_lifecycle_stub(&state,name);
+            let blocked=home.join("not-a-directory");
+            std::fs::write(&blocked,"block manifest parent").unwrap();
+            { let mut s=state.lock().unwrap(); s.config.api_url=format!("http://127.0.0.1:{}",stub.port); s.config.api_token="fixture".into(); s.daemon_sessions_path=Some(blocked.join("manifest.json")); }
+            let result=crate::member_workspaces::mint(&state,"ts-orch",7,None,Some("persist-failed"));
+            assert!(result.is_err());
+            assert_eq!(row.lock().unwrap()["state"],"failed");
+            assert!(!crate::worktree::local_branch_exists(&repo,"cm-ws/current-a123456"));
+            assert_eq!(state.lock().unwrap().sessions.len(),1);
+            kill_all_sessions(&state);
+        });
+    }
+
+    #[test]
+    fn item_spawn_concurrent_identical_reservations_serialize_and_keep_winner_ready() {
+        with_home_and_repo("itemrace", |home,name| {
+            let repo=home.join("code/projects").join(name);
+            let state=make_state_arc();
+            seed_mint_fixture(&state,&repo,name,"unused");
+            crate::messaging::startup::open_for_test(&state).unwrap();
+            let (stub,row)=item_spawn_lifecycle_stub(&state,name);
+            { let mut s=state.lock().unwrap(); s.config.api_url=format!("http://127.0.0.1:{}",stub.port); s.config.api_token="fixture".into(); }
+            let barrier=Arc::new(std::sync::Barrier::new(3));
+            let workers=(0..2).map(|i| {
+                let (state,barrier)=(Arc::clone(&state),Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut ws=crate::member_workspaces::mint(&state,"ts-orch",7,None,Some("same-reservation")).unwrap();
+                    ws.validate().unwrap();
+                    seed_tasked_caller(&state,&format!("ts-race-{i}"),&ws.id,"task-unused");
+                    assert!(ws.spawned().is_none());
+                    (ws.id.clone(),ws.path.clone())
+                })
+            }).collect::<Vec<_>>();
+            barrier.wait();
+            let results=workers.into_iter().map(|w|w.join().unwrap()).collect::<Vec<_>>();
+            assert_eq!(results[0],results[1]);
+            assert_eq!(row.lock().unwrap()["state"],"ready");
+            assert_eq!(state.lock().unwrap().workspaces["a123456789abcdef"].org.as_ref().unwrap()["workspace_state"],"ready");
+            assert_eq!(stub.requests.lock().unwrap().iter().filter(|r|r.path.ends_with("/settle") && r.body.contains("\"failed\"")).count(),0);
+            kill_all_sessions(&state);
+        });
     }
 
     #[test]

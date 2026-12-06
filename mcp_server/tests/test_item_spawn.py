@@ -35,6 +35,7 @@ class ItemSpawnTools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c[0] for c in self.calls], ['ping', 'mcp_start_session', 'session.setup'])
         params = self.calls[1][1]
         self.assertEqual(params, {'label': 'item-7', 'item': 7, 'board': 'work', 'request_id': 'mint'})
+        self.assertGreaterEqual(self.calls[1][2]['timeout'], 150)
         self.assertEqual(result['workspace_kind'], 'stream')
         self.assertEqual(result['monitor'], {'monitor_id': 'watch'})
 

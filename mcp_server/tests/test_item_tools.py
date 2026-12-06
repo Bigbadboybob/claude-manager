@@ -9,7 +9,9 @@ from mcp_server import control_client, server
 
 class ItemToolsTests(unittest.TestCase):
     def call(self, tool, *args, **kwargs):
-        with mock.patch.object(control_client, "call", return_value={"ok": 1}) as call:
+        def response(method, *args, **kwargs):
+            return {"item_spawn_v1": True} if method == "ping" else {"ok": 1}
+        with mock.patch.object(control_client, "call", side_effect=response) as call:
             self.assertEqual(tool(*args, **kwargs), {"ok": 1})
         (method, params), opts = call.call_args
         self.assertNotIn("socket_path", opts)  # routed like other daemon methods
@@ -136,6 +138,18 @@ class ItemToolsTests(unittest.TestCase):
         self.assertEqual(set(params), {"n", "action", "request_id"})
         _, params = self.call(server.item_resolve, 14, "nudge")
         self.assertEqual(params, {"n": 14, "action": "nudge"})
+
+    def test_legacy_item_launch_preserves_behavior_and_warns_about_caller_checkout(self):
+        calls = []
+        def response(method, params, **kwargs):
+            calls.append(method)
+            return {"pong": True} if method == "ping" else {"launched": {"uid": "legacy-worker"}, "warning": "prior warning"}
+        with mock.patch.object(control_client, "call", side_effect=response):
+            result = server.item_resolve(14, "launch")
+        self.assertEqual(calls, ["ping", "item.resolve"])
+        self.assertEqual(result["launched"]["uid"], "legacy-worker")
+        self.assertIn("prior warning; legacy launch:", result["warning"])
+        self.assertIn("spawned in your checkout", result["warning"])
 
     def test_timeouts_exceed_the_worst_case_chain(self):
         with mock.patch.object(control_client, "call", return_value={}) as call:

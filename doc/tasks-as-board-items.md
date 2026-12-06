@@ -86,6 +86,13 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    project/repo is an error. Item forks always cut at that repo's trunk;
    legacy task forks retain their source/base and attribution behavior.
    Holder changes remain solely in existing `items=[…]` setup/item launch.
+   A reservation stays `creating` through argument preparation and spawn,
+   then settles `ready` only after a successful spawn. Failure retains the
+   checkout/branch for an explicit retry. Same-ID operations serialize in the
+   brain; startup reconciliation retries each minute, failing reservations
+   older than 10 minutes without an active mint or completing a restored live
+   spawn. An old brain keeps the existing taskless item-launch behavior and
+   the new MCP payload returns a legacy-checkout warning for that case.
    Rollout needs SQL 048 + API first, then brain and complete MCP payload;
    `item_spawn_v1` probing refuses old brains before any item spawn mutation.
 2. **`create_subtask` → item.** Branch mode creates an item under the

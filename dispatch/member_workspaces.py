@@ -115,18 +115,53 @@ async def settle(pool, actor, *, workspace_id, daemon_id, state, path, base_sha=
             raise org_db._err(404, 'not_found', 'no workspace reservation')
         if row['actor_pid'] != actor.get('pid') or row['daemon_id'] != daemon_id:
             raise org_db._err(403, 'wrong_creator', 'only the reserving session/daemon can settle this workspace')
-        if state in ('creating', 'ready'):
+        if state in ('creating', 'ready', 'validate'):
             board = await items_db._board_by_ref(conn, str(row['board_id']))
             _, member = await _selection(conn, actor, board, row['item_number'])
             if row['member_id'] != member['id']:
                 raise org_db._err(409, 'member_changed', 'item/caller member changed during mint; retry with a new request_id')
-        if row['state'] == 'ready' and state != 'ready':
+        if row['state'] == 'ready' and state not in ('ready', 'validate'):
             raise org_db._err(409, 'already_ready', 'a ready workspace cannot return to creating/failed')
         if not path.startswith('/') or state == 'ready' and not (base_sha or row['base_sha']):
             raise org_db._err(422, 'invalid_workspace', 'workspace needs an absolute path and ready requires its base SHA')
         if row['path'] and row['path'] != path or row['base_sha'] and base_sha and row['base_sha'] != base_sha:
             raise org_db._err(409, 'workspace_changed', 'workspace path/base SHA must match its stored record')
+        if state == 'validate':
+            return {'id': workspace_id, 'state': row['state'], 'member_id': row['member_id']}
         await conn.execute(
             """UPDATE member_workspaces SET state=$2, path=$3, base_sha=coalesce(base_sha,$4),
                    error=$5, updated_at=now() WHERE id=$1""", workspace_id, state, path, base_sha, error)
         return {'id': workspace_id, 'state': state, 'member_id': row['member_id']}
+
+
+async def reconcile(pool, *, daemon_id, active_workspace_ids, live_workspace_ids, older_than_seconds=600):
+    """Host-scoped recovery, called after registry restore and retried on outages.
+
+    No process-wide actor is invented: the trusted daemon reports its active
+    mints and live workspace IDs, exactly as it reports session facts at heartbeat.
+    A live restored spawn completes ready; an abandoned creation fails, keeping
+    its recorded branch and files for an explicit retry.
+    """
+    active, live = set(active_workspace_ids), set(live_workspace_ids)
+    changed = []
+    async with pool.acquire() as conn, conn.transaction():
+        await org_db._lock(conn)
+        rows = await conn.fetch(
+            """SELECT * FROM member_workspaces WHERE daemon_id=$1 AND state='creating'
+                 AND updated_at < now() - make_interval(secs => $2) FOR UPDATE""",
+            daemon_id, float(older_than_seconds))
+        for row in rows:
+            if row['id'] in active:
+                continue
+            if row['id'] in live:
+                # Incomplete metadata is not grounds to fail a live session.
+                if not row['base_sha'] or not row['path']:
+                    continue
+                state, error = 'ready', None
+            else:
+                state, error = 'failed', 'brain startup reconciliation: abandoned workspace creation'
+            await conn.execute(
+                'UPDATE member_workspaces SET state=$2,error=$3,updated_at=now() WHERE id=$1',
+                row['id'], state, error)
+            changed.append({'id': row['id'], 'state': state})
+    return {'reconciled': changed}
