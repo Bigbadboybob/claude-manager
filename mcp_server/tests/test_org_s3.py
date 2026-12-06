@@ -198,7 +198,34 @@ class OrgS3Db(unittest.IsolatedAsyncioTestCase):
         response = await self.inherit_subtask(child, board="a-board-the-daemon-did-not-authorize")
         self.assertEqual(response.json()["detail"]["code"], "parent_item_moved")
         await self.http.post(f"/tasks/{self.root}/unplace", json={"actor": ORCH})
-        self.assertEqual((await self.inherit_subtask(child)).json(), {"item": None})
+        self.assertEqual((await self.inherit_subtask(child)).json(),
+                         {"item": None, "placement_note": "parent item is closed"})
+
+    async def assert_subtask_parent_closed(self, status="active", archived=False):
+        child, parent_n, _ = await self.subtask_item_fixture()
+        # This was authorized while the parent was live; the POST must recheck.
+        lookup = await self.http.get(f"/tasks/{child}/parent-item")
+        self.assertEqual(lookup.json()["item"], {"board": self.ref, "n": parent_n})
+        async with self.pool.acquire() as conn:
+            await conn.execute("""UPDATE items SET status=$3,
+                archived_at=CASE WHEN $4 THEN now() ELSE NULL END
+                WHERE board_id=$1 AND number=$2""", uuid.UUID(self.board["id"]), parent_n,
+                status, archived)
+        skipped = {"item": None, "placement_note": "parent item is closed"}
+        self.assertEqual((await self.http.get(f"/tasks/{child}/parent-item")).json(), skipped)
+        self.assertEqual((await self.inherit_subtask(child)).json(), skipped)
+        self.assertEqual((await self.task_row(child))["status"], "running")
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM items WHERE task_id=$1", uuid.UUID(child)), 0)
+
+    async def test_subtask_item_done_parent_is_skipped_with_note(self):
+        await self.assert_subtask_parent_closed(status="done")
+
+    async def test_subtask_item_dropped_parent_is_skipped_with_note(self):
+        await self.assert_subtask_parent_closed(status="dropped")
+
+    async def test_subtask_item_archived_parent_item_is_skipped_with_note(self):
+        await self.assert_subtask_parent_closed(archived=True)
 
     async def test_subtask_item_uses_actual_parent_and_accepts_strict_board(self):
         child, _, _ = await self.subtask_item_fixture()

@@ -19133,7 +19133,7 @@ fn finish_subtask_item(
     let (ctx, placed) = match placed {
         Ok(value) => value,
         Err((_, message)) => {
-            out["placement_warning"] = json!(format!("task created; item placement failed or is unconfirmed: {message}"));
+            out["placement_warning"] = json!(format!("task created; item placement failed or is unconfirmed: {message}. Check get_task(task_id=\"{task}\") for its placement, then item_read(n=..., board=...) before retrying."));
             return out;
         }
     };
@@ -41201,11 +41201,52 @@ while True:
                 assert_eq!(result["launched"],false);
                 assert!(result["worktree_path"].as_str().is_some());
                 if refuse { assert!(result["placement_warning"].as_str().unwrap().contains("description")); }
+                if refuse {
+                    let warning = result["placement_warning"].as_str().unwrap();
+                    assert!(warning.contains("unconfirmed") && warning.contains("get_task") && warning.contains("item_read"));
+                }
                 let requests = stub.requests.lock().unwrap();
                 assert!(!requests.iter().any(|r|r.method == "DELETE" || r.path == "/org/workspaces/reserve"));
                 if !place { assert!(!requests.iter().any(|r|r.path.ends_with("/parent-item"))); }
                 if !parent_link { assert!(!requests.iter().any(|r|r.path == "/boards/resolve")); }
                 drop(requests);
+                kill_all_sessions(&state);
+            });
+        }
+    }
+
+    #[test]
+    fn register_agent_subtask_item_closed_parent_note_survives_both_checks() {
+        for closed_at_lookup in [true, false] {
+            with_home_and_repo("subtaskitemclosed", |home,name| {
+                let repo = home.join("code/projects").join(name);
+                let state = make_state_arc();
+                seed_mint_fixture(&state,&repo,name,"unused");
+                crate::messaging::startup::open_for_test(&state).unwrap();
+                let stub = spawn_routed_stub(move |method,path,_| {
+                    let closed = json!({"item":null,"placement_note":"parent item is closed"});
+                    let reply = match (method,path) {
+                        ("GET","/tasks/child/parent-item") if closed_at_lookup => closed,
+                        ("GET","/tasks/child/parent-item") => json!({"item":{"board":"work","n":1}}),
+                        ("POST","/boards/resolve") => json!({"slug":"work","id":"board"}),
+                        ("POST","/tasks/child/inherit-item") => closed,
+                        _ => return (404,"{}".into()),
+                    };
+                    (200,reply.to_string())
+                });
+                {
+                    let mut s = state.lock().unwrap();
+                    s.config.api_url = format!("http://127.0.0.1:{}",stub.port);
+                    s.config.api_token = "test".into();
+                }
+                let result = register_agent_subtask(&state,&json!({
+                    "task_id":"child","parent_task_id":"task-parent","workspace_id":"ws-parent",
+                    "caller_uid":"ts-orch","create_options":{"name":"child","launch":true}
+                })).unwrap();
+                assert!(result["item"].is_null());
+                assert_eq!(result["placement_note"],"parent item is closed");
+                assert_eq!(result["launched"],false);
+                assert!(!stub.requests.lock().unwrap().iter().any(|r|r.path == "/org/workspaces/reserve"));
                 kill_all_sessions(&state);
             });
         }

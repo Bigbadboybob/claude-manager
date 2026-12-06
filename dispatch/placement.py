@@ -325,17 +325,25 @@ async def _team_holder(conn, ref: str) -> tuple[dict, dict]:
 
 async def _parent_item(conn, task_id: str):
     # Use the actual planning parent, never the creator's auth overlay.
-    return await conn.fetchrow(
-        """SELECT b.slug AS board, i.number AS n, i.group_id, i.grp
+    # Archived links are read only to explain why inheritance was skipped.
+    link = await conn.fetchrow(
+        """SELECT b.slug AS board, i.number AS n, i.group_id, i.grp,
+                  i.status, i.archived_at, i.link_archived_at
              FROM tasks t JOIN items i ON i.task_id = t.parent_task_id
              JOIN boards b ON b.id = i.board_id
-            WHERE t.id = $1 AND i.link_archived_at IS NULL""", uuid.UUID(task_id))
+            WHERE t.id = $1
+            ORDER BY (i.link_archived_at IS NULL) DESC, i.id DESC LIMIT 1""", uuid.UUID(task_id))
+    if link and (link["link_archived_at"] is not None or link["archived_at"] is not None
+                 or link["status"] in CLOSED):
+        return None, "parent item is closed"
+    return link, None
 
 
 async def parent_item(pool, task_id: str) -> dict:
     async with pool.acquire() as conn:
-        link = await _parent_item(conn, task_id)
-        return {"item": {"board": link["board"], "n": link["n"]} if link else None}
+        link, note = await _parent_item(conn, task_id)
+        return {"item": {"board": link["board"], "n": link["n"]} if link else None,
+                **({"placement_note": note} if note else {})}
 
 
 async def place_task(pool, task_id: str, ref: str, actor: dict, *, group: str | None = None,
@@ -355,9 +363,9 @@ async def place_task(pool, task_id: str, ref: str, actor: dict, *, group: str | 
         async with conn.transaction():
             await conn.execute(items_db.TASK_WRITE_LOCK_SQL)
             if inherit_parent:
-                link = await _parent_item(conn, task_id)
+                link, note = await _parent_item(conn, task_id)
                 if link is None:
-                    return {"item": None}
+                    return {"item": None, **({"placement_note": note} if note else {})}
                 if link["board"] != ref:
                     raise ItemsError(409, "parent_item_moved",
                                      "parent item moved boards during placement; retry placement")

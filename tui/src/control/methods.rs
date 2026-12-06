@@ -2359,7 +2359,7 @@ pub(crate) fn prepare_create_subtask(app: &App, caller_uid: &str, params: &Value
             Ok(_) => result["placement_warning"] = json!("task created; this brain predates subtask item placement; update the brain"),
             Err(e) => {
                 eprintln!("cm-tui: create_subtask registration failed: {e} (async push will retry scope)");
-                result["placement_warning"] = json!(format!("task created; placement/launch not confirmed: {e}"));
+                result["placement_warning"] = json!(format!("task created; placement/launch is unconfirmed: {e}. Check get_task(task_id=\"{new_task_id}\") for its placement, then item_read(n=..., board=...) before retrying."));
             }
         }
         Ok(CreatedSubtask { workspace: new_workspace, task, result })

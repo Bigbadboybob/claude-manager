@@ -658,6 +658,9 @@ const DEFAULT_RPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// success (atomic), so even a give-up can't leave a half-launched run visible.
 pub const START_WORKFLOW_RPC_READ_TIMEOUT: Duration = Duration::from_secs(150);
 
+/// Six sequential item API budgets (8s each), with transport/scheduling margin.
+pub const SUBTASK_PLACEMENT_RPC_READ_TIMEOUT: Duration = Duration::from_secs(75);
+
 /// A daemon-side RPC rejection (`resp.ok == false`), carried as a **typed**
 /// error so callers can branch on the machine-readable [`ErrorCode`] instead of
 /// string-matching the Display text. In particular the remote-reattach path
@@ -2448,7 +2451,7 @@ pub fn rpc_register_agent_subtask_with_item(
     // too short, and a timeout can hide an accepted worker.
     let timeout = match create_options {
         Some(options) if options["launch"] == true => Duration::from_secs(240),
-        Some(_) => Duration::from_secs(45),
+        Some(_) => SUBTASK_PLACEMENT_RPC_READ_TIMEOUT,
         None => DEFAULT_RPC_READ_TIMEOUT,
     };
     let response = rpc_round_trip_with_read_timeout(daemon_socket, &req, timeout)?;
@@ -2599,6 +2602,15 @@ pub(crate) mod tests {
         ))
         .context("RPC session.attach");
         assert!(!attach_failure_is_session_gone(&err));
+    }
+
+    /// Placement can consume six API budgets before returning; leave margin
+    /// inside the outer MCP timeout so an accepted placement can be observed.
+    #[test]
+    fn subtask_placement_rpc_timeout_covers_sequential_api_budgets_with_margin() {
+        let chain = Duration::from_secs(8) * 6;
+        assert!(SUBTASK_PLACEMENT_RPC_READ_TIMEOUT >= chain + Duration::from_secs(20));
+        assert!(SUBTASK_PLACEMENT_RPC_READ_TIMEOUT < Duration::from_secs(180), "keep below MCP's outer budget");
     }
 
     /// P-3b: the start_workflow timeout must comfortably exceed the daemon's

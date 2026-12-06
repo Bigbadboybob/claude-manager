@@ -119,6 +119,15 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    calls. The task status adapter (§7.1 of org-model.md) still translates
    `set_subtask_status` / `mark_subtask_done` into item transitions.
 
+   A live parent item has an unarchived link, `archived_at:null`, and status
+   other than `done` or `dropped`. Closed/archived parents return `item:null`
+   with `placement_note:"parent item is closed"`, including when closure
+   races the placement request. Non-launch TUI registration allows 75 seconds
+   for the six sequential API budgets plus margin, under MCP's outer 180-second
+   timeout. An unconfirmed result tells the caller to inspect `get_task`'s
+   placement and `item_read` before retrying. Consolidating the authorization
+   and placement call chain is follow-up work.
+
    `launch=True` uses step 1's item spawn path: an assistant gets the item's
    brief in a member `stream` checkout, and the caller retains its owner
    hold. Results gain `item:{board,n}`, `session_uid` and `worker`; the

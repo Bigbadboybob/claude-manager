@@ -1122,7 +1122,7 @@ pub(crate) fn place_subtask(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, task: &s
     require_task_scope(state, ctx, task)?;
     let parent = ctx.api.get(&format!("/tasks/{task}/parent-item"), &[])?;
     let Some(reference) = parent["item"]["board"].as_str() else {
-        return Ok(json!({"item": null}));
+        return Ok(parent);
     };
     let params = json!({"board": reference});
     let board = resolve_board(ctx, &params)?;
@@ -1130,7 +1130,7 @@ pub(crate) fn place_subtask(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, task: &s
     let placed = ctx.api.post(&format!("/tasks/{task}/inherit-item"),
         &json!({"actor": ctx.actor(), "board": reference}))?;
     if placed["item"].is_null() {
-        return Ok(json!({"item": null}));
+        return Ok(placed);
     }
     Ok(json!({"item": {"board": placed["board"], "n": placed["n"]},
               "placement_warnings": placed["warnings"]}))
