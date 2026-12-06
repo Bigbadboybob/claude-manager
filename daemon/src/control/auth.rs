@@ -3,8 +3,9 @@
 //! Session operations default to a complete, fail-static org snapshot. Main
 //! sessions control their own member and its reports; assistants and workers
 //! control only their spawner descendants. `session_scope = "task_tree"`
-//! restores the previous task/workspace rule. Task-object operations continue
-//! using `task_in_scope` regardless of that setting. Shells are Owner-only.
+//! restores the previous task/workspace rule. The independent
+//! `task_object_scope` setting shadows item authority for task writes. Shells
+//! are Owner-only.
 
 use crate::state::DaemonState;
 

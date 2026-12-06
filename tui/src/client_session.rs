@@ -2691,6 +2691,29 @@ pub(crate) mod tests {
         assert_eq!(requests[0].params, serde_json::json!({"caller_uid":"a", "session_uid":"b", "method":"send_input"}));
     }
 
+    #[test]
+    fn task_object_scope_rpc_carries_tui_legacy_answer_and_receives_item_decision() {
+        use cm_daemon::control::{wire, protocol::Response};
+        use std::os::unix::net::UnixListener;
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("task-scope.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = wire::read_request(&mut stream).unwrap().unwrap();
+            wire::write_response(&mut stream, &Response::ok(req.id.clone(), serde_json::json!({
+                "allowed":true,"task_object_scope":"item","error":null
+            }))).unwrap();
+            req
+        });
+        let answer = rpc_task_object_scope(&socket, "operator", "caller", "foreign", false).unwrap();
+        assert_eq!(answer["allowed"], true);
+        let request = server.join().unwrap();
+        assert_eq!(request.method, "task.object_scope_check");
+        assert_eq!(request.params, serde_json::json!({"caller_uid":"caller","task_id":"foreign","old_allowed":false}));
+        assert!(matches!(request.caller, Caller::Operator(_)));
+    }
+
     /// `parse_daemon_session_summary` reads the full adoption metadata from
     /// a new daemon, tolerates a partial entry from an old daemon (missing
     /// fields → None), and rejects an entry with no `session_uid`.
@@ -5799,4 +5822,14 @@ pub fn rpc_session_scope_global(socket: &Path, token: &str, caller: &str, method
 pub fn rpc_messaging_board(socket: &Path, token: &str, method: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
     let req = Request { id: next_request_id(), caller: Caller::operator(token), method: method.into(), params };
     Ok(rpc_round_trip_with_read_timeout(socket, &req, MESSAGING_BOARD_RPC_READ_TIMEOUT)?.result.unwrap_or(serde_json::Value::Null))
+}
+
+/// TUI task auth keeps its own legacy result in shadow; the daemon evaluates
+/// and logs item authority using the same cache as native task methods.
+pub fn rpc_task_object_scope(socket: &Path, token: &str, caller: &str, task: &str, old_allowed: bool) -> anyhow::Result<serde_json::Value> {
+    let req = Request { id: next_request_id(), caller: Caller::operator(token), method: "task.object_scope_check".into(),
+        params: serde_json::json!({"caller_uid":caller,"task_id":task,"old_allowed":old_allowed}) };
+    let response = rpc_round_trip_with_read_timeout(socket, &req, Duration::from_secs(1))?;
+    if !response.ok { anyhow::bail!("task-object scope RPC failed: {:?}", response.error); }
+    response.result.ok_or_else(|| anyhow::anyhow!("task-object scope RPC returned no answer"))
 }

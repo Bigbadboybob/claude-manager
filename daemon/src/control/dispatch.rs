@@ -332,6 +332,7 @@ pub(crate) const RESTART_BARRIER_READ_ONLY_METHODS: &[&str] = &[
     "resources.list", "compute.schedule",
     "ping",
     "session.scope_check",
+    "task.object_scope_check",
     "staffing.get",
     "list_sessions",
     "session.roster",
@@ -492,6 +493,44 @@ pub fn dispatch_request_with_peer_pid(
         None
     };
     match req.method.as_str() {
+        "task.object_scope_check" => {
+            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let (caller, path, old) = match &req.caller {
+                Caller::Operator(_) => {
+                    if let Err(resp) = require_operator(req, "task.object_scope_check requires an operator") {
+                        return DispatchOutcome::Done(resp);
+                    }
+                    let Some(caller) = req.params["caller_uid"].as_str() else {
+                        return DispatchOutcome::Done(Response::err(req.id.clone(), ErrorCode::InvalidParams, "caller_uid is required"));
+                    };
+                    let Some(old) = req.params["old_allowed"].as_bool() else {
+                        return DispatchOutcome::Done(Response::err(req.id.clone(), ErrorCode::InvalidParams, "old_allowed is required"));
+                    };
+                    (caller, "TUI", old)
+                }
+                Caller::Session(session) => (session.session_uid.as_str(), "direct", true),
+            };
+            if st.lookup_session_any(caller).is_none() {
+                return DispatchOutcome::Done(Response::err(req.id.clone(), ErrorCode::Unauthorized, "caller session not in daemon registry"));
+            }
+            let task = req.params["task_id"].as_str();
+            let parent = req.params["parent_task_id"].as_str();
+            let source = st.lookup_session_any(caller).unwrap();
+            let reaches = |task: &str| source.global_perms || source.task_id.as_deref()
+                .is_some_and(|own| crate::control::auth::task_in_scope(&st, task, own));
+            let parent = parent.map(|p| (p, reaches(p)));
+            let target_old = if path == "direct" && parent.is_some() { task.is_some_and(reaches) } else { old };
+            let old = old && (path != "direct" || parent.is_none_or(|(_, ok)| ok) && target_old);
+            // Direct non-reparent writes have always allowed every target.
+            let old = if path == "direct" && parent.is_none() { true } else { old };
+            let old = if old { Ok(()) } else { Err((ErrorCode::Unauthorized, "legacy task scope denied".into())) };
+            let method = if path == "direct" { "update_task" } else { "mark_subtask_done" };
+            let decision = crate::items::task_object_scope::authorize(&st, caller, method, path, task, parent, target_old, old);
+            DispatchOutcome::Done(Response::ok(req.id.clone(), json!({
+                "allowed":decision.is_ok(), "error":decision.err().map(|(_, e)| e),
+                "task_object_scope":st.config.task_object_scope,
+            })))
+        }
         "session.scope_check" => {
             if let Err(resp) = require_operator(req, "session.scope_check requires an operator") {
                 return DispatchOutcome::Done(resp);
@@ -11891,6 +11930,7 @@ mod tests {
             let mut st = state.lock().unwrap();
             st.config = crate::config::DaemonConfig {
                 session_scope: crate::config::SessionScope::TaskTree,
+                task_object_scope: Default::default(),
                 claude_limit_recovery: true,
                 codex_recovery: Default::default(),
                 claude_limit_menu_clear: true,
@@ -12114,6 +12154,7 @@ mod tests {
         let mut st = state.lock().unwrap();
         st.config = crate::config::DaemonConfig {
             session_scope: crate::config::SessionScope::TaskTree,
+            task_object_scope: Default::default(),
             claude_limit_recovery: true,
             codex_recovery: Default::default(),
             claude_limit_menu_clear: true,

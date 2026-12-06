@@ -50,7 +50,7 @@ class UpdateTaskReparentScopeTests(unittest.TestCase):
         )
         self.assertIn("foreign not the caller's task", err)
         self.assertEqual(client.updates, [], "the API is never written")
-        self.assertEqual(calls, [("task.scope_check", {"task_ids": ["sub-a", "foreign"]})])
+        self.assertEqual(calls[-1], ("task.scope_check", {"task_ids": ["sub-a", "foreign"]}))
 
     def test_pulling_a_foreign_task_in_is_refused(self):
         _, err, client, _ = self._run(
@@ -77,8 +77,35 @@ class UpdateTaskReparentScopeTests(unittest.TestCase):
     def test_detach_and_other_fields_need_no_check(self):
         _, err, client, calls = self._run({}, task_id="sub-a", parent_task_id="null", name="x")
         self.assertIsNone(err)
-        self.assertEqual(calls, [])
+        self.assertEqual(calls, [("task.object_scope_check", {"task_id": "sub-a", "parent_task_id": None})])
         self.assertEqual(client.updates, [("sub-a", {"name": "x", "parent_task_id": None})])
+
+    def test_direct_shadow_and_old_brain_keep_existing_non_reparent_allow(self):
+        from mcp_server import server, control_client
+        for scope in ({"task_object_scope": "shadow", "allowed": True},
+                      RuntimeError("unknown method"), RuntimeError("daemon unreachable")):
+            client = _FakeClient()
+            with mock.patch.object(server, "PlanningClient", return_value=client), \
+                    mock.patch.object(control_client, "call", side_effect=scope if isinstance(scope, Exception) else None,
+                                      return_value=scope):
+                server.update_task(task_id="foreign", name="changed")
+            self.assertEqual(len(client.updates), 1)
+
+    def test_direct_item_denial_never_writes_and_item_reparent_can_cross_task_tree(self):
+        from mcp_server import server, control_client
+        client = _FakeClient()
+        with mock.patch.object(server, "PlanningClient", return_value=client), \
+                mock.patch.object(control_client, "call", return_value={
+                    "task_object_scope": "item", "allowed": False, "error": "outside_item_scope"}):
+            with self.assertRaisesRegex(ValueError, "outside_item_scope"):
+                server.update_task(task_id="foreign", name="changed")
+        self.assertEqual(client.updates, [])
+        with mock.patch.object(server, "PlanningClient", return_value=client), \
+                mock.patch.object(control_client, "call", return_value={
+                    "task_object_scope": "item", "allowed": True}) as call:
+            server.update_task(task_id="foreign", parent_task_id="other-held")
+        self.assertEqual(len(client.updates), 1)
+        self.assertEqual(call.call_count, 1, "item authority replaces the old reparent guard")
 
 
 if __name__ == "__main__":

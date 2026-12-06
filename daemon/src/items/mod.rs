@@ -14,6 +14,7 @@ pub mod held;
 pub mod org;
 pub mod roster;
 pub mod session_scope;
+pub mod task_object_scope;
 pub mod rpc;
 pub(crate) mod s4_attribution;
 

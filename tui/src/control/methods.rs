@@ -2485,15 +2485,34 @@ pub fn mark_subtask_done(app: &mut App, caller_uid: &str, params: &Value) -> Met
     let p: MarkSubtaskDoneParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("params: {}", e)))?;
     let caller = live_caller_ctx(&app.workspaces, caller_uid)?;
-    let own = caller.task_id.as_deref().ok_or((
-        ErrorCode::Unauthorized,
-        "taskless caller cannot mark subtasks done".into(),
-    ))?;
-    if !task_is_self_or_descendant_of(app, &p.task_id, own) {
-        return Err((
+    let old = (|| {
+        let own = caller.task_id.as_deref().ok_or((
             ErrorCode::Unauthorized,
-            format!("task {} is not the caller's task or a descendant", p.task_id),
-        ));
+            "taskless caller cannot mark subtasks done".into(),
+        ))?;
+        if !task_is_self_or_descendant_of(app, &p.task_id, own) {
+            return Err((
+                ErrorCode::Unauthorized,
+                format!("task {} is not the caller's task or a descendant", p.task_id),
+            ));
+        }
+        Ok(())
+    })();
+    let answer = find_live_session(&app.workspaces, caller_uid).and_then(|(wi, si)| {
+        let source = &app.workspaces[wi].sessions[si];
+        let uid = source.session.daemon_session_uid.as_deref().unwrap_or(caller_uid);
+        app.host_pool.for_host(&source.host_id).ok().and_then(|h| h.socket_path())
+            .and_then(|socket| crate::client_session::rpc_task_object_scope(&socket,
+                &app.host_pool.operator_token_for(&source.host_id), uid, &p.task_id, old.is_ok()).ok())
+    });
+    if let Some(answer) = answer.filter(|v| v["task_object_scope"] == "item") {
+        if answer["allowed"] != true {
+            return Err((ErrorCode::Unauthorized, answer["error"].as_str()
+                .unwrap_or("task-object item scope refused").to_owned()));
+        }
+    } else {
+        // Old brain/unreachable daemon: preserve today's TUI behavior.
+        old?;
     }
 
     // Look up the subtask + its workspace.

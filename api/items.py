@@ -86,6 +86,12 @@ async def read_one_item(body: ItemReadBody, request: Request):
         index=body.index, offset=body.offset))
 
 
+@router.get("/items/task-object-scope")
+async def task_object_scope_snapshot(request: Request):
+    from dispatch import task_object_scope
+    return await task_object_scope.snapshot(_pool(request))
+
+
 @router.get("/boards")
 async def list_boards(request: Request, open_only: bool = Query(False)):
     return await _call(items_db.list_boards(_pool(request), open_only=open_only))
