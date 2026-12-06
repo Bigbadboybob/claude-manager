@@ -130,9 +130,27 @@ class DisposableNode(unittest.TestCase):
     def cleanup_all(cls):
         cleanup_failed = False
         for ident in cls.units:
-            cmd('/usr/bin/systemctl', 'stop', node.unit(ident), check=False)
-            try: node.clean_unit_scripts(ident)
-            except (OSError, node.Refused) as exc:
+            try:
+                stopped = cmd('/usr/bin/systemctl', 'stop', node.unit(ident), check=False)
+                if stopped.returncode:
+                    raise RuntimeError('slice stop failed: ' + node.unit(ident))
+                row = node.load(ident)
+                if not row:
+                    released = node.load_cleanup(ident)
+                    row = released.get('row') if released else None
+                if row:
+                    node.reset_recorded_units(ident, row)
+                    for entry in row.get('units', []):
+                        deadline = time.monotonic() + 5
+                        while True:
+                            state = cmd('/usr/bin/systemctl', 'show', entry['unit'],
+                                        '--property=LoadState', '--value').stdout.strip()
+                            if state == 'not-found': break
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError('fixture unit remains loaded: ' + entry['unit'])
+                            time.sleep(.1)
+                node.clean_unit_scripts(ident)
+            except (OSError, node.Refused, RuntimeError, subprocess.SubprocessError) as exc:
                 cleanup_failed = True
                 print('cleanup mount failed:', exc, flush=True)
         stop_group(cls.admin)
@@ -307,8 +325,18 @@ while True: time.sleep(1)
         while time.monotonic() < deadline:
             data = node.unit_read(ident, self.cfg, str(stdout))
             if data: return json.loads(data)
+            row = node.load(ident)
+            state = cmd('/usr/bin/systemctl', 'show', row['units'][0]['unit'],
+                        '--property=ActiveState', '--value').stdout.strip()
+            if state in ('failed', 'inactive'):
+                break
             time.sleep(.1)
-        self.fail('service did not emit probe output')
+        stderr = stdout.with_suffix('.err')
+        try:
+            error = node.unit_read(ident, self.cfg, str(stderr), max_bytes=8192)
+        except (OSError, node.Refused) as exc:
+            error = ('stderr unavailable: ' + str(exc)).encode()
+        self.fail('service did not emit probe output; fixture stderr: ' + error.decode(errors='replace'))
 
     def assert_dead(self, pid):
         for _ in range(50):

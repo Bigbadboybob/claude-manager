@@ -817,6 +817,26 @@ def service_unit(ident, name):
     return 'cmlease-unit-' + uuid.UUID(ident).hex + '-' + name + '.service'
 
 
+def reset_recorded_units(ident, row):
+    """Clear stopped/failed recorded units only after confirming their slice."""
+    for entry in row.get('units', []):
+        name = entry.get('name')
+        if (not isinstance(name, str) or not re.fullmatch('[a-z0-9-]{1,40}', name)
+                or entry.get('unit') != service_unit(ident, name)):
+            raise Refused('recorded unit identity does not match the lease')
+        output = run('/usr/bin/systemctl', 'show', entry['unit'], '--property=LoadState',
+                     '--property=ActiveState', '--property=ControlGroup', '--property=Slice',
+                     '--no-pager', timeout=UNIT_IO_TIMEOUT)
+        values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
+        if values.get('ActiveState') not in ('inactive', 'failed') or values.get('ControlGroup') != '':
+            raise Refused('cannot reset a recorded unit that may still be active')
+        if values.get('LoadState') == 'not-found':
+            continue
+        if values.get('LoadState') != 'loaded' or values.get('Slice') != unit(ident):
+            raise Refused('cannot reset a recorded unit outside the lease slice')
+        run('/usr/bin/systemctl', 'reset-failed', entry['unit'], timeout=UNIT_IO_TIMEOUT)
+
+
 def sanitized_systemd_failure(exc):
     """Keep actionable fixed diagnostics; never return argv or environment."""
     if isinstance(exc, subprocess.TimeoutExpired):
@@ -1156,6 +1176,7 @@ def unit_stop(ident, cfg, name):
     if values.get('LoadState') != 'loaded' or values.get('Slice') != unit(ident):
         raise Refused('recorded unit is not loaded in this lease slice')
     run('/usr/bin/systemctl', 'stop', entry['unit'], timeout=UNIT_STOP_TIMEOUT)
+    reset_recorded_units(ident, {'units': [entry]})
     mount = entry.get('mount_dir')
     if mount:
         path = absolute_path(mount)
@@ -1377,6 +1398,7 @@ def release(ident, cfg):
     # systemd stops the slice and all child units with their normal TERM grace;
     # TimeoutStopSec is configured on the lease's run scope.
     run('/usr/bin/systemctl', 'stop', unit(ident))
+    reset_recorded_units(ident, row)
     clean_unit_scripts(ident)
     result = {'lease_id': ident, 'released': True, 'workdir': row.get('workdir')}
     job = {'row': row, 'result': result}
@@ -1833,6 +1855,9 @@ def reap(cfg):
                 ident = lease_id(path.name)
                 if not load(ident):
                     probe(ident)  # never detach mounts while a slice may still run
+                    released = load_cleanup(ident)
+                    if released:
+                        reset_recorded_units(ident, released['row'])
                     clean_unit_scripts(ident)
             except (argparse.ArgumentTypeError, Refused, OSError, ValueError, subprocess.SubprocessError) as exc:
                 failed.append({'lease_id': path.name, 'error': str(exc)})

@@ -89,7 +89,7 @@ def context(tmp_path, monkeypatch):
             if args[2].startswith('user@'):
                 return 'inactive'
             calls.append(args)
-            return 'LoadState=loaded\nSlice=' + node.unit(LEASE)
+            return 'LoadState=loaded\nActiveState=inactive\nControlGroup=\nSlice=' + node.unit(LEASE)
         calls.append(args)
         return ''
     def local_holder(argv, **kwargs):
@@ -428,7 +428,8 @@ def test_stop_only_recorded_units(context):
     for action in (node.unit_status, node.unit_stop):
         with pytest.raises(node.Refused, match='not recorded'): action(LEASE, c.cfg, 'foreign.service')
     assert node.unit_stop(LEASE, c.cfg, 'run')['stopped']
-    assert c.calls[-1] == ('/usr/bin/systemctl', 'stop', node.service_unit(LEASE, 'run'))
+    assert ('/usr/bin/systemctl', 'stop', node.service_unit(LEASE, 'run')) in c.calls
+    assert ('/usr/bin/systemctl', 'reset-failed', node.service_unit(LEASE, 'run')) in c.calls
 
 
 def test_release_and_reap_stop_slice_and_remove_copies(context, monkeypatch):
@@ -938,6 +939,19 @@ def test_reap_only_cleans_orphan_mounts_after_probe(context, monkeypatch):
     monkeypatch.setattr(node, 'clean_unit_scripts', lambda ident: calls.append(('clean', ident)))
     node.reap(c.cfg)
     assert calls == [('probe', other), ('clean', other)]
+
+
+@pytest.mark.parametrize('state,slice_name', [('active', node.unit(LEASE)), ('failed', 'foreign.slice')])
+def test_reset_rejects_live_or_foreign_units(context, monkeypatch, state, slice_name):
+    calls = []
+    def systemd(*args, **kwargs):
+        calls.append(args)
+        return 'LoadState=loaded\nActiveState=' + state + '\nControlGroup=\nSlice=' + slice_name
+    monkeypatch.setattr(node, 'run', systemd)
+    entry = {'name': 'run', 'unit': node.service_unit(LEASE, 'run')}
+    with pytest.raises(node.Refused, match='cannot reset'):
+        node.reset_recorded_units(LEASE, {'units': [entry]})
+    assert not any(args[1] == 'reset-failed' for args in calls)
 
 
 @pytest.mark.parametrize('verified', [True, False])
