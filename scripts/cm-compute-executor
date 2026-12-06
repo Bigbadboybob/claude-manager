@@ -151,9 +151,15 @@ def local_drained(box, directory):
         return False
     listing = subprocess.run(['ps', '-eo', 'args='], check=True, text=True,
                              capture_output=True, timeout=10).stdout
-    # Mirror lq_busy's own driver discovery; a missing/unreadable candidate
+    # A driver is a process whose own argv is `bash NAME.sh ...`. Matching the
+    # text anywhere in a command line also counted shells that merely wait for
+    # a driver (`while pgrep -f "bash NAME.sh"; do sleep 15; done`); such a
+    # waiter matches its own pgrep, never exits, and kept boxes disabled for
+    # days after their drivers ended. A missing/unreadable candidate still
     # cannot be treated as evidence of an empty pool.
-    for name in set(re.findall(r'\bbash ([A-Za-z0-9_]+\.sh)\b', listing)):
+    names = {m.group(1) for line in listing.splitlines()
+             if (m := re.match(r'\s*(?:\S*/)?bash\s+([A-Za-z0-9_]+\.sh)(?:\s|$)', line))}
+    for name in names:
         script = directory / name
         if not script.exists():
             continue

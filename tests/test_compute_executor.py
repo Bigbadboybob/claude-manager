@@ -326,3 +326,20 @@ def test_sample_forwards_last_run_detail(monkeypatch):
         stdout=__import__('json').dumps({'lease_id': 'id', 'cpu_usage_usec': 10, 'last_run': detail})))
     executor.sample_leases({'routes': {'d6': {'argv': ['ssh', 'd6']}}, 'sample_parallelism': 1})
     assert posted == [('/compute/executor/sample', {'lease_id': 'id', 'cpu_usage_usec': 10, 'last_run': detail})]
+
+
+def test_local_drained_counts_only_real_driver_processes(tmp_path, monkeypatch):
+    (tmp_path / 'LANE1.sh').write_text('lane_run_df2 0,8\n')
+    waiter = ("/bin/bash -c eval 'while pgrep -f \"bash LANE1.sh\" >/dev/null; do sleep 15; done; "
+              "grep -a ^LANE1 status.log'")
+    listings = {'out': waiter + '\n'}
+    monkeypatch.setattr(executor.subprocess, 'run',
+                        lambda *a, **k: SimpleNamespace(stdout=listings['out']))
+    # A shell that only waits for a driver (and matches its own pgrep) is not a driver.
+    assert executor.local_drained('df2', tmp_path) is True
+    for driver in ('bash LANE1.sh', '/usr/bin/bash LANE1.sh', 'bash LANE1.sh --flag'):
+        listings['out'] = waiter + '\n' + driver + '\n'
+        assert executor.local_drained('df2', tmp_path) is False
+        assert executor.local_drained('d6', tmp_path) is True
+    listings['out'] = 'bash LANE1.shx\nbash -c bash LANE1.sh\n'
+    assert executor.local_drained('df2', tmp_path) is True
