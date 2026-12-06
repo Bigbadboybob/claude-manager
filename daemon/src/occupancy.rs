@@ -17,6 +17,13 @@ type Result<T> = std::result::Result<T, (ErrorCode, String)>;
 pub const REASON: &str = "waiting for the API to admit the main session";
 pub const TIMEOUT_SECS: f64 = 1800.0;
 
+/// The hot-reloadable spawn gate. Observation, fencing and backfill do not
+/// consult this switch; only new admission/standby work does.
+pub(crate) fn admission_enabled(state: &Arc<Mutex<DaemonState>>) -> bool {
+    state.lock().unwrap_or_else(|p| p.into_inner()).config.occupancy_admission
+        == crate::config::OccupancyAdmission::On
+}
+
 /// Legacy hosts without the org cache keep the pre-S6 spawn path.
 pub(crate) fn admission_needed(member_param: bool, cache_loaded: bool, stamped_member: bool) -> bool {
     member_param || cache_loaded || stamped_member
@@ -73,6 +80,16 @@ mod tests {
         let admission = Admission { key: "deadline-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone() };
         assert!(!admission.finish(&state, json!({"session_uid": uid})).unwrap());
         assert_eq!(state.lock().unwrap().occupancy_launches[uid].state, "failed");
+    }
+
+    #[test]
+    fn admission_off_is_the_default_and_makes_no_claim_or_standby() {
+        let state = Arc::new(Mutex::new(crate::state::DaemonState::new()));
+        assert!(!super::admission_enabled(&state));
+        let result = super::claim_continuous(&state, "ct-off", "ts-off", "ws-off", "fire-off", "off")
+            .expect("off gate is local and does not need API credentials");
+        assert!(result.is_none());
+        assert!(state.lock().unwrap().occupancy_launches.is_empty());
     }
 }
 const QUEUE_UID: &str = "__occupancy_launches__";
@@ -439,7 +456,7 @@ pub(crate) fn api(state:&Arc<Mutex<DaemonState>>) -> Result<(Api,String)> {
 
 pub(crate) fn claim_continuous(state:&Arc<Mutex<DaemonState>>, continuous_id:&str,
     session_uid:&str, workspace_id:&str, request_id:&str, reason:&str) -> Result<Option<Value>> {
-    if !crate::items::org::cache_loaded()
+    if !admission_enabled(state) || !crate::items::org::cache_loaded()
         || !crate::capabilities::advertised().iter().any(|c| c == crate::capabilities::OCCUPANCY_V1)
     { return Ok(None); }
     let (api,daemon)=api(state)?;
@@ -565,7 +582,7 @@ pub(crate) enum MemberAdmission { Ready(MemberPlan), Deferred(Value) }
 pub(crate) fn member_plan(state:&Arc<Mutex<DaemonState>>, params:&Value, caller_uid:&str)->Result<MemberAdmission> {
     use crate::control::protocol::{Caller,Request};
     load(state)?;
-    if !crate::capabilities::advertised().iter().any(|c| c == crate::capabilities::OCCUPANCY_V1) {
+    if !admission_enabled(state) || !crate::capabilities::advertised().iter().any(|c| c == crate::capabilities::OCCUPANCY_V1) {
         return Err((ErrorCode::Conflict, "member main admission requires a host advertising occupancy_v1 (brain and holder)".into()));
     }
     let mut canonical=params.clone();

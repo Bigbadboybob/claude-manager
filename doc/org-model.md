@@ -1007,6 +1007,9 @@ clients working. Permission changes run in shadow before they enforce.
 
 **C1 built in `c46312c8` (2026-12-06; handoff merge includes current main);
 review hardening in `519bd655`.**
+The hot-reloadable daemon setting `occupancy_admission` defaults to `off`;
+the off path makes no spawn/Fresh/restore CAS or standby records while
+occupancy observation, fencing and backfill remain active.
 Occupancy claims use a generation CAS and idempotency key; same-uid recovery
 preserves the row, replacement closes the old main and increments the
 generation, and a replaced uid returns as an assistant with a notice.

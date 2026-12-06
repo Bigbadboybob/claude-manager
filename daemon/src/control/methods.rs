@@ -782,7 +782,8 @@ fn start_session_with_origin(
         crate::assistants::stamp_spawn(&s,&p.uid,p.managed_by_uid.as_deref(),&p.session_type,&mut org);
         org
     };
-    let use_occupancy = !existing_uid && crate::occupancy::admission_needed(
+    let use_occupancy = crate::occupancy::admission_enabled(state_arc)
+        && !existing_uid && crate::occupancy::admission_needed(
         params.get("member").is_some(), crate::items::org::cache_loaded(),
         incoming_org.as_ref().is_some_and(|o|o.get("member_id").is_some()));
     let standby_guard=if occupancy_admitted || !use_occupancy {p.org=incoming_org;None} else {
@@ -4905,6 +4906,10 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         // doc/org-model.md §12: each role's list and their intersection.
         "capabilities": capabilities,
         "s4_min_write": state.config.s4_min_write,
+        "occupancy_admission": match state.config.occupancy_admission {
+            crate::config::OccupancyAdmission::On => "on",
+            crate::config::OccupancyAdmission::Off => "off",
+        },
         "holder_status_error": holder_status_err,
         "mcp_ok": mcp_ok,
         "mcp_detail": mcp_detail,
@@ -10909,7 +10914,7 @@ fn start_agent_with_context(
     // anything is spawned into it (`ensure_ready_worktree`): a reaped
     // worktree is re-created from its branch, an unrecoverable one fails
     // the call. Pre-fix this arm trusted state's `worktree_path` blindly.
-    let mut member_plan=if p.member.is_some() {
+    let mut member_plan=if p.member.is_some() && crate::occupancy::admission_enabled(state_arc) {
         if !matches!(p.type_.as_str(),"claude-code"|"codex") {return Err((ErrorCode::InvalidParams,"a member main must be a Claude or Codex agent".into()));}
         match crate::occupancy::member_plan(state_arc,params,caller_uid.unwrap())? {
             crate::occupancy::MemberAdmission::Ready(plan)=>{
@@ -13063,6 +13068,7 @@ pub(crate) fn restore_one_session_launch(
         s.sessions.contains_key(&e.uid) || s.exited_tombstone(&e.uid).is_some()
             || s.workspaces.values().any(|w|w.sessions.iter().any(|entry|entry.uid==e.uid))};
     let occupancy_enabled = crate::capabilities::advertised().iter().any(|c| c == crate::capabilities::OCCUPANCY_V1)
+        && (existing_uid || crate::occupancy::admission_enabled(state_arc))
         && (crate::items::org::cache_loaded()
         || e.org.as_ref().is_some_and(|o|o.get("member_id").is_some()));
     let (org,standby_guard)=if occupancy_enabled {

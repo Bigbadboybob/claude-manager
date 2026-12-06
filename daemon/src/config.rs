@@ -406,6 +406,10 @@ impl Default for SchedulerConfig {
 /// Parsed `daemon.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DaemonConfig {
+    /// S6 occupancy admission gate. Keep off until all consumers are ready;
+    /// observation/fencing remain active regardless of this spawn gate.
+    #[serde(default)]
+    pub occupancy_admission: OccupancyAdmission,
     /// Experimental fresh-launch engine; host opt-in only.
     #[serde(default)]
     pub antigravity: crate::antigravity::Config,
@@ -543,6 +547,14 @@ pub struct DaemonConfig {
     pub transcript_rotation: TranscriptRotationConfig,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OccupancyAdmission {
+    #[default]
+    Off,
+    On,
+}
+
 /// GNU allocator maintenance; defaults are an explicit operator policy, not a
 /// measured guarantee of reclaimed bytes or maximum pause time.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -653,6 +665,7 @@ pub enum TaskObjectScope {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
+            occupancy_admission: OccupancyAdmission::Off,
             session_scope: SessionScope::default(),
             task_object_scope: TaskObjectScope::default(),
             claude_limit_recovery: true,
