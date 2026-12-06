@@ -1,8 +1,8 @@
 """Destructive integration proof for the dedicated EP-approved disposable VM.
 
-Run only on cm-lease-unittest-1206, as root, with CM_UNIT_P15_VM set to that
-hostname. Creates exact-name disposable users, slices, mounts and files; never
-uses the installed node config or another user's files. Requires systemd v255.
+Run only on the two EP-approved disposable VMs, as root, with CM_UNIT_P15_VM
+set to the exact hostname. Creates exact-name disposable users, slices, mounts
+and files; never uses the installed node config or another user's files.
 """
 import fcntl
 import importlib.machinery
@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
-HOST = 'cm-lease-unittest-1206'
+ALLOWED_HOSTS = {'cm-lease-unittest-1206', 'cm-lease-unittest2204-1206'}
 ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader('cm_lease_p15_root', str(ROOT / 'scripts/cm-lease'))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -39,13 +39,17 @@ def stop_group(process):
         process.wait(timeout=10)
 
 
-@unittest.skipUnless(os.geteuid() == 0 and socket.gethostname() == HOST and
-                     os.environ.get('CM_UNIT_P15_VM') == HOST,
+def authorized_host():
+    hostname = socket.gethostname()
+    return os.geteuid() == 0 and hostname in ALLOWED_HOSTS and os.environ.get('CM_UNIT_P15_VM') == hostname
+
+
+@unittest.skipUnless(authorized_host(),
                      'requires explicit root disposable-VM integration authorization')
 class DisposableNode(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if os.geteuid() != 0 or socket.gethostname() != HOST or os.environ.get('CM_UNIT_P15_VM') != HOST:
+        if not authorized_host():
             raise RuntimeError('root, exact disposable VM hostname and explicit CM_UNIT_P15_VM are required')
         cls.base = Path(tempfile.mkdtemp(prefix='cm-unit-p15-', dir='/var/lib'))
         cls.base.chmod(0o711)
@@ -591,6 +595,6 @@ except n.Refused as exc: print(str(exc),file=sys.stderr); sys.exit(3)
 
 
 if __name__ == '__main__':
-    if os.geteuid() != 0 or socket.gethostname() != HOST or os.environ.get('CM_UNIT_P15_VM') != HOST:
+    if not authorized_host():
         raise SystemExit('refusing: root, disposable VM hostname and CM_UNIT_P15_VM are required')
     unittest.main(verbosity=2)
