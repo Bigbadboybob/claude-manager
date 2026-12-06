@@ -203,6 +203,16 @@ pub(crate) fn api(state:&Arc<Mutex<DaemonState>>) -> Result<(Api,String)> {
     Ok((Api::from_config(&url,&token)?,daemon))
 }
 
+pub(crate) fn claim_continuous(state:&Arc<Mutex<DaemonState>>, continuous_id:&str,
+    session_uid:&str, workspace_id:&str, request_id:&str, reason:&str) -> Result<Option<Value>> {
+    if !crate::items::org::cache_loaded() { return Ok(None); }
+    let (api,daemon)=api(state)?;
+    let body=json!({"actor":{"pid":"owner","name":"Owner"},"member":null,
+        "daemon_id":daemon,"continuous_id":continuous_id,"session_uid":session_uid,
+        "workspace_id":workspace_id,"reason":reason,"request_id":request_id,"replace":true});
+    Ok(Some(api.post("/org/occupancy/claim",&body)?))
+}
+
 pub(crate) fn absorb(state:&mut DaemonState, rows:&Value) -> bool {
     let Some(rows)=rows.as_object() else{return false};
     let mut changed=false;
@@ -350,7 +360,7 @@ pub(crate) fn member_plan(state:&Arc<Mutex<DaemonState>>, params:&Value, caller_
                 let org=ws.org.as_ref()?;
                 (org.get("office_of").or_else(||org.get("stream_of")).and_then(Value::as_str)==Some(member_id))
                     .then(||ws.worktree_path.clone().map(|path|(ws.id.clone(),path))).flatten()
-            })).ok_or((ErrorCode::Conflict,"member has no home or stream checkout on this host; create its checkout here before filling the seat".into()))?
+            })).ok_or_else(||(ErrorCode::Conflict,format!("member '{}' has no home or stream checkout on host '{}'; create its checkout on that host before filling the seat",member_ref,ctx.daemon_id)))?
         };
         let claim={
             let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
