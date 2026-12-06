@@ -138,6 +138,40 @@ continues to see all processes. Namespace setup failure never falls back to
 host execution. See [process isolation](compute-lease-process-isolation.md)
 for the boundary, tests and future d7 activation requirements.
 
+## Private PostgreSQL in a lease run
+
+Use `cm-lease-pg` inside the same lease run as the test command. It creates a
+fresh PostgreSQL 17 cluster by default; `--pg 16` selects PostgreSQL 16 and
+`--timescaledb` preloads and creates the TimescaleDB extension. The selected
+version's binaries and optional extension must already be installed on the box.
+For example, append this command to the lease's returned SSH/run prefix:
+
+```sh
+cm-lease run --lease-id ID -- cm-lease-pg --pg 16 --timescaledb -- uv run --no-sync pytest ...
+```
+
+The server listens only on a private Unix socket. Data lives under the current
+lease workdir at `.cm-lease-pg/<random>/data`; long socket paths fall back to a
+mode-0700 `/tmp/cmpg.*` directory. Workdirs with shell metacharacters also use
+that temporary directory for safe `pg_ctl` aliases. The helper exports
+`POSTGRES_CONNECTION_STRING`, `LOCAL_POSTGRES_CONNECTION_STRING`, `PGHOST`,
+`PGPORT`, `PGDATABASE` and `PGUSER`, and puts the selected version's binaries
+first on `PATH`. It discards inherited `PG*` settings (including passwords,
+services and `PGHOSTADDR`) plus `REPLICA_CONNECTION_STRING`,
+`BT_ENV_CONNECTION_STRING` and `CAPTURE_REPLAY_TEST_DSN`.
+
+Use `--db NAME` to change the default `lease` database and repeat
+`--setup-sql FILE` to apply SQL files in order before the command. Setup uses
+`psql -X -v ON_ERROR_STOP=1`. The command's exit status is preserved; setup
+failures return 97 and print the final 40 server-log lines. INT, TERM and HUP
+stop the command and cluster. Data and sockets are removed on exit;
+`--keep-data` retains the marked data directory and log for review while still
+stopping PostgreSQL and removing its socket directory. These disposable
+clusters disable durability and trust local socket clients. If stopping fails,
+the helper returns 97 and retains data, logs and sockets for recovery.
+
+## Node installation
+
 The planned installation surface is SQL/API, daemon and MCP, the standalone
 executor service, and on each box the root-owned `/usr/local/bin/cm-lease`,
 `/etc/cm-lease.json` (the filename expected by the script; the brief's
@@ -159,6 +193,7 @@ workdir, the node installation commands are:
 
 ```sh
 sudo install -o root -g root -m 0755 scripts/cm-lease /usr/local/bin/cm-lease
+sudo install -o root -g root -m 0755 scripts/cm-lease-pg /usr/local/bin/cm-lease-pg
 sudo install -o root -g root -m 0644 /path/to/reviewed-node.json /etc/cm-lease.json
 sudo install -o root -g root -m 0644 deploy/cm-lease-reap.service /etc/systemd/system/
 sudo install -o root -g root -m 0644 deploy/cm-lease-reap.timer /etc/systemd/system/
