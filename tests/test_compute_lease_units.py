@@ -44,7 +44,6 @@ def context(tmp_path, monkeypatch):
     home = tmp_path / 'unit-home'
     home.mkdir(mode=0o700)
     monkeypatch.setattr(node, 'STATE', state)
-    monkeypatch.setattr(node, 'UNIT_START_ENABLED', True)
     monkeypatch.setattr(node, 'UNIT_STATE', tmp_path / 'unit-state')
     monkeypatch.setattr(node, 'CLEANUP_STATE', tmp_path / 'cleanup')
     monkeypatch.setattr(node, 'LINGER_ROOT', tmp_path / 'linger')
@@ -872,13 +871,15 @@ def test_read_rejects_replaced_declared_tree_and_hardlinks(context):
     with pytest.raises(node.Refused, match='identity changed'): node.unit_read(LEASE, c.cfg, str(run / 'result'))
 
 
-def test_preflight_reports_guard_and_never_credential_contents(context, monkeypatch):
+def test_preflight_reports_valid_config_and_never_credential_contents(context):
     c = context
-    monkeypatch.setattr(node, 'UNIT_START_ENABLED', False)
     result = node.unit_preflight(c.cfg)
     assert result == {'enabled': True, 'user': 'unit-user', 'output_roots': [str(c.out)],
-                      'credential_names': [], 'sandbox_ready': False}
-    with pytest.raises(node.Refused, match='sandbox implementation is not complete'):
+                      'credential_names': [], 'sandbox_ready': True}
+    c.cfg['unit']['user'] = ''
+    with pytest.raises(node.Refused, match='unit.user is required'):
+        node.unit_preflight(c.cfg)
+    with pytest.raises(node.Refused, match='unit.user is required'):
         c.start()
     parsed = node.parser().parse_args(['unit-preflight'])
     assert parsed.action == 'unit-preflight'

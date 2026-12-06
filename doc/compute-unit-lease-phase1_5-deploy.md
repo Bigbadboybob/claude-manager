@@ -2,8 +2,8 @@
 
 This recipe is for a box explicitly approved for the unit class. The candidate
 must first pass independent security review and the disposable-VM integration
-suite. A `unit-preflight` response with `"sandbox_ready": false` is a WIP
-guard: do not enable the agent route or deploy that candidate for use.
+suite. A valid `unit` section enables unit starts; leave it absent until those
+gates pass and the box is approved.
 
 ## Dedicated account and directories
 
@@ -60,8 +60,8 @@ sudo -n /usr/local/bin/cm-lease unit-preflight
 
 It returns the user, output roots, credential names, and `sandbox_ready`;
 credential contents are never returned. A nonzero result includes the reason
-for a refusal. Confirm `sandbox_ready` is true only after the exact reviewed
-candidate passes the root VM gate. In particular, failures to verify sudo
+for a refusal. `sandbox_ready` confirms configuration validation, not review
+or a root VM gate. In particular, failures to verify sudo
 policy, account groups, linger, user-manager state, directory ownership/modes,
 ACLs, or credential permissions are closed refusals.
 

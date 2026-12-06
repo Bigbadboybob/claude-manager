@@ -54,8 +54,6 @@ UNIT_START_TIMEOUT = 120
 UNIT_SERVICE_START_TIMEOUT = 20
 UNIT_HELPER_MEMORY = 512 * 1024 ** 2
 UNIT_HELPER_TASKS = 32
-# Deliberate fail-closed guard until the root integration gate passes.
-UNIT_START_ENABLED = False
 SYS_OPEN_TREE = 428
 SYS_MOVE_MOUNT = 429
 AT_EMPTY_PATH = 0x1000
@@ -941,9 +939,6 @@ def create_unit_mounts(ident, name, fds):
 
 
 def unit_start(args, cfg):
-    # Phase 1.5 development guard: never run a partially assembled sandbox.
-    if not UNIT_START_ENABLED:
-        raise Refused('unit sandbox implementation is not complete')
     import base64
     deadline = time.monotonic() + UNIT_START_TIMEOUT
     enabled = unit_config(cfg)
@@ -1135,7 +1130,7 @@ def lease_units(ident, cfg, name=None):
 def unit_preflight(cfg):
     enabled = unit_config(cfg)
     return {'enabled': True, 'user': enabled['user'], 'output_roots': enabled['output_roots'],
-            'credential_names': sorted(enabled['credentials']), 'sandbox_ready': UNIT_START_ENABLED}
+            'credential_names': sorted(enabled['credentials']), 'sandbox_ready': True}
 
 
 UNIT_FIELDS = ('LoadState', 'ActiveState', 'SubState', 'Result', 'ExecMainStatus', 'MainPID',
