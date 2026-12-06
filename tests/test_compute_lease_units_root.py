@@ -20,6 +20,14 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+# Run the script's own `if __name__ == '__main__':` block in the patched module
+# namespace, so main-path subprocess tests see production exit codes and
+# refusal output (Refused -> exit 3 + JSON error) rather than a raw traceback.
+PRODUCTION_ENTRY = '''src=open(loader.path).read()
+n.__dict__['__name__']='__main__'
+exec(compile(src[src.index("\\nif __name__ == '__main__':"):], loader.path, 'exec'), n.__dict__)
+'''
+
 ALLOWED_HOSTS = {'cm-lease-unittest-1206', 'cm-lease-unittest2204-1206'}
 ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader('cm_lease_p15_root', str(ROOT / 'scripts/cm-lease'))
@@ -422,9 +430,8 @@ spec=importlib.util.spec_from_loader(loader.name,loader); n=importlib.util.modul
 n.CONFIG=n.Path(%r); n.STATE=n.Path(%r); n.UNIT_STATE=n.Path(%r); n.READER_STATE=n.Path(%r); n.LOG=n.Path(%r)
 n.UNIT_READ_WRITE_TIMEOUT=2
 sys.argv=['cm-lease','unit-read','--lease-id',%r,'--path',%r]
-n.main()
 ''' % (str(ROOT / 'scripts/cm-lease'), str(config), str(self.states), str(node.UNIT_STATE),
-       str(node.READER_STATE), str(node.LOG), ident, str(stdout))
+       str(node.READER_STATE), str(node.LOG), ident, str(stdout)) + PRODUCTION_ENTRY
         readers = []
         reader = subprocess.Popen(['/usr/bin/python3', '-I', '-c', code], stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True)
@@ -483,11 +490,14 @@ loader=importlib.machinery.SourceFileLoader('n',%r)
 spec=importlib.util.spec_from_loader(loader.name,loader); n=importlib.util.module_from_spec(spec); loader.exec_module(n)
 n.CONFIG=n.Path(%r); n.STATE=n.Path(%r); n.UNIT_STATE=n.Path(%r); n.READER_STATE=n.Path(%r); n.LOG=n.Path(%r)
 sys.argv=['cm-lease','unit-read','--lease-id',%r,'--path','/does/not/exist']
-n.main()
 ''' % (str(ROOT / 'scripts/cm-lease'), str(config), str(self.states), str(node.UNIT_STATE),
-       str(node.READER_STATE), str(node.LOG), ident)
+       str(node.READER_STATE), str(node.LOG), ident) + PRODUCTION_ENTRY
         refused = subprocess.run(['/usr/bin/python3', '-I', '-c', code], capture_output=True, text=True, timeout=15)
         self.assertEqual(refused.returncode, 3, refused.stderr)
+        self.assertNotIn('Traceback', refused.stderr)
+        self.assertTrue(json.loads(refused.stderr.strip().splitlines()[-1])['refused'], refused.stderr)
+        self.assertIn('unit class not enabled', refused.stderr)
+        self.assertFalse(node.READER_STATE.exists() and any(node.READER_STATE.iterdir()))
         self.assertFalse(node.reap(no_unit)['failed'])
         self.assertTrue(node.release(ident, self.cfg)['released'])
 
