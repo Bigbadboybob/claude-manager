@@ -1915,7 +1915,7 @@ _ORG_IDS = frozenset({
 })
 _ORG_ENUMS = {
     "type": {"item_event", "item", "receipt", "review_hold", "epic", "team", "commit",
-             "commit_revert", "commit_removed", "report_done", "gate_grant", "profile", "profile_tag"},
+             "commit_revert", "commit_restore", "commit_removed", "report_done", "gate_grant", "profile", "profile_tag"},
     "kind": {"agent", "continuous", "owner", "team", "initiative", "division", "heading", "epic",
              "item_closed", "item_handed_off", "review", "receipt", "correction", "commit", "report_done",
              "waiver", "variance", "selection"},

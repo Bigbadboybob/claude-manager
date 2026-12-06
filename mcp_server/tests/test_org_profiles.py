@@ -435,20 +435,63 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
             await conn.execute("UPDATE session_states SET exited_at=$2 WHERE pid=$1", pid(self.helper), exited)
             self.assertIsNone(await org_profiles.commit_session_member(conn, self.helper, exited+timedelta(seconds=1)))
 
+    async def test_expired_assistant_facts_leave_durable_session_authorship(self):
+        await self.fixture()
+        await self.assistant(self.helper)
+        now = org_db.utcnow()
+        joined, authored, exited = (now-timedelta(days=d) for d in (10, 9, 8))
+        async with self.pool.acquire() as conn:
+            await org_db._event(conn, "member", self.mid, "assistant_joined", OWNER, new={"pid": pid(self.helper)})
+            await conn.execute("UPDATE org_events SET at=$2 WHERE type='assistant_joined' AND new->>'pid'=$1", pid(self.helper), joined)
+        await org_db.close_assistant(self.pool, OWNER, pid=pid(self.helper), member_id=self.mid, reason="old assistant exit")
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE org_events SET at=$2 WHERE type='close_assistant' AND prev->>'assistant'=$1", pid(self.helper), exited)
+            await conn.execute("UPDATE org_session_facts SET reported_at=$2 WHERE pid=$1", pid(self.helper), exited)
+            await conn.execute("UPDATE session_states SET started_at=$2,exited_at=$3,state='exited' WHERE pid=$1", pid(self.helper), joined, exited)
+        await self.beat(D1, [])  # The real heartbeat retention path deletes old facts.
+        async with self.pool.acquire() as conn:
+            self.assertIsNone(await conn.fetchval("SELECT pid FROM org_session_facts WHERE pid=$1", pid(self.helper)))
+        commit = {"sha": "7" * 40, "title": "Old assistant work", "authored_at": authored.isoformat(),
+                  "session_uid": self.helper, "paths": ["api/org.py"]}
+        r = await self.http.post("/org/commit-evidence", json={"repo": "old-assistant", "ref": "main", "head": "7" * 40, "commits": [commit]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["attributed"], 1)
+        self.assertEqual((await self.detail())["expertise_score"], 2)
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM session_states WHERE pid=$1", pid(self.helper))
+            self.assertEqual(await org_profiles.commit_session_member(conn, self.helper, authored), self.mid)
+            self.assertIsNone(await org_profiles.commit_session_member(conn, self.helper, now))
+            # A reused uid on another host must remain ambiguous.
+            await org_db._event(conn, "member", self.ids["swarm-coord"], "assistant_joined", OWNER,
+                                new={"pid": pid(self.helper, "d2")})
+            await conn.execute("UPDATE org_events SET at=$2 WHERE type='assistant_joined' AND new->>'pid'=$1", pid(self.helper, "d2"), joined)
+            self.assertIsNone(await org_profiles.commit_session_member(conn, self.helper, authored))
+
     async def test_unattributed_revert_of_revert_restores_the_original_credit(self):
         await self.fixture()
         original = {"sha": "a" * 40, "title": "Original", "authored_at": org_db.utcnow().isoformat(),
                     "member_id": self.mid, "paths": ["api/org.py"]}
         previous = None
-        for sha, member, reverts, expected in [("a", self.mid, None, 2), ("b", None, "a" * 40, 0), ("c", None, "b" * 40, 2)]:
+        for sha, member, reverts, expected in [("a", self.mid, None, 2), ("b", None, "a" * 40, 0), ("c", None, "b" * 40, 2),
+                                              ("d", None, "c" * 40, 0), ("e", None, "d" * 40, 2)]:
             commit = {**original, "sha": sha * 40, "member_id": member, "reverts": reverts}
             r = await self.http.post("/org/commit-evidence", json={"repo": "revert-repo", "ref": "main", "head": sha * 40,
                 "expected_head": previous, "commits": [commit]})
             self.assertEqual(r.status_code, 200, r.text)
-            self.assertEqual((await self.detail())["expertise_score"], expected)
+            detail = await self.detail()
+            self.assertEqual(detail["expertise_score"], expected)
+            if reverts:
+                correction = next(e for e in detail["evidence"] if e["kind"] == "correction" and e["ref"].get("sha") == sha * 40)
+                self.assertEqual(correction["corrects"], "commit:revert-repo:" + "a" * 40)
+                self.assertEqual(correction["ref"]["type"], "commit_restore" if expected else "commit_revert")
             previous = sha * 40
         async with self.pool.acquire() as conn:
-            self.assertEqual(await conn.fetchval("SELECT count(*) FROM org_commit_reverts"), 2)
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM org_commit_reverts"), 4)
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM org_evidence WHERE kind='correction'"), 4)
+        r = await self.http.post("/org/commit-evidence", json={"repo": "revert-repo", "ref": "main", "head": previous,
+            "expected_head": previous, "commits": [commit]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len([e for e in (await self.detail())["evidence"] if e["kind"] == "correction"]), 4)
 
     async def test_invalid_git_identity_is_ingested_uncredited_without_blocking_the_cursor(self):
         import subprocess

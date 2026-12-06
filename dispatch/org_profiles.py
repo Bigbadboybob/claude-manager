@@ -67,6 +67,20 @@ async def commit_session_member(conn, uid, at):
            JOIN session_states s ON s.pid=f.pid WHERE f.session_uid=$1
            AND f.member_id IS NOT NULL AND f.spawned_at<=$2
            AND (s.exited_at IS NULL OR s.exited_at>=$2)""", uid, at)
+    # Heartbeat facts expire after seven days. Assignment events are durable
+    # and retain host-qualified pids, so a late scan can still credit work.
+    historical = await conn.fetch(
+        """WITH authors AS (
+             SELECT DISTINCT coalesce(new->>'pid',prev->>'assistant',prev->>'pid') AS pid
+             FROM org_events WHERE type IN ('assistant_joined','assistant_reassigned',
+                 'assistant_promoted','close_assistant','assistant_killed'))
+           SELECT a.pid, NULL::text AS member_id, NULL::text AS acting_as
+           FROM authors a LEFT JOIN session_states s ON s.pid=a.pid
+           WHERE a.pid LIKE 'agent:%' AND right(a.pid,length($1)+1)=':'||$1
+             AND NOT EXISTS(SELECT 1 FROM org_session_facts f WHERE f.pid=a.pid)
+             AND (s.started_at IS NULL OR s.started_at<=$2)
+             AND (s.exited_at IS NULL OR s.exited_at>=$2)""", uid, at)
+    facts = [*facts, *historical]
     for fact in facts:
         if fact["pid"] in occupied_pids:
             continue
@@ -81,7 +95,7 @@ async def commit_session_member(conn, uid, at):
             member = None
             if previous["type"] in ("assistant_joined", "assistant_reassigned"):
                 member = (previous["new"] or {}).get("member_id") or previous["subject_id"]
-        else:
+        elif fact["member_id"]:
             later = await conn.fetchrow(
                 """SELECT * FROM org_events WHERE type IN ('assistant_joined','assistant_reassigned',
                        'assistant_promoted','close_assistant','assistant_killed')
@@ -95,6 +109,10 @@ async def commit_session_member(conn, uid, at):
                     member = later["subject_id"]
             else:
                 member = fact["member_id"] if fact["acting_as"] in ("assistant", "worker") else None
+        else:
+            # Without retained lifetime/assignment facts, require an earlier
+            # assignment event; a future close alone cannot prove a start.
+            member = None
         if member:
             members.add(member)
     return next(iter(members)) if len(members) == 1 else None
@@ -146,12 +164,26 @@ async def ingest_commits(pool, *, repo, ref, head, expected_head=None, commits=(
             if c.get("reverts"):
                 await conn.execute("""INSERT INTO org_commit_reverts (source_key,target_key)
                     VALUES ($1,$2) ON CONFLICT DO NOTHING""", key, f"commit:{repo}:{c['reverts']}")
-                originals = await conn.fetch("SELECT * FROM org_evidence WHERE source_key=$1 AND kind='commit'",
-                                             f"commit:{repo}:{c['reverts']}")
+                originals = await conn.fetch(
+                    """WITH RECURSIVE targets AS (
+                         SELECT target_key,1 AS depth,ARRAY[source_key,target_key] AS path
+                         FROM org_commit_reverts WHERE source_key=$1
+                         UNION ALL
+                         SELECT r.target_key,t.depth+1,t.path||r.target_key FROM targets t
+                         JOIN org_commit_reverts r ON r.source_key=t.target_key
+                         WHERE NOT r.target_key=ANY(t.path))
+                       SELECT e.*,t.depth FROM targets t JOIN org_evidence e ON e.source_key=t.target_key
+                       WHERE e.kind='commit'""", key)
                 for original in originals:
-                    await put(conn, key=f"commit_revert:{repo}:{c['sha']}", role="author", member=original["member_id"],
+                    direct = original["depth"] == 1
+                    restoration = original["depth"] % 2 == 0
+                    correction_key = f"commit_revert:{repo}:{c['sha']}"
+                    if not direct:
+                        correction_key += f":{original['source_key']}"
+                    await put(conn, key=correction_key, role="author", member=original["member_id"],
                               kind="correction", at=at, title=original["title"], corrects=original["source_key"],
-                              ref={"type": "commit_revert", "repo": repo, "branch": ref, "head": head,
+                              ref={"type": "commit_restore" if restoration else "commit_revert",
+                                   "direct": direct, "repo": repo, "branch": ref, "head": head,
                                    "sha": c["sha"], "reverts": c["reverts"], "source_key": key})
         for sha in removed:
             originals = await conn.fetch(
@@ -387,14 +419,15 @@ async def evidence_for(conn, member_ids, *, reports_for=()):
            FROM org_evidence e LEFT JOIN items i ON i.id=e.item_id
            WHERE e.member_id=ANY($1::text[]) AND (e.kind<>'report_done' OR e.member_id=ANY($2::text[]))
              AND (e.kind<>'commit' OR EXISTS(SELECT 1 FROM org_commit_sources s WHERE s.source_key=e.source_key))
-             AND (coalesce(e.ref->>'type','') NOT IN ('commit_revert','commit_removed') OR EXISTS(
+             AND (coalesce(e.ref->>'type','') NOT IN ('commit_revert','commit_restore','commit_removed') OR EXISTS(
                  SELECT 1 FROM org_commit_scans s WHERE s.repo=e.ref->>'repo'
                    AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head'))
            ORDER BY occurred_at DESC, source_key DESC""", list(member_ids), list(reports_for))
     active = {r["source_key"] for r in await conn.fetch("SELECT DISTINCT source_key FROM org_commit_sources WHERE active")}
     edges = {}
     for correction in await conn.fetch("""SELECT e.corrects, e.ref FROM org_evidence e
-        WHERE e.ref->>'type'='commit_revert' AND EXISTS(SELECT 1 FROM org_commit_scans s
+        WHERE e.ref->>'type'='commit_revert' AND e.ref->>'direct' IS DISTINCT FROM 'false'
+          AND EXISTS(SELECT 1 FROM org_commit_scans s
           WHERE s.repo=e.ref->>'repo' AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head')"""):
         edges.setdefault(correction["corrects"], set()).add(correction["ref"]["source_key"])
     for edge in await conn.fetch("SELECT source_key,target_key FROM org_commit_reverts"):
