@@ -92,7 +92,6 @@ class DisposableNode(unittest.TestCase):
         node.CLEANUP_STATE = cls.base / 'cleanup'
         node.LOG = cls.base / 'audit.log'
         node.CREDENTIAL_ROOT = cls.credential_root
-        node.UNIT_START_ENABLED = True  # only this disposable proof enables the guarded WIP
         cls.cfg = {'user': 'cmlease', 'workdir_root': str(cls.workroot),
                    'max_duration_seconds': 3600, 'max_slots': 4, 'cpus_per_slot': 1,
                    'mem_gb_per_slot': 2, 'unit': {'user': cls.user,
@@ -201,10 +200,10 @@ class DisposableNode(unittest.TestCase):
         node.save(ident, row)
         return ident, work, row, cpus
 
-    def start(self, lifetime, label, race=False):
+    def start(self, lifetime, label, race=False, foreign=None, stdout_override=None):
         ident, work, row, cpus = self.new_lease(lifetime)
         rundir = self.out / (label + '-' + ident)
-        stdout = self.out / (label + '-' + ident + '.out')
+        stdout = Path(stdout_override) if stdout_override else self.out / (label + '-' + ident + '.out')
         stderr = self.out / (label + '-' + ident + '.err')
         source = work / 'start.py'
         outside_unit = 'cm-unit-p15-' + uuid.UUID(ident).hex + '.service'
@@ -219,6 +218,7 @@ runtime = %r
 lxd = %r
 lxd_identity = %r
 outside_unit = %r
+foreign = %r
 result = {}
 status = Path('/proc/self/status').read_text()
 result['status'] = {line.split(':',1)[0]: line.split(':',1)[1].strip() for line in status.splitlines() if ':' in line}
@@ -279,6 +279,7 @@ def blocked(path):
 result['absolute_write_state'] = blocked(trap)
 result['relative_write_state'] = blocked(os.path.relpath(trap, os.getcwd()))
 result['output_root_write_state'] = blocked(os.path.join(os.path.dirname(os.getcwd()), 'undeclared'))
+result['foreign_write_state'] = blocked(foreign) if foreign else 'absent'
 result['cwd'] = os.getcwd()
 result['cwd_marker'] = Path('pin-marker').read_text() if Path('pin-marker').exists() else None
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -287,7 +288,7 @@ print(json.dumps(result), flush=True)
 while True: time.sleep(1)
 ''' % (str(self.trap), self.admin.pid, self.unit_peer.pid,
        '/run/user/' + str(self.account.pw_uid), str(self.lxd_path),
-       [self.lxd_path.stat().st_dev, self.lxd_path.stat().st_ino], outside_unit))
+       [self.lxd_path.stat().st_dev, self.lxd_path.stat().st_ino], outside_unit, foreign))
         os.chown(source, self.lease_user.pw_uid, self.lease_user.pw_gid)
         import hashlib
         cwd = rundir / 'cwd' if race else rundir
@@ -389,28 +390,51 @@ while True: time.sleep(1)
         self.assertIn(node.unit(ident), props)
         self.assertIn('TimeoutStartUSec=20s', props)
         self.assertIn('TimeoutStopUSec=10s', props)
-        # The response pipe is deliberately left undrained; the node lock must
-        # be available while the exact reader remains blocked on stdout.
-        with stdout.open('ab') as stream: stream.write(b'x' * (1024 * 1024))
+        # The response pipe is deliberately left undrained. Writers have a
+        # hard deadline and a per-lease/node reader cap, while the node lock
+        # remains available during the bounded write.
+        physical_stdout = Path(next(tree['physical_path'] for tree in result['output_trees']
+                                    if tree['path'] == str(stdout)))
+        with physical_stdout.open('ab') as stream: stream.write(b'x' * (1024 * 1024))
         config = self.base / 'read-config.json'
         config.write_text(json.dumps(self.cfg)); config.chmod(0o600)
+        old_reader_timeout = node.UNIT_READ_WRITE_TIMEOUT
+        node.UNIT_READ_WRITE_TIMEOUT = 2
         code = '''import importlib.machinery,importlib.util,sys
 loader=importlib.machinery.SourceFileLoader('n',%r)
 spec=importlib.util.spec_from_loader(loader.name,loader); n=importlib.util.module_from_spec(spec); loader.exec_module(n)
-n.CONFIG=n.Path(%r); n.STATE=n.Path(%r); n.LOG=n.Path(%r)
+n.CONFIG=n.Path(%r); n.STATE=n.Path(%r); n.UNIT_STATE=n.Path(%r); n.LOG=n.Path(%r)
+n.UNIT_READ_WRITE_TIMEOUT=2
 sys.argv=['cm-lease','unit-read','--lease-id',%r,'--path',%r]
 n.main()
-''' % (str(ROOT / 'scripts/cm-lease'), str(config), str(self.states), str(node.LOG), ident, str(stdout))
+''' % (str(ROOT / 'scripts/cm-lease'), str(config), str(self.states), str(node.UNIT_STATE),
+       str(node.LOG), ident, str(stdout))
+        readers = []
         reader = subprocess.Popen(['/usr/bin/python3', '-I', '-c', code], stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, start_new_session=True)
+                                   stderr=subprocess.PIPE, start_new_session=True)
+        readers.append(reader)
         try:
             time.sleep(1)
             self.assertIsNone(reader.poll(), 'reader must be blocked on its undrained pipe')
             with (self.states / '.lock').open('w') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            readers.extend(subprocess.Popen(['/usr/bin/python3', '-I', '-c', code], stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE, start_new_session=True) for _ in range(2))
+            time.sleep(.5)
+            results = []
+            for process in readers:
+                try:
+                    results.append(process.communicate(timeout=5))
+                except subprocess.TimeoutExpired:
+                    stop_group(process)
+                    results.append((b'', b''))
+            self.assertTrue(any(b'concurrent reader cap' in stderr for _stdout, stderr in results))
         finally:
-            stop_group(reader)
-            reader.stdout.close(); reader.stderr.close()
+            node.UNIT_READ_WRITE_TIMEOUT = old_reader_timeout
+            for process in readers:
+                stop_group(process)
+                if process.stdout: process.stdout.close()
+                if process.stderr: process.stderr.close()
         released = node.release(ident, self.cfg)
         self.assertTrue(released['released'])
         self.assert_dead(probes['child_pid'])
@@ -433,19 +457,35 @@ n.main()
         self.assertTrue(node.release(ident, self.cfg)['released'])
         self.assertFalse(node.probe(ident)['exists'])
 
+    def test_output_namespace_isolation_across_leases(self):
+        ident_a, _row_a, _cpus_a, stdout_a, _result_a = self.start(600, 'isolation-a')
+        self.wait_output(ident_a, stdout_a)
+        stdout_a.write_text('preexisting path')
+        os.chown(stdout_a, self.account.pw_uid, self.account.pw_gid)
+        with self.assertRaisesRegex(node.Refused, 'already exists'):
+            self.start(600, 'isolation-reuse', stdout_override=stdout_a)
+        ident_b, _row_b, _cpus_b, stdout_b, _result_b = self.start(600, 'isolation-b', foreign=str(stdout_a))
+        probes_b = self.wait_output(ident_b, stdout_b)
+        self.assertIn(probes_b['foreign_write_state'], ('absent', 'denied'))
+        with self.assertRaisesRegex(node.Refused, 'not in this lease'):
+            node.unit_read(ident_b, self.cfg, str(stdout_a))
+        self.assertTrue(node.release(ident_a, self.cfg)['released'])
+        self.assertTrue(node.release(ident_b, self.cfg)['released'])
+
     def test_swapped_directory_refused_and_broken_credential_does_not_block_stop(self):
         ident, _row, _cpus, stdout, result = self.start(600, 'identity')
         self.wait_output(ident, stdout)
-        tree = Path(next(tree['path'] for tree in result['output_trees'] if tree['directory']))
-        original = tree.parent / (tree.name + '-original')
-        payload = tree / 'result'
+        tree_record = next(tree for tree in result['output_trees'] if tree['directory'])
+        tree = Path(tree_record['path'])
+        physical_tree = Path(tree_record['physical_path'])
+        payload = physical_tree / 'result'
         payload.write_text('fixture')
         os.chown(payload, self.account.pw_uid, self.account.pw_gid)
-        self.assertEqual(node.unit_read(ident, self.cfg, str(payload)), b'fixture')
-        tree.rename(original)
-        tree.mkdir(mode=0o700); os.chown(tree, self.account.pw_uid, self.account.pw_gid)
-        (tree / 'result').write_text('replacement')
-        os.chown(tree / 'result', self.account.pw_uid, self.account.pw_gid)
+        self.assertEqual(node.unit_read(ident, self.cfg, str(tree / 'result')), b'fixture')
+        physical_tree.rename(physical_tree.parent / (physical_tree.name + '-original'))
+        physical_tree.mkdir(mode=0o700); os.chown(physical_tree, self.account.pw_uid, self.account.pw_gid)
+        (physical_tree / 'result').write_text('replacement')
+        os.chown(physical_tree / 'result', self.account.pw_uid, self.account.pw_gid)
         with self.assertRaisesRegex(node.Refused, 'identity changed'):
             node.unit_read(ident, self.cfg, str(tree / 'result'))
         rotated = self.credential.with_suffix('.rotated')

@@ -178,6 +178,48 @@ def test_no_unit_config_refuses_all_actions(context, action):
         else: node.unit_read(LEASE, c.cfg, str(c.out / 'stdout'))
 
 
+def test_main_recovery_and_job_actions_smoke_without_unit_config(context, monkeypatch):
+    c = context
+    cfg = {key: value for key, value in c.cfg.items() if key != 'unit'}
+    monkeypatch.setattr(node, 'config', lambda **kwargs: cfg)
+    monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
+    backing_state = c.tmp / 'state'
+    class RootState:
+        def mkdir(self, **kwargs): return backing_state.mkdir(**kwargs)
+        def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
+        def is_symlink(self): return False
+        def __truediv__(self, name): return backing_state / name
+    monkeypatch.setattr(node, 'STATE', RootState())
+    stale = c.tmp / 'stale-unit'
+    stale.mkdir()
+    monkeypatch.setattr(node, 'UNIT_STATE', stale.parent)
+    calls = []
+    monkeypatch.setattr(node, 'grant', lambda args, config: calls.append(('grant', config)) or {'ok': True})
+    monkeypatch.setattr(node, 'release', lambda ident, config: calls.append(('release', config)) or {'ok': True})
+    monkeypatch.setattr(node, 'probe', lambda ident: calls.append(('probe', ident)) or {'exists': False})
+    monkeypatch.setattr(node, 'reap', lambda config: calls.append(('reap', config)) or {'failed': []})
+    for argv in (
+        ['cm-lease', 'grant', '--lease-id', LEASE, '--owner', 'owner', '--slots', '1', '--mem-gb', '1', '--expires-epoch', '2000'],
+        ['cm-lease', 'release', '--lease-id', LEASE],
+        ['cm-lease', 'probe', '--lease-id', LEASE],
+        ['cm-lease', 'reap'],
+    ):
+        monkeypatch.setattr(node.sys, 'argv', argv)
+        node.main()
+    assert [item[0] for item in calls] == ['grant', 'release', 'probe', 'reap']
+    class Process:
+        def poll(self): return 0
+        def wait(self): return 0
+    monkeypatch.setattr(node, 'isolated_run_command', lambda *args: ['/bin/true'])
+    monkeypatch.setattr(node.subprocess, 'Popen', lambda *args, **kwargs: Process())
+    monkeypatch.setattr(node, 'wait_for_scope', lambda *args: 0)
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: '')
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
+    with pytest.raises(SystemExit) as exited:
+        node.main()
+    assert exited.value.code == 0
+
+
 @pytest.mark.parametrize('change,reason', [
     ({'configured': False}, 'configuring'), ({'expires': 999}, 'expired'),
     ({'expires': 1060}, 'expires too soon'), ({'units': [{}] * 4}, 'max_units_per_lease'),
@@ -391,6 +433,8 @@ def test_unit_cap_names_and_uncertain_start_consume_capacity(context, monkeypatc
     c.definition['name'] = 'sampler'
     c.definition['mkdirs'] = [str(c.out / 'sampler')]
     c.definition['working_directory'] = str(c.out / 'sampler')
+    c.definition['stdout'] = str(c.out / 'sampler.out')
+    c.definition['stderr'] = str(c.out / 'sampler.err')
     def fail(*args, **kwargs):
         if args[0] == '/usr/bin/systemctl': return 'inactive'
         raise subprocess.CalledProcessError(1, args)
@@ -661,7 +705,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
     sock.recv(1)
 ''' % (str(c.out), str(victim), access, str(victim), access, str(c.out))
     monkeypatch.setattr(node, 'UNIT_IO', code)
-    with pytest.raises(node.Refused, match='already be writable'):
+    with pytest.raises(node.Refused, match='already be writable|already exists'):
         node.unit_outputs('unit-user', c.definition, scope_slice=node.unit(LEASE))
     assert victim.read_text() == 'keep'
 
@@ -716,6 +760,7 @@ def test_unit_read_unlocks_before_writing_to_a_slow_caller(context, monkeypatch)
                 fcntl.flock(another, fcntl.LOCK_EX | fcntl.LOCK_NB)
             assert data == b'bounded output'
     monkeypatch.setattr(node, 'STATE', RootOwnedState())
+    monkeypatch.setattr(node, 'UNIT_STATE', RootOwnedState())
     monkeypatch.setattr(node, 'config', lambda **kwargs: c.cfg)
     monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
     monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'unit-read', '--lease-id', LEASE, '--path', str(c.out / 'stdout')])

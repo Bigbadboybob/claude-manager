@@ -16,6 +16,8 @@ account or home. These commands are run by the box operator as root:
 ```sh
 getent passwd cmunit && exit 1
 getent group cmunit && exit 1
+test ! -e /var/lib/cmunit || { echo 'refusing existing /var/lib/cmunit' >&2; exit 1; }
+test ! -e /var/lib/cm-lease-outputs || { echo 'refusing existing output root' >&2; exit 1; }
 groupadd --system cmunit
 useradd --system --gid cmunit --home-dir /var/lib/cmunit --no-create-home \
   --shell /usr/sbin/nologin cmunit
@@ -33,10 +35,21 @@ trees in each unit spec; the working directory must be inside one of them.
 Unit-stage files, stdout, and stderr stay inside the configured roots. Paths
 used for bind mounts cannot contain whitespace, colon, or backslash.
 
-If a credential is separately approved, install a root-owned mode 0600 file
-under `/etc/cm-lease/credentials/`, with all its ancestors root-controlled.
-Do not print its contents. The example below names a file already installed
-by the operator; the node reads only the path during validation.
+If a credential is separately approved, first refuse a reused directory or
+unrelated files, then install a root-owned mode 0600 file under the
+root-controlled 0700 credential directory. Do not print its contents:
+
+```sh
+test ! -e /etc/cm-lease/credentials || { echo 'refusing existing credential directory' >&2; exit 1; }
+install -d -o root -g root -m 0700 /etc/cm-lease/credentials
+install -o root -g root -m 0600 /path/to/approved-replica_ro.env \
+  /etc/cm-lease/credentials/replica_ro.env
+find /etc/cm-lease/credentials -mindepth 1 -maxdepth 1 -type f \
+  ! -name replica_ro.env -print -quit | grep -q . && exit 1
+```
+
+The example below names a file already installed by the operator; the node
+reads only the path during validation.
 
 ## Node configuration and route
 

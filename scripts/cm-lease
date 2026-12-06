@@ -17,6 +17,7 @@ import os
 import platform
 import pwd
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -50,6 +51,9 @@ UNIT_MAX_STAGE_BYTES = 64 * 1024 ** 2
 UNIT_MAX_LEASE_STAGE_BYTES = 256 * 1024 ** 2
 UNIT_MAX_TAR_ENTRIES = 10000
 UNIT_MAX_TAR_DEPTH = 32
+UNIT_MAX_READERS_PER_LEASE = 2
+UNIT_MAX_READERS_NODE = 8
+UNIT_READ_WRITE_TIMEOUT = 10
 UNIT_START_TIMEOUT = 120
 UNIT_SERVICE_START_TIMEOUT = 20
 UNIT_HELPER_MEMORY = 512 * 1024 ** 2
@@ -279,6 +283,18 @@ def unit_config(cfg, validate_credentials=True):
         raise Refused('unit.user does not exist') from exc
     if account.pw_uid == 0:
         raise Refused('unit.user must not be root')
+    if os.geteuid() == 0:
+        try:
+            version_output = subprocess.run(['/usr/bin/systemd-run', '--version'], check=True,
+                                            capture_output=True, text=True, timeout=5).stdout
+            match = re.search(r'\bsystemd\s+(\d+)\b', version_output)
+            if not match:
+                raise ValueError('systemd version output is unrecognized')
+            systemd_version = int(match.group(1))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise Refused('cannot determine systemd version for unit sandbox') from exc
+        if systemd_version < 249:
+            raise Refused('unit class requires systemd 249 or newer')
     try:
         admin_uid = pwd.getpwnam('lucas').pw_uid
     except KeyError:
@@ -401,8 +417,8 @@ def parent(path):
 def regular(path, writing=False):
     fd, name = parent(path)
     try:
-        result = os.open(name, (os.O_WRONLY | os.O_APPEND | os.O_CREAT if writing else os.O_RDONLY)
-                         | os.O_NOFOLLOW | os.O_NONBLOCK, 0o640, dir_fd=fd)
+        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL) if writing else os.O_RDONLY
+        result = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o640, dir_fd=fd)
     finally: os.close(fd)
     if not stat.S_ISREG(os.fstat(result).st_mode):
         os.close(result); raise RuntimeError('expected a regular file')
@@ -457,7 +473,7 @@ elif op == 'stage':
         target = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
         with os.fdopen(target, 'w+b') as stream:
             stream.write(data); stream.flush(); os.fsync(stream.fileno()); stream.seek(0)
-            if hashlib.file_digest(stream, 'sha256').hexdigest() != request['sha256']:
+            if hashlib.sha256(stream.read()).hexdigest() != request['sha256']:
                 raise RuntimeError('stage sha256 mismatch after write')
             os.fchmod(stream.fileno(), request['mode'])
     finally: os.close(fd)
@@ -668,6 +684,8 @@ def unit_outputs(user, spec, deadline=None, scope_slice=None):
             process.stderr.close()
         if isinstance(exc, TimeoutError):
             raise Refused('unit output helper exceeded its hard timeout') from None
+        if isinstance(exc, FileExistsError):
+            raise Refused('unit output target already exists') from None
         raise
 
 
@@ -764,6 +782,65 @@ def unit_spec(spec, row, cfg):
     if any(any(ch.isspace() or ch in ':\\' for ch in path) for path in paths):
         raise Refused('unit bind paths may not contain whitespace, colon or backslash')
     return spec
+
+
+def output_namespace(ident, name, spec, cfg, user):
+    """Create a fresh root-owned namespace for this lease and unit.
+
+    The caller-facing paths stay unchanged; unit-start binds descriptors from
+    this private namespace onto those paths inside the service mount namespace.
+    """
+    paths = [spec['working_directory'], spec['stdout'], spec['stderr'],
+             *spec.get('mkdirs', []), *[item['dest'] for item in spec.get('stage', [])]]
+    roots = [Path(root) for root in cfg['output_roots']]
+    matching = [root for root in roots if all(Path(path).is_relative_to(root) for path in paths)]
+    if len(matching) != 1:
+        raise Refused('all unit output paths must be under one output root')
+    root = matching[0]
+    lease_name = uuid.UUID(ident).hex
+    namespace = root / lease_name / name
+    account = pwd.getpwnam(user)
+    if os.geteuid() != 0:
+        # Unit tests import this module without the installed root entrypoint.
+        # Production always runs the root-owned branch below.
+        return root, root
+    root_fd = open_directory(root)
+    try:
+        try:
+            os.mkdir(lease_name, 0o711, dir_fd=root_fd)
+        except FileExistsError:
+            pass
+        lease_fd = os.open(lease_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        try:
+            lease_info = os.fstat(lease_fd)
+            if lease_info.st_uid != 0 or stat.S_IMODE(lease_info.st_mode) != 0o711:
+                raise Refused('output lease namespace is not root-owned mode 0711')
+            os.mkdir(name, 0o700, dir_fd=lease_fd)
+            unit_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=lease_fd)
+            try:
+                os.fchown(unit_fd, account.pw_uid, account.pw_gid)
+                os.fchmod(unit_fd, 0o700)
+            finally:
+                os.close(unit_fd)
+        finally:
+            os.close(lease_fd)
+    finally:
+        os.close(root_fd)
+    return root, namespace
+
+
+def map_output_path(path, root, namespace):
+    return str(namespace / Path(path).relative_to(root))
+
+
+def namespace_spec(spec, root, namespace):
+    physical = json.loads(json.dumps(spec))
+    for key in ('working_directory', 'stdout', 'stderr'):
+        physical[key] = map_output_path(spec[key], root, namespace)
+    physical['mkdirs'] = [map_output_path(path, root, namespace) for path in spec.get('mkdirs', [])]
+    physical['stage'] = [{**stage, 'dest': map_output_path(stage['dest'], root, namespace)}
+                         for stage in spec.get('stage', [])]
+    return physical
 
 
 def stage_mode(value):
@@ -963,6 +1040,20 @@ def unit_start(args, cfg):
     spec = unit_spec(json.loads(data), row, enabled)
     if any(item['name'] == spec['name'] for item in units):
         raise Refused('unit name is already recorded for this lease')
+    targets = [spec['stdout'], spec['stderr'], *[item['dest'] for item in spec.get('stage', [])]]
+    if len(targets) != len(set(targets)):
+        raise Refused('unit output targets must be unique')
+    for target in targets:
+        try:
+            os.lstat(target)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise Refused('cannot verify output target freshness') from exc
+        raise Refused('unit output target already exists')
+    output_root, namespace = output_namespace(args.lease_id, spec['name'], spec, enabled, enabled['user'])
+    physical = namespace_spec(spec, output_root, namespace)
+    namespace_info = namespace.lstat()
     script = spec['exec_script']
     script_bytes = unit_io(row['user'], {'op': 'read', 'path': script['path'], 'limit': 64 * 1024 ** 2},
                            deadline=deadline, scope_slice=helper_slice)
@@ -988,7 +1079,7 @@ def unit_start(args, cfg):
         fd = os.open(copy_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
         with os.fdopen(fd, 'w+b') as stream:
             stream.write(script_bytes); stream.flush(); os.fsync(stream.fileno()); stream.seek(0)
-            script_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+            script_sha = hashlib.sha256(stream.read()).hexdigest()
             if script_sha != sha256_value(script['sha256']):
                 raise Refused('exec_script sha256 mismatch on sealed copy')
             os.fchmod(stream.fileno(), 0o755)
@@ -1005,18 +1096,21 @@ def unit_start(args, cfg):
         name = service_unit(args.lease_id, spec['name'])
         entry = {'name': spec['name'], 'unit': name, 'spec_sha256': expected, 'script_sha256': script_sha,
                  'script_copy': str(copy_path), 'output_trees': [], 'user': enabled['user'],
-                 'stage_bytes': staged_bytes, 'started_at': int(time.time()), 'state': 'preparing'}
+                 'stage_bytes': staged_bytes, 'namespace': str(namespace),
+                 'namespace_identity': [namespace_info.st_dev, namespace_info.st_ino],
+                 'started_at': int(time.time()), 'state': 'preparing'}
         units.append(entry)
         save(args.lease_id, row)  # reserve count and staging budget before side effects
         recorded = True
-        unit_io(enabled['user'], {'op': 'prepare', 'mkdirs': spec.get('mkdirs', [])},
+        unit_io(enabled['user'], {'op': 'prepare', 'mkdirs': physical.get('mkdirs', [])},
                 deadline=deadline, scope_slice=helper_slice)
         for stage, content in zip(spec.get('stage', []), staged_contents):
-            unit_io(enabled['user'], {'op': 'stage', **stage, 'sha256': sha256_value(stage['sha256']),
+            physical_stage = {**stage, 'dest': map_output_path(stage['dest'], output_root, namespace)}
+            unit_io(enabled['user'], {'op': 'stage', **physical_stage, 'sha256': sha256_value(stage['sha256']),
                                      'mode': stage_mode(stage['mode']),
                                      'data': base64.b64encode(content).decode()}, deadline=deadline,
                     scope_slice=helper_slice)
-        fds, holder, control = unit_outputs(enabled['user'], spec, deadline=deadline, scope_slice=helper_slice)
+        fds, holder, control = unit_outputs(enabled['user'], physical, deadline=deadline, scope_slice=helper_slice)
         account = pwd.getpwnam(enabled['user'])
         for index, fd in enumerate(fds):
             info = os.fstat(fd)
@@ -1050,7 +1144,8 @@ def unit_start(args, cfg):
             props.append('ReadWritePaths=' + path)
             if index:
                 info = os.fstat(fds[index])
-                trees.append({'path': path, 'directory': directory, 'identity': [info.st_dev, info.st_ino]})
+                trees.append({'path': path, 'physical_path': map_output_path(path, output_root, namespace),
+                              'directory': directory, 'identity': [info.st_dev, info.st_ino]})
         for key, prop in [('allowed_cpus', 'AllowedCPUs'), ('memory_max_mb', 'MemoryMax'), ('nice', 'Nice')]:
             if key in spec:
                 props.append(prop + '=' + str(spec[key]) + ('M' if key == 'memory_max_mb' else ''))
@@ -1205,7 +1300,12 @@ def unit_read(ident, cfg, path, max_bytes=4 * 1024 ** 2, tar=False):
     entry, tree = max(matches, key=lambda pair: len(pair[1]['path']))
     if 'identity' not in tree:
         raise Refused('unit output tree has no recorded identity')
-    data = unit_io(entry['user'], {'op': 'tar' if tar else 'read', 'path': str(path), 'anchor': tree,
+    physical_root = tree.get('physical_path', tree['path'])
+    physical_path = physical_root
+    if tree['directory'] and path != Path(tree['path']):
+        physical_path = str(Path(physical_root) / path.relative_to(Path(tree['path'])))
+    anchor = {**tree, 'path': physical_root}
+    data = unit_io(entry['user'], {'op': 'tar' if tar else 'read', 'path': physical_path, 'anchor': anchor,
                                   'limit': max_bytes, 'truncate': True,
                                   'max_entries': UNIT_MAX_TAR_ENTRIES, 'max_depth': UNIT_MAX_TAR_DEPTH},
                    scope_slice=unit(ident))
@@ -1851,14 +1951,84 @@ def reap(cfg):
                 ident = lease_id(path.name)
                 if not load(ident):
                     probe(ident)  # never detach mounts while a slice may still run
-                    released = load_cleanup(ident)
-                    if released:
-                        reset_recorded_units(ident, released['row'])
+                    unit_cleanup = load_cleanup(ident)
+                    if unit_cleanup:
+                        reset_recorded_units(ident, unit_cleanup['row'])
                     clean_unit_scripts(ident)
             except (argparse.ArgumentTypeError, Refused, OSError, ValueError, subprocess.SubprocessError) as exc:
                 failed.append({'lease_id': path.name, 'error': str(exc)})
     audit('reap', '*')
     return {'released': released, 'failed': failed, 'cleanups': cleanups}
+
+
+def _proc_starttime(pid):
+    try:
+        fields = (PROC / str(pid) / 'stat').read_text().split()
+        return fields[21]
+    except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError):
+        return None
+
+
+def acquire_reader_slot(ident):
+    root = UNIT_STATE / 'readers'
+    UNIT_STATE.mkdir(mode=0o711, exist_ok=True)
+    info = UNIT_STATE.lstat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise Refused('unit state directory must be root-owned and private')
+    root.mkdir(mode=0o700, exist_ok=True)
+    lock_path = UNIT_STATE / '.readers.lock'
+    with lock_path.open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        active = []
+        for slot in list(root.iterdir()):
+            try:
+                marker = json.loads(slot.read_text())
+                if _proc_starttime(int(marker['pid'])) != marker['starttime']:
+                    slot.unlink()
+                    continue
+                active.append(marker)
+            except (OSError, ValueError, KeyError, TypeError):
+                try: slot.unlink()
+                except OSError: pass
+        if sum(item.get('lease') == ident for item in active) >= UNIT_MAX_READERS_PER_LEASE:
+            raise Refused('unit-read concurrent reader cap reached for this lease')
+        if len(active) >= UNIT_MAX_READERS_NODE:
+            raise Refused('unit-read concurrent reader cap reached on this node')
+        slot = root / (str(os.getpid()) + '-' + uuid.uuid4().hex)
+        marker = {'pid': os.getpid(), 'starttime': _proc_starttime(os.getpid()), 'lease': ident}
+        slot.write_text(json.dumps(marker))
+        return slot
+
+
+def release_reader_slot(slot):
+    try:
+        slot.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def write_bounded(data):
+    try:
+        fd = sys.stdout.fileno()
+    except (AttributeError, OSError):
+        sys.stdout.buffer.write(data)
+        return
+    view = memoryview(data)
+    deadline = time.monotonic() + UNIT_READ_WRITE_TIMEOUT
+    while view:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Refused('unit-read output exceeded its hard write timeout')
+        try:
+            _, writable, _ = select.select([], [fd], [], remaining)
+            if not writable:
+                raise Refused('unit-read output exceeded its hard write timeout')
+            count = os.write(fd, view[:65536])
+            if count <= 0:
+                raise Refused('unit-read output failed')
+            view = view[count:]
+        except (BrokenPipeError, OSError) as exc:
+            raise Refused('unit-read output failed') from exc
 
 
 # This wrapper runs as the lease user, inside the lease scope. The job's
@@ -2064,11 +2234,15 @@ def main():
             result = unit_stop(args.lease_id, cfg, args.name)
         elif args.action == 'unit-read':
             cap = 64 * 1024 ** 2 if args.tar else 4 * 1024 ** 2
-            data = unit_read(args.lease_id, cfg, args.tar or args.path,
-                             cap if args.max_bytes is None else args.max_bytes, bool(args.tar))
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            sys.stdout.buffer.write(data)
-            return
+            slot = acquire_reader_slot(args.lease_id)
+            try:
+                data = unit_read(args.lease_id, cfg, args.tar or args.path,
+                                 cap if args.max_bytes is None else args.max_bytes, bool(args.tar))
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                write_bounded(data)
+                return
+            finally:
+                release_reader_slot(slot)
         elif args.action == 'release':
             result = release(args.lease_id, cfg)
         elif args.action == 'cleanup':

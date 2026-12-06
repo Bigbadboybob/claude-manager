@@ -14,7 +14,7 @@ lease slice, as the job user `cmlease`, with no credentials. Run-4's START
 
 1. two detached system units (the run and a memory sampler) that outlive the
    ssh call for ~4 h and are stopped or queried later;
-2. the units run as the box user (`lucas`, `/home/lucas/venv/bin/python`);
+2. the units run as a dedicated non-login box user (for example `cmunit`);
 3. the run reads the replica through a `replica_ro` environment file.
 
 Separately, `max_slots_per_lease` (4), `max_slots_per_session` (8) and
@@ -37,7 +37,7 @@ today).
 A box entry may also carry `unit_class`:
 
 ```json
-"unit_class": {"user": "lucas", "credentials": ["replica_ro"]}
+"unit_class": {"user": "cmunit", "credentials": ["replica_ro"]}
 ```
 
 Only boxes with `unit_class` accept `class: "unit"` leases. Each credential
@@ -65,13 +65,16 @@ and a pool-config mistake alone cannot grant a credential.
 
 ### 3. Node configuration
 
+The earlier `lucas` user and home/output-root example is superseded. Use the
+dedicated-account recipe in `doc/compute-unit-lease-phase1_5-deploy.md`.
+
 `/etc/cm-lease.json` gains:
 
 ```json
 "unit": {
-  "user": "lucas",
+  "user": "cmunit",
   "credentials": {"replica_ro": "/etc/cm-lease/credentials/replica_ro.env"},
-  "output_roots": ["/data", "/home/lucas/.cm-full-start"],
+  "output_roots": ["/var/lib/cm-lease-outputs"],
   "max_units_per_lease": 4
 }
 ```
