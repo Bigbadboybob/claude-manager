@@ -323,10 +323,33 @@ async def _team_holder(conn, ref: str) -> tuple[dict, dict]:
     return team, holder
 
 
+async def _parent_item(conn, task_id: str):
+    # Use the actual planning parent, never the creator's auth overlay.
+    # Archived links are read only to explain why inheritance was skipped.
+    link = await conn.fetchrow(
+        """SELECT b.slug AS board, i.number AS n, i.group_id, i.grp,
+                  i.status, i.archived_at, i.link_archived_at
+             FROM tasks t JOIN items i ON i.task_id = t.parent_task_id
+             JOIN boards b ON b.id = i.board_id
+            WHERE t.id = $1
+            ORDER BY (i.link_archived_at IS NULL) DESC, i.id DESC LIMIT 1""", uuid.UUID(task_id))
+    if link and (link["link_archived_at"] is not None or link["archived_at"] is not None
+                 or link["status"] in CLOSED):
+        return None, "parent item is closed"
+    return link, None
+
+
+async def parent_item(pool, task_id: str) -> dict:
+    async with pool.acquire() as conn:
+        link, note = await _parent_item(conn, task_id)
+        return {"item": {"board": link["board"], "n": link["n"]} if link else None,
+                **({"placement_note": note} if note else {})}
+
+
 async def place_task(pool, task_id: str, ref: str, actor: dict, *, group: str | None = None,
                      group_id: str | None = None, holder: dict | None = None,
                      role: str | None = None, replace: bool = False,
-                     team: str | None = None) -> dict:
+                     team: str | None = None, inherit_parent: bool = False) -> dict:
     """Place a planning task on a board (§7.1). Re-placing on the same board
     reactivates the archived link; a task placed elsewhere is refused unless
     `replace` (unplace there and place here, one step). `team` (O8) makes the
@@ -339,6 +362,24 @@ async def place_task(pool, task_id: str, ref: str, actor: dict, *, group: str | 
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(items_db.TASK_WRITE_LOCK_SQL)
+            if inherit_parent:
+                link, note = await _parent_item(conn, task_id)
+                if link is None:
+                    return {"item": None, **({"placement_note": note} if note else {})}
+                if link["board"] != ref:
+                    raise ItemsError(409, "parent_item_moved",
+                                     "parent item moved boards during placement; retry placement")
+                group, group_id = link["grp"], str(link["group_id"]) if link["group_id"] else None
+                # Holds stay session-keyed until S6. Resolve the member centrally,
+                # but keep the caller itself as owner (S8-Lead, 2026-12-06).
+                from dispatch.member_workspaces import _session_member
+                member = await _session_member(conn, actor["pid"])
+                if member is None:
+                    raise ItemsError(403, "not_member", "subtask placement needs an active caller member")
+                holder = {k: actor.get(k) for k in
+                          ("pid", "name", "session_uid", "daemon_id", "attribution")}
+                holder.update(member_id=member["id"], role="owner")
+                role = "owner"
             board = await items_db._board_by_ref(conn, ref, lock=True)
             task = await _lock_task(conn, task_id)
             task_id = str(task["id"])
@@ -416,6 +457,7 @@ async def place_task(pool, task_id: str, ref: str, actor: dict, *, group: str | 
             it.task_id = task_id
             it.description = task.get("description")
             it.description_rev = task.get("description_rev") or 0
+            it.parent_task_id = str(task["parent_task_id"]) if task.get("parent_task_id") else None
             # Placing a draft accepts it, as A-a does.
             if task["status"] == "draft":
                 await conn.execute("UPDATE tasks SET status = 'backlog' WHERE id = $1",

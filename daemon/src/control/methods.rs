@@ -4672,6 +4672,11 @@ struct RegisterAgentSubtaskParams {
     /// only on a workspace that has no kind yet.
     #[serde(default)]
     workspace_kind: Option<String>,
+    /// Additive S8 post-create step. Older TUI registrations omit both.
+    #[serde(default)]
+    caller_uid: Option<String>,
+    #[serde(default)]
+    create_options: Option<CreateSubtaskParams>,
 }
 
 pub fn register_agent_subtask(
@@ -4721,7 +4726,13 @@ pub fn register_agent_subtask(
     // handler's GC list until the subtask's first session spawns.
     state.bindings.insert(p.task_id.clone(), p.workspace_id);
     state.persist_sessions_best_effort();
-    Ok(json!({ "ok": true }))
+    drop(state);
+    let mut result = json!({"ok": true});
+    if let Some(options) = p.create_options {
+        result = finish_subtask_item(state_arc, p.caller_uid.as_deref(), &p.task_id, &options);
+        result["ok"] = json!(true);
+    }
+    Ok(result)
 }
 
 // ============================================================
@@ -19030,7 +19041,13 @@ struct CreateSubtaskParams {
     effort: Option<String>,
     #[serde(default)]
     model_engine: Option<String>,
+    #[serde(default = "default_subtask_place")]
+    place: bool,
+    #[serde(default)]
+    launch: bool,
 }
+
+fn default_subtask_place() -> bool { true }
 
 fn default_subtask_worktree_mode() -> String {
     "inherit".to_string()
@@ -19044,10 +19061,9 @@ fn default_subtask_worktree_mode() -> String {
 /// worktree, with `wip_branch` baked into the API row per mode.
 ///
 /// Returns `{"task_id": <new id>, "worktree_path": <string>,
-/// "base_sha": <sha|null>, "launched": false}`. `base_sha` is the commit
-/// the subtask's checkout sits on; `launched` is always `false` because
-/// create_subtask never spawns a session (the caller must
-/// `start_session` on the returned task).
+/// "base_sha": <sha|null>, "launched": false, "item": <board/n|null>}`.
+/// `base_sha` describes the legacy task checkout. `launch=true` optionally
+/// starts an item worker in a separate member stream checkout (`worker`).
 pub fn create_subtask(
     state_arc: &Arc<Mutex<DaemonState>>,
     params: &Value,
@@ -19090,7 +19106,72 @@ fn create_subtask_inner(
             base_from_parent_repo: false,
         }
     };
-    create_subtask_core(state_arc, &p, base, leaf_slug, parent, caller_uid, "mcp.create_subtask")
+    let mut created = create_subtask_core(state_arc, &p, base, leaf_slug, parent, caller_uid, "mcp.create_subtask")?;
+    let extra = finish_subtask_item(state_arc, caller_uid, created["task_id"].as_str().unwrap(), &p);
+    created.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    Ok(created)
+}
+
+/// Creation has already committed. Placement or launch refusal must never hide
+/// the task/worktree from the caller. Both create routes use this helper.
+fn finish_subtask_item(
+    state: &Arc<Mutex<DaemonState>>, caller_uid: Option<&str>, task: &str, p: &CreateSubtaskParams,
+) -> Value {
+    let mut out = json!({"item": null, "launched": false});
+    if !p.place {
+        if p.launch { out["launch_warning"] = json!("launch needs a placed item; place=false opted out"); }
+        return out;
+    }
+    let placed = (|| {
+        use crate::control::protocol::Request;
+        let uid = caller_uid.ok_or((ErrorCode::Unauthorized, "subtask placement needs the creating session".into()))?;
+        let req = Request { id: String::new(), caller: Caller::session(uid), method: "create_subtask".into(), params: json!({}) };
+        let ctx = crate::items::rpc::Ctx::capture(state, &req)?;
+        let placed = crate::items::rpc::place_subtask(state, &ctx, task)?;
+        Ok::<_, (ErrorCode, String)>((ctx, placed))
+    })();
+    let (ctx, placed) = match placed {
+        Ok(value) => value,
+        Err((_, message)) => {
+            out["placement_warning"] = json!(format!("task created; item placement failed or is unconfirmed: {message}. Check get_task(task_id=\"{task}\") for its placement, then item_read(n=..., board=...) before retrying."));
+            return out;
+        }
+    };
+    out.as_object_mut().unwrap().extend(placed.as_object().unwrap().clone());
+    if p.launch {
+        if let Some(n) = out["item"]["n"].as_i64() {
+            if !ctx.daemon_owned {
+                out["launch_warning"] = json!("task and item created; launch requires a daemon-owned caller; this legacy session is TUI-owned");
+                return out;
+            }
+            let mut spawn = json!({"item": n, "board": out["item"]["board"], "label": p.name});
+            // Preserve filed task defaults without binding the stream to a task.
+            let engine = ctx.engine.as_deref().unwrap_or("claude-code");
+            let engine = if engine == "claude" { "claude-code" } else { engine };
+            spawn["type"] = json!(engine);
+            match resolve_spawn_pick(state, engine, None, None, Some(task)) {
+                Ok((model, effort)) => {
+                    if let Some((model, _)) = model { spawn["model"] = json!(model); }
+                    if let Some((effort, _)) = effort { spawn["effort"] = json!(effort); }
+                }
+                Err((_, message)) => {
+                    out["launch_warning"] = json!(format!("task and item created, worker not launched: {message}"));
+                    return out;
+                }
+            }
+            match mcp_start_session(state, &spawn, caller_uid) {
+                Ok(worker) => {
+                    out["launched"] = json!(true);
+                    out["session_uid"] = worker.get("session_uid").or_else(|| worker.get("uid")).cloned().unwrap_or(Value::Null);
+                    out["worker"] = worker;
+                }
+                Err((_, message)) => out["launch_warning"] = json!(format!("task and item created, worker not launched: {message}")),
+            }
+        } else {
+            out["launch_warning"] = json!("worker not launched: the parent has no live item");
+        }
+    }
+    out
 }
 
 /// Shape checks shared by `create_subtask` and `session.fork`, run before
@@ -20138,6 +20219,8 @@ fn session_fork_once(
                     model: None,
                     effort: None,
                     model_engine: None,
+                    place: false,
+                    launch: false,
                 };
                 let (base, leaf_slug) = validate_create_subtask(&subtask)?;
                 let created = create_subtask_core(
@@ -41016,6 +41099,214 @@ while True:
         }
         seed_tasked_caller(state, "ts-orch", "ws-parent", "task-parent");
         repo.to_path_buf()
+    }
+
+    fn subtask_item_stub(repo_url: &str, parent_link: bool, refuse: bool) -> StubApi {
+        let repo_url = repo_url.to_owned();
+        spawn_routed_stub(move |method, path, body| {
+            let reply = match (method, path) {
+                ("GET", "/tasks/task-parent") => json!({"id":"task-parent","name":"Parent","repo_url":repo_url,"project":"p","status":"running"}),
+                ("POST", "/tasks") => json!({"id":"child","status":"running"}),
+                ("GET", "/tasks/child/parent-item") => json!({"item": if parent_link { json!({"board":"work","n":1}) } else { Value::Null }}),
+                ("POST", "/boards/resolve") => json!({"slug":"work","id":"board"}),
+                ("POST", "/tasks/child/inherit-item") => {
+                    if refuse { return (422, json!({"detail":{"code":"description_required","message":"placing needs a description"}}).to_string()); }
+                    json!({"board":"work","n":7,"item":{"n":7},"warnings":[]})
+                }
+                ("GET", "/tasks/child/model?engine=codex") => json!({"model":"gpt-6.1-sol","effort":"high"}),
+                ("GET", "/tasks/child") => json!({"id":"child","status":"running","worktree_mode":"inherit"}),
+                ("PATCH", "/tasks/child") => json!({"id":"child","status":"done"}),
+                ("POST", "/org/workspaces/reserve") => json!({
+                    "id":"a123456789abcdef", "member_id":"member-current", "branch":"cm-ws/current-a123456",
+                    "repo_url":repo_url,"kind":"stream","state":"creating","base_sha":null,"path":null,
+                    "title":"Child item","description":"Subtask brief","board":"work","acting_as":"assistant"
+                }),
+                ("POST", "/org/workspaces/a123456789abcdef/settle") => {
+                    let body: Value = serde_json::from_str(body).unwrap();
+                    json!({"state":body["state"],"member_id":"member-current"})
+                }
+                _ => return (404, "{}".into()),
+            };
+            (200, reply.to_string())
+        })
+    }
+
+    #[test]
+    fn create_subtask_item_launch_keeps_legacy_checkout_and_uses_member_stream() {
+        with_home_and_repo("subtaskitemlaunch", |home, name| {
+            let repo = home.join("code/projects").join(name);
+            let state = make_state_arc();
+            seed_mint_fixture(&state, &repo, name, "unused");
+            crate::messaging::startup::open_for_test(&state).unwrap();
+            let stub = subtask_item_stub(name, true, false);
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "test".into();
+                s.sessions.get_mut("ts-orch").unwrap().session_type = "codex".into();
+            }
+            set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["120".into()])));
+            let result = create_subtask(&state, &json!({"name":"child", "prompt":"brief", "worktree_mode":"branch", "launch":true}), Some("ts-orch")).unwrap();
+            set_spawn_program_override_for_test(None);
+            assert_eq!(result["task_id"], "child");
+            assert_eq!(result["item"], json!({"board":"work","n":7}));
+            assert_eq!(result["launched"], true);
+            assert!(result["worktree_path"].as_str().unwrap().contains("cm-sub-"));
+            assert_eq!(result["worker"]["workspace_kind"], "stream");
+            assert_eq!(result["worker"]["prompt_source"], "item");
+            assert_ne!(result["worker"]["worktree_path"], result["worktree_path"]);
+            let uid = result["session_uid"].as_str().unwrap();
+            {
+                let s = state.lock().unwrap();
+                let child = &s.sessions[uid];
+                assert_eq!(child.model.as_deref(), Some("gpt-6.1-sol"));
+                assert_eq!(child.effort.as_deref(), Some("high"));
+                assert!(child.task_id.is_none());
+                assert_ne!(s.bindings["child"], child.workspace_id);
+            }
+            // The same actor-attributed PATCH used by old clients still runs.
+            set_subtask_status(&state, &json!({"task_id":"child","status":"blocked","reason":"review"}), Some("ts-orch")).unwrap();
+            mark_subtask_done(&state, &json!({"task_id":"child","close_worktree":false}), Some("ts-orch")).unwrap();
+            let requests = stub.requests.lock().unwrap();
+            let writes: Vec<Value> = requests.iter().filter(|r|r.method == "PATCH")
+                .map(|r|serde_json::from_str(&r.body).unwrap()).collect();
+            assert_eq!(writes.len(), 2);
+            assert_eq!(writes[0]["status"], "blocked");
+            assert_eq!(writes[1]["status"], "done");
+            assert_eq!(writes[0]["actor"]["session_uid"], "ts-orch");
+            assert_eq!(writes[1]["actor"]["session_uid"], "ts-orch");
+            assert!(!requests.iter().any(|r|r.path.ends_with("/items/7/resolve")), "launch does not transfer the caller's hold");
+            drop(requests);
+            kill_all_sessions(&state);
+        });
+    }
+
+    #[test]
+    fn create_subtask_item_opt_out_missing_parent_and_refusal_keep_created_task() {
+        for (place, parent_link, refuse) in [(false,true,false),(true,false,false),(true,true,true)] {
+            with_home_and_repo("subtaskitemfallback", |home,name| {
+                let repo = home.join("code/projects").join(name);
+                let state = make_state_arc();
+                seed_mint_fixture(&state, &repo, name, "unused");
+                crate::messaging::startup::open_for_test(&state).unwrap();
+                let stub = subtask_item_stub(name,parent_link,refuse);
+                {
+                    let mut s = state.lock().unwrap();
+                    s.config.api_url = format!("http://127.0.0.1:{}",stub.port);
+                    s.config.api_token = "test".into();
+                }
+                let result = create_subtask(&state,&json!({"name":"child","place":place,"launch":true}),Some("ts-orch")).unwrap();
+                assert_eq!(result["task_id"],"child");
+                assert!(result["item"].is_null());
+                assert_eq!(result["launched"],false);
+                assert!(result["worktree_path"].as_str().is_some());
+                if refuse { assert!(result["placement_warning"].as_str().unwrap().contains("description")); }
+                if refuse {
+                    let warning = result["placement_warning"].as_str().unwrap();
+                    assert!(warning.contains("unconfirmed") && warning.contains("get_task") && warning.contains("item_read"));
+                }
+                let requests = stub.requests.lock().unwrap();
+                assert!(!requests.iter().any(|r|r.method == "DELETE" || r.path == "/org/workspaces/reserve"));
+                if !place { assert!(!requests.iter().any(|r|r.path.ends_with("/parent-item"))); }
+                if !parent_link { assert!(!requests.iter().any(|r|r.path == "/boards/resolve")); }
+                drop(requests);
+                kill_all_sessions(&state);
+            });
+        }
+    }
+
+    #[test]
+    fn register_agent_subtask_item_closed_parent_note_survives_both_checks() {
+        for closed_at_lookup in [true, false] {
+            with_home_and_repo("subtaskitemclosed", |home,name| {
+                let repo = home.join("code/projects").join(name);
+                let state = make_state_arc();
+                seed_mint_fixture(&state,&repo,name,"unused");
+                crate::messaging::startup::open_for_test(&state).unwrap();
+                let stub = spawn_routed_stub(move |method,path,_| {
+                    let closed = json!({"item":null,"placement_note":"parent item is closed"});
+                    let reply = match (method,path) {
+                        ("GET","/tasks/child/parent-item") if closed_at_lookup => closed,
+                        ("GET","/tasks/child/parent-item") => json!({"item":{"board":"work","n":1}}),
+                        ("POST","/boards/resolve") => json!({"slug":"work","id":"board"}),
+                        ("POST","/tasks/child/inherit-item") => closed,
+                        _ => return (404,"{}".into()),
+                    };
+                    (200,reply.to_string())
+                });
+                {
+                    let mut s = state.lock().unwrap();
+                    s.config.api_url = format!("http://127.0.0.1:{}",stub.port);
+                    s.config.api_token = "test".into();
+                }
+                let result = register_agent_subtask(&state,&json!({
+                    "task_id":"child","parent_task_id":"task-parent","workspace_id":"ws-parent",
+                    "caller_uid":"ts-orch","create_options":{"name":"child","launch":true}
+                })).unwrap();
+                assert!(result["item"].is_null());
+                assert_eq!(result["placement_note"],"parent item is closed");
+                assert_eq!(result["launched"],false);
+                assert!(!stub.requests.lock().unwrap().iter().any(|r|r.path == "/org/workspaces/reserve"));
+                kill_all_sessions(&state);
+            });
+        }
+    }
+
+    #[test]
+    fn create_subtask_item_default_does_not_launch_and_spawn_failure_keeps_task_and_item() {
+        for launch in [false, true] {
+            with_home_and_repo("subtaskitemfailure", |home,name| {
+                let repo = home.join("code/projects").join(name);
+                let state = make_state_arc();
+                seed_mint_fixture(&state,&repo,name,"unused");
+                crate::messaging::startup::open_for_test(&state).unwrap();
+                let stub = subtask_item_stub(name,true,false);
+                {
+                    let mut s = state.lock().unwrap();
+                    s.config.api_url = format!("http://127.0.0.1:{}",stub.port);
+                    s.config.api_token = "test".into();
+                    s.sessions.get_mut("ts-orch").unwrap().session_type = "codex".into();
+                }
+                set_spawn_program_override_for_test(Some(("/missing-subtask-item-program".into(),vec![])));
+                let result = create_subtask(&state,&json!({"name":"child","launch":launch}),Some("ts-orch")).unwrap();
+                set_spawn_program_override_for_test(None);
+                assert_eq!(result["task_id"],"child");
+                assert_eq!(result["item"],json!({"board":"work","n":7}));
+                assert_eq!(result["launched"],false);
+                if launch { assert!(result["launch_warning"].as_str().unwrap().contains("worker not launched")); }
+                else { assert!(result.get("launch_warning").is_none()); }
+                assert!(state.lock().unwrap().bindings.contains_key("child"));
+                assert!(!stub.requests.lock().unwrap().iter().any(|r|r.method == "DELETE"));
+                kill_all_sessions(&state);
+            });
+        }
+    }
+
+    #[test]
+    fn register_agent_subtask_item_places_for_legacy_tui_caller_but_refuses_launch() {
+        with_home_and_repo("subtaskitemtui", |_home,name| {
+            let state = make_state_arc();
+            state.lock().unwrap().tui_sessions.insert("tui-caller".into(), serde_json::from_value(json!({
+                "uid":"tui-caller","task_id":"task-parent","type":"codex","label":"legacy"
+            })).unwrap());
+            crate::messaging::startup::open_for_test(&state).unwrap();
+            let stub = subtask_item_stub(name,true,false);
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}",stub.port);
+                s.config.api_token = "test".into();
+            }
+            let result = register_agent_subtask(&state,&json!({
+                "task_id":"child","parent_task_id":"task-parent","workspace_id":"ws-child",
+                "worktree_path":"/retained","caller_uid":"tui-caller",
+                "create_options":{"name":"child","launch":true}
+            })).unwrap();
+            assert_eq!(result["item"],json!({"board":"work","n":7}));
+            assert_eq!(result["launched"],false);
+            assert!(result["launch_warning"].as_str().unwrap().contains("TUI-owned"));
+            assert_eq!(state.lock().unwrap().bindings["child"],"ws-child");
+            assert!(!stub.requests.lock().unwrap().iter().any(|r|r.path == "/org/workspaces/reserve"));
+        });
     }
 
     fn item_workspace_stub(repo_url: &str, fail_mint: bool) -> StubApi {

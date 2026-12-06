@@ -18,6 +18,7 @@ from api.items_models import (
     GroupCreateBody,
     GroupPatchBody,
     PlaceBody,
+    SubtaskItemBody,
     UnplaceBody,
     GrantBody,
     GrantUpdateBody,
@@ -264,6 +265,18 @@ async def place_task(task_id: str, body: PlaceBody, request: Request):
 async def unplace_task(task_id: str, body: UnplaceBody, request: Request):
     return await _call(placement.unplace_task(
         _pool(request), task_id, body.actor.model_dump(), reason=body.reason))
+
+
+@router.get("/tasks/{task_id}/parent-item")
+async def parent_item(task_id: str, request: Request):
+    return await _call(placement.parent_item(_pool(request), task_id))
+
+
+@router.post("/tasks/{task_id}/inherit-item")
+async def inherit_subtask_item(task_id: str, body: SubtaskItemBody, request: Request):
+    return await _call(placement.place_task(
+        _pool(request), task_id, body.board, body.actor.model_dump(exclude_unset=True),
+        inherit_parent=True))
 
 
 @router.post("/boards/{ref}/groups")

@@ -1796,7 +1796,13 @@ struct CreateSubtaskParams {
     effort: Option<String>,
     #[serde(default)]
     model_engine: Option<String>,
+    #[serde(default = "default_subtask_place")]
+    place: bool,
+    #[serde(default)]
+    launch: bool,
 }
+
+fn default_subtask_place() -> bool { true }
 
 fn default_subtask_worktree_mode() -> String {
     "inherit".to_string()
@@ -1841,6 +1847,10 @@ pub(crate) fn prepare_create_subtask(app: &App, caller_uid: &str, params: &Value
 {
     let p: CreateSubtaskParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("params: {}", e)))?;
+    let mut create_options = params.clone();
+    create_options["place"] = json!(p.place);
+    create_options["launch"] = json!(p.launch);
+    let creator_uid = caller_uid.to_string();
     if !matches!(p.worktree_mode.as_str(), "inherit" | "branch" | "in-place") {
         return Err((
             ErrorCode::InvalidParams,
@@ -2317,32 +2327,41 @@ pub(crate) fn prepare_create_subtask(app: &App, caller_uid: &str, params: &Value
         // Register scope before replying so an immediate spawn sees the new edge.
         // Keep the former best-effort fallback; the API task/worktree already exist.
         let host = subtask_host;
-        let registration = (|| -> anyhow::Result<()> {
+        let registration = (|| -> anyhow::Result<Value> {
             let socket = host_pool.for_host(&host)?.socket_path()
                 .ok_or_else(|| anyhow::anyhow!("daemon socket unavailable"))?;
-            crate::client_session::rpc_register_agent_subtask(&socket,
+            crate::client_session::rpc_register_agent_subtask_with_item(&socket,
                 &host_pool.operator_token_for(&host), &new_task_id, &parent_task_id,
                 &workspace_id_for_new, Some(&worktree_path),
-                (p.worktree_mode == "branch").then_some(cm_daemon::org_bridge::KIND_EPHEMERAL))
+                (p.worktree_mode == "branch").then_some(cm_daemon::org_bridge::KIND_EPHEMERAL),
+                Some(&creator_uid), Some(&create_options))
         })();
-        if let Err(e) = registration {
-            eprintln!("cm-tui: create_subtask registration failed: {e} (async push will retry)");
-        }
         // The commit the subtask's checkout actually sits on. In branch mode
         // that's the resolved `base` (or the parent branch's tip); in
         // inherit / in-place it's the shared checkout's current HEAD — either
         // way it answers "what am I working on top of" without a follow-up
         // shell call. `null` when the path isn't readable as a git checkout.
         let base_sha = cm_daemon::worktree::worktree_head_sha(&worktree_path);
-        let result = json!({
+        let mut result = json!({
             "task_id": new_task_id,
             "worktree_path": worktree_path.to_string_lossy(),
             "base_sha": base_sha,
-            // create_subtask mints a task + (maybe) a worktree and stops.
-            // Stated explicitly so an agent doesn't assume a worker is
-            // already running on it — nothing runs until start_session.
+            // The task checkout is independent of an optional item worker.
+            // The shared post-create result below reports any accepted spawn.
             "launched": false,
+            "item": null,
         });
+        match registration {
+            Ok(extra) if extra.get("item").is_some() => {
+                result.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                result.as_object_mut().unwrap().remove("ok");
+            }
+            Ok(_) => result["placement_warning"] = json!("task created; this brain predates subtask item placement; update the brain"),
+            Err(e) => {
+                eprintln!("cm-tui: create_subtask registration failed: {e} (async push will retry scope)");
+                result["placement_warning"] = json!(format!("task created; placement/launch is unconfirmed: {e}. Check get_task(task_id=\"{new_task_id}\") for its placement, then item_read(n=..., board=...) before retrying."));
+            }
+        }
         Ok(CreatedSubtask { workspace: new_workspace, task, result })
     }))
 }

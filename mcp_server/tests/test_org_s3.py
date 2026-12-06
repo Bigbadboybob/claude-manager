@@ -9,6 +9,7 @@ test_items_api.py); the pure checks run without it.
 from __future__ import annotations
 
 import os
+import asyncio
 import unittest
 import uuid
 
@@ -131,6 +132,129 @@ class OrgS3Db(unittest.IsolatedAsyncioTestCase):
 
     async def item(self, n):
         return {i["n"]: i for i in (await self.read())["items"]}[n]
+
+    async def subtask_item_fixture(self):
+        epic = await self.http.post(f"/boards/{self.ref}/groups", json={
+            "actor": ORCH, "name": "Subtasks", "kind": "epic", "goal": "ship"})
+        self.assertEqual(epic.status_code, 200, epic.text)
+        group_id = epic.json()["id"]
+        parent_n = (await self.place(self.root, holder=ORCH, group_id=group_id)).json()["n"]
+        child = await self.task("child", status="running")
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE tasks SET parent_task_id=$2 WHERE id=$1", uuid.UUID(child), uuid.UUID(self.root))
+            await conn.execute("INSERT INTO members(id,handle,kind,manager_member_id) VALUES('mem_caller','caller','agent','mem_owner')")
+            await conn.execute("""INSERT INTO org_session_facts(pid,daemon_id,session_uid,member_id,acting_as)
+                VALUES($1,'d1','lane-uid','mem_caller','assistant')
+                ON CONFLICT(pid) DO UPDATE SET member_id='mem_caller',acting_as='assistant'""", LANE["pid"])
+        return child, parent_n, group_id
+
+    async def inherit_subtask(self, task, board=None):
+        # S4-attributed actors must be accepted too, even without an attribution.
+        return await self.http.post(f"/tasks/{task}/inherit-item", json={
+            "actor": {**LANE, "attribution": None}, "board": board or self.ref})
+
+    async def test_subtask_item_inherits_epic_and_caller_member_and_translates_status(self):
+        child, _, group = await self.subtask_item_fixture()
+        response = await self.inherit_subtask(child)
+        self.assertEqual(response.status_code, 200, response.text)
+        placed = response.json()
+        self.assertEqual((placed["board"], placed["item_status"]), (self.ref, "active"))
+        item = await self.item(placed["n"])
+        self.assertEqual((item["group_id"], item["parent_task_id"]), (group, self.root))
+        self.assertEqual([(h["pid"], h["member_id"], h["role"]) for h in item["holders"]],
+                         [(LANE["pid"], "mem_caller", "owner")])
+        exact = await self.http.post("/items/read", json={"board": self.ref, "n": placed["n"]})
+        self.assertEqual(exact.json()["item"]["parent_task_id"], self.root)
+        await self.legacy(child, status="blocked", actor=LANE, reason="waiting on review")
+        self.assertEqual((await self.item(placed["n"]))["status"], "blocked")
+        await self.legacy(child, status="done", actor=LANE)
+        exact = await self.http.post("/items/read", json={"board": self.ref, "n": placed["n"]})
+        self.assertEqual(exact.json()["item"]["status"], "done")
+        self.assertEqual((await self.task_row(child))["status"], "done")
+
+    async def test_subtask_item_concurrent_retries_keep_one_live_link(self):
+        child, _, _ = await self.subtask_item_fixture()
+        replies = await asyncio.gather(*(self.inherit_subtask(child) for _ in range(5)))
+        for response in replies:
+            self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len({r.json()["n"] for r in replies}), 1)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval(
+                "SELECT count(*) FROM items WHERE task_id=$1 AND link_archived_at IS NULL", uuid.UUID(child)), 1)
+
+    async def test_subtask_item_no_parent_link_does_not_create_a_board_or_item(self):
+        child = await self.task("unplaced child", status="running")
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE tasks SET parent_task_id=$2 WHERE id=$1", uuid.UUID(child), uuid.UUID(self.root))
+            before = await conn.fetchval("SELECT count(*) FROM boards")
+        self.assertEqual((await self.http.get(f"/tasks/{child}/parent-item")).json(), {"item": None})
+        self.assertEqual((await self.inherit_subtask(child)).json(), {"item": None})
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM boards"), before)
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM items"), 0)
+
+    async def test_subtask_item_archived_parent_and_board_move_are_rechecked(self):
+        child, _, _ = await self.subtask_item_fixture()
+        response = await self.inherit_subtask(child, board="a-board-the-daemon-did-not-authorize")
+        self.assertEqual(response.json()["detail"]["code"], "parent_item_moved")
+        await self.http.post(f"/tasks/{self.root}/unplace", json={"actor": ORCH})
+        self.assertEqual((await self.inherit_subtask(child)).json(),
+                         {"item": None, "placement_note": "parent item is closed"})
+
+    async def assert_subtask_parent_closed(self, status="active", archived=False):
+        child, parent_n, _ = await self.subtask_item_fixture()
+        # This was authorized while the parent was live; the POST must recheck.
+        lookup = await self.http.get(f"/tasks/{child}/parent-item")
+        self.assertEqual(lookup.json()["item"], {"board": self.ref, "n": parent_n})
+        async with self.pool.acquire() as conn:
+            await conn.execute("""UPDATE items SET status=$3,
+                archived_at=CASE WHEN $4 THEN now() ELSE NULL END
+                WHERE board_id=$1 AND number=$2""", uuid.UUID(self.board["id"]), parent_n,
+                status, archived)
+        skipped = {"item": None, "placement_note": "parent item is closed"}
+        self.assertEqual((await self.http.get(f"/tasks/{child}/parent-item")).json(), skipped)
+        self.assertEqual((await self.inherit_subtask(child)).json(), skipped)
+        self.assertEqual((await self.task_row(child))["status"], "running")
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM items WHERE task_id=$1", uuid.UUID(child)), 0)
+
+    async def test_subtask_item_done_parent_is_skipped_with_note(self):
+        await self.assert_subtask_parent_closed(status="done")
+
+    async def test_subtask_item_dropped_parent_is_skipped_with_note(self):
+        await self.assert_subtask_parent_closed(status="dropped")
+
+    async def test_subtask_item_archived_parent_item_is_skipped_with_note(self):
+        await self.assert_subtask_parent_closed(archived=True)
+
+    async def test_subtask_item_uses_actual_parent_and_accepts_strict_board(self):
+        child, _, _ = await self.subtask_item_fixture()
+        grandchild = await self.task("grandchild", status="running")
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE tasks SET parent_task_id=$2 WHERE id=$1", uuid.UUID(grandchild), uuid.UUID(child))
+        # The grandparent is placed, but the actual parent is not yet placed.
+        self.assertEqual((await self.inherit_subtask(grandchild)).json(), {"item": None})
+        strict = await self.http.patch(f"/boards/{self.ref}", json={"actor": ORCH, "backlog_allowed": False})
+        self.assertEqual(strict.status_code, 200, strict.text)
+        placed = await self.inherit_subtask(child)
+        self.assertEqual(placed.status_code, 200, placed.text)
+        self.assertEqual(placed.json()["item_status"], "active")
+
+    async def test_subtask_item_refusals_leave_created_task_unchanged(self):
+        child, _, _ = await self.subtask_item_fixture()
+        for changes, code in [({"description": ""}, "description_required"),
+                              ({"kind": "backtest"}, "not_placeable"),
+                              ({"kind": "continuous"}, "not_placeable"),
+                              ({"is_cloud": True, "project": None}, "not_placeable")]:
+            async with self.pool.acquire() as conn:
+                await conn.execute("""UPDATE tasks SET kind='oneshot',is_cloud=false,project='p',description='brief' WHERE id=$1""", uuid.UUID(child))
+                for key, value in changes.items():
+                    await conn.execute(f"UPDATE tasks SET {key}=$2 WHERE id=$1", uuid.UUID(child), value)
+            response = await self.inherit_subtask(child)
+            self.assertEqual(response.json()["detail"]["code"], code, response.text)
+            row = await self.task_row(child)
+            self.assertEqual(row["status"], "running")
+            self.assertIsNone(row["placement"])
 
     # ---- groups --------------------------------------------------------
     async def test_groups_headings_epics_and_nesting(self):

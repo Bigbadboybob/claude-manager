@@ -5,8 +5,9 @@ Status: design draft, 2026-11-25 (Swarm-Coord); re-checked against main
 [one-session-hierarchy.md §9](one-session-hierarchy.md#9-after-this-tasks-become-board-items-only)
 and closes org-model close-out piece 5 (S7–S8,
 [org-model.md](org-model.md) §13). Step 1 is built (edc64458; lifecycle fixes
-in 53d0fcb7), and step 4 is implemented in shadow (see below). Steps 2, 3
-and 5 are not built yet; §7 has the remaining plan and its owner.
+in 53d0fcb7), step 2 is built (22db8e5c), and step 4 is implemented in shadow
+(see below). Steps 3 and 5 are not built yet; §7 has the remaining plan and
+its owner.
 
 ## 1. Where we are
 
@@ -98,10 +99,50 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    errors reporting a running child whose holder transfer failed.
    Rollout needs SQL 048 + API first, then brain and complete MCP payload;
    `item_spawn_v1` probing refuses old brains before any item spawn mutation.
-2. **`create_subtask` → item.** Branch mode creates an item under the
-   parent's item (`part_of`) and, if asked, an assistant with a `stream`
-   checkout. The task row is written through the existing adapter, so old
-   clients and the Planning view still see it (§16.1 "adapter for old clients").
+2. **`create_subtask` → item.** All existing worktree modes still create
+   the same task row and checkout. By default, a child whose actual task
+   parent has a live item is placed active on that board in the same
+   group/epic. Its “part of” link is the existing `parent_task_id`, exposed
+   in board and exact-item reads; there is no second hierarchy. The caller
+   itself holds the item as owner, with its centrally resolved `member_id`
+   also recorded (S8-Lead, 2026-12-06). Holds remain session-keyed until S6;
+   the member's main session does not receive the assignment instead.
+
+   **Built in 22db8e5c (2026-12-06).**
+
+   `place=False` opts out. No live parent item returns `item:null` without
+   resolving or guessing a board. Missing descriptions and existing
+   placement refusals retain the task and return `placement_warning`; no
+   brief is invented. Placement runs under the adapter's task-write lock
+   and unique live-link constraint, so retry/concurrent placement of one
+   task returns one item. This does not deduplicate separate task-creation
+   calls. The task status adapter (§7.1 of org-model.md) still translates
+   `set_subtask_status` / `mark_subtask_done` into item transitions.
+
+   A live parent item has an unarchived link, `archived_at:null`, and status
+   other than `done` or `dropped`. Closed/archived parents return `item:null`
+   with `placement_note:"parent item is closed"`, including when closure
+   races the placement request. Non-launch TUI registration allows 75 seconds
+   for the six sequential API budgets plus margin, under MCP's outer 180-second
+   timeout. An unconfirmed result tells the caller to inspect `get_task`'s
+   placement and `item_read` before retrying. Consolidating the authorization
+   and placement call chain is follow-up work.
+
+   `launch=True` uses step 1's item spawn path: an assistant gets the item's
+   brief in a member `stream` checkout, and the caller retains its owner
+   hold. Results gain `item:{board,n}`, `session_uid` and `worker`; the
+   existing task/worktree/base fields keep describing the legacy task
+   checkout, which is separate from the worker's checkout. The worker uses
+   the caller's engine and the new task's inherited model/effort defaults.
+   Without launch, `launched:false`. Launch refusal keeps task and item and
+   returns `launch_warning`. Legacy TUI-owned callers can place but are
+   refused launch; current sessions are daemon-owned (slice 10f).
+
+   Daemon creation and TUI `task.register_agent_subtask` share one
+   post-create helper. Old brain + new MCP retains legacy creation with a
+   warning. Rollout: API first (no new SQL), then brain + complete MCP
+   payload, and laptop TUI for TUI-served creation. No parameters are
+   removed or made required. Legacy task forks keep their existing behavior.
 3. **Task sub-view as filter.** The task layout itself is already gone (the
    Workspaces tree, 328b9ff7). What is left: a filter in the Workspaces and
    Team views, where `/` or a picker selects an item or task and dims every
@@ -196,8 +237,8 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
 
 ## 4. What does not change
 
-- Board items, groups, epics, holders and `place` (S6 holders already key on
-  member).
+- Board items, groups, epics, holders and `place`. Holds still key on
+  participant/session; member-keyed lifetime is S6 follow-up work.
 - Planning stays a backlog view over the same rows.
 - Reaped-worktree self-heal keeps working. It resolves the branch from the
   workspace record first, then from the old task naming.

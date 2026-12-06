@@ -175,6 +175,7 @@ class Item:
     holders: list = field(default_factory=list)       # [{pid, name, session_uid, daemon_id}]
     blocked_by: set = field(default_factory=set)      # item numbers
     open_flags: dict = field(default_factory=dict)    # kind -> {raised_at, detail}
+    parent_task_id: str | None = None                # placed task's existing "part of" link
 
     def snapshot(self) -> dict:
         """The fields history records, JSON-ready."""
@@ -201,12 +202,14 @@ class Item:
             "status": self.status,
             "holders": [
                 {**{k: h.get(k) for k in ("pid", "name", "session_uid", "daemon_id", "role")},
+                 **{k: h[k] for k in ("member_id", "via_member_id") if h.get(k) is not None},
                  **({"attribution": h["attribution"]} if h.get("attribution") is not None else {})}
                 for h in self.holders
             ],
             "group_id": self.group_id,
             "team_id": self.team_id,
             "task_id": self.task_id,
+            "parent_task_id": self.parent_task_id,
             "link_archived_at": iso(self.link_archived_at),
             "description": self.description,
             "description_rev": self.description_rev,
@@ -377,6 +380,9 @@ def _holder(value) -> dict:
         out["role"] = role
     if value.get("added_at") is not None:
         out["added_at"] = value["added_at"]
+    for key in ("member_id", "via_member_id"):
+        if value.get(key) is not None:
+            out[key] = value[key]
     return out
 
 
