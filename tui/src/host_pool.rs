@@ -1452,8 +1452,11 @@ impl HostPool {
                 self.remember_task_scope(host, &serde_json::Value::Null);
                 Ok(None)
             }
-            Ok(response) => Err(io::Error::other(format!("authorization check refused: {:?}", response.error))),
-            Err(error) => {
+            failure => {
+                let error = match failure {
+                    Ok(response) => io::Error::other(format!("authorization check failed: {:?}", response.error)),
+                    Err(error) => error,
+                };
                 let cache = self.task_scope_modes.lock().unwrap_or_else(|p| p.into_inner());
                 let mode = cache.endpoints.get(host).and_then(|brain| cache.brains.get(brain));
                 if mode.is_some_and(|m| m == "item") {
@@ -2045,6 +2048,24 @@ mod tests {
         assert_eq!(denied.kind(), io::ErrorKind::WouldBlock);
         assert!(denied.to_string().contains("authorization check unavailable"));
     }
+    #[test]
+    fn task_object_scope_structured_registry_errors_preserve_shadow_but_not_item_grants() {
+        use cm_daemon::control::protocol::{Response, ErrorCode};
+        for code in [ErrorCode::Unauthorized, ErrorCode::Internal] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("scope.sock");
+            let pool = task_scope_pool(socket.clone());
+            let server = task_scope_server(&socket, vec![Response::err("1".into(), code, "caller not registered yet")]);
+            assert!(pool.task_object_scope(&HostId::local(), "caller", "foreign", true).unwrap().is_none());
+            server.join().unwrap();
+            pool.remember_task_scope(&HostId::local(), &serde_json::json!({"daemon_id":"a","task_object_scope":"item"}));
+            std::fs::remove_file(&socket).unwrap();
+            let server = task_scope_server(&socket, vec![Response::err("2".into(), code, "caller not registered yet")]);
+            assert_eq!(pool.task_object_scope(&HostId::local(), "caller", "foreign", true).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            server.join().unwrap();
+        }
+    }
+
     #[test]
     fn task_object_scope_shadow_outage_and_explicit_old_brain_keep_legacy() {
         use cm_daemon::control::protocol::{Response, ErrorCode};

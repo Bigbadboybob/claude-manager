@@ -37,9 +37,11 @@ struct Metrics {
     dropped: AtomicU64,
     written: AtomicU64,
     write_errors: AtomicU64,
+    undurable: AtomicU64,
 }
 enum Event {
     Row(Value),
+    Drain(SyncSender<()>),
     #[cfg(test)]
     Flush(SyncSender<()>),
 }
@@ -47,6 +49,7 @@ enum Event {
 pub struct Audit {
     sender: OnceLock<SyncSender<Event>>,
     metrics: Arc<Metrics>,
+    admission: Mutex<u32>,
 }
 impl Audit {
     pub fn observe(
@@ -57,6 +60,11 @@ impl Audit {
         fallback: bool,
         row: Option<Value>,
     ) {
+        let paused = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if *paused == 0 {
+            // Publish before making pending counters visible to the writer.
+            self.metrics.undurable.fetch_add(1, Ordering::Relaxed);
+        }
         // Only the fixed method/path vocabulary reaches this function, so the
         // nine counter buckets cannot grow with caller or task cardinality.
         {
@@ -66,7 +74,10 @@ impl Audit {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let Counters { total, pending } = &mut *counts;
-            for map in [total, pending] {
+            for (map, pending_only) in [(total, false), (pending, true)] {
+                if pending_only && *paused > 0 {
+                    continue;
+                }
                 let c = map
                     .entry((method.into(), path.into()))
                     .or_insert_with(|| Counts {
@@ -82,6 +93,10 @@ impl Audit {
                 }
             }
         }
+        if *paused > 0 {
+            self.metrics.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let sender = self.sender.get_or_init(|| {
             let (tx, rx) = mpsc::sync_channel(CAPACITY);
             let (root, metrics) = (root.to_owned(), self.metrics.clone());
@@ -92,7 +107,17 @@ impl Audit {
                     let mut next = Instant::now() + INTERVAL;
                     loop {
                         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                            Ok(Event::Row(row)) => write(&path, &row, MAX_BYTES, &metrics),
+                            Ok(Event::Row(row)) => {
+                                let ok = write(&path, &row, MAX_BYTES, &metrics);
+                                let outstanding = complete(&metrics, 1);
+                                if !ok {
+                                    metrics.dropped.fetch_add(outstanding, Ordering::Relaxed);
+                                }
+                            }
+                            Ok(Event::Drain(done)) => {
+                                summary(&path, MAX_BYTES, &metrics, true);
+                                let _ = done.send(());
+                            }
                             #[cfg(test)]
                             Ok(Event::Flush(done)) => {
                                 let _ = done.send(());
@@ -101,7 +126,7 @@ impl Audit {
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                         }
                         if Instant::now() >= next {
-                            summary(&path, MAX_BYTES, &metrics);
+                            summary(&path, MAX_BYTES, &metrics, false);
                             next = Instant::now() + INTERVAL;
                         }
                     }
@@ -114,6 +139,7 @@ impl Audit {
         });
         if let Some(row) = row {
             if sender.try_send(Event::Row(row)).is_err() {
+                complete(&self.metrics, 1);
                 self.metrics.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -128,7 +154,46 @@ impl Audit {
             "dropped":self.metrics.dropped.load(Ordering::Relaxed),
             "written":self.metrics.written.load(Ordering::Relaxed),
             "write_errors":self.metrics.write_errors.load(Ordering::Relaxed),
+            "undurable":self.metrics.undurable.load(Ordering::Relaxed),
             "queue_capacity":CAPACITY,"rotation_bytes":MAX_BYTES,"files_kept":3})
+    }
+    pub fn quiesce(self: &Arc<Self>, timeout: Duration) -> DrainGuard {
+        *self.admission.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        let mut guard = DrainGuard {
+            audit: self.clone(),
+            completed: true,
+            lost: 0,
+        };
+        let Some(sender) = self.sender.get() else {
+            return guard;
+        };
+        let deadline = Instant::now() + timeout;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut event = Event::Drain(tx);
+        let sent = loop {
+            match sender.try_send(event) {
+                Ok(()) => break true,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    event = returned;
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => break false,
+            }
+        };
+        guard.completed = sent
+            && rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+        if !guard.completed {
+            guard.lost = self.metrics.undurable.load(Ordering::Acquire);
+            self.metrics
+                .dropped
+                .fetch_add(guard.lost, Ordering::Relaxed);
+        }
+        guard
     }
     #[cfg(test)]
     pub fn flush(&self) {
@@ -139,7 +204,48 @@ impl Audit {
         }
     }
 }
-fn summary(path: &Path, max: u64, metrics: &Metrics) {
+pub struct DrainGuard {
+    audit: Arc<Audit>,
+    pub completed: bool,
+    pub lost: u64,
+}
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        *self
+            .audit
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) -= 1;
+    }
+}
+/// Clone under state, then wait without it. Keep the guard until exec/exit or
+/// abort; late auth-only requests are counted as dropped while paused.
+pub fn checkpoint(state: &Arc<Mutex<crate::state::DaemonState>>) -> DrainGuard {
+    let audit = state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .task_object_audit
+        .clone();
+    let guard = audit.quiesce(Duration::from_secs(2));
+    if !guard.completed {
+        eprintln!(
+            "cm-daemon: task-object audit drain timed out; dropped {} unconfirmed observations",
+            guard.lost
+        );
+    }
+    guard
+}
+fn complete(metrics: &Metrics, n: u64) -> u64 {
+    let previous = metrics
+        .undurable
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_sub(n))
+        })
+        .unwrap();
+    previous.min(n)
+}
+
+fn summary(path: &Path, max: u64, metrics: &Metrics, partial: bool) {
     let counts = {
         let mut c = metrics.counts.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut c.pending)
@@ -147,23 +253,30 @@ fn summary(path: &Path, max: u64, metrics: &Metrics) {
             .collect::<Vec<_>>()
     };
     if !counts.is_empty() {
-        write(
+        let agreements = counts.iter().map(|c| c.agreements).sum();
+        let ok = write(
             path,
             &json!({"type":"summary","at":chrono::Utc::now().to_rfc3339(),
-            "interval_seconds":3600,"counts":counts,
+            "interval_seconds":if partial { None } else { Some(3600) },"partial":partial,"counts":counts,
             "dropped_total":metrics.dropped.load(Ordering::Relaxed),
             "write_errors_total":metrics.write_errors.load(Ordering::Relaxed)}),
             max,
             metrics,
         );
+        let outstanding = complete(metrics, agreements);
+        if !ok {
+            metrics.dropped.fetch_add(outstanding, Ordering::Relaxed);
+        }
     }
 }
-fn write(path: &Path, row: &Value, max: u64, metrics: &Metrics) {
+fn write(path: &Path, row: &Value, max: u64, metrics: &Metrics) -> bool {
     if let Err(e) = append(path, row, max) {
         metrics.write_errors.fetch_add(1, Ordering::Relaxed);
         eprintln!("cm-daemon: task-object audit write failed: {e}; record={row}");
+        false
     } else {
         metrics.written.fetch_add(1, Ordering::Relaxed);
+        true
     }
 }
 fn append(path: &Path, row: &Value, max: u64) -> std::io::Result<()> {
@@ -213,8 +326,8 @@ mod tests {
             audit.health()["counts"][0]["no_item_fallback_agreements"],
             1000
         );
-        summary(&path, MAX_BYTES, &audit.metrics);
-        summary(&path, MAX_BYTES, &audit.metrics);
+        summary(&path, MAX_BYTES, &audit.metrics, false);
+        summary(&path, MAX_BYTES, &audit.metrics, false);
         let rows = std::fs::read_to_string(path).unwrap();
         assert_eq!(rows.lines().count(), 1);
         let value: Value = serde_json::from_str(rows.trim()).unwrap();
@@ -244,6 +357,74 @@ mod tests {
         assert_eq!(audit.health()["dropped"], 1);
         assert!(!dir.path().join("task-object-scope.jsonl").exists());
     }
+    #[test]
+    fn planned_shutdown_drains_rows_and_partial_hour_and_abort_resumes_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = Arc::new(Audit::default());
+        audit.observe(dir.path(), "update_task", "native", true, None);
+        audit.observe(
+            dir.path(),
+            "update_task",
+            "native",
+            false,
+            Some(json!({"old_answer":true,"new_answer":false})),
+        );
+        let guard = audit.quiesce(Duration::from_secs(1));
+        assert!(guard.completed);
+        assert_eq!(audit.health()["undurable"], 0);
+        let rows = std::fs::read_to_string(dir.path().join("task-object-scope.jsonl")).unwrap();
+        assert_eq!(rows.lines().count(), 2);
+        let summary: Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(summary["counts"][0]["no_item_fallback_agreements"], 1);
+        assert_eq!(summary["partial"], true);
+        drop(guard); // an aborted restart must reopen the observation path
+        audit.observe(dir.path(), "update_task", "native", true, None);
+        assert!(audit.quiesce(Duration::from_secs(1)).completed);
+        assert_eq!(audit.health()["dropped"], 0);
+    }
+    #[test]
+    fn checkpoint_releases_state_mutex_while_waiting_for_writer() {
+        let state = Arc::new(Mutex::new(crate::state::DaemonState::default()));
+        let audit = state.lock().unwrap().task_object_audit.clone();
+        let (tx, rx) = mpsc::sync_channel(4);
+        audit.sender.set(tx).ok().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        audit.observe(dir.path(), "update_task", "native", true, None);
+        let other = state.clone();
+        let thread = std::thread::spawn(move || checkpoint(&other));
+        let Event::Drain(done) = rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
+            panic!("expected drain");
+        };
+        assert!(
+            state.try_lock().is_ok(),
+            "drain must never wait under daemon state"
+        );
+        done.send(()).unwrap();
+        assert!(thread.join().unwrap().completed);
+    }
+
+    #[test]
+    fn shutdown_drain_is_bounded_and_counts_queued_rows_and_partial_counters() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = Arc::new(Audit::default());
+        let (tx, _rx) = mpsc::sync_channel(1);
+        audit.sender.set(tx).ok().unwrap();
+        audit.observe(dir.path(), "update_task", "native", true, None);
+        audit.observe(
+            dir.path(),
+            "update_task",
+            "native",
+            false,
+            Some(json!({"a":1})),
+        );
+        let start = Instant::now();
+        let guard = audit.quiesce(Duration::from_millis(10));
+        assert!(!guard.completed);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(guard.lost, 2);
+        assert_eq!(audit.health()["dropped"], 2);
+    }
+
     #[test]
     fn rotation_keeps_three_bounded_files_of_valid_rows() {
         let dir = tempfile::tempdir().unwrap();

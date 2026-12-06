@@ -787,7 +787,7 @@ pub struct DaemonState {
     pub config: crate::config::DaemonConfig,
     /// Last complete session-scope snapshot; failed refreshes preserve it.
     pub session_scope_cache: crate::items::session_scope::Cache,
-    pub task_object_audit: crate::items::task_object_audit::Audit,
+    pub task_object_audit: Arc<crate::items::task_object_audit::Audit>,
     /// DESIGN_SEAMLESS_RESTART phase 3b: raw fd NUMBER of the bound
     /// control-socket listener, stamped by `run()` right after
     /// bind/adopt. **Manifest input only**: `crate::reexec` copies

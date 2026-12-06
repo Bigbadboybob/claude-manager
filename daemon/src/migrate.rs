@@ -118,6 +118,7 @@ pub fn perform_migrate_split(
         guard.abort();
         return err;
     }
+    let _audit_drain = crate::items::task_object_audit::checkpoint(state);
     let writer_pause = crate::writer_gate::request_pause();
     let writer_freeze = match crate::writer_gate::freeze(
         &writer_pause,

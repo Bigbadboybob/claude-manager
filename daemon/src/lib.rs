@@ -938,17 +938,11 @@ pub fn run() -> anyhow::Result<()> {
         libc::sigaddset(&mut set, libc::SIGTERM);
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
     }
-    // Holder-split phase 6 (S7): the brain's graceful SIGTERM —
-    // installed IN HOLDER MODE ONLY (the monolith keeps today's
-    // default-terminate `systemctl stop` semantics). The holder
-    // forwards SIGTERM as step 1 of stop-everything; the brain's job
-    // is persist + exit(0) (exit skips Drops — holder-owned sessions
-    // are inert-Drop anyway — and the HOLDER kills the children).
-    if holder_active {
-        // SAFETY: flag-store-only handler, same shape as SIGHUP's.
-        unsafe {
-            libc::signal(libc::SIGTERM, sigterm_set_flag as libc::sighandler_t);
-        }
+    // SIGTERM drains the observational audit and persists before exiting.
+    // In split mode the holder still owns stopping the children; a monolith
+    // closes its own PTYs at process exit, as on its former default signal.
+    unsafe {
+        libc::signal(libc::SIGTERM, sigterm_set_flag as libc::sighandler_t);
     }
     {
         let state_for_hup = std::sync::Arc::clone(&state);
@@ -960,9 +954,9 @@ pub fn run() -> anyhow::Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 if SIGTERM_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     eprintln!(
-                        "cm-daemon: SIGTERM (holder stop sequence) — persisting \
-                         durable state and exiting; the holder stops the children"
+                        "cm-daemon: SIGTERM — draining audit, persisting durable state and exiting"
                     );
+                    let _audit_drain = crate::items::task_object_audit::checkpoint(&state_for_hup);
                     let st = state_for_hup.lock().unwrap_or_else(|p| p.into_inner());
                     st.persist_sessions_best_effort();
                     if let Err(e) = st.save_daemon_tombstones_checked(
@@ -986,6 +980,9 @@ pub fn run() -> anyhow::Result<()> {
                 }
             });
         if let Err(e) = spawned {
+            // Without a watcher, leave SIGTERM's former termination behavior
+            // intact rather than trapping stop requests in an unread flag.
+            unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL); }
             eprintln!(
                 "cm-daemon: could not start SIGHUP watcher ({}); \
                  config reload remains available via daemon.reload_config",

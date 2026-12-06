@@ -352,6 +352,7 @@ pub fn perform_reexec(
         guard.abort();
         return err;
     }
+    let _audit_drain = crate::items::task_object_audit::checkpoint(state);
     crate::messaging::startup::checkpoint_for_restart(state);
 
     // ---- Step (c): gate freezes, on this thread, lock-free. ----

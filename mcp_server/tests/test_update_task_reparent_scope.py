@@ -130,6 +130,26 @@ class UpdateTaskReparentScopeTests(unittest.TestCase):
         self.assertIn("authorization check unavailable", str(denied.exception))
         self.assertEqual(client.updates, [])
 
+    def test_registry_startup_structured_errors_use_legacy_unless_item_mode_was_seen(self):
+        from mcp_server import server, control_client
+        for code in ("unauthorized", "internal"):
+            control_client._task_scope_brains.clear()
+            control_client._task_scope_modes.clear()
+            client = _FakeClient()
+            with mock.patch.object(server, "PlanningClient", return_value=client), \
+                    mock.patch.object(control_client, "call", side_effect=control_client.ControlError(code, "caller not registered yet")):
+                server.update_task(task_id="foreign", name="legacy")
+            self.assertEqual(len(client.updates), 1)
+            with mock.patch.object(control_client, "call", return_value={
+                    "daemon_id":"brain-a", "task_object_scope":"item", "allowed":False}):
+                control_client.task_object_scope_check("foreign")
+            with mock.patch.object(server, "PlanningClient", return_value=client), \
+                    mock.patch.object(control_client, "call", side_effect=control_client.ControlError(code, "caller not registered yet")):
+                with self.assertRaises(control_client.ControlError) as refused:
+                    server.update_task(task_id="foreign", name="must refuse")
+            self.assertEqual(refused.exception.code, "conflict")
+            self.assertEqual(len(client.updates), 1)
+
     def test_direct_modes_are_per_brain_and_unknown_method_identifies_old_brain(self):
         from mcp_server import control_client
         from pathlib import Path

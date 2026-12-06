@@ -692,20 +692,22 @@ def task_object_scope_check(task_id: str, parent_task_id: str | None = None):
         with _task_scope_lock:
             _task_scope_brains[endpoint] = brain
             _task_scope_modes[brain] = mode
-    try:
-        answer = call("task.object_scope_check", {"task_id": task_id, "parent_task_id": parent_task_id})
-        if not isinstance(answer, dict):
-            raise TransportError("task-object authorization reply is not an object")
-    except ControlError as exc:
-        if exc.code not in ("unknown_method", "method_not_found"):
-            raise
-        remember({})  # an older brain explicitly lacks this operation
-        return None
-    except TransportError as exc:
+    def unavailable(exc):
         with _task_scope_lock:
             mode = _task_scope_modes.get(_task_scope_brains.get(endpoint, ""))
         if mode == "item":
             raise ControlError("conflict", "authorization check unavailable; retry when the daemon is reachable") from exc
         return None
+    try:
+        answer = call("task.object_scope_check", {"task_id": task_id, "parent_task_id": parent_task_id})
+        if not isinstance(answer, dict):
+            raise TransportError("task-object authorization reply is not an object")
+    except ControlError as exc:
+        if exc.code in ("unknown_method", "method_not_found"):
+            remember({})  # an older brain explicitly lacks this operation
+            return None
+        return unavailable(exc)
+    except TransportError as exc:
+        return unavailable(exc)
     remember(answer)
     return answer
