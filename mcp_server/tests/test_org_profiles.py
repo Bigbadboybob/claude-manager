@@ -135,6 +135,31 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
         await self.set_item(n, {"status": "done"})
         self.assertEqual((await self.detail())["expertise_score"], 4.5)
 
+    async def test_backfill_does_not_skip_a_lower_id_that_commits_late(self):
+        await self.fixture()
+        n = await self.new_item("Late commit")
+        async with self.pool.acquire() as low:
+            item = await low.fetchrow("SELECT * FROM items WHERE board_id=$1 AND number=$2", uuid.UUID(self.board["id"]), n)
+            tx = low.transaction()
+            await tx.start()
+            try:
+                late_id = await low.fetchval("""INSERT INTO item_events(board_id,item_id,item_number,actor_pid,type,new)
+                    VALUES ($1,$2,$3,'owner','updated',$4) RETURNING id""", item["board_id"], item["id"], n,
+                    {"owner": pid(self.lane), "status": "done"})
+                async with self.pool.acquire() as high:
+                    high_id = await high.fetchval("""INSERT INTO item_events(board_id,item_id,item_number,actor_pid,type,new)
+                        VALUES ($1,$2,$3,'owner','touched','{}') RETURNING id""", item["board_id"], item["id"], n)
+                self.assertGreater(high_id, late_id)
+                before = await self.detail()
+                self.assertEqual(before["expertise_score"], 0)
+                await tx.commit()
+            except BaseException:
+                await tx.rollback()
+                raise
+        after = await self.detail()
+        self.assertEqual(after["expertise_score"], 3)
+        self.assertTrue(any(e["ref"].get("id") == late_id for e in after["evidence"]))
+
     async def test_profile_authorship_cas_expiry_staleness_and_tags(self):
         await self.fixture()
         d = await self.detail()

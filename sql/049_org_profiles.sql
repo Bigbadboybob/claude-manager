@@ -20,6 +20,11 @@ CREATE TABLE IF NOT EXISTS org_evidence_cursors (
     producer TEXT PRIMARY KEY,
     last_id BIGINT NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS org_evidence_ingested (
+    producer TEXT NOT NULL,
+    source_id BIGINT NOT NULL,
+    PRIMARY KEY (producer, source_id)
+);
 CREATE TABLE IF NOT EXISTS profile_events (
     id BIGSERIAL PRIMARY KEY,
     member_id TEXT NOT NULL REFERENCES members(id),

@@ -223,14 +223,18 @@ async def ingest_event(conn, event):
 async def refresh(conn):
     """Incremental backfill, serialized per transaction; immutable keys dedupe retries.
 
-The event cursor advances only with its inserts. A batch is bounded so an org
-read cannot monopolize the API on a large historical database.
-"""
+    Per-source receipts are atomic with inserts. Numeric sequence ids alone
+    are unsafe: two board transactions can allocate ids and commit out of
+    order. A bounded anti-join also catches a lower id that becomes visible
+    after a higher id has already been processed.
+    """
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext('cm_org_evidence'))")
         for producer, table in (("items", "item_events"), ("receipts", "item_receipts")):
-            last = await conn.fetchval("SELECT last_id FROM org_evidence_cursors WHERE producer=$1", producer) or 0
-            rows = await conn.fetch(f"SELECT * FROM {table} WHERE id>$1 ORDER BY id LIMIT 2000", last)
+            rows = await conn.fetch(
+                f"""SELECT s.* FROM {table} s WHERE NOT EXISTS (
+                    SELECT 1 FROM org_evidence_ingested p WHERE p.producer=$1 AND p.source_id=s.id)
+                    ORDER BY s.id LIMIT 2000""", producer)
             for row in rows:
                 if producer == "items":
                     await ingest_event(conn, row)
@@ -247,10 +251,11 @@ read cannot monopolize the API on a large historical database.
                                   kind="receipt", at=row["posted_at"], title=item["title"],
                                   ref={"type": "receipt", "id": row["id"], "board": item["slug"], "n": item["number"]},
                                   weight=2, board=row["board_id"], item=row["item_id"])
+                await conn.execute("INSERT INTO org_evidence_ingested VALUES ($1,$2) ON CONFLICT DO NOTHING", producer, row["id"])
             if rows:
                 await conn.execute(
                     """INSERT INTO org_evidence_cursors VALUES ($1,$2)
-                       ON CONFLICT (producer) DO UPDATE SET last_id=EXCLUDED.last_id""", producer, rows[-1]["id"])
+                       ON CONFLICT (producer) DO UPDATE SET last_id=greatest(org_evidence_cursors.last_id, EXCLUDED.last_id)""", producer, rows[-1]["id"])
         # Epics are keyed by id and attributed to their PoC, never their closer.
         epics = await conn.fetch(
             """SELECT g.*, b.slug,
@@ -438,10 +443,10 @@ async def projection(conn, member, *, viewer_pid=None):
     history = await conn.fetch("SELECT field, previous, authored, revision, created_at FROM profile_events WHERE member_id=$1 ORDER BY id DESC LIMIT 100", mid)
     # Tags only verify when actual evidence contains every token of the tag.
     tags = value("ask_me_about") or []
-    pending = await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM item_events WHERE id>
-        coalesce((SELECT last_id FROM org_evidence_cursors WHERE producer='items'),0)) OR
-        EXISTS(SELECT 1 FROM item_receipts WHERE id>
-        coalesce((SELECT last_id FROM org_evidence_cursors WHERE producer='receipts'),0))""")
+    pending = await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM item_events s WHERE NOT EXISTS(
+        SELECT 1 FROM org_evidence_ingested p WHERE p.producer='items' AND p.source_id=s.id)) OR
+        EXISTS(SELECT 1 FROM item_receipts s WHERE NOT EXISTS(
+        SELECT 1 FROM org_evidence_ingested p WHERE p.producer='receipts' AND p.source_id=s.id))""")
     return {"focus": untrusted(focus), "focus_note": untrusted(value("focus_note", 7)),
             "authored": {k: authored_field(v) for k, v in profile.items()},
             "profile_history": [{"field": h["field"], "previous": authored_field(h["previous"]),
