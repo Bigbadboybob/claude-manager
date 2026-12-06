@@ -12,6 +12,7 @@ pub mod grants;
 pub mod heartbeat;
 pub mod held;
 pub mod org;
+pub mod discovery;
 pub mod roster;
 pub mod session_scope;
 pub mod task_object_scope;

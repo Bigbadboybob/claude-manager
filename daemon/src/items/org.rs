@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const METHODS: &[&str] = &[
+    "org.who", "org.directory", "org.owner_of",
     "org.snapshot",
     "org.continuous_status",
     "org.member",
@@ -40,12 +41,13 @@ pub const METHODS: &[&str] = &[
 ];
 
 /// The read-only ones (restart-barrier classification).
-pub const READ_METHODS: &[&str] = &["org.snapshot", "org.continuous_status", "org.member", "org.team", "org.roster"];
+pub const READ_METHODS: &[&str] = &["org.snapshot", "org.continuous_status", "org.member", "org.team", "org.roster", "org.who", "org.directory", "org.owner_of"];
 
 pub fn dispatch(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
     let result = Ctx::capture(state, req).and_then(|ctx| {
         let p = params(&req.params)?;
         match req.method.as_str() {
+            "org.who" | "org.directory" | "org.owner_of" => super::discovery::call(state, &ctx, &req.method, &req.params),
             "org.snapshot" => {
                 // Live continuous fields change independently of the org
                 // version. Always fetch the full static snapshot so delta
@@ -526,7 +528,7 @@ fn with_actor(ctx: &Ctx, mut p: Map<String, Value>) -> Value {
 /// or `Method Not Allowed` when the path matches a read route (a POST to
 /// `/members/x/retire` hits `GET /members/{ref:path}`). Callers (the TUI)
 /// read either as "feature off".
-fn api(result: RpcResult) -> RpcResult {
+pub(super) fn api(result: RpcResult) -> RpcResult {
     result.map_err(|(code, message)| {
         if (matches!(code, ErrorCode::NotFound) && message == "Not Found")
             || message == "Method Not Allowed"
@@ -1238,6 +1240,12 @@ pub fn cached_member(uid: &str) -> Value {
     }
 }
 
+/// Optional public display metadata, never an authority check.
+pub(crate) fn cached_member_id(id: &str) -> Value {
+    let c = cache().lock().unwrap_or_else(|p| p.into_inner());
+    c.by_uid.values().find(|m| m["id"] == id).cloned().unwrap_or(Value::Null)
+}
+
 /// Resolve a durable member id or handle to its current main-session uid.
 /// The cache is fed by heartbeat replies and persisted across brain restarts;
 /// assistants and stale incarnations are never selected as queue consumers.
@@ -1347,6 +1355,36 @@ mod tests {
 
     fn call(state: &Arc<Mutex<DaemonState>>, caller: Caller, method: &str, params: Value) -> Response {
         dispatch(state, &Request { id: "t".into(), caller, method: method.into(), params })
+    }
+
+    #[test]
+    fn discovery_rpc_stamps_the_caller_and_rejects_actor_spoofing() {
+        let _env = crate::test_support::env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let (url, seen) = test_stub(|method, path, _| match (method, path) {
+            ("POST", "/org/discovery") => (200, json!({"members":[],"documents":[],"teams":[],"coverage":{}}).to_string()),
+            _ => (404, r#"{"detail":"Not Found"}"#.into()),
+        });
+        let state = state(root.path(), &url);
+        let daemon = daemon_id(&state);
+        for (method, params) in [
+            ("org.who", json!({"topic":"parser","scope":"org"})),
+            ("org.directory", json!({"query":"parser","project":"cm"})),
+            ("org.owner_of", json!({"path":"manifest.json"})),
+        ] {
+            let response = call(&state, Caller::session("me-uid"), method, params);
+            assert!(response.ok, "{method}: {:?}", response.error);
+        }
+        let refused = call(&state, Caller::session("me-uid"), "org.who", json!({
+            "topic":"parser","actor":{"pid":"owner"}
+        }));
+        assert!(matches!(refused.error.unwrap().code, ErrorCode::InvalidParams));
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (_,_,body) in requests.iter() {
+            assert_eq!(body["actor"]["pid"], format!("agent:{daemon}:me-uid"));
+            assert_eq!(body["scope"], "org");
+        }
     }
 
     #[test]

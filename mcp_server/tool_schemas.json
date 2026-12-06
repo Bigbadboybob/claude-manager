@@ -1659,6 +1659,12 @@
     "poc_of": {
      "type": "string"
     },
+    "project": {
+     "type": "string"
+    },
+    "query": {
+     "type": "string"
+    },
     "reason": {
      "type": "string"
     },
@@ -1685,6 +1691,20 @@
     },
     "with_subtree": {
      "type": "boolean"
+    }
+   },
+   "required": []
+  },
+  "owner_of": {
+   "params": {
+    "component": {
+     "type": "string"
+    },
+    "path": {
+     "type": "string"
+    },
+    "repo": {
+     "type": "string"
     }
    },
    "required": []
@@ -2573,6 +2593,28 @@
    },
    "required": [
     "run_id"
+   ]
+  },
+  "who": {
+   "params": {
+    "available": {
+     "type": "boolean"
+    },
+    "intent": {
+     "type": "string"
+    },
+    "limit": {
+     "type": "integer"
+    },
+    "scope": {
+     "type": "string"
+    },
+    "topic": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "topic"
    ]
   },
   "workflow_done": {

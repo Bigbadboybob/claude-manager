@@ -373,37 +373,24 @@ def current_commits(active, edges):
     return {key for key, value in valid.items() if value}
 
 
-async def projection(conn, member, *, viewer_pid=None):
-    mid = member["id"]
-    profile = await conn.fetchval("SELECT profile FROM members WHERE id=$1", mid) or {}
-    can_read_reports = viewer_pid == "owner"
-    if viewer_pid and not can_read_reports:
-        # Same member or a manager's main session, matching CM session scope.
-        from dispatch import org_db
-        # The open main incarnation wins over any stale assistant fact left
-        # by promotion. Closed/promoted facts never authorize a read.
-        viewer = await conn.fetchval("""SELECT i.member_id FROM incarnations i JOIN members m ON m.id=i.member_id
-            WHERE i.pid=$1 AND i.role='main' AND i.ended_at IS NULL AND m.status='active'""", viewer_pid)
-        if viewer:
-            can_read_reports = viewer == mid or viewer in {m["id"] for m in await org_db._chain(conn, mid)}
-        else:
-            can_read_reports = bool(await conn.fetchval("""SELECT 1 FROM org_session_facts f
-                JOIN members m ON m.id=f.member_id JOIN session_states s ON s.pid=f.pid
-                WHERE f.pid=$1 AND f.member_id=$2 AND f.acting_as IN ('assistant','worker')
-                  AND m.status='active' AND s.exited_at IS NULL AND s.state<>'exited'
-                  AND NOT EXISTS(SELECT 1 FROM incarnations i WHERE i.pid=f.pid AND i.ended_at IS NULL)""", viewer_pid, mid))
+async def evidence_for(conn, member_ids, *, reports_for=()):
+    """One public evidence projection shared by profiles and discovery.
+
+    Discovery always leaves reports_for empty, including for Owner: private
+    session summaries cannot influence its scores or derived output.
+    """
     rows = await conn.fetch(
         """SELECT e.*, i.status AS item_status, CASE WHEN e.kind='commit' THEN
                NOT EXISTS(SELECT 1 FROM org_commit_sources s WHERE s.source_key=e.source_key AND s.active)
                ELSE EXISTS (SELECT 1 FROM org_evidence c WHERE c.corrects=e.source_key
                AND c.member_id=e.member_id) END AS corrected
            FROM org_evidence e LEFT JOIN items i ON i.id=e.item_id
-           WHERE e.member_id=$1 AND (e.kind<>'report_done' OR $2)
+           WHERE e.member_id=ANY($1::text[]) AND (e.kind<>'report_done' OR e.member_id=ANY($2::text[]))
              AND (e.kind<>'commit' OR EXISTS(SELECT 1 FROM org_commit_sources s WHERE s.source_key=e.source_key))
              AND (coalesce(e.ref->>'type','') NOT IN ('commit_revert','commit_removed') OR EXISTS(
                  SELECT 1 FROM org_commit_scans s WHERE s.repo=e.ref->>'repo'
                    AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head'))
-           ORDER BY occurred_at DESC, source_key DESC""", mid, can_read_reports)
+           ORDER BY occurred_at DESC, source_key DESC""", list(member_ids), list(reports_for))
     active = {r["source_key"] for r in await conn.fetch("SELECT DISTINCT source_key FROM org_commit_sources WHERE active")}
     edges = {}
     for correction in await conn.fetch("""SELECT e.corrects, e.ref FROM org_evidence e
@@ -417,6 +404,31 @@ async def projection(conn, member, *, viewer_pid=None):
     for r in rows:
         if r["kind"] == "commit":
             r["corrected"] = r["source_key"] not in valid_commits
+    result = {mid: [] for mid in member_ids}
+    for r in rows:
+        result[r["member_id"]].append(r)
+    return result
+
+
+async def projection(conn, member, *, viewer_pid=None):
+    mid = member["id"]
+    profile = await conn.fetchval("SELECT profile FROM members WHERE id=$1", mid) or {}
+    can_read_reports = viewer_pid == "owner"
+    if viewer_pid and not can_read_reports:
+        from dispatch import org_db
+        # The open main incarnation wins over any stale assistant fact left
+        # by promotion. Closed/promoted facts never authorize a read.
+        viewer = await conn.fetchval("""SELECT i.member_id FROM incarnations i JOIN members m ON m.id=i.member_id
+            WHERE i.pid=$1 AND i.role='main' AND i.ended_at IS NULL AND m.status='active'""", viewer_pid)
+        if viewer:
+            can_read_reports = viewer == mid or viewer in {m["id"] for m in await org_db._chain(conn, mid)}
+        else:
+            can_read_reports = bool(await conn.fetchval("""SELECT 1 FROM org_session_facts f
+                JOIN members m ON m.id=f.member_id JOIN session_states s ON s.pid=f.pid
+                WHERE f.pid=$1 AND f.member_id=$2 AND f.acting_as IN ('assistant','worker')
+                  AND m.status='active' AND s.exited_at IS NULL AND s.state<>'exited'
+                  AND NOT EXISTS(SELECT 1 FROM incarnations i WHERE i.pid=f.pid AND i.ended_at IS NULL)""", viewer_pid, mid))
+    rows = (await evidence_for(conn, [mid], reports_for=[mid] if can_read_reports else []))[mid]
     evidence = [evidence_row(r) for r in rows[:200]]
     # Repeated closes, reopen loops and multiple receipts for one item do not
     # multiply expertise. History remains visible, including every correction.
@@ -485,10 +497,7 @@ async def projection(conn, member, *, viewer_pid=None):
     history = await conn.fetch("SELECT field, previous, authored, revision, created_at FROM profile_events WHERE member_id=$1 ORDER BY id DESC LIMIT 100", mid)
     # Tags only verify when actual evidence contains every token of the tag.
     tags = value("ask_me_about") or []
-    pending = await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM item_events s WHERE NOT EXISTS(
-        SELECT 1 FROM org_evidence_ingested p WHERE p.producer='items' AND p.source_id=s.id)) OR
-        EXISTS(SELECT 1 FROM item_receipts s WHERE NOT EXISTS(
-        SELECT 1 FROM org_evidence_ingested p WHERE p.producer='receipts' AND p.source_id=s.id))""")
+    complete = await ingestion_complete(conn)
     return {"focus": untrusted(focus), "focus_note": untrusted(value("focus_note", 7)),
             "authored": {k: authored_field(v) for k, v in profile.items()},
             "profile_history": [{"field": h["field"], "previous": authored_field(h["previous"]),
@@ -500,8 +509,15 @@ async def projection(conn, member, *, viewer_pid=None):
             "reviewed": [r for r in evidence if r["kind"] in ("review", "receipt")],
             "may_decide": may_decide, "expertise_score": sum(weights.values()) + sum(commit_weights.values()),
             "commit_cap_per_repo_ref": COMMIT_REF_CAP,
-            "evidence": evidence, "evidence_complete": not pending,
+            "evidence": evidence, "evidence_complete": complete,
             "workspaces": [{"id": w["id"], "purpose": untrusted(w["purpose"])} for w in workspaces]}
+
+
+async def ingestion_complete(conn):
+    return not await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM item_events s WHERE NOT EXISTS(
+        SELECT 1 FROM org_evidence_ingested p WHERE p.producer='items' AND p.source_id=s.id)) OR
+        EXISTS(SELECT 1 FROM item_receipts s WHERE NOT EXISTS(
+        SELECT 1 FROM org_evidence_ingested p WHERE p.producer='receipts' AND p.source_id=s.id))""")
 
 
 def tag_verified(tag, rows):

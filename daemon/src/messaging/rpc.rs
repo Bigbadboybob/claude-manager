@@ -479,7 +479,7 @@ fn execute_with_freshness(
             });
         }
     }
-    let (handle, root, uid, kind, live, draining, graph, search_budget, s4_subject) = {
+    let (handle, root, uid, kind, live, draining, graph, search_budget, s4_subject, org_people) = {
         let s = state.lock().unwrap_or_else(|p| p.into_inner());
         let (uid, kind) = match &req.caller {
             Caller::Operator(_) => (String::new(), "owner"),
@@ -513,6 +513,10 @@ fn execute_with_freshness(
             super::tasks::SessionGraph::capture(&s),
             s.config.chat_search_budget_bytes,
             s4_subject,
+            if req.method == "messaging.people" {
+                s.sessions.iter().filter_map(|(uid, session)| crate::assistants::of_session(session)
+                    .map(|m| (uid.clone(), m.member_id))).collect::<std::collections::HashMap<_,_>>()
+            } else { std::collections::HashMap::new() },
         )
     };
     let s4 = match (s4_snapshot, s4_subject) {
@@ -788,6 +792,19 @@ fn execute_with_freshness(
         "messaging.people" => {
             let mut value = store.people(&people);
             if let Some(items) = value.as_array_mut() {
+                for item in items.iter_mut() {
+                    let uid = item["session_uid"].as_str().unwrap_or_default();
+                    // Remote participant IDs must never borrow a same-named
+                    // local session's cached profile. The graph is host-keyed.
+                    let local = item["id"] == store.participant_id(uid);
+                    let member_id = local.then(|| org_people.get(uid)).flatten().cloned();
+                    let member = member_id.as_deref().map(crate::items::org::cached_member_id)
+                        .unwrap_or_else(|| if local { crate::items::org::cached_member(uid) } else { Value::Null });
+                    item["member"] = member_id.map(Value::String).unwrap_or_else(|| member["id"].clone());
+                    item["title"] = if member["title"].is_string() { json!({"untrusted_text":member["title"]}) } else { Value::Null };
+                    item["team"] = member["primary_team_id"].clone();
+                    item["org_source"] = json!("local_cache");
+                }
                 items.retain(|v| {
                     v["kind"] != "shell" && v["engine"] != "bash"
                         && (p["include_exited"] == true || v["present"] == true)
@@ -1253,8 +1270,13 @@ mod tests {
     /// agent to read a DM, so the directory reports each session's engine.
     #[test]
     fn people_report_each_live_sessions_engine() {
+        let _env = crate::test_support::env_lock();
         let root = tempfile::tempdir().unwrap();
         let state = setup(root.path());
+        crate::items::org::reset_cache_for_test();
+        crate::items::org::absorb_reply(&json!({"org":{"members":{"a":{
+            "id":"mem_a","title":"Lead title","primary_team_id":"team_a","acting_as":"main"
+        }}}}), 1_700_000_000.0);
         {
             let mut s = state.lock().unwrap();
             for (uid, engine) in [("a", "claude"), ("b", "codex"), ("sh", "bash")] {
@@ -1274,6 +1296,11 @@ mod tests {
         assert_eq!(engine("a"), "claude-code", "the TUI's `claude` is the daemon's `claude-code`");
         assert_eq!(engine("b"), "codex");
         assert!(!page["items"].as_array().unwrap().iter().any(|p| p["session_uid"] == "sh"));
+        let a = page["items"].as_array().unwrap().iter().find(|p|p["session_uid"] == "a").unwrap();
+        assert_eq!(a["member"], "mem_a");
+        assert_eq!(a["title"], json!({"untrusted_text":"Lead title"}));
+        assert_eq!(a["team"], "team_a");
+        crate::items::org::reset_cache_for_test();
         let refusal = call(&state, "sh", "open", json!({})).unwrap_err();
         assert!(refusal.message.contains("bash is a shell"));
         let target = { let slot = state.lock().unwrap().messaging.clone(); let s = slot.lock().unwrap(); s.as_ref().unwrap().participant_id("sh") };

@@ -6,7 +6,7 @@ shared bearer token, as the items API does. Roster approval, adoption and
 team writes are Owner-only in S2; a member's manager chain may also move it.
 """
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -241,6 +241,16 @@ class CommitBatch(_Strict):
     finalize: bool = True
 
 
+class DiscoveryBody(_Strict):
+    actor: Actor
+    mode: Literal["who", "directory", "owner_of"] = "who"
+    intent: Literal["explain", "owner", "approve"] = "explain"
+    scope: Literal["team", "org"] = "team"
+    team: Annotated[str, Field(max_length=200)] | None = None
+    project: Annotated[str, Field(max_length=200)] | None = None
+    repo: Annotated[str, Field(max_length=1000)] | None = None
+
+
 class TeamCreateBody(_Strict):
     actor: Actor
     name: Short
@@ -306,6 +316,14 @@ async def commit_evidence(body: CommitBatch, request: Request):
     """Trusted hub ingester only, under the API bearer; no agent-supplied actor."""
     from dispatch import org_profiles
     return await _call(org_profiles.ingest_commits(_pool(request), **body.model_dump()))
+
+
+@router.post("/discovery")
+async def discovery(body: DiscoveryBody, request: Request):
+    from dispatch import org_discovery
+    fields = body.model_dump()
+    actor = fields.pop("actor")
+    return await _call(org_discovery.candidates(_pool(request), actor, **fields))
 
 
 @router.get("/changes")

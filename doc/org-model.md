@@ -857,6 +857,39 @@ Owner agenda.
 
 ## 10. Discovery tools (MCP)
 
+S5 D2 uses the messaging `ConversationSearch` word postings and Unicode
+normalization for bounded evidence documents. The API filters caller team
+scope, intent and visibility first; the daemon repeats proof-type filters
+before indexing. Sources are board items/roles, epics/team leads, gate grants,
+and D1's public work/commit evidence. Channel/DM ingestion is not added here;
+private report summaries are excluded even for Owner. Authored text is never
+an approval grant.
+
+`available=True` means a fresh main that is **idle or working**. Local daemon
+state overrides heartbeat state; other hosts use the fresh heartbeat (90 s),
+with unknown/exited/vacant/needs-human/errored contacts excluded by that
+filter. With `available=False`, unavailable authorities remain visible with
+their deputy (`null` when none exists). Team scope includes all current
+primary, lead and guest memberships; a caller with none gets an empty result
+and a hint to use org scope. There is no implicit scope broadening.
+
+Overlap is the fraction of distinct query words matched. Explain scores use
+the provisional evidence weights, multiplied by availability (idle 1,
+working .8, needs-human/errored/unknown .3, vacant/exited 0) and the load
+penalty `1 / (1 + .25 * open held items)`. Repeated item/review evidence shares
+one bucket; matching commit evidence is capped at 10 per repo/ref. Self tags
+stay in a lower tier with score zero. Verified grant contacts precede
+unverified approver contacts; `owner_of` puts current custodians before
+authors and matches literal path boundaries in links/jobs or commit paths.
+It does not infer custody from an item title or commit subject alone.
+
+Directory filters apply team/project before matching. Responses report
+backfill completeness and truncation (200 members, 200 positive evidence
+rows per member, 20,000 documents; display bodies ≤8,192 chars). A result has
+at most three `why` refs with titles ≤80 chars. `chat_people` optionally adds
+nullable member/title/team from its local cache, without changing control
+authority. F6's topic UI can call the same `org.who` daemon RPC.
+
 ```
 org(view="me")                    # my member, manager chain, reports, assistants, teams, epics, standing rules
 org(view="member", member=…)      # four facts + chain + reports + host/reachable_here + doing-now
