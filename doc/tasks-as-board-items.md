@@ -4,8 +4,8 @@ Status: design draft, 2026-11-25 (Swarm-Coord); re-checked against main
 55729fad on 2026-12-06 (S8-Lead, who owns it from now). Follows
 [one-session-hierarchy.md §9](one-session-hierarchy.md#9-after-this-tasks-become-board-items-only)
 and closes org-model close-out piece 5 (S7–S8,
-[org-model.md](org-model.md) §13). Steps 1–5 below are not built yet; §7
-has the plan and its owner.
+[org-model.md](org-model.md) §13). Step 4 is implemented in shadow (see below);
+§7 has the remaining plan and its owner.
 
 ## 1. Where we are
 
@@ -86,7 +86,57 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
 4. **Item-scoped auth.** `update_task`, `mark_subtask_done` and
    `set_subtask_status` authorize on item holder, manager chain or board admin,
    and log where the old task check would have answered differently (shadow).
-   It turns authoritative after a week of clean logs, the same pattern as S7.
+   It turns authoritative after a week of clean logs and Owner's go.
+
+   Implementation: `9c355bb8` (plus headless compatibility tests in
+   `89d6d888`). The independent top-level `task_object_scope` setting in
+   `~/.cm/daemon.toml` accepts `"task_tree"` (legacy only, no observation),
+   `"shadow"` (default: legacy result, including exact errors, decides), and
+   `"item"` (item result decides). Change it with `daemon.reload_config` or
+   SIGHUP to the brain. Keep `shadow` throughout the observation week; only
+   after the log review and Owner's go set `task_object_scope = "item"` and
+   reload. Roll back to `shadow` or `task_tree` the same way. `session_scope`
+   remains independent.
+
+   Item authority reads live placement links, every holder role's member,
+   that member's manager chain, and the board's explicit or inferred
+   orchestrator/steward. A member's assistant has the same work authority;
+   this grants no approval or session-control authority. Global permissions
+   bypass in item mode; trusted Owner routes retain their existing bypass.
+   A task with **no live item** falls back to that surface's old rule
+   (`no_item_fallback`, S8-Lead decision 2026-12-06); an unavailable cold
+   item cache is distinct (`item_cache_unavailable`). Reparenting checks
+   both the task and its new parent. Unplaced/archived links grant nothing.
+
+   Each host appends and syncs JSON records to
+   `~/.cm/task-object-scope.jsonl` (mode 0600). Each disagreement names the
+   caller, caller member, method, task/new parent, board/item IDs and numbers,
+   old/new answers, reasons, mode and path (`native`, `TUI`, `direct`). Read
+   disagreements with:
+
+   ```sh
+   jq -c 'select(.old_answer != .new_answer)' ~/.cm/task-object-scope.jsonl
+   ```
+
+   Placed-item agreements produce no rows. No-item fallbacks are counted
+   even on agreement so step 5 can decide their future: select
+   `.target_reason == "no_item_fallback"` or
+   `.parent_reason == "no_item_fallback"` and group by path/method/task.
+   Preserve logs from every host for the full week; audit-write failures
+   also emit the complete record to the brain's stderr.
+
+   Deploy the API's read-only `GET /items/task-object-scope`, then the brain,
+   MCP payload and laptop TUI. Item facts share the existing org-cache
+   refresh gate, five-minute/org-event cadence and identity-bound
+   `~/.cm/session-scope-cache.json` persistence. Failed/partial refreshes keep
+   prior facts, including across brain restarts; shadow never adds an API
+   dependency to authorization. The MCP direct-API path's new auth-only RPC
+   (`task.object_scope_check`) preserves today's behavior on an old or
+   unreachable brain, even in item mode, as does the TUI mirror. Thus full
+   enforcement/observation requires the complete rollout and reachable brains.
+   The direct path's existing reparent guard remains fail-closed on rollback.
+   `create_subtask`, `list_subtasks` and generic `task.scope_check` retain task
+   scope and are follow-up work for steps 2/5.
 5. **Retire task scope (irreversible, announced in #cm-general first).**
    - Remove `session_scope = "task_tree"`, `agent_task_edges` and the
      task→workspace binding as an auth input.
