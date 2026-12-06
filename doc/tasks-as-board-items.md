@@ -128,12 +128,13 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    write-error count means audit coverage is incomplete and needs review
    before cutover. Preserve/export the rotated generations throughout the
    observation week. Writer failures also emit the complete row to stderr.
-   Planned brain restart, re-exec/migration and SIGTERM pause observation
+   Planned brain restart, re-exec/migration and holder-mode SIGTERM pause observation
    admission and drain for up to two seconds outside the state lock, including
    a `partial=true` summary for the current hour. An aborted restart resumes
    admission. On timeout, outstanding observations increment `dropped` and a
-   stderr diagnostic records the unconfirmed count. SIGTERM uses this graceful
-   path in both split and monolithic daemons.
+   stderr diagnostic records the unconfirmed count. A monolithic daemon
+   retains its original default SIGTERM stop behavior and may lose queued
+   audit rows or partial-hour counters on stop; it is the rollback path only.
 
    Deploy the API's read-only `GET /items/task-object-scope`, then the brain,
    MCP payload and laptop TUI. Item facts share the existing org-cache

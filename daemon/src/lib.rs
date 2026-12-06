@@ -938,11 +938,17 @@ pub fn run() -> anyhow::Result<()> {
         libc::sigaddset(&mut set, libc::SIGTERM);
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
     }
-    // SIGTERM drains the observational audit and persists before exiting.
-    // In split mode the holder still owns stopping the children; a monolith
-    // closes its own PTYs at process exit, as on its former default signal.
-    unsafe {
-        libc::signal(libc::SIGTERM, sigterm_set_flag as libc::sighandler_t);
+    // Holder-split phase 6 (S7): the brain's graceful SIGTERM —
+    // installed IN HOLDER MODE ONLY (the monolith keeps today's
+    // default-terminate `systemctl stop` semantics). The holder
+    // forwards SIGTERM as step 1 of stop-everything; the brain's job
+    // is persist + exit(0) (exit skips Drops — holder-owned sessions
+    // are inert-Drop anyway — and the HOLDER kills the children).
+    if holder_active {
+        // SAFETY: flag-store-only handler, same shape as SIGHUP's.
+        unsafe {
+            libc::signal(libc::SIGTERM, sigterm_set_flag as libc::sighandler_t);
+        }
     }
     {
         let state_for_hup = std::sync::Arc::clone(&state);
@@ -980,9 +986,6 @@ pub fn run() -> anyhow::Result<()> {
                 }
             });
         if let Err(e) = spawned {
-            // Without a watcher, leave SIGTERM's former termination behavior
-            // intact rather than trapping stop requests in an unread flag.
-            unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL); }
             eprintln!(
                 "cm-daemon: could not start SIGHUP watcher ({}); \
                  config reload remains available via daemon.reload_config",
