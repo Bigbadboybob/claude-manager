@@ -10909,7 +10909,7 @@ fn start_agent_with_context(
     // anything is spawned into it (`ensure_ready_worktree`): a reaped
     // worktree is re-created from its branch, an unrecoverable one fails
     // the call. Pre-fix this arm trusted state's `worktree_path` blindly.
-    let member_plan=if p.member.is_some() {
+    let mut member_plan=if p.member.is_some() {
         if !matches!(p.type_.as_str(),"claude-code"|"codex") {return Err((ErrorCode::InvalidParams,"a member main must be a Claude or Codex agent".into()));}
         match crate::occupancy::member_plan(state_arc,params,caller_uid.unwrap())? {
             crate::occupancy::MemberAdmission::Ready(plan)=>{
@@ -11156,7 +11156,7 @@ fn start_agent_with_context(
     // Generate a fresh uid in the TUI format. Same generator
     // shape as `tui/src/app.rs::new_session_uid` —
     // `ts-<nanos>-<counter>`.
-    let session_uid = member_plan.as_ref().map(|m|m.admission.record.uid.clone())
+    let session_uid = member_plan.as_ref().map(|m|m.claim_guard.uid().to_owned())
         .or_else(||operator_launch.map(|c|c.uid.clone())).unwrap_or_else(new_daemon_minted_session_uid);
 
     // Build raw argv via the daemon-local mcp_config helper.
@@ -11327,10 +11327,16 @@ fn start_agent_with_context(
     }
 
     if let Some(ws) = item_workspace.as_mut() { ws.validate()?; }
+    if let Some(plan)=member_plan.as_ref() {
+        if !plan.claim_guard.before_spawn()? { return Ok(plan.claim_guard.deferred()); }
+    }
     let mut start_result = match start_session_with_origin(state_arc, &Value::Object(full_params),
         crate::session_watch::default_watcher_spawn_fn(), s4_supported_caller, member_plan.is_some()) {
         Ok(result)=>result,
-        Err(error)=>{if let Some(plan)=&member_plan {let _=plan.admission.fail(state_arc,&error.1);} return Err(error);}
+        Err(error)=>{
+            if let Some(plan)=member_plan.as_mut() { plan.claim_guard.set_reason("spawn_failed"); }
+            return Err(error);
+        }
     };
     if start_result.get("launched") == Some(&json!(false)) {return Ok(start_result);}
     if let Some(warning) = item_workspace.as_mut().and_then(|ws| ws.spawned()) {
@@ -11566,10 +11572,15 @@ fn start_agent_with_context(
     if let (Some(grant), Some(uid)) = (&launch_grant, caller_uid) {
         crate::items::grants::log_use(grant, uid);
     }
-    if let Some(plan)=member_plan {
+    if let Some(mut plan)=member_plan {
         response["member"]=Value::Object(plan.org.clone());response["launched"]=json!(true);
-        response["request_id"]=json!(plan.admission.record.request_id);
-        if let Err((_,warning))=plan.admission.finish(state_arc,response.clone()) {response["occupancy_warning"]=json!(warning);}
+        response["request_id"]=json!(plan.claim_guard.request_id());
+        if !plan.claim_guard.commit(response.clone())? {
+            let mut state=state_arc.lock().unwrap_or_else(|p|p.into_inner());
+            let _=state.sessions.remove(&session_uid);
+            response["launched"]=json!(false);
+            response["occupancy_warning"]=json!("admission was cancelled before commit; spawned process was stopped");
+        }
     }
     Ok(response)
 }
@@ -13051,11 +13062,28 @@ pub(crate) fn restore_one_session_launch(
     let existing_uid={let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
         s.sessions.contains_key(&e.uid) || s.exited_tombstone(&e.uid).is_some()
             || s.workspaces.values().any(|w|w.sessions.iter().any(|entry|entry.uid==e.uid))};
-    let (org,standby_guard)=if !existing_uid && (crate::items::org::cache_loaded() || e.org.as_ref().is_some_and(|o|o.get("member_id").is_some())) {
-        match crate::occupancy::observe_or_defer(state_arc,&e.uid,&e.session_type,workspace_id,
-            e.org.clone(),"restore",&standby_plan)? {
-            crate::occupancy::Observation::Ready(org,guard)=>(org,guard),
-            crate::occupancy::Observation::Deferred(result)=>return Ok(result),
+    let occupancy_enabled = crate::capabilities::advertised().iter().any(|c| c == crate::capabilities::OCCUPANCY_V1)
+        && (crate::items::org::cache_loaded()
+        || e.org.as_ref().is_some_and(|o|o.get("member_id").is_some()));
+    let (org,standby_guard)=if occupancy_enabled {
+        if existing_uid {
+            // Existing UID restore/revive/resume never admits a new main.  A
+            // reachable API may nevertheless tell us that the old row was
+            // replaced; adopt its assistant attribution and notice.  API
+            // timeout/5xx is fail-static: use the cached snapshot and let
+            // central fencing reject member writes later.
+            match crate::occupancy::observed_org(state_arc,&e.uid,&e.session_type,workspace_id,e.org.clone()) {
+                Ok(org)=>(org,None),
+                Err((ErrorCode::Internal,_))=>(e.org.clone(),None),
+                Err((ErrorCode::NotFound,_))=>(e.org.clone(),None),
+                Err(error)=>return Err(error),
+            }
+        } else {
+            match crate::occupancy::observe_or_defer(state_arc,&e.uid,&e.session_type,workspace_id,
+                e.org.clone(),"restore",&standby_plan)? {
+                crate::occupancy::Observation::Ready(org,guard)=>(org,guard),
+                crate::occupancy::Observation::Deferred(result)=>return Ok(result),
+            }
         }
     } else {(e.org.clone(),None)};
     let mut admitted_entry=e.clone();admitted_entry.org=org;
@@ -14356,17 +14384,12 @@ pub fn trigger(
     // pinned session's uid (no new spawn); FRESH and the PERSISTENT dead->respawn
     // fallback mint a fresh uid for the new session. It lands in the in_flight
     // guard, the spawn params (respawn), AND last_run.session_uid (one identity).
-    let session_uid = match &persistent_target {
+    let mut session_uid = match &persistent_target {
         Some((uid, _)) => uid.clone(),
         None => new_daemon_minted_session_uid(),
     };
     // Accept the caller's idempotency key, else mint a fresh one.
     let fire_token = p.fire_token.clone().unwrap_or_else(new_fire_token);
-    let continuous_claim = if persistent_target.is_none() {
-        crate::occupancy::claim_continuous(state_arc, &task.task_id, &session_uid,
-            &task.workspace_id, &fire_token, "continuous fresh main admission")?
-    } else { None };
-
     // Atomic inside-flock check-and-set (no TOCTOU): under the exclusive
     // per-task flock, reject a concurrent fire (`in_flight` already set) or a
     // duplicate idempotency key (== last_run.fire_token), else arm the
@@ -14407,6 +14430,39 @@ pub fn trigger(
 
     // run_mode label for the run record, audit line, and response.
     let run_mode_label = if is_persistent { "persistent" } else { "fresh" };
+
+    // The central CAS is deliberately last among the admission checks.  A
+    // successful claim remains owned by this guard until staging and spawning
+    // complete; every error path drops it and compensates the API row.
+    let mut claim_guard = if persistent_target.is_none() {
+        match crate::occupancy::claim_continuous(state_arc, &task.task_id, &session_uid,
+            &task.workspace_id, &fire_token, "continuous fresh main admission") {
+            Ok(Some(claim)) => {
+                // A replayed fire token carries the original admitted UID;
+                // keep that identity across a daemon retry instead of
+                // spawning a second main for the same fire.
+                if let Some(uid)=claim["session_uid"].as_str() {
+                    if uid != session_uid {
+                        session_uid=uid.to_owned();
+                        let _=crate::continuous::task::modify(&p.task_id, |t| {
+                            if let Some(inflight)=t.in_flight.as_mut() {
+                                if inflight.fire_token == fire_token { inflight.session_uid=session_uid.clone(); }
+                            }
+                        });
+                    }
+                }
+                Some(crate::occupancy::ClaimGuard::continuous(
+                    state_arc, claim, &session_uid, &fire_token, "spawn_failed"))
+            },
+            Ok(None) => None,
+            Err(e) => {
+                continuous_clear_in_flight_after_failure(
+                    &p.task_id, seq, &fire_token, &session_uid,
+                    run_mode_label, &trigger_source, &e.1);
+                return Err(e);
+            }
+        }
+    } else { None };
 
     // ---- Auto-`/compact` decision (persistent live fires only) --------------
     // The run just armed is `seq` (== run_count+1). compact-after-N gates on it
@@ -14571,7 +14627,7 @@ pub fn trigger(
                     return Err(e);
                 }
             };
-            if let Some(claim)=&continuous_claim {
+            if let Some(claim)=claim_guard.as_ref().map(|g| g.claim_value()) {
                 let mut org=serde_json::Map::new();
                 for key in ["member_id","acting_as","occupancy_id","occupancy_generation"] {
                     if let Some(value)=claim.get(key){org.insert(key.to_string(),value.clone());}
@@ -14593,6 +14649,12 @@ pub fn trigger(
                     &e.1,
                 );
                 return Err(e);
+            }
+
+            // The process now exists, so the guard can safely disarm.  A
+            // stage or spawn failure above leaves it armed and compensates.
+            if let Some(mut guard)=claim_guard.take() {
+                let _ = guard.commit(json!({"session_uid":session_uid}))?;
             }
 
             // Deliver the resolved prompt to the freshly-spawned session. Clone
@@ -29036,6 +29098,87 @@ while True:
         drop(s);
         // Drop the restored bash child (its Drop SIGKILLs it).
         state.lock().unwrap().sessions.clear();
+    }
+
+    #[test]
+    fn restore_existing_member_api_failure_reuses_uid_without_claim_or_standby() {
+        with_temp_home(|| {
+            let wt = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap().join("restore-existing");
+            std::fs::create_dir_all(&wt).unwrap();
+            let stub = spawn_routed_stub(|method, path, _body| match (method, path) {
+                ("POST", "/org/occupancy/observe") => (500, r#"{"detail":"slow API"}"#.into()),
+                _ => (404, r#"{"detail":"unexpected"}"#.into()),
+            });
+            set_api_env(stub.port);
+            let state = make_state_arc();
+            crate::capabilities::record_boot(crate::capabilities::current_epoch(&state.lock().unwrap()));
+            crate::messaging::startup::open_for_test(&state).expect("messaging identity");
+            let uid = "ts-aaaaaaaaaaaaaaaa-7";
+            let mut entry = me(uid, "codex");
+            let mut org = cm_holder_proto::org::OrgObject::new();
+            org.insert("member_id".into(), json!("mem-existing"));
+            org.insert("acting_as".into(), json!("main"));
+            org.insert("occupancy_id".into(), json!(4));
+            org.insert("occupancy_generation".into(), json!(1));
+            entry.org = Some(org);
+            let mut ws = crate::manifest::ManifestWorkspace::default();
+            ws.id = "ws-existing".into(); ws.worktree_path = Some(wt.clone()); ws.sessions = vec![entry.clone()];
+            state.lock().unwrap().workspaces.insert("ws-existing".into(), ws);
+            recovery_test_restore_program(true);
+            let result = restore_one_session_launch(&state, "ws-existing", &wt, &entry, None, false)
+                .expect("offline existing restore must proceed");
+            recovery_test_restore_program(false);
+            assert_eq!(result["session_uid"], uid);
+            assert!(crate::occupancy::snapshot(&state.lock().unwrap(), None).is_empty(), "existing UID never queues standby");
+            let s = state.lock().unwrap();
+            assert_eq!(s.sessions[uid].org.as_ref().unwrap()["acting_as"], "main");
+            drop(s);
+            let requests = stub.requests.lock().unwrap();
+            assert!(requests.iter().any(|r| r.path == "/org/occupancy/observe"));
+            assert!(!requests.iter().any(|r| r.path == "/org/occupancy/claim"));
+            drop(requests);
+            state.lock().unwrap().sessions.clear();
+            clear_api_env();
+        });
+    }
+
+    #[test]
+    fn restore_existing_replaced_uid_adopts_assistant_notice_without_new_claim() {
+        with_temp_home(|| {
+            let wt = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap().join("restore-replaced");
+            std::fs::create_dir_all(&wt).unwrap();
+            let uid = "ts-bbbbbbbbbbbbbbbb-7";
+            let stub = spawn_routed_stub(move |method, path, _body| match (method, path) {
+                ("POST", "/org/occupancy/observe") => (200, format!(r#"{{"occupancies":{{"{uid}":{{"member_id":"mem-replaced","acting_as":"assistant","occupancy_id":8,"occupancy_generation":2,"notice":"Your main session was replaced"}}}}}}"#)),
+                _ => (404, r#"{"detail":"unexpected"}"#.into()),
+            });
+            set_api_env(stub.port);
+            let state = make_state_arc();
+            crate::capabilities::record_boot(crate::capabilities::current_epoch(&state.lock().unwrap()));
+            crate::messaging::startup::open_for_test(&state).expect("messaging identity");
+            let mut entry = me(uid, "codex");
+            let mut org = cm_holder_proto::org::OrgObject::new();
+            org.insert("member_id".into(), json!("mem-replaced"));
+            org.insert("acting_as".into(), json!("main"));
+            org.insert("occupancy_id".into(), json!(7));
+            org.insert("occupancy_generation".into(), json!(1));
+            entry.org = Some(org);
+            let mut ws = crate::manifest::ManifestWorkspace::default();
+            ws.id = "ws-replaced".into(); ws.worktree_path = Some(wt.clone()); ws.sessions = vec![entry.clone()];
+            state.lock().unwrap().workspaces.insert("ws-replaced".into(), ws);
+            recovery_test_restore_program(true);
+            let _ = restore_one_session_launch(&state, "ws-replaced", &wt, &entry, None, false)
+                .expect("replacement restore proceeds as assistant");
+            recovery_test_restore_program(false);
+            let s = state.lock().unwrap();
+            let restored = s.sessions[uid].org.as_ref().unwrap();
+            assert_eq!(restored["acting_as"], "assistant");
+            assert!(restored["occupancy_notice"].as_str().unwrap().contains("replaced"));
+            assert!(crate::occupancy::snapshot(&s, None).is_empty());
+            drop(s);
+            state.lock().unwrap().sessions.clear();
+            clear_api_env();
+        });
     }
 
     /// DESIGN_SEAMLESS_RESTART phase 4g (audit gap 2):

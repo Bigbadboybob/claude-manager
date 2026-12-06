@@ -221,6 +221,8 @@ class OccupancyReleaseBody(_Strict):
     actor: AttributedActor
     daemon_id: Short
     session_uid: Short
+    occupancy_id: int | None = Field(default=None, ge=1)
+    occupancy_generation: int | None = Field(default=None, ge=0, le=2**31 - 1)
     reason: Annotated[str, Field(min_length=1, max_length=500)]
     request_id: RequestId
 
@@ -437,6 +439,8 @@ async def observe_occupancy(body: OccupancyObserveBody, request: Request):
 async def release_occupancy(body: OccupancyReleaseBody, request: Request):
     return await _call(occupancy.release(_pool(request), body.actor.model_dump(exclude_unset=True),
                                          daemon_id=body.daemon_id, session_uid=body.session_uid,
+                                         occupancy_id=body.occupancy_id,
+                                         occupancy_generation=body.occupancy_generation,
                                          reason=body.reason, request_id=body.request_id))
 
 

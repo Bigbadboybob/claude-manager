@@ -103,12 +103,33 @@ async def claim(pool, actor, ref, *, daemon_id, session_uid, workspace_id,
         stored = await conn.fetchrow("SELECT * FROM occupancy_claims WHERE daemon_id=$1 AND request_id=$2",
                                     daemon_id, request_id)
         if stored:
-            if stored["actor_pid"] != actor["pid"] or stored["request"] != request:
+            prior_request = dict(stored["request"])
+            same_intent = {k: v for k, v in prior_request.items() if k != "session_uid"} == {
+                k: v for k, v in request.items() if k != "session_uid"}
+            if stored["actor_pid"] != actor["pid"] or not same_intent:
                 raise org_db._err(409, "request_conflict", "occupancy request_id already names a different claim")
             response = stored["response"]
             live = await current(conn, response["member_id"])
-            if not live or live["id"] != response["occupancy_id"]:
+            if live and live["id"] == response["occupancy_id"]:
+                return response
+            if live:
                 raise org_db._err(409, "occupancy_conflict", "the accepted claim has since been replaced")
+            # The process may have crashed after CAS and compensation may have
+            # closed the old row.  Re-admit the same durable fire token at the
+            # same UID instead of minting a second session identity.
+            member = await conn.fetchrow("SELECT * FROM members WHERE id=$1 FOR UPDATE", response["member_id"])
+            if not member:
+                raise org_db._err(404, "not_found", "no claimable member")
+            target = {"pid": f"agent:{daemon_id}:{prior_request['session_uid']}",
+                      "daemon_id": daemon_id, "session_uid": prior_request["session_uid"],
+                      "workspace_id": prior_request.get("workspace_id")}
+            response = await claim_locked(conn, actor, member, target,
+                                          expected_generation=member["occupancy_generation"],
+                                          reason=prior_request["reason"],
+                                          replace=bool(prior_request.get("replace")),
+                                          request_id=request_id)
+            await conn.execute("UPDATE occupancy_claims SET request=$3,response=$4 WHERE daemon_id=$1 AND request_id=$2",
+                               daemon_id, request_id, request, response)
             return response
         member_id = await org_db._resolve_member_id(conn, ref) if ref else None
         if member_id is None and continuous_id:
@@ -139,7 +160,8 @@ async def claim_continuous(pool, actor, *, daemon_id, continuous_id, session_uid
                        expected_generation=None, request_id=request_id, replace=True, reason=reason)
 
 
-async def release(pool, actor, *, daemon_id, session_uid, reason, request_id):
+async def release(pool, actor, *, daemon_id, session_uid, reason, request_id,
+                  occupancy_id=None, occupancy_generation=None):
     async with pool.acquire() as conn, conn.transaction():
         await org_db._lock(conn)
         stored = await org_db._stored_request(conn, request_id, actor, "occupancy.release")
@@ -148,6 +170,10 @@ async def release(pool, actor, *, daemon_id, session_uid, reason, request_id):
         pid = f"agent:{daemon_id}:{session_uid}"
         row = await conn.fetchrow("""SELECT i.*,m.id AS member_id FROM incarnations i
             JOIN members m ON m.id=i.member_id WHERE i.pid=$1 AND i.role='main' AND i.ended_at IS NULL FOR UPDATE""", pid)
+        if row and occupancy_id is not None and row["id"] != occupancy_id:
+            row = None
+        if row and occupancy_generation is not None and row["occupancy_generation"] != occupancy_generation:
+            row = None
         if row:
             await conn.execute("UPDATE incarnations SET ended_at=now(),end_reason=$2 WHERE id=$1", row["id"], f"occupancy:{reason[:180]}")
             await conn.execute("UPDATE org_session_facts SET acting_as='closed' WHERE pid=$1", pid)
@@ -266,6 +292,9 @@ async def observe_locked(conn, daemon_id, sessions):
 async def observe(pool, daemon_id, sessions):
     async with pool.acquire() as conn, conn.transaction():
         await org_db._lock(conn)
+        capable = await conn.fetchval("SELECT $2 = ANY(capabilities) FROM org_daemons WHERE daemon_id=$1", daemon_id, "occupancy_v1")
+        if capable is not True:
+            return {"occupancies": {}}
         return {"occupancies": await observe_locked(conn, daemon_id, sessions)}
 
 

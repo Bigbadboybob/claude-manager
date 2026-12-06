@@ -111,6 +111,20 @@ class OccupancyDb(unittest.IsolatedAsyncioTestCase):
         stale = await self.claim("new", key="stable")
         self.assertEqual(stale.json()["detail"]["code"], "occupancy_conflict")
 
+    async def test_fire_token_retry_after_compensation_reuses_the_original_uid(self):
+        first = await self.claim("retry-uid", key="fire-token-1")
+        self.assertEqual(first.status_code, 200, first.text)
+        old = first.json()
+        released = await self.http.post("/org/occupancy/release", json={
+            "actor": OWNER, "daemon_id": "d1", "session_uid": "retry-uid",
+            "occupancy_id": old["occupancy_id"],
+            "occupancy_generation": old["occupancy_generation"],
+            "reason": "spawn_failed", "request_id": "release-fire-token-1"})
+        self.assertEqual(released.status_code, 200, released.text)
+        retried = await self.claim("minted-after-restart", key="fire-token-1")
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(retried.json()["session_uid"], "retry-uid")
+
     async def test_replaced_main_revives_as_assistant_with_notice_and_no_new_main(self):
         replacement = await self.claim("new")
         self.assertEqual(replacement.status_code, 200, replacement.text)
@@ -210,12 +224,38 @@ class OccupancyDb(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             self.assertIsNone(await conn.fetchval("SELECT pid FROM incarnations WHERE member_id='mem_subject' AND role='main' AND ended_at IS NULL"))
 
+    async def test_release_generation_binding_does_not_close_a_replacement(self):
+        claimed = await self.claim("old-main")
+        self.assertEqual(claimed.status_code, 200, claimed.text)
+        old = claimed.json()
+        replacement = await self.claim("new-main", generation=old["occupancy_generation"])
+        self.assertEqual(replacement.status_code, 200, replacement.text)
+        response = await self.http.post("/org/occupancy/release", json={
+            "actor": OWNER, "daemon_id": "d1", "session_uid": "new-main",
+            "occupancy_id": old["occupancy_id"],
+            "occupancy_generation": old["occupancy_generation"],
+            "reason": "late_spawn_failed", "request_id": "release-old-generation"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(response.json()["released"])
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval(
+                "SELECT session_uid FROM incarnations WHERE member_id='mem_subject' AND role='main' AND ended_at IS NULL"),
+                "new-main")
+
     async def test_old_host_without_occupancy_capability_refuses_claim_without_mutating(self):
         async with self.pool.acquire() as conn:
             await conn.execute("DELETE FROM org_daemons WHERE daemon_id='d1'")
         response = await self.claim("legacy-host")
         self.assertEqual(response.status_code, 409, response.text)
         self.assertEqual(response.json()["detail"]["code"], "occupancy_unsupported")
+
+    async def test_old_host_without_occupancy_capability_makes_no_observation(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM org_daemons WHERE daemon_id='d1'")
+        response = await self.http.post("/org/occupancy/observe", json={
+            "daemon_id": "d1", "sessions": [{"session_uid": "subject", "engine": "codex"}]})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"occupancies": {}})
 
     def test_member_no_checkout_refusal_names_member_and_host(self):
         self.assertEqual(
