@@ -26,8 +26,10 @@ Separately, `max_slots_per_lease` (4), `max_slots_per_session` (8) and
 ### 1. Per-box policy (API, `compute-pool.json`)
 
 A box entry may carry `policy_overrides` with any of `max_slots_per_lease`,
-`max_slots_per_session`, `max_slots_per_team`. Each value must be between 1
-and the box's slot count. An override applies only to leases placed on that
+`max_slots_per_session`, `max_slots_per_team` and `long_max_seconds`. Each
+slot value must be between 1 and the box's slot count. `long_max_seconds`
+must not exceed `absolute_max_seconds` or the node's `max_duration_seconds`.
+Run 4 needs about 18000 s. An override applies only to leases placed on that
 box. A request whose size fits only under an override is placed only on boxes
 that grant it. Unknown keys are refused at load (503 with a clear message, as
 today).
@@ -125,10 +127,51 @@ cm-lease unit-stop   --lease-id ID --name NAME
 5. Record unit name, spec sha and start time in the lease record. Audit
    `unit-start` with the spec sha.
 
-`unit-status` returns `ActiveState`, `SubState`, `ExecMainStatus`, start and
-exit timestamps, and the memory and CPU of each unit in the lease. It never
+`unit-status` returns these systemctl fields for each unit in the lease:
+- LoadState, ActiveState, SubState, Result
+- ExecMainStatus, MainPID
+- MemoryCurrent, MemoryPeak
+- ActiveEnterTimestamp and the exit timestamps
+
+It also returns the unit cgroup's `memory.stat` and `memory.events`. It never
 returns environment. `unit-stop` runs `systemctl stop` on a unit named in the
 record.
+
+### 4a. Run-4 requirements (RL-Lead 17:04Z; EP folded them in 17:08Z)
+
+- **Sealed exec script.** A spec may give `exec_script: {path, sha256}`
+  instead of argv[0]. The path is a regular file in the lease workdir.
+  `unit-start` copies it to a root-owned, read-only staging path under the
+  lease's state dir. It checks the sha on the copy, so the file can't be
+  swapped between check and use, and execs that copy. RL's pre-START checks
+  (pins, LoadState, free memory, checker, mkdirs) live in this one script,
+  which then `exec`s the supervisor. A refusal is a fast non-zero unit exit.
+- **Two units per lease** (run plus memory sampler). Covered by
+  `max_units_per_lease` (default 4). Each unit may name a sub-cpuset of the
+  lease (`allowed_cpus`, a subset of the lease pin) and a smaller `memory_max`
+  and `nice`. It can never exceed the lease slice.
+- **Staging sha-pinned files.** A spec may list
+  `stage: [{src, sha256, dest, mode}]`:
+  - `src` is a regular file in the workdir, not a symlink;
+  - `dest` lies under `output_roots`;
+  - the copy is written as `unit.user` with O_EXCL (never overwriting) and
+    0600/0644 modes only;
+  - the sha is verified after the copy.
+
+  Directories named by `mkdirs` (under `output_roots`, created as
+  `unit.user`) are created first. A spec whose run dir already exists is
+  refused, matching START's own mkdir guard.
+- **Named-file reads.** `cm-lease unit-read --lease-id ID --path P
+  [--max-bytes N]` (agent route, read-only) returns a file under the paths
+  that lease's started units declared in `stage`/`mkdirs`/`stdout`/`stderr`,
+  capped at 4 MiB per call. `unit-read --tar DIR` returns a tar of such a dir
+  (capped at 64 MiB). Paths are resolved with O_NOFOLLOW at each component;
+  nothing outside those trees, nothing else under `output_roots`.
+- **Long lease.** The per-box `long_max_seconds` override above, with the
+  whole box via `max_slots_per_lease`.
+- **No ssh from a lease to other hosts.** PRESTART's vmstat over ssh to the DB
+  host is replaced by a DB-side read in the wrapper (EP 17:08Z), with ZS
+  checking the guard. The class grants no outbound ssh keys.
 
 ### 5. Lifecycle
 
@@ -184,6 +227,34 @@ They route through the lease's `run_prefix` (`ssh lease-<box> sudo -n
   expiry kills it; RuntimeMaxSec is clipped to expiry; the slice's
   AllowedCPUs and MemoryMax are applied inside the unit; status never shows
   env.
+
+## Phase 1: today's minimum (OWNER-RUN4-LATENTS-TODAY-1206)
+
+Target: live on regen2b ~21:00–21:30Z. Phase 1 is the node gate plus per-box
+caps. No API lease class yet.
+
+- **API:** only the per-box `policy_overrides` (§1), including
+  `long_max_seconds`. regen2b gets 44 slots per lease/session/team and
+  18000 s.
+- **Node:** `unit-start`, `unit-status`, `unit-stop` and `unit-read`, with a
+  sealed `exec_script`, `stage`, `mkdirs`, `allowed_cpus`, `memory_max` and
+  `nice` (§4, §4a). The gate is the node config's `unit` section, present on
+  regen2b only. Any lease on that box may start units. Acceptable today
+  because regen2b is single-purpose and whole-box leased; Phase 2 moves the
+  gate to the lease record.
+- **Agent route:** cmlease sudoers on regen2b gains the four `unit-*` verbs.
+  Callers use `ssh lease-regen2b sudo -n /usr/local/bin/cm-lease unit-… `
+  (no MCP tool yet).
+- **Release and expiry** stop units through the slice, unchanged.
+- **Base:** the node change is made on main's `cm-lease`. Before regen2b runs
+  main's `cm-lease`, the implementer confirms it works with the deployed
+  executor and API (167bc287 era).
+
+**Deferred to phase 2:**
+- `lease_class`/`credential` on the lease record and API, and the MCP tools;
+- the class sampler;
+- EP #5044's extras: rows' `systemd-run --user`, a GCS write credential for
+  row 15, cmlease reads on `$BOX_KIT`.
 
 ## Rollout
 
