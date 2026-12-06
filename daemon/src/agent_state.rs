@@ -67,6 +67,14 @@ pub struct Detail {
     pub resumes_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrying: Option<bool>,
+    /// Scheduled CM capacity recovery, in Unix seconds; no PTY notification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_pending_until: Option<f64>,
+    /// One-based native fork attempt and the configured, clamped ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_max_attempts: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_tool: Option<String>,
     /// Positive engine evidence of a visible dialog; absent means unknown.
@@ -788,6 +796,9 @@ pub struct Applied {
 pub type AgentStateCell = Arc<Mutex<StateCell>>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StateCell {
+    /// Rebuilt from recovery policy/receipts each tick, never restored as intent.
+    #[serde(skip)]
+    pub(crate) codex_recovery_pending: Option<crate::codex_recovery::PendingRecovery>,
     #[serde(default)]
     pub antigravity_order: Option<crate::antigravity_provenance::Order>,
     #[serde(default)]
@@ -805,6 +816,7 @@ pub struct StateCell {
 impl StateCell {
     pub fn new(now: f64, child_start_time: Option<u64>) -> Self {
         Self {
+            codex_recovery_pending: None,
             child_start_time,
             antigravity_order: None,
             antigravity_executable: None,
@@ -863,7 +875,8 @@ impl StateCell {
         self.inputs.latest_start = max_time(self.inputs.latest_start, Some(at));
     }
     pub fn recompute(&mut self, now: f64) -> AgentState {
-        let state = derive(&self.inputs, now);
+        let mut state = derive(&self.inputs, now);
+        if let Some(pending) = &self.codex_recovery_pending { pending.annotate(&mut state, now); }
         self.inputs.previous = Some(state.clone());
         state
     }
@@ -1200,6 +1213,9 @@ pub fn current(session: &DaemonSession) -> AgentState {
         .unwrap_or_else(|p| p.into_inner());
     cell.inputs.legacy = legacy;
     cell.inputs.exited = session.last_exit.kernel_set();
+    if cell.codex_recovery_pending.as_ref().is_some_and(|p| !p.matches_transcript(session.transcript_path.as_deref())) {
+        cell.codex_recovery_pending = None;
+    }
     check_presence_binding(&mut cell.inputs, session.transcript_path.as_deref());
     cell.recompute(unix_now())
 }
@@ -1222,11 +1238,18 @@ pub(crate) fn check_presence_binding(inputs: &mut Inputs, transcript: Option<&st
 /// Read-only observation for operator previews: do not update debounce state,
 /// the publisher, or the persisted agent-state cache.
 pub fn read_only(session: &DaemonSession) -> AgentState {
-    let mut inputs = session.agent_state.lock().unwrap_or_else(|p| p.into_inner()).inputs.clone();
+    let (mut inputs, pending) = {
+        let cell = session.agent_state.lock().unwrap_or_else(|p| p.into_inner());
+        (cell.inputs.clone(), cell.codex_recovery_pending.clone()
+            .filter(|p| p.matches_transcript(session.transcript_path.as_deref())))
+    };
     inputs.legacy = legacy(session);
     inputs.exited = session.last_exit.kernel_set();
     check_presence_binding(&mut inputs, session.transcript_path.as_deref());
-    derive(&inputs, unix_now())
+    let now = unix_now();
+    let mut state = derive(&inputs, now);
+    if let Some(pending) = pending { pending.annotate(&mut state, now); }
+    state
 }
 /// The tick is the only publisher. Reports coalesce a latest value per session;
 /// the bounded drain leaves room for unrelated lifecycle diffs in the watcher.

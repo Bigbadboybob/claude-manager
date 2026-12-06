@@ -1,13 +1,13 @@
 # Codex capacity downgrade and manual model switching
 
-Status: rolling-window defaults confirmed by Owner via Swarm-Coord on 2026-12-04 at 21:19Z.
+Status: rolling-window and final-attempt policy updated by Owner via Swarm-Coord on 2026-12-06.
 Base: `e63b7ca12d734cbc167635306c72f5de3584103c` (`origin/main`). Activation follows the approved deployment workflow after validation and merge.
 
 ## Confirmed defaults
 
 | Question | Recommended default |
 |---|---|
-| First downgrade | Fork on the same model by default. Downgrade only when the current capacity failure has **at least two earlier capacity failures in the preceding 600 seconds whose same-model recovery forks were verified**. Successful turns between failures do not reset this window. Keep the existing three-attempt ceiling, rearming, 60/180/600-second backoffs, cancellation and uncertain-write handling. |
+| First downgrade | Fork on the same model by default. Downgrade when the current capacity failure has **at least two earlier capacity failures in the preceding 1800 seconds whose same-model recovery forks were verified**. On the last budget attempt, also downgrade whenever an eligible candidate exists and an earlier verified same-model fork in this episode has failed, even outside the rolling window. Successful turns between failures do not reset the window, but do rearm the episode. Keep the existing three-attempt ceiling, rearming, 20/180/600-second backoffs, cancellation and uncertain-write handling. |
 | Switch mechanism | Native fork with a model override through the CM-owned Codex relay; keep the pane and CM identity. Do not invent an inline `/fork --model` syntax. See transport details below. |
 | Explicit or Owner launch model | No exemption based on the initial `model_source`: the Owner's capacity rule also covers an explicitly selected launch model. A **later manual model choice** is protected, as described below. |
 | Automatic restoration | None. A successful turn rearms the existing recovery budget, but does not restore the old model, reset the session's starting tier, or clear the rolling capacity-failure window. |
@@ -56,12 +56,19 @@ successful-turn rearming and brain restarts. Each entry records `failure_at`,
 the source transcript, and whether its same-model fork was verified by ancestry
 to a new target transcript. Cancelled, uncertain and unsubmitted recoveries do
 not count unless their fork is subsequently verified. The current recovery is
-eligible for a model override only if at least two **earlier** verified entries
-fall within 600 seconds measured back from its own `failure_at`, rather than
+eligible for a rolling-window model override if at least two **earlier** verified entries
+fall within 1800 seconds measured back from its own `failure_at`, rather than
 from the later retry time. Age out older entries when evaluating a new capacity
 failure. Clear the log only after a downgrade is actually confirmed; preserve
 the counted failure times in that receipt to explain the decision. An unavailable
 launcher, refused arm or unconfirmed model change does not clear the window.
+On the last budget attempt, a verified same-model fork into the currently failed
+thread also qualifies for a downgrade even if its failure aged out of the window.
+Persist `capacity_final_attempt_downgrade` so a provably unwritten cancellation
+retains this decision. A successful turn rearms the episode and clears this
+fallback's eligibility; rolling history alone does not make attempt one a final
+retry. Candidate and manual-choice bounds remain unchanged.
+
 The bounds use named constants `CAPACITY_FAILURE_WINDOW_SECS` and
 `CAPACITY_FAILURES_FOR_DOWNGRADE` in `daemon/src/codex_recovery.rs`.
 
@@ -139,7 +146,7 @@ change does not set this flag. Initial explicit spawn models remain eligible.
 Continue notice: "Capacity recovery attempt N/3: model A → B (started on S).
 Conversation retained; this model change persists. Reconcile prior side effects
 before continuing. Window: two earlier verified same-model capacity forks in
-the 600 seconds before this failure (failure times: ...); window cleared after
+the 1800 seconds before this failure (failure times: ...); window cleared after
 the confirmed downgrade." If unchanged, report the counted earlier failures
 and their times, the threshold of two, and the window/floor/Owner-lock/unknown-tier
 or missing-launcher reason. Expose the same facts in `codex_recovery` status.
@@ -157,9 +164,10 @@ target, plus non-test `cargo check --workspace` before merging. Python checks on
 CM hosts remain limited to ruff, py_compile and the pyclosure_git walker; any
 needed Python runtime/integration validation must use a booked build/test box.
 
-Window-policy regressions cover three failures inside ten minutes with
-successful turns between them, three failures spanning eleven minutes, a
-cancelled fork that must not count, persistence across a restart, age measured
+Window-policy regressions cover three failures inside thirty minutes with
+successful turns between them, the UnitLease-Node 17:53/18:12/18:19/18:31 timeline,
+a last-attempt downgrade after older failures age out, a cancelled last attempt
+retaining its downgrade decision, a cancelled fork that must not count, persistence across a restart, age measured
 from failure time instead of delayed retry time, and the existing ladder/floor
 and manual-choice guards. These rules do not add retries: the thirty-second
 unbound-fork stop and never-replay policy remain in place.

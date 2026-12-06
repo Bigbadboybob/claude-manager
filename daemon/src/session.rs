@@ -3246,6 +3246,11 @@ impl InputHandle {
         Ok(true)
     }
 
+    /// Publish recovery intent through engine state, without touching the PTY.
+    pub(crate) fn set_codex_recovery_pending(&self, pending: Option<crate::codex_recovery::PendingRecovery>) {
+        self.agent_state.lock().unwrap_or_else(|p| p.into_inner()).codex_recovery_pending = pending;
+    }
+
     /// One native recovery command, serialized against human/agent PTY input.
     /// Never clear a composer or retry Enter. The caller has checked the live
     /// screen; recheck its cursor and the failed turn immediately before typing.
@@ -3258,7 +3263,8 @@ impl InputHandle {
         enter: &[u8],
         screen_unchanged: impl Fn() -> bool,
         before_write: impl FnOnce() -> std::io::Result<bool>,
-    ) -> std::io::Result<bool> {
+    ) -> std::io::Result<crate::codex_recovery::ForkWriteOutcome> {
+        use crate::codex_recovery::{CancelCause, ForkWriteOutcome::{Cancelled, Submitted}};
         let _unit = crate::writer_gate::unit_permit();
         let gate = self.session_uid.as_deref().map(crate::continuous::retirement::gate);
         let _fence = gate.as_ref().map(|g| g.read().unwrap_or_else(|p| p.into_inner()));
@@ -3266,13 +3272,24 @@ impl InputHandle {
         let mut writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         let typed = *self.last_operator_input_at.lock().unwrap_or_else(|p| p.into_inner());
         let input = *self.last_input_at.lock().unwrap_or_else(|p| p.into_inner());
-        if typed.is_some_and(|t| t >= captured || input.is_none_or(|i| t > i))
-            || input.is_some_and(|t| t >= captured)
-            || !screen_unchanged()
-        {
-            return Ok(false);
+        if typed.is_some_and(|t| t >= captured) {
+            return Ok(Cancelled(CancelCause::OperatorTypedAfterCapture));
         }
-        if !before_write()? || !screen_unchanged() { return Ok(false); }
+        if input.is_some_and(|t| t >= captured) {
+            return Ok(Cancelled(CancelCause::InputAfterCapture));
+        }
+        // An old operator key can outlive last_input_at (send_key does not
+        // stamp submissions). The caller has verified an empty live composer,
+        // so stale typing is not evidence of an unsent draft. Still fence
+        // recent typing and any input racing that screen capture.
+        if typed.is_some_and(|t| input.is_none_or(|i| t > i)
+            && t.elapsed() < std::time::Duration::from_secs(2))
+        {
+            return Ok(Cancelled(CancelCause::TypedAfterLastInput));
+        }
+        if !screen_unchanged() { return Ok(Cancelled(CancelCause::ScreenChanged)); }
+        if !before_write()? { return Ok(Cancelled(CancelCause::BeforeWriteRefused)); }
+        if !screen_unchanged() { return Ok(Cancelled(CancelCause::ScreenChanged)); }
         let token = crate::agent_state::unix_now();
         {
             let mut cell = self.agent_state.lock().unwrap_or_else(|p| p.into_inner());
@@ -3283,7 +3300,7 @@ impl InputHandle {
                     (Some("other" | "serverOverloaded" | "previous_response_not_found"),
                      Some("other" | "serverOverloaded" | "previous_response_not_found")))
             {
-                return Ok(false);
+                return Ok(Cancelled(CancelCause::AgentStateChanged));
             }
             cell.note_command(token);
         }
@@ -3298,7 +3315,7 @@ impl InputHandle {
         stamp_now(&self.last_input_at);
         self.agent_state.lock().unwrap_or_else(|p| p.into_inner())
             .note_submitted(token, crate::agent_state::unix_now());
-        Ok(true)
+        Ok(Submitted)
     }
 
     /// A single guarded resume. `commit` revalidates transcript evidence

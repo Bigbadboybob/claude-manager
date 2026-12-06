@@ -409,11 +409,20 @@ continuous sessions remain excluded: their schedulers own recovery and holds.
 [codex_recovery]
 enabled = true
 max_attempts = 3
-backoff_secs = [60, 180, 600]
+backoff_secs = [20, 180, 600]
 ```
 
-Capacity attempts wait 1, 3, then 10 minutes from the respective failed turn.
+Capacity attempts wait 20, 180, then 600 seconds from the respective failed turn.
 `max_attempts` is clamped to 1–3; config reload applies to new admissions.
+While a capacity retry is scheduled, `agent_state.detail` exposes
+`recovery_pending_until` (Unix seconds), `recovery_attempt` (one-based), and
+`recovery_max_attempts`. These fields describe the same failed turn and disappear
+on manual input/fork, submission, a successful/new turn, or disabled recovery.
+They are available in daemon/MCP session reads and manifest state updates;
+the TUI sidebar shows a compact countdown (for example `↻18s`), and A-i spells
+out the native `/fork` attempt and budget. Missing/expired fields retain the
+existing error badge for older daemons.
+
 Each attempt persists its count before native `/fork`, verifies the new
 transcript's `forked_from_id`, then queues one durable native continue notice
 explaining the provider capacity refusal and retained conversation. Only a
@@ -421,6 +430,18 @@ later failed turn after a verified fork can spend another attempt. A later
 successful completed turn rearms the episode; forks, reconnects, new failures
 and daemon restarts do not reset it. Existing lost-continuation recovery keeps
 its immediate, single-attempt policy.
+
+Capacity downgrade history spans 1800 seconds. Two earlier verified same-model
+capacity forks qualify for an eligible lower model. The last attempt also uses
+an eligible downgrade when an earlier same-model fork in the current episode
+failed, even outside that window. Model floor and later manual-choice protection
+remain in force.
+
+A guard cancellation before any PTY bytes are written is retryable at the next
+backoff step on the same failed turn and consumes no native fork attempt. The
+receipt and daemon log name the cancelling guard. Three cancels on one failure
+stop recovery and alert with that cause. Old cancelled receipts are upgraded on
+read; claimed, submitted and uncertain writes are never replayed.
 
 After the final fork fails again, CM raises one self-scoped Owner alert through
 the same durable queue as `notify_user`, naming the session label, uid, error

@@ -336,7 +336,16 @@ pub(crate) fn badge(v: &AgentStateView, now: f64) -> Option<Badge> {
         Activity::Errored => {
             let kind = v.error_kind.as_deref().unwrap_or("");
             let resumes = detail["resumes_at"].as_f64().filter(|r| *r > now);
-            if is_rate_limit(kind) {
+            if let Some(until) = detail["recovery_pending_until"].as_f64().filter(|at| at.is_finite() && *at > now) {
+                let wait = short_age((until - now).ceil());
+                let attempt = detail["recovery_attempt"].as_u64();
+                let limit = detail["recovery_max_attempts"].as_u64();
+                let full = match attempt.zip(limit).filter(|(a, n)| *a > 0 && a <= n) {
+                    Some((a, n)) => format!("auto-recovery: native /fork attempt {a} of {n} in {wait}"),
+                    None => format!("auto-recovery: native /fork in {wait}"),
+                };
+                (Doing::Retrying, wait, full)
+            } else if is_rate_limit(kind) {
                 let (short, full) = match resumes {
                     Some(r) => (short_age(r - now), format!("rate limited ({kind}), resumes in {}", short_age(r - now))),
                     None => (String::new(), format!("rate limited ({kind}) for {}", short_age(age))),
@@ -590,6 +599,31 @@ mod tests {
         for state in ["idle", "starting", "unknown", "exited", "something-new"] {
             assert_eq!(b(json!({"state": state}), 1000.0), None, "{state}");
         }
+    }
+
+    #[test]
+    fn pending_recovery_badge_counts_down_and_old_daemons_keep_the_error_badge() {
+        let mut state = json!({"state":"errored","since":880.0,"detail":{
+            "error_kind":"serverOverloaded","recovery_pending_until":1018.0,
+            "recovery_attempt":2,"recovery_max_attempts":3}});
+        let pending = b(state.clone(), 1000.0).unwrap();
+        assert_eq!(pending.kind, symbols::Doing::Retrying);
+        assert_eq!(text(&pending), "\u{21bb}18s");
+        assert_eq!(pending.full, "auto-recovery: native /fork attempt 2 of 3 in 18s");
+        assert!(badge_width(&pending) <= BADGE_MAX);
+        assert_eq!(text(&b(state.clone(), 1017.9).unwrap()), "\u{21bb}1s",
+            "a pending recovery never counts down to zero before it is due");
+        assert_eq!(b(state.clone(), 1018.0).unwrap().kind, symbols::Doing::Errored);
+
+        // A partial daemon payload still gives an honest countdown without
+        // inventing an attempt count. Old daemons omit the deadline entirely.
+        state["detail"].as_object_mut().unwrap().remove("recovery_attempt");
+        assert_eq!(b(state.clone(), 1000.0).unwrap().full, "auto-recovery: native /fork in 18s");
+        state["detail"].as_object_mut().unwrap().remove("recovery_pending_until");
+        let legacy = b(state, 1000.0).unwrap();
+        assert_eq!(legacy.kind, symbols::Doing::Errored);
+        assert_eq!(text(&legacy), "\u{2715}");
+        assert!(legacy.full.contains("serverOverloaded"));
     }
 
     /// Owner 2026-10-22: a rate limit reads distinctly, so sessions that
