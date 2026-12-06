@@ -793,6 +793,42 @@ mod tests {
         drop(stream);
     }
 
+    #[test]
+    fn task_object_scope_uses_host_pool_tls_route_and_preserves_item_mode_on_outage() {
+        use cm_daemon::control::{wire, protocol::Response};
+        use crate::{hosts::{HostConfig, HostTransport, HostsConfig, HostId}, host_pool::HostPool};
+        let _guard = crate::test_support::home_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let (cert, key, fp) = generate_cert_pair(tmp.path());
+        let server = TestServer::bind(&cert, &key, "token".into());
+        let addr = server.local_addr();
+        let config = server.config.clone();
+        let listener = server.listener;
+        let thread = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut stream = rustls::StreamOwned::new(ServerConnection::new(config).unwrap(), tcp);
+            let auth = wire::read_request(&mut stream).unwrap().unwrap();
+            cm_daemon::control::tls::validate_auth_hello(&auth, "token").unwrap();
+            wire::write_response(&mut stream, &Response::ok(auth.id, serde_json::json!({}))).unwrap();
+            let request = wire::read_request(&mut stream).unwrap().unwrap();
+            assert_eq!(request.method, "task.object_scope_check");
+            assert_eq!(request.params["caller_uid"], "caller");
+            wire::write_response(&mut stream, &Response::ok(request.id, serde_json::json!({
+                "daemon_id":"tls-brain","task_object_scope":"item","allowed":false
+            }))).unwrap();
+        });
+        let _env = guard_auth_env("CM_TASK_SCOPE_TLS_TEST", Some("token"));
+        let pool = HostPool::from_config(&HostsConfig { hosts:vec![HostConfig {
+            id:HostId::local(), default:true, operator_token:None, operator_token_file:None,
+            transport:HostTransport::TcpTls { addr:addr.to_string(),
+                tls_fingerprint:fp.iter().map(|b| format!("{b:02x}")).collect(), auth_env:"CM_TASK_SCOPE_TLS_TEST".into() },
+        }]}).unwrap();
+        assert_eq!(pool.task_object_scope(&HostId::local(), "caller", "foreign", true).unwrap().unwrap()["allowed"], false);
+        thread.join().unwrap();
+        assert!(pool.task_object_scope(&HostId::local(), "caller", "foreign", true).unwrap_err().to_string().contains("authorization check unavailable"));
+    }
+
     /// T_g3h_fingerprint_mismatch_clear_error — when the
     /// configured fingerprint doesn't match the server's cert,
     /// the dial surfaces a CLEAR error (not a generic "TCP

@@ -4878,6 +4878,7 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         "messaging_sync": messaging_sync,
         "messaging_sync_state": messaging_sync_state,
         "owner_notifications": state.owner_notifications.health(),
+        "task_object_scope_audit": state.task_object_audit.health(),
         "sessions": total,
         "sessions_with_transcript": with_transcript,
         "sessions_by_state": sessions_by_state,
@@ -20684,25 +20685,9 @@ pub fn set_subtask_status(
     }
     let (target_task_id, api_url_cfg, api_token_cfg): (String, String, String) = {
         let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        let cuid = caller_uid.ok_or((
-            ErrorCode::Unauthorized,
-            "set_subtask_status is callable only by Session callers".into(),
-        ))?;
-        let caller = state.sessions.get(cuid).ok_or((
-            ErrorCode::Unauthorized,
-            format!("caller session '{}' not in daemon registry", cuid),
-        ))?;
-        let own = caller.task_id.clone().ok_or((
-            ErrorCode::Unauthorized,
-            "taskless caller cannot set a task status; use propose_task for top-level tasks".into(),
-        ))?;
-        let target = p.task_id.clone().unwrap_or_else(|| own.clone());
-        if !crate::control::auth::task_in_scope(&state, &target, &own) {
-            return Err((
-                ErrorCode::Unauthorized,
-                format!("task {} is not the caller's task or a descendant", target),
-            ));
-        }
+        let target = crate::items::task_object_scope::native_authorize(
+            &state, caller_uid, "set_subtask_status", p.task_id.as_deref(), None,
+        )?;
         (
             target,
             state.config.api_url.clone(),
@@ -20807,45 +20792,9 @@ pub fn update_task(
     }
     let (target_task_id, api_url_cfg, api_token_cfg): (String, String, String) = {
         let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        let cuid = caller_uid.ok_or((
-            ErrorCode::Unauthorized,
-            "update_task is callable only by Session callers".into(),
-        ))?;
-        let caller = state.sessions.get(cuid).ok_or((
-            ErrorCode::Unauthorized,
-            format!("caller session '{}' not in daemon registry", cuid),
-        ))?;
-        let own = caller.task_id.clone().ok_or((
-            ErrorCode::Unauthorized,
-            "taskless caller cannot update a task; use propose_task for top-level tasks".into(),
-        ))?;
-        let target = params
-            .get("task_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| own.clone());
-        if !crate::control::auth::task_in_scope(&state, &target, &own) {
-            return Err((
-                ErrorCode::Unauthorized,
-                format!("task {} is not the caller's task or a descendant", target),
-            ));
-        }
-        // A reparent must land inside the caller's tree too: otherwise it
-        // could hang its tasks under someone else's, and (with the target
-        // check alone) the move is the only scope-crossing write update_task
-        // allows. Detaching (null) makes the task top-level, which takes it
-        // out of the caller's tree rather than widening it.
-        if let Some(new_parent) = fields.get("parent_task_id").and_then(|v| v.as_str()) {
-            if !caller.global_perms && !crate::control::auth::task_in_scope(&state, new_parent, &own) {
-                return Err((
-                    ErrorCode::Unauthorized,
-                    format!(
-                        "update_task: new parent {new_parent} is not the caller's task or a descendant; \
-                         a task can only be moved within your own tree"
-                    ),
-                ));
-            }
-        }
+        let target = crate::items::task_object_scope::native_authorize(
+            &state, caller_uid, "update_task", params.get("task_id").and_then(Value::as_str), fields.get("parent_task_id").and_then(Value::as_str),
+        )?;
         (
             target,
             state.config.api_url.clone(),
@@ -20919,7 +20868,17 @@ pub fn task_scope_check(
             (id.clone(), Value::Bool(ok))
         })
         .collect();
-    Ok(json!({ "global": caller.global_perms, "in_scope": in_scope }))
+    // The MCP's historical headless reparent preflight can refuse before
+    // update_task reaches its native handler. Observe that denial too. In
+    // item mode the preflight defers to the actual handler, which logs once.
+    if params["task_object_preflight"] == true && ids.len() == 2
+        && state.config.task_object_scope == crate::config::TaskObjectScope::Shadow
+        && in_scope.values().any(|v| v == false) {
+        let _ = crate::items::task_object_scope::authorize(&state, cuid, "update_task", "native",
+            Some(&ids[0]), Some((&ids[1], in_scope[&ids[1]] == true)), in_scope[&ids[0]] == true,
+            Err((ErrorCode::Unauthorized, "legacy reparent preflight refused".into())));
+    }
+    Ok(json!({ "global": caller.global_perms, "in_scope": in_scope, "task_object_scope": state.config.task_object_scope }))
 }
 
 /// Read the daemon's planning-API creds from config (shared by the
@@ -22427,29 +22386,11 @@ pub fn mark_subtask_done(
     let p: MarkSubtaskDoneParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("mark_subtask_done params: {}", e)))?;
 
-    // Auth: a LIVE Session caller that is the target task itself or an ancestor
-    // (the parent orchestrator marking its child done). Operator frames are
-    // rejected here — they go through `operator_mark_subtask_done` instead.
     {
         let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        let cuid = caller_uid.ok_or((
-            ErrorCode::Unauthorized,
-            "mark_subtask_done is callable only by Session callers".into(),
-        ))?;
-        let caller = state.sessions.get(cuid).ok_or((
-            ErrorCode::Unauthorized,
-            format!("caller session '{}' not in daemon registry", cuid),
-        ))?;
-        let own = caller.task_id.as_deref().ok_or((
-            ErrorCode::Unauthorized,
-            "taskless caller cannot mark subtasks done".into(),
-        ))?;
-        if !crate::control::auth::task_in_scope(&state, &p.task_id, own) {
-            return Err((
-                ErrorCode::Unauthorized,
-                format!("task {} is not the caller's task or a descendant", p.task_id),
-            ));
-        }
+        crate::items::task_object_scope::native_authorize(
+            &state, caller_uid, "mark_subtask_done", Some(&p.task_id), None,
+        )?;
     }
 
     let killer = caller_uid.unwrap_or(OPERATOR_KILLER).to_string();
@@ -25017,6 +24958,7 @@ mod tests {
             );
             s.config = crate::config::DaemonConfig {
                 session_scope: crate::config::SessionScope::TaskTree,
+                task_object_scope: Default::default(),
                 claude_limit_recovery: true,
                 codex_recovery: Default::default(),
                 claude_limit_menu_clear: true,
@@ -27729,6 +27671,26 @@ while True:
             reload_config(&state).unwrap();
             assert_eq!(state.lock().unwrap().config.memory.trim_interval_secs, 2);
             assert_eq!(state.lock().unwrap().config.memory.trim_min_free_bytes, 1 << 30);
+        });
+    }
+
+    #[test]
+    fn task_object_scope_reload_applies_all_modes_without_restart() {
+        with_temp_home(|| {
+            let state = make_state_arc();
+            let path = crate::config::default_config_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            for (name, expected) in [("item", crate::config::TaskObjectScope::Item),
+                ("task_tree", crate::config::TaskObjectScope::TaskTree),
+                ("shadow", crate::config::TaskObjectScope::Shadow)] {
+                std::fs::write(&path, format!("task_object_scope = \"{name}\"\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let result = reload_config(&state).unwrap();
+                assert!(result["changed"].as_array().unwrap().iter().any(|k| k == "task_object_scope"));
+                assert_eq!(result["requires_restart"], json!([]));
+                assert_eq!(state.lock().unwrap().config.task_object_scope, expected);
+            }
         });
     }
 
@@ -40647,6 +40609,60 @@ while True:
             let err = over.error.expect("over the cap is refused");
             assert_eq!(err.code, ErrorCode::InvalidParams);
             assert!(err.message.contains("at most 64"), "{}", err.message);
+            kill_all_sessions(&state);
+        });
+    }
+
+    #[test]
+    fn task_object_scope_dispatch_shadows_then_enforces_all_three_handlers() {
+        with_home_and_repo("itemauth", |_home, _name| {
+            use cm_holder_proto::session_scope::{Member, Role, Session, session_key};
+            let state = make_state_arc();
+            seed_tasked_caller(&state, "caller", "ws", "own");
+            let stub = spawn_routed_stub(|_, _, _| (200,
+                r#"{"id":"foreign","status":"running","worktree_mode":"inherit"}"#.into()));
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "test".into();
+                s.config.session_scope = crate::config::SessionScope::ManagerChain;
+                s.session_scope_cache.daemon_id = "host".into();
+                s.session_scope_cache.graph.members.insert("member".into(), Member {
+                    org_id:"org".into(), manager:None, active:true,
+                });
+                s.session_scope_cache.graph.sessions.insert(session_key("host", "caller"), Session {
+                    member:"member".into(), role:Role::Main, spawned_by:None,
+                });
+                s.session_scope_cache.task_objects = crate::items::task_object_scope::Snapshot::parse(&json!({"schema":1,"items":[{
+                    "id":1,"task_id":"foreign","board":"board","n":1,
+                    "holders":[{"pid":"agent:old:old","member_id":"member","role":"owner"}],
+                    "admin_pids":[],"admin_members":[]
+                }]}));
+            }
+            let calls = [
+                ("update_task", json!({"task_id":"foreign","fields":{"name":"new"}})),
+                ("set_subtask_status", json!({"task_id":"foreign","status":"blocked"})),
+                ("mark_subtask_done", json!({"task_id":"foreign","close_worktree":false})),
+            ];
+            for (method, params) in &calls {
+                let response = scope_call(&state, "caller", method, params.clone());
+                assert!(refused_out_of_scope(&response), "{method}: {response:?}");
+                assert_eq!(response.error.unwrap().message, "task foreign is not the caller's task or a descendant");
+            }
+            assert!(stub.requests.lock().unwrap().is_empty(), "shadow denial never calls API");
+            state.lock().unwrap().config.task_object_scope = crate::config::TaskObjectScope::Item;
+            for (method, params) in &calls {
+                let response = scope_call(&state, "caller", method, params.clone());
+                assert!(response.ok, "{method}: {response:?}");
+            }
+            assert_eq!(stub.requests.lock().unwrap().iter().filter(|r| r.method == "PATCH").count(), 3);
+            // Auth-only direct writes historically allow non-reparent targets;
+            // the RPC returns the full decision, not a transport error.
+            state.lock().unwrap().session_scope_cache.task_objects.as_mut().unwrap().items[0].holders.clear();
+            let direct = || scope_call(&state, "caller", "task.object_scope_check", json!({"task_id":"foreign"}));
+            assert_eq!(direct().result.unwrap()["allowed"], false);
+            state.lock().unwrap().config.task_object_scope = crate::config::TaskObjectScope::Shadow;
+            assert_eq!(direct().result.unwrap()["allowed"], true);
             kill_all_sessions(&state);
         });
     }

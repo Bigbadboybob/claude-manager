@@ -1453,6 +1453,7 @@ fn spawn_deploy_thread(
                 guard.abort();
                 return;
             }
+            let _audit_drain = crate::items::task_object_audit::checkpoint(&state);
             crate::messaging::startup::checkpoint_for_restart(&state);
             // Byte + prompt quiescence (the doc's planned-restart
             // zero-loss guarantee): reader gate (no bytes die on
