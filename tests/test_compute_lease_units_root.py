@@ -386,6 +386,7 @@ n.main()
             rotated.rename(self.credential)
 
     def test_stopped_and_chatty_helpers_are_bounded(self):
+        ident, work, _row, _cpus = self.new_lease(600)
         old_code, old_timeout = node.UNIT_IO, node.UNIT_IO_TIMEOUT
         old_cap = node.UNIT_HELPER_OUTPUT_CAP
         try:
@@ -393,12 +394,32 @@ n.main()
             node.UNIT_IO_TIMEOUT = 1
             start = time.monotonic()
             with self.assertRaisesRegex(node.Refused, 'hard timeout'):
-                node.unit_io('cmlease', {'op': 'read', 'path': '/does-not-matter', 'limit': 32})
+                node.unit_io('cmlease', {'op': 'read', 'path': '/does-not-matter', 'limit': 32},
+                             scope_slice=node.unit(ident))
             self.assertLess(time.monotonic() - start, 5)
             node.UNIT_IO = "import os; os.write(1, b'x' * 4096)"
             node.UNIT_HELPER_OUTPUT_CAP = 128
             with self.assertRaisesRegex(node.Refused, 'byte cap'):
-                node.unit_io('cmlease', {'op': 'read', 'path': '/does-not-matter', 'limit': 128})
+                node.unit_io('cmlease', {'op': 'read', 'path': '/does-not-matter', 'limit': 128},
+                             scope_slice=node.unit(ident))
+            node.UNIT_HELPER_OUTPUT_CAP = old_cap
+            node.UNIT_IO_TIMEOUT = 3
+            node.UNIT_IO = "import pathlib; print(pathlib.Path('/proc/self/cgroup').read_text())"
+            cgroup = node.unit_io('cmlease', {'op': 'read', 'path': '/does-not-matter', 'limit': 4096},
+                                  scope_slice=node.unit(ident)).decode()
+            self.assertIn(node.unit(ident), cgroup)
+            self.assertIn('cmlease-helper-', cgroup)
+            # A process that escapes the original process group stays in the
+            # helper's bounded scope and must die when that scope is stopped.
+            pidfile = work / 'escaped-helper-child'
+            node.UNIT_IO = ("import os,subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c',"
+                            "'import os,time; os.setsid(); time.sleep(600)']); "
+                            "open(%r,'w').write(str(p.pid)); time.sleep(600)" % str(pidfile))
+            node.UNIT_IO_TIMEOUT = 1
+            with self.assertRaisesRegex(node.Refused, 'hard timeout'):
+                node.unit_io('cmlease', {'op': 'read', 'path': '/does-not-matter', 'limit': 32},
+                             scope_slice=node.unit(ident))
+            self.assert_dead(int(pidfile.read_text()))
         finally:
             node.UNIT_IO, node.UNIT_IO_TIMEOUT = old_code, old_timeout
             node.UNIT_HELPER_OUTPUT_CAP = old_cap
@@ -424,7 +445,7 @@ n.UNIT_IO='import os,signal; os.kill(os.getpid(),signal.SIGSTOP)'
 real=subprocess.Popen
 def capture(argv,**kwargs):
     process=real(argv,**kwargs)
-    if argv[0] == '/usr/bin/prlimit': pathlib.Path(%r).write_text(str(process.pid))
+    if argv[0] == '/usr/bin/systemd-run' and '--scope' in argv: pathlib.Path(%r).write_text(str(process.pid))
     return process
 subprocess.Popen=capture
 sys.argv=['cm-lease','unit-start','--lease-id',%r,'--spec',%r,'--spec-sha256','0'*64]

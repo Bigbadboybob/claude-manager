@@ -61,6 +61,7 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(node, 'check_path_ancestors', lambda *args: None)
     monkeypatch.setattr(node, 'check_credential_ancestors', lambda *args: None)
     monkeypatch.setattr(node, 'check_output_root_parents', lambda *args: None)
+    monkeypatch.setattr(node, 'stop_helper_scope', lambda scope: None)
     monkeypatch.setattr(node, 'validate_output_location', lambda path: None)
     row = {'lease_id': LEASE, 'configured': True, 'expires': 2000, 'workdir': str(lease_work),
                'user': 'lease-user', 'owner': 'agent:test', 'pin': '2,3,10,11', 'mem_gb': 8, 'slots': 2, 'slice': node.unit(LEASE)}
@@ -74,7 +75,8 @@ def context(tmp_path, monkeypatch):
                       'mkdirs': [str(out / 'run')],
                       'stdout': str(out / 'stdout'), 'stderr': str(out / 'stderr'), 'runtime_max_seconds': 5000}
     calls, users = [], []
-    def local_io(user, request, pass_fds=(), deadline=None):
+    def local_io(user, request, pass_fds=(), deadline=None, scope_slice=None):
+        assert scope_slice == node.unit(LEASE)
         users.append((user, copy.deepcopy(request)))
         # Execute precisely the production payload, retaining descriptor transfer.
         result = REAL_SUBPROCESS_RUN(['/usr/bin/python3', '-I', '-c', node.UNIT_IO, *map(str, pass_fds)],
@@ -536,11 +538,15 @@ def test_unit_io_drops_privileges_and_hides_payload_on_error(monkeypatch):
         return REAL_POPEN(['/usr/bin/python3', '-c',
                            "import sys; sys.stderr.write('RuntimeError: safe reason\\n'); sys.exit(1)"], **kwargs)
     monkeypatch.setattr(node.subprocess, 'Popen', failed)
+    monkeypatch.setattr(node, 'stop_helper_scope', lambda scope: None)
     with pytest.raises(node.Refused, match='safe reason') as error:
-        REAL_IO('unit-user', {'op': 'stage', 'data': 'private file bytes'})
+        REAL_IO('unit-user', {'op': 'stage', 'data': 'private file bytes'}, scope_slice=node.unit(LEASE))
     pos = calls[0][0].index('/usr/sbin/runuser')
     assert calls[0][0][pos:pos + 5] == ['/usr/sbin/runuser', '-u', 'unit-user', '--', '/usr/bin/python3']
-    assert calls[0][0][0] == '/usr/bin/prlimit'
+    assert calls[0][0][0] == '/usr/bin/systemd-run'
+    assert '--property=MemoryMax=' + str(node.UNIT_HELPER_MEMORY) in calls[0][0]
+    assert '--property=TasksMax=' + str(node.UNIT_HELPER_TASKS) in calls[0][0]
+    assert '--slice=' + node.unit(LEASE) in calls[0][0]
     assert calls[0][1]['start_new_session'] is True
     assert 'private file bytes' not in str(error.value)
 
@@ -635,7 +641,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
 ''' % (str(c.out), str(victim), access, str(victim), access, str(c.out))
     monkeypatch.setattr(node, 'UNIT_IO', code)
     with pytest.raises(node.Refused, match='already be writable'):
-        node.unit_outputs('unit-user', c.definition)
+        node.unit_outputs('unit-user', c.definition, scope_slice=node.unit(LEASE))
     assert victim.read_text() == 'keep'
 
 
@@ -654,8 +660,8 @@ def test_stopped_helpers_are_killed_on_hard_deadline(context, monkeypatch, actio
     monkeypatch.setattr(node, 'UNIT_IO_TIMEOUT', .2)
     monkeypatch.setattr(node, 'UNIT_OUTPUT_TIMEOUT', .2)
     with pytest.raises(node.Refused, match='hard timeout'):
-        if action == 'io': REAL_IO('unit-user', {'op': 'read', 'path': str(c.work / 'start.sh'), 'limit': 1024})
-        else: node.unit_outputs('unit-user', c.definition)
+        if action == 'io': REAL_IO('unit-user', {'op': 'read', 'path': str(c.work / 'start.sh'), 'limit': 1024}, scope_slice=node.unit(LEASE))
+        else: node.unit_outputs('unit-user', c.definition, scope_slice=node.unit(LEASE))
     assert processes[0].returncode == -signal.SIGKILL
 
 
@@ -806,14 +812,14 @@ def test_parent_limits_chatty_helper_output(context, monkeypatch, which):
     monkeypatch.setattr(node, 'UNIT_HELPER_OUTPUT_CAP', 128)
     monkeypatch.setattr(node, 'UNIT_HELPER_STDERR_CAP', 128)
     with pytest.raises(node.Refused, match='byte cap'):
-        REAL_IO('unit-user', {'op': 'read', 'path': str(context.work / 'start.sh'), 'limit': 128})
+        REAL_IO('unit-user', {'op': 'read', 'path': str(context.work / 'start.sh'), 'limit': 128}, scope_slice=node.unit(LEASE))
 
 
 def test_large_stdin_to_stopped_helper_times_out(context, monkeypatch):
     monkeypatch.setattr(node, 'UNIT_IO', 'import os,signal; os.kill(os.getpid(), signal.SIGSTOP)')
     monkeypatch.setattr(node, 'UNIT_IO_TIMEOUT', .2)
     with pytest.raises(node.Refused, match='hard timeout'):
-        REAL_IO('unit-user', {'op': 'stage', 'data': 'x' * 500000})
+        REAL_IO('unit-user', {'op': 'stage', 'data': 'x' * 500000}, scope_slice=node.unit(LEASE))
 
 
 def test_stage_count_and_aggregate_limits(context, monkeypatch):
@@ -876,6 +882,19 @@ def test_sudo_policy_is_interpreted_by_sudo_and_fails_closed(monkeypatch):
     monkeypatch.setattr(node.subprocess, 'run', lambda *args, **kwargs:
                         SimpleNamespace(returncode=1, stdout='', stderr='policy unavailable'))
     with pytest.raises(node.Refused, match='cannot verify'): node.user_has_nopasswd_sudo('cmunit', {'safe'})
+
+
+def test_helper_scope_is_bounded_and_requires_a_lease():
+    scope, argv = node.helper_command('unit-user', node.unit(LEASE), [])
+    assert scope.startswith('cmlease-helper-') and scope.endswith('.scope')
+    assert '--slice=' + node.unit(LEASE) in argv
+    assert '--property=MemoryMax=' + str(node.UNIT_HELPER_MEMORY) in argv
+    assert '--property=TasksMax=' + str(node.UNIT_HELPER_TASKS) in argv
+    assert '--property=CPUQuota=200%' in argv
+    assert '--property=MemorySwapMax=0' in argv
+    for invalid in (None, '', 'system.slice', '../other.slice'):
+        with pytest.raises(node.Refused, match='exact lease slice'):
+            node.helper_command('unit-user', invalid, [])
 
 
 def test_reap_only_cleans_orphan_mounts_after_probe(context, monkeypatch):

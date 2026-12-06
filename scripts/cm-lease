@@ -52,6 +52,7 @@ UNIT_MAX_TAR_ENTRIES = 10000
 UNIT_MAX_TAR_DEPTH = 32
 UNIT_START_TIMEOUT = 120
 UNIT_HELPER_MEMORY = 512 * 1024 ** 2
+UNIT_HELPER_TASKS = 32
 # Deliberate fail-closed guard until the root integration gate passes.
 UNIT_START_ENABLED = False
 SYS_OPEN_TREE = 428
@@ -377,7 +378,9 @@ def validate_output_location(path):
 UNIT_IO = r'''
 import array, hashlib, io, json, os, socket, stat, sys, tarfile
 request = json.loads(sys.argv[2]) if len(sys.argv) > 2 else json.load(sys.stdin)
-flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# O_PATH permits search-only ancestors while pinning each component. Final
+# directory reads still require permissions when scandir/fchmod are used.
+flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
 def directory(path):
     fd = os.open('/', flags)
     try:
@@ -438,7 +441,7 @@ elif op == 'prepare':
         fd, name = parent(path)
         try:
             os.mkdir(name, mode=0o750, dir_fd=fd)
-            child = os.open(name, flags, dir_fd=fd)
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             try: os.fchmod(child, 0o750)
             finally: os.close(child)
         finally: os.close(fd)
@@ -508,6 +511,16 @@ else: raise RuntimeError('unknown file operation')
 '''
 
 
+def stop_helper_scope(scope):
+    # A helper controlled by its UID may fork and create a new process group.
+    # Stopping its bounded cgroup also kills those descendants.
+    try:
+        subprocess.run(['/usr/bin/systemctl', 'stop', scope], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # still confined to the lease slice and the fixed resource cap
+
+
 def kill_unit_helper(process):
     # Helpers get a private process group, including runuser's Python child.
     # SIGKILL also terminates a helper SIGSTOPped by the shared user.
@@ -515,17 +528,32 @@ def kill_unit_helper(process):
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    stop_helper_scope(process._cm_scope)
     try:
         process.wait(timeout=1)
     except subprocess.TimeoutExpired:
         pass  # a stuck kernel I/O wait must not keep the node lock indefinitely
 
 
-def unit_io(user, request, pass_fds=(), deadline=None):
-    process = subprocess.Popen(['/usr/bin/prlimit', '--as=' + str(UNIT_HELPER_MEMORY), '--cpu=35', '--',
-                                '/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
-                                UNIT_IO, *map(str, pass_fds)], pass_fds=pass_fds, start_new_session=True,
+def helper_command(user, scope_slice, extra):
+    if not re.fullmatch(r'cmlease-[0-9a-f]{32}\.slice', scope_slice or ''):
+        raise Refused('unit helper requires the exact lease slice')
+    scope = 'cmlease-helper-' + uuid.uuid4().hex + '.scope'
+    command = ['/usr/bin/systemd-run', '--quiet', '--scope', '--unit=' + scope, '--slice=' + scope_slice,
+               '--property=MemoryMax=' + str(UNIT_HELPER_MEMORY), '--property=MemorySwapMax=0',
+               '--property=TasksMax=' + str(UNIT_HELPER_TASKS), '--property=CPUQuota=200%',
+               '--property=TimeoutStopSec=2s',
+               '--property=CollectMode=inactive-or-failed', '--',
+               '/usr/bin/prlimit', '--as=' + str(UNIT_HELPER_MEMORY), '--cpu=35', '--',
+               '/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c', UNIT_IO, *extra]
+    return scope, command
+
+
+def unit_io(user, request, pass_fds=(), deadline=None, scope_slice=None):
+    scope, command = helper_command(user, scope_slice, list(map(str, pass_fds)))
+    process = subprocess.Popen(command, pass_fds=pass_fds, start_new_session=True,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process._cm_scope = scope
     selector = selectors.DefaultSelector()
     try:
         payload = memoryview(json.dumps(request).encode())
@@ -577,6 +605,8 @@ def unit_io(user, request, pass_fds=(), deadline=None):
         selector.close()
         if process.poll() is None:
             kill_unit_helper(process)
+        else:
+            stop_helper_scope(scope)
         try: process.stdin.close()
         except (OSError, ValueError): pass
         for stream in (process.stdin, process.stdout, process.stderr):
@@ -584,19 +614,19 @@ def unit_io(user, request, pass_fds=(), deadline=None):
                 stream.close()
 
 
-def unit_outputs(user, spec, deadline=None):
+def unit_outputs(user, spec, deadline=None, scope_slice=None):
     sender, receiver = socket.socketpair()
     process = None
     fds = []
     try:
-        process = subprocess.Popen(['/usr/bin/prlimit', '--as=' + str(UNIT_HELPER_MEMORY), '--cpu=35', '--',
-                                    '/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
-                                    UNIT_IO, str(sender.fileno()), json.dumps({'op': 'outputs',
+        scope, command = helper_command(user, scope_slice, [str(sender.fileno()), json.dumps({'op': 'outputs',
                                     **{key: spec[key] for key in ('working_directory', 'stdout', 'stderr')},
                                     'mkdirs': spec.get('mkdirs', []),
-                                    'staged': [s['dest'] for s in spec.get('stage', [])]})],
+                                    'staged': [s['dest'] for s in spec.get('stage', [])]})])
+        process = subprocess.Popen(command,
                                    pass_fds=(sender.fileno(),), start_new_session=True,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        process._cm_scope = scope
         sender.close()
         timeout = min(UNIT_OUTPUT_TIMEOUT, (deadline or float('inf')) - time.monotonic())
         if timeout <= 0:
@@ -863,14 +893,19 @@ def unit_start(args, cfg):
     if len(units) >= enabled['max_units_per_lease']:
         raise Refused('max_units_per_lease reached')
     expected = sha256_value(args.spec_sha256)
-    data = unit_io(row['user'], {'op': 'read', 'path': work_file(args.spec, row, direct=True), 'limit': 1024 ** 2}, deadline=deadline)
+    if row.get('slice') != unit(args.lease_id):
+        raise Refused('lease slice identity does not match the lease')
+    helper_slice = row['slice']
+    data = unit_io(row['user'], {'op': 'read', 'path': work_file(args.spec, row, direct=True), 'limit': 1024 ** 2},
+                   deadline=deadline, scope_slice=helper_slice)
     if hashlib.sha256(data).hexdigest() != expected:
         raise Refused('spec sha256 mismatch')
     spec = unit_spec(json.loads(data), row, enabled)
     if any(item['name'] == spec['name'] for item in units):
         raise Refused('unit name is already recorded for this lease')
     script = spec['exec_script']
-    script_bytes = unit_io(row['user'], {'op': 'read', 'path': script['path'], 'limit': 64 * 1024 ** 2}, deadline=deadline)
+    script_bytes = unit_io(row['user'], {'op': 'read', 'path': script['path'], 'limit': 64 * 1024 ** 2},
+                           deadline=deadline, scope_slice=helper_slice)
     prior_bytes = sum(item.get('stage_bytes', 0) for item in units)
     staged_contents = []
     staged_bytes = 0
@@ -878,7 +913,8 @@ def unit_start(args, cfg):
         remaining = min(UNIT_MAX_STAGE_BYTES - staged_bytes, UNIT_MAX_LEASE_STAGE_BYTES - prior_bytes - staged_bytes)
         if remaining < 0:
             raise Refused('aggregate stage byte limit exceeded')
-        content = unit_io(row['user'], {'op': 'read', 'path': stage['src'], 'limit': remaining}, deadline=deadline)
+        content = unit_io(row['user'], {'op': 'read', 'path': stage['src'], 'limit': remaining},
+                          deadline=deadline, scope_slice=helper_slice)
         staged_bytes += len(content)
         if staged_bytes > UNIT_MAX_STAGE_BYTES or prior_bytes + staged_bytes > UNIT_MAX_LEASE_STAGE_BYTES:
             raise Refused('aggregate stage byte limit exceeded')
@@ -913,12 +949,14 @@ def unit_start(args, cfg):
         units.append(entry)
         save(args.lease_id, row)  # reserve count and staging budget before side effects
         recorded = True
-        unit_io(enabled['user'], {'op': 'prepare', 'mkdirs': spec.get('mkdirs', [])}, deadline=deadline)
+        unit_io(enabled['user'], {'op': 'prepare', 'mkdirs': spec.get('mkdirs', [])},
+                deadline=deadline, scope_slice=helper_slice)
         for stage, content in zip(spec.get('stage', []), staged_contents):
             unit_io(enabled['user'], {'op': 'stage', **stage, 'sha256': sha256_value(stage['sha256']),
                                      'mode': stage_mode(stage['mode']),
-                                     'data': base64.b64encode(content).decode()}, deadline=deadline)
-        fds, holder, control = unit_outputs(enabled['user'], spec, deadline=deadline)
+                                     'data': base64.b64encode(content).decode()}, deadline=deadline,
+                    scope_slice=helper_slice)
+        fds, holder, control = unit_outputs(enabled['user'], spec, deadline=deadline, scope_slice=helper_slice)
         account = pwd.getpwnam(enabled['user'])
         for index, fd in enumerate(fds):
             info = os.fstat(fd)
@@ -1002,6 +1040,8 @@ def unit_start(args, cfg):
             try: holder.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 kill_unit_helper(holder)
+            else:
+                stop_helper_scope(holder._cm_scope)
             holder.stderr.close()
         for fd in fds:
             os.close(fd)
@@ -1102,7 +1142,8 @@ def unit_read(ident, cfg, path, max_bytes=4 * 1024 ** 2, tar=False):
         raise Refused('unit output tree has no recorded identity')
     data = unit_io(entry['user'], {'op': 'tar' if tar else 'read', 'path': str(path), 'anchor': tree,
                                   'limit': max_bytes, 'truncate': True,
-                                  'max_entries': UNIT_MAX_TAR_ENTRIES, 'max_depth': UNIT_MAX_TAR_DEPTH})
+                                  'max_entries': UNIT_MAX_TAR_ENTRIES, 'max_depth': UNIT_MAX_TAR_DEPTH},
+                   scope_slice=unit(ident))
     audit('unit-read', ident, {'path': str(path), 'bytes': len(data), 'tar': tar})
     return data
 
