@@ -45,6 +45,7 @@ def context(tmp_path, monkeypatch):
     home.mkdir(mode=0o700)
     monkeypatch.setattr(node, 'STATE', state)
     monkeypatch.setattr(node, 'UNIT_STATE', tmp_path / 'unit-state')
+    monkeypatch.setattr(node, 'READER_STATE', tmp_path / 'reader-state')
     monkeypatch.setattr(node, 'CLEANUP_STATE', tmp_path / 'cleanup')
     monkeypatch.setattr(node, 'LINGER_ROOT', tmp_path / 'linger')
     monkeypatch.setattr(node, 'USER_RUNTIME_ROOT', tmp_path / 'runtime')
@@ -752,6 +753,14 @@ def test_unit_read_unlocks_before_writing_to_a_slow_caller(context, monkeypatch)
         def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
         def is_symlink(self): return False
         def __truediv__(self, name): return state / name
+    reader_state = c.tmp / 'reader-state'
+    reader_state.mkdir()
+    class RootOwnedReaderState:
+        def mkdir(self, **kwargs): return reader_state.mkdir(**kwargs)
+        def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
+        def is_symlink(self): return False
+        def __truediv__(self, name): return reader_state / name
+        def iterdir(self): return reader_state.iterdir()
     class SlowOutput:
         @property
         def buffer(self): return self
@@ -761,10 +770,12 @@ def test_unit_read_unlocks_before_writing_to_a_slow_caller(context, monkeypatch)
             assert data == b'bounded output'
     monkeypatch.setattr(node, 'STATE', RootOwnedState())
     monkeypatch.setattr(node, 'UNIT_STATE', RootOwnedState())
+    monkeypatch.setattr(node, 'READER_STATE', RootOwnedReaderState())
     monkeypatch.setattr(node, 'config', lambda **kwargs: c.cfg)
     monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
     monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'unit-read', '--lease-id', LEASE, '--path', str(c.out / 'stdout')])
     monkeypatch.setattr(node.sys, 'stdout', SlowOutput())
+    monkeypatch.setattr(node, 'authorize_unit_read', lambda *args: None)
     def read(*args):
         with (state / '.lock').open('w') as another, pytest.raises(BlockingIOError):
             fcntl.flock(another, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -928,6 +939,14 @@ def test_preflight_reports_valid_config_and_never_credential_contents(context):
         c.start()
     parsed = node.parser().parse_args(['unit-preflight'])
     assert parsed.action == 'unit-preflight'
+
+
+def test_unit_config_refuses_systemd_older_than_249(context, monkeypatch):
+    monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(node.subprocess, 'run', lambda *args, **kwargs:
+                        SimpleNamespace(stdout='systemd 248\n', returncode=0, stderr=''))
+    with pytest.raises(node.Refused, match='requires systemd 249'):
+        node.unit_config(context.cfg)
 
 
 def test_output_roots_may_not_overlap(context):

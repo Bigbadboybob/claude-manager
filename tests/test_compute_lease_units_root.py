@@ -61,6 +61,7 @@ class DisposableNode(unittest.TestCase):
         cls.workroot = cls.base / 'work'
         cls.states = cls.base / 'state'
         cls.unitstate = Path('/run') / ('cm-unit-p15-' + uuid.uuid4().hex)
+        cls.readerstate = Path('/run') / ('cm-unit-p15-readers-' + uuid.uuid4().hex)
         cls.units = []
         cls.user_units = []
         cls.created_user = False
@@ -93,6 +94,7 @@ class DisposableNode(unittest.TestCase):
         cls.lease_user = pwd.getpwnam('cmlease')
         node.STATE = cls.states
         node.UNIT_STATE = cls.unitstate
+        node.READER_STATE = cls.readerstate
         node.CLEANUP_STATE = cls.base / 'cleanup'
         node.LOG = cls.base / 'audit.log'
         node.CREDENTIAL_ROOT = cls.credential_root
@@ -172,17 +174,15 @@ class DisposableNode(unittest.TestCase):
         if cls.created_user:
             cmd('/usr/sbin/userdel', cls.user, check=False)
         if cls.unitstate.exists():
-            reader_root = cls.unitstate / 'readers'
-            if reader_root.exists():
-                leftovers = list(reader_root.iterdir())
-                if leftovers:
-                    cleanup_failed = True
-                    print('reader slots retained:', leftovers, flush=True)
-                else:
-                    reader_root.rmdir()
-            (cls.unitstate / '.readers.lock').unlink(missing_ok=True)
             try: cls.unitstate.rmdir()
             except OSError as exc: print('unit state retained:', exc, flush=True)
+        if cls.readerstate.exists():
+            leftovers = list(cls.readerstate.iterdir())
+            if leftovers:
+                cleanup_failed = True
+                print('reader state retained:', leftovers, flush=True)
+            if not leftovers:
+                cls.readerstate.rmdir()
         # The exact self-created subtree is never under another user's home.
         import shutil
         if not cleanup_failed and cls.base.parent == Path('/var/lib') and cls.base.name.startswith('cm-unit-p15-'):
@@ -419,12 +419,12 @@ while True: time.sleep(1)
         code = '''import importlib.machinery,importlib.util,sys
 loader=importlib.machinery.SourceFileLoader('n',%r)
 spec=importlib.util.spec_from_loader(loader.name,loader); n=importlib.util.module_from_spec(spec); loader.exec_module(n)
-n.CONFIG=n.Path(%r); n.STATE=n.Path(%r); n.UNIT_STATE=n.Path(%r); n.LOG=n.Path(%r)
+n.CONFIG=n.Path(%r); n.STATE=n.Path(%r); n.UNIT_STATE=n.Path(%r); n.READER_STATE=n.Path(%r); n.LOG=n.Path(%r)
 n.UNIT_READ_WRITE_TIMEOUT=2
 sys.argv=['cm-lease','unit-read','--lease-id',%r,'--path',%r]
 n.main()
 ''' % (str(ROOT / 'scripts/cm-lease'), str(config), str(self.states), str(node.UNIT_STATE),
-       str(node.LOG), ident, str(stdout))
+       str(node.READER_STATE), str(node.LOG), ident, str(stdout))
         readers = []
         reader = subprocess.Popen(['/usr/bin/python3', '-I', '-c', code], stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True)
@@ -442,8 +442,7 @@ n.main()
                 try:
                     results.append(process.communicate(timeout=5))
                 except subprocess.TimeoutExpired:
-                    stop_group(process)
-                    results.append((b'', b''))
+                    self.fail('undrained unit-read writer exceeded its own deadline')
             self.assertTrue(any(b'concurrent reader cap' in stderr for _stdout, stderr in results))
         finally:
             node.UNIT_READ_WRITE_TIMEOUT = old_reader_timeout
@@ -451,6 +450,7 @@ n.main()
                 stop_group(process)
                 if process.stdout: process.stdout.close()
                 if process.stderr: process.stderr.close()
+        self.assertFalse(node.reap(self.cfg)['failed'])
         released = node.release(ident, self.cfg)
         self.assertTrue(released['released'])
         self.assert_dead(probes['child_pid'])
@@ -473,18 +473,83 @@ n.main()
         self.assertTrue(node.release(ident, self.cfg)['released'])
         self.assertFalse(node.probe(ident)['exists'])
 
+    def test_refused_unit_read_does_not_poison_reap_without_unit_config(self):
+        ident, _work, _row, _cpus = self.new_lease(600)
+        config = self.base / 'no-unit-config.json'
+        no_unit = dict(self.cfg); no_unit.pop('unit')
+        config.write_text(json.dumps(no_unit)); config.chmod(0o600)
+        code = '''import importlib.machinery,importlib.util,sys
+loader=importlib.machinery.SourceFileLoader('n',%r)
+spec=importlib.util.spec_from_loader(loader.name,loader); n=importlib.util.module_from_spec(spec); loader.exec_module(n)
+n.CONFIG=n.Path(%r); n.STATE=n.Path(%r); n.UNIT_STATE=n.Path(%r); n.READER_STATE=n.Path(%r); n.LOG=n.Path(%r)
+sys.argv=['cm-lease','unit-read','--lease-id',%r,'--path','/does/not/exist']
+n.main()
+''' % (str(ROOT / 'scripts/cm-lease'), str(config), str(self.states), str(node.UNIT_STATE),
+       str(node.READER_STATE), str(node.LOG), ident)
+        refused = subprocess.run(['/usr/bin/python3', '-I', '-c', code], capture_output=True, text=True, timeout=15)
+        self.assertEqual(refused.returncode, 3, refused.stderr)
+        self.assertFalse(node.reap(no_unit)['failed'])
+        self.assertTrue(node.release(ident, self.cfg)['released'])
+
+    def test_failed_validation_does_not_leak_namespace_or_bypass_cap(self):
+        import hashlib
+        ident, work, _row, _cpus = self.new_lease(600)
+        namespace_root = self.out / uuid.UUID(ident).hex
+        try:
+            for index in range(3):
+                label = 'missing-' + str(index)
+                rundir = self.out / (label + '-' + ident)
+                spec = {'name': label, 'exec_script': {'path': str(work / (label + '.py')), 'sha256': '0' * 64},
+                        'working_directory': str(rundir), 'mkdirs': [str(rundir)],
+                        'stdout': str(self.out / (label + '.out')), 'stderr': str(self.out / (label + '.err')),
+                        'runtime_max_seconds': 600}
+                specfile = work / (label + '.json'); data = json.dumps(spec).encode(); specfile.write_bytes(data)
+                os.chown(specfile, self.lease_user.pw_uid, self.lease_user.pw_gid)
+                with self.assertRaises(node.Refused):
+                    node.unit_start(SimpleNamespace(lease_id=ident, spec=str(specfile),
+                                                   spec_sha256=hashlib.sha256(data).hexdigest()), self.cfg)
+            self.assertFalse(namespace_root.exists())
+        finally:
+            self.assertTrue(node.release(ident, self.cfg)['released'])
+
+        old_cap = self.cfg['unit'].get('max_units_per_lease', 4)
+        self.cfg['unit']['max_units_per_lease'] = 1
+        try:
+            ident, _row, _cpus, stdout, _result = self.start(600, 'cap')
+            self.wait_output(ident, stdout)
+            work = Path(node.load(ident)['workdir'])
+            label = 'cap-missing'
+            spec = {'name': label, 'exec_script': {'path': str(work / 'cap-missing.py'), 'sha256': '0' * 64},
+                    'working_directory': str(self.out / ('cap-missing-' + ident)),
+                    'mkdirs': [str(self.out / ('cap-missing-' + ident))],
+                    'stdout': str(self.out / 'cap-missing.out'), 'stderr': str(self.out / 'cap-missing.err'),
+                    'runtime_max_seconds': 600}
+            specfile = work / 'cap-missing.json'; data = json.dumps(spec).encode(); specfile.write_bytes(data)
+            os.chown(specfile, self.lease_user.pw_uid, self.lease_user.pw_gid)
+            with self.assertRaisesRegex(node.Refused, 'max_units_per_lease'):
+                node.unit_start(SimpleNamespace(lease_id=ident, spec=str(specfile),
+                                               spec_sha256=hashlib.sha256(data).hexdigest()), self.cfg)
+            self.assertEqual(len(list((self.out / uuid.UUID(ident).hex).iterdir())), 1)
+            self.assertTrue(node.release(ident, self.cfg)['released'])
+        finally:
+            self.cfg['unit']['max_units_per_lease'] = old_cap
+
     def test_output_namespace_isolation_across_leases(self):
-        ident_a, _row_a, _cpus_a, stdout_a, _result_a = self.start(600, 'isolation-a')
+        ident_a, _row_a, _cpus_a, stdout_a, result_a = self.start(600, 'isolation-a')
         self.wait_output(ident_a, stdout_a)
+        physical_a = Path(next(tree['physical_path'] for tree in result_a['output_trees']
+                               if tree['path'] == str(stdout_a)))
         stdout_a.write_text('preexisting path')
         os.chown(stdout_a, self.account.pw_uid, self.account.pw_gid)
         with self.assertRaisesRegex(node.Refused, 'already exists'):
             self.start(600, 'isolation-reuse', stdout_override=stdout_a)
-        ident_b, _row_b, _cpus_b, stdout_b, _result_b = self.start(600, 'isolation-b', foreign=str(stdout_a))
+        ident_b, _row_b, _cpus_b, stdout_b, _result_b = self.start(600, 'isolation-b', foreign=str(physical_a))
         probes_b = self.wait_output(ident_b, stdout_b)
         self.assertIn(probes_b['foreign_write_state'], ('absent', 'denied'))
         with self.assertRaisesRegex(node.Refused, 'not in this lease'):
             node.unit_read(ident_b, self.cfg, str(stdout_a))
+        with self.assertRaisesRegex(node.Refused, 'not in this lease'):
+            node.unit_read(ident_b, self.cfg, str(physical_a))
         self.assertTrue(node.release(ident_a, self.cfg)['released'])
         self.assertTrue(node.release(ident_b, self.cfg)['released'])
 

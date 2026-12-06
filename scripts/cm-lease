@@ -38,6 +38,7 @@ PROC = Path('/proc')
 CGROUP = Path('/sys/fs/cgroup')
 # Executables need traversal by unit.user; lease records remain private in STATE.
 UNIT_STATE = Path('/run/cm-lease-unit')
+READER_STATE = Path('/run/cm-lease-readers')
 CREDENTIAL_ROOT = Path('/etc/cm-lease/credentials')
 LINGER_ROOT = Path('/var/lib/systemd/linger')
 USER_RUNTIME_ROOT = Path('/run/user')
@@ -1051,9 +1052,6 @@ def unit_start(args, cfg):
         except OSError as exc:
             raise Refused('cannot verify output target freshness') from exc
         raise Refused('unit output target already exists')
-    output_root, namespace = output_namespace(args.lease_id, spec['name'], spec, enabled, enabled['user'])
-    physical = namespace_spec(spec, output_root, namespace)
-    namespace_info = namespace.lstat()
     script = spec['exec_script']
     script_bytes = unit_io(row['user'], {'op': 'read', 'path': script['path'], 'limit': 64 * 1024 ** 2},
                            deadline=deadline, scope_slice=helper_slice)
@@ -1092,16 +1090,21 @@ def unit_start(args, cfg):
     fds = []
     holder = control = None
     mount_dir = None
+    namespace = None
     try:
         name = service_unit(args.lease_id, spec['name'])
         entry = {'name': spec['name'], 'unit': name, 'spec_sha256': expected, 'script_sha256': script_sha,
                  'script_copy': str(copy_path), 'output_trees': [], 'user': enabled['user'],
-                 'stage_bytes': staged_bytes, 'namespace': str(namespace),
-                 'namespace_identity': [namespace_info.st_dev, namespace_info.st_ino],
+                 'stage_bytes': staged_bytes, 'namespace': None, 'namespace_identity': None,
                  'started_at': int(time.time()), 'state': 'preparing'}
         units.append(entry)
         save(args.lease_id, row)  # reserve count and staging budget before side effects
         recorded = True
+        output_root, namespace = output_namespace(args.lease_id, spec['name'], spec, enabled, enabled['user'])
+        physical = namespace_spec(spec, output_root, namespace)
+        namespace_info = namespace.lstat()
+        entry.update(namespace=str(namespace), namespace_identity=[namespace_info.st_dev, namespace_info.st_ino])
+        save(args.lease_id, row)
         unit_io(enabled['user'], {'op': 'prepare', 'mkdirs': physical.get('mkdirs', [])},
                 deadline=deadline, scope_slice=helper_slice)
         for stage, content in zip(spec.get('stage', []), staged_contents):
@@ -1287,7 +1290,7 @@ def unit_stop(ident, cfg, name):
     return {'lease_id': ident, 'name': name, 'stopped': True}
 
 
-def unit_read(ident, cfg, path, max_bytes=4 * 1024 ** 2, tar=False):
+def authorize_unit_read(ident, cfg, path, max_bytes=4 * 1024 ** 2, tar=False):
     units = lease_units(ident, cfg)
     path = absolute_path(path)
     cap = 64 * 1024 ** 2 if tar else 4 * 1024 ** 2
@@ -1305,6 +1308,12 @@ def unit_read(ident, cfg, path, max_bytes=4 * 1024 ** 2, tar=False):
     if tree['directory'] and path != Path(tree['path']):
         physical_path = str(Path(physical_root) / path.relative_to(Path(tree['path'])))
     anchor = {**tree, 'path': physical_root}
+    return entry, tree, path, physical_path, anchor, max_bytes, tar
+
+
+def unit_read(ident, cfg, path, max_bytes=4 * 1024 ** 2, tar=False):
+    entry, _tree, path, physical_path, anchor, max_bytes, tar = authorize_unit_read(
+        ident, cfg, path, max_bytes, tar)
     data = unit_io(entry['user'], {'op': 'tar' if tar else 'read', 'path': physical_path, 'anchor': anchor,
                                   'limit': max_bytes, 'truncate': True,
                                   'max_entries': UNIT_MAX_TAR_ENTRIES, 'max_depth': UNIT_MAX_TAR_DEPTH},
@@ -1947,6 +1956,8 @@ def reap(cfg):
                 failed.append({'lease_id': path.stem, 'error': str(exc)})
     if UNIT_STATE.is_dir() and not UNIT_STATE.is_symlink():
         for path in UNIT_STATE.iterdir():
+            if not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', path.name):
+                continue
             try:
                 ident = lease_id(path.name)
                 if not load(ident):
@@ -1970,13 +1981,12 @@ def _proc_starttime(pid):
 
 
 def acquire_reader_slot(ident):
-    root = UNIT_STATE / 'readers'
-    UNIT_STATE.mkdir(mode=0o711, exist_ok=True)
-    info = UNIT_STATE.lstat()
-    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-        raise Refused('unit state directory must be root-owned and private')
-    root.mkdir(mode=0o700, exist_ok=True)
-    lock_path = UNIT_STATE / '.readers.lock'
+    root = READER_STATE
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise Refused('reader state directory must be root-owned and private')
+    lock_path = root / '.lock'
     with lock_path.open('a+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         active = []
@@ -2234,6 +2244,8 @@ def main():
             result = unit_stop(args.lease_id, cfg, args.name)
         elif args.action == 'unit-read':
             cap = 64 * 1024 ** 2 if args.tar else 4 * 1024 ** 2
+            authorize_unit_read(args.lease_id, cfg, args.tar or args.path,
+                                cap if args.max_bytes is None else args.max_bytes, bool(args.tar))
             slot = acquire_reader_slot(args.lease_id)
             try:
                 data = unit_read(args.lease_id, cfg, args.tar or args.path,
