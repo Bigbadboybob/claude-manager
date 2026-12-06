@@ -14,6 +14,7 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -32,6 +33,8 @@ CGROUP = Path('/sys/fs/cgroup')
 # Executables need traversal by unit.user; lease records remain private in STATE.
 UNIT_STATE = Path('/run/cm-lease-unit')
 CREDENTIAL_ROOT = Path('/etc/cm-lease/credentials')
+UNIT_IO_TIMEOUT = 30
+UNIT_OUTPUT_TIMEOUT = 10
 
 
 class Refused(Exception):
@@ -67,7 +70,7 @@ def config():
     except Refused:
         pass
     if 'unit' in data:
-        unit_config(data)
+        unit_config(data, validate_credentials=False)
     return data
 
 
@@ -108,8 +111,8 @@ def workdir_root(cfg):
         raise Refused('invalid workdir_root: ' + str(exc)) from exc
 
 
-def run(*args):
-    return subprocess.run(args, check=True, text=True, capture_output=True).stdout.strip()
+def run(*args, timeout=None):
+    return subprocess.run(args, check=True, text=True, capture_output=True, timeout=timeout).stdout.strip()
 
 
 def record_path(ident):
@@ -167,7 +170,7 @@ def open_directory(path):
         raise
 
 
-def unit_config(cfg):
+def unit_config(cfg, validate_credentials=True):
     if 'unit' not in cfg:
         raise Refused('unit class not enabled on this box')
     value = cfg['unit']
@@ -192,6 +195,9 @@ def unit_config(cfg):
     if len(roots) != len(set(roots)):
         raise Refused('duplicate unit.output_roots')
     credentials = value.get('credentials', {})
+    if not validate_credentials:
+        # A rotated/missing credential must never obstruct recovery or reads.
+        return {**value, 'output_roots': roots, 'credentials': credentials, 'max_units_per_lease': limit}
     if not isinstance(credentials, dict):
         raise Refused('unit.credentials must be a map')
     for name, raw in credentials.items():
@@ -221,7 +227,7 @@ def unit_config(cfg):
 # descriptor at every component; neither an ancestor nor a final symlink works.
 UNIT_IO = r'''
 import array, hashlib, io, json, os, socket, stat, sys, tarfile
-request = json.load(sys.stdin)
+request = json.loads(sys.argv[2]) if len(sys.argv) > 2 else json.load(sys.stdin)
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 def directory(path):
     fd = os.open('/', flags)
@@ -317,15 +323,37 @@ else: raise RuntimeError('unknown file operation')
 '''
 
 
-def unit_io(user, request, pass_fds=()):
+def kill_unit_helper(process):
+    # Helpers get a private process group, including runuser's Python child.
+    # SIGKILL also terminates a helper SIGSTOPped by the shared user.
     try:
-        return subprocess.run(['/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
-                               UNIT_IO, *map(str, pass_fds)], input=json.dumps(request).encode(),
-                              pass_fds=pass_fds, check=True, capture_output=True).stdout
-    except subprocess.CalledProcessError as exc:
-        # Do not include the command/request (which can contain file bytes).
-        reason = exc.stderr.decode(errors='replace').splitlines()[-1:]
-        raise Refused('unit file operation refused: ' + ''.join(reason)) from None
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass  # a stuck kernel I/O wait must not keep the node lock indefinitely
+
+
+def unit_io(user, request, pass_fds=()):
+    process = subprocess.Popen(['/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
+                                UNIT_IO, *map(str, pass_fds)], pass_fds=pass_fds, start_new_session=True,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        output, error = process.communicate(json.dumps(request).encode(), timeout=UNIT_IO_TIMEOUT)
+        if process.returncode:
+            # Do not include the command/request (which can contain file bytes).
+            reason = error.decode(errors='replace').splitlines()[-1:]
+            raise Refused('unit file operation refused: ' + ''.join(reason))
+        return output
+    except subprocess.TimeoutExpired:
+        kill_unit_helper(process)
+        raise Refused('unit file operation exceeded its hard timeout') from None
+    finally:
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
 
 
 def unit_outputs(user, spec):
@@ -334,13 +362,12 @@ def unit_outputs(user, spec):
     fds = []
     try:
         process = subprocess.Popen(['/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
-                                    UNIT_IO, str(sender.fileno())], pass_fds=(sender.fileno(),),
-                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                    UNIT_IO, str(sender.fileno()), json.dumps({'op': 'outputs',
+                                    **{key: spec[key] for key in ('working_directory', 'stdout', 'stderr')}})],
+                                   pass_fds=(sender.fileno(),), start_new_session=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         sender.close()
-        process.stdin.write(json.dumps({'op': 'outputs', **{key: spec[key] for key in
-                            ('working_directory', 'stdout', 'stderr')}}).encode())
-        process.stdin.close()
-        receiver.settimeout(10)
+        receiver.settimeout(UNIT_OUTPUT_TIMEOUT)
         data, ancillary, flags, _ = receiver.recvmsg(4096, socket.CMSG_SPACE(3 * array.array('i').itemsize),
                                                     socket.MSG_CMSG_CLOEXEC)
         for level, kind, payload in ancillary:
@@ -359,14 +386,14 @@ def unit_outputs(user, spec):
                     or not access & os.O_APPEND or access & os.O_PATH):
                 raise Refused('output descriptor must already be writable as unit.user in append mode')
         return fds, json.loads(data)['cwd'], process, receiver
-    except BaseException:
+    except BaseException as exc:
         sender.close(); receiver.close()
         for fd in fds: os.close(fd)
         if process is not None:
-            try: process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill(); process.wait()
+            kill_unit_helper(process)
             process.stderr.close()
+        if isinstance(exc, TimeoutError):
+            raise Refused('unit output helper exceeded its hard timeout') from None
         raise
 
 
@@ -498,6 +525,10 @@ def clean_unit_scripts(ident):
     (UNIT_STATE / ident).rmdir()
 
 
+def service_unit(ident, name):
+    return 'cmlease-unit-' + uuid.UUID(ident).hex + '-' + name + '.service'
+
+
 def unit_start(args, cfg):
     import base64
     enabled = unit_config(cfg)
@@ -553,8 +584,11 @@ def unit_start(args, cfg):
         if runtime <= 0:
             raise Refused('lease expires too soon to start a unit')
         account = pwd.getpwnam(enabled['user'])
-        name = 'cmlease-unit-' + args.lease_id[:8] + '-' + spec['name'] + '.service'
+        name = service_unit(args.lease_id, spec['name'])
         props = [f'RuntimeMaxSec={runtime}', 'Type=exec', 'KillMode=control-group', 'MemorySwapMax=0',
+                 'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes',
+                 'UnsetEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS',
+                 'InaccessiblePaths=-/run/user/' + str(account.pw_uid),
                  'WorkingDirectory=' + cwd,
                  'StandardOutput=append:/proc/' + str(os.getpid()) + '/fd/' + str(fds[1]),
                  'StandardError=append:/proc/' + str(os.getpid()) + '/fd/' + str(fds[2])]
@@ -581,7 +615,7 @@ def unit_start(args, cfg):
             run('/usr/bin/systemd-run', '--quiet', '--unit=' + name, '--slice=' + row['slice'],
                 '--uid=' + enabled['user'], '--gid=' + str(account.pw_gid),
                 *['--property=' + prop for prop in props], '--', str(copy_path),
-                *[arg.replace('$', '$$') for arg in spec.get('args', [])])
+                *[arg.replace('$', '$$') for arg in spec.get('args', [])], timeout=UNIT_IO_TIMEOUT)
         except (OSError, subprocess.SubprocessError):
             # CalledProcessError includes argv, including Environment properties.
             raise Refused('systemd could not confirm unit start; reservation retained; use unit-status or unit-stop') from None
@@ -592,7 +626,7 @@ def unit_start(args, cfg):
         if holder is not None:
             try: holder.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                holder.kill(); holder.wait()
+                kill_unit_helper(holder)
             holder.stderr.close()
         for fd in fds:
             os.close(fd)
@@ -601,7 +635,7 @@ def unit_start(args, cfg):
 
 
 def lease_units(ident, cfg, name=None):
-    unit_config(cfg)
+    unit_config(cfg, validate_credentials=False)
     row = load(ident)
     if not row:
         raise Refused('unknown lease')
@@ -621,7 +655,7 @@ def unit_status(ident, cfg, name=None):
     result = []
     for entry in lease_units(ident, cfg, name):
         output = run('/usr/bin/systemctl', 'show', entry['unit'], '--no-pager',
-                     *['--property=' + key for key in (*UNIT_FIELDS, 'ControlGroup')])
+                     *['--property=' + key for key in (*UNIT_FIELDS, 'ControlGroup')], timeout=UNIT_IO_TIMEOUT)
         values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
         item = {'name': entry['name'], 'unit': entry['unit'],
                 **{key: values.get(key, '') for key in UNIT_FIELDS}}
@@ -644,7 +678,14 @@ def unit_status(ident, cfg, name=None):
 
 def unit_stop(ident, cfg, name):
     entry = lease_units(ident, cfg, name)[0]
-    run('/usr/bin/systemctl', 'stop', entry['unit'])
+    if entry['unit'] != service_unit(ident, entry['name']):
+        raise Refused('recorded unit identity does not match the lease')
+    output = run('/usr/bin/systemctl', 'show', entry['unit'], '--property=Slice',
+                 '--property=LoadState', '--no-pager', timeout=UNIT_IO_TIMEOUT)
+    values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
+    if values.get('LoadState') != 'loaded' or values.get('Slice') != unit(ident):
+        raise Refused('recorded unit is not loaded in this lease slice')
+    run('/usr/bin/systemctl', 'stop', entry['unit'], timeout=UNIT_IO_TIMEOUT)
     audit('unit-stop', ident, {'name': name, 'spec_sha256': entry['spec_sha256']})
     return {'lease_id': ident, 'name': name, 'stopped': True}
 
@@ -1500,6 +1541,7 @@ def main():
             cap = 64 * 1024 ** 2 if args.tar else 4 * 1024 ** 2
             data = unit_read(args.lease_id, cfg, args.tar or args.path,
                              cap if args.max_bytes is None else args.max_bytes, bool(args.tar))
+            fcntl.flock(lock, fcntl.LOCK_UN)
             sys.stdout.buffer.write(data)
             return
         elif args.action == 'release':
@@ -1655,9 +1697,9 @@ for name, content in [('lease_id', sys.argv[5] + '\n'), ('cmd', shlex.join(json.
                 except (OSError, subprocess.SubprocessError):
                     pass
                 sys.exit(exit_code)
-        print(json.dumps(result, sort_keys=True))
-        if args.action == 'reap' and result['failed']:
-            sys.exit(3)
+    print(json.dumps(result, sort_keys=True))
+    if args.action == 'reap' and result['failed']:
+        sys.exit(3)
 
 
 if __name__ == '__main__':
