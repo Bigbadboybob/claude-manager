@@ -192,11 +192,11 @@ class RebindMainBody(_Strict):
 
 class OccupancyClaimBody(_Strict):
     actor: AttributedActor
-    member: Short
+    member: Short | None = None
     daemon_id: Short
     session_uid: Short
     workspace_id: Short | None = None
-    expected_generation: int = Field(ge=0, le=2**31 - 1)
+    expected_generation: int | None = Field(default=None, ge=0, le=2**31 - 1)
     reason: Annotated[str, Field(min_length=1, max_length=500)]
     request_id: RequestId
     replace: bool = False

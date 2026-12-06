@@ -14355,6 +14355,10 @@ pub fn trigger(
     };
     // Accept the caller's idempotency key, else mint a fresh one.
     let fire_token = p.fire_token.clone().unwrap_or_else(new_fire_token);
+    let continuous_claim = if persistent_target.is_none() {
+        crate::occupancy::claim_continuous(state_arc, &task.task_id, &session_uid,
+            &task.workspace_id, &fire_token, "continuous fresh main admission")?
+    } else { None };
 
     // Atomic inside-flock check-and-set (no TOCTOU): under the exclusive
     // per-task flock, reject a concurrent fire (`in_flight` already set) or a
@@ -14526,7 +14530,7 @@ pub fn trigger(
             let (cols, rows) = caller_size.unwrap_or((80, 24));
             let working_dir = PathBuf::from(&task.worktree_path);
 
-            let full = match compose_continuous_spawn_params(
+            let mut full = match compose_continuous_spawn_params(
                 state_arc,
                 &session_uid,
                 &task.workspace_id,
@@ -14560,6 +14564,13 @@ pub fn trigger(
                     return Err(e);
                 }
             };
+            if let Some(claim)=&continuous_claim {
+                let mut org=serde_json::Map::new();
+                for key in ["member_id","acting_as","occupancy_id","occupancy_generation"] {
+                    if let Some(value)=claim.get(key){org.insert(key.to_string(),value.clone());}
+                }
+                full["org"]=Value::Object(org);
+            }
 
             if let Err(e) = continuous_fresh_spawn(state_arc, &full) {
                 if let Some(b) = &consumer_batch {

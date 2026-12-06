@@ -84,7 +84,7 @@ async def claim_locked(conn, actor, member, target, *, expected_generation, reas
 
 
 async def claim(pool, actor, ref, *, daemon_id, session_uid, workspace_id,
-                expected_generation, reason, request_id, replace=False, continuous_id=None):
+                expected_generation=None, reason, request_id, replace=False, continuous_id=None):
     target = {"pid": f"agent:{daemon_id}:{session_uid}", "daemon_id": daemon_id,
               "session_uid": session_uid, "workspace_id": workspace_id}
     request = {"member": ref, **target, "expected_generation": expected_generation,
@@ -102,7 +102,10 @@ async def claim(pool, actor, ref, *, daemon_id, session_uid, workspace_id,
             if not live or live["id"] != response["occupancy_id"]:
                 raise org_db._err(409, "occupancy_conflict", "the accepted claim has since been replaced")
             return response
-        member_id = await org_db._resolve_member_id(conn, ref)
+        member_id = await org_db._resolve_member_id(conn, ref) if ref else None
+        if member_id is None and continuous_id:
+            member_id = await conn.fetchval("SELECT member_id FROM continuous_members WHERE daemon_id=$1 AND continuous_id=$2",
+                                            daemon_id, continuous_id)
         if not member_id or member_id == org_db.OWNER_ID:
             raise org_db._err(404, "not_found", "no claimable member")
         member = await conn.fetchrow("SELECT * FROM members WHERE id=$1 FOR UPDATE", member_id)
@@ -114,11 +117,18 @@ async def claim(pool, actor, ref, *, daemon_id, session_uid, workspace_id,
         else:
             await org_db._require_chain(conn, actor, member_id, "replace the main of")
         result = await claim_locked(conn, actor, member, target,
-                                    expected_generation=expected_generation, reason=reason,
+                                    expected_generation=member["occupancy_generation"] if expected_generation is None else expected_generation, reason=reason,
                                     replace=replace, request_id=request_id)
         await conn.execute("""INSERT INTO occupancy_claims(daemon_id,request_id,actor_pid,request,response)
             VALUES($1,$2,$3,$4,$5)""", daemon_id, request_id, actor["pid"], request, result)
         return result
+
+
+async def claim_continuous(pool, actor, *, daemon_id, continuous_id, session_uid,
+                           workspace_id, request_id, reason):
+    return await claim(pool, actor, None, daemon_id=daemon_id, continuous_id=continuous_id,
+                       session_uid=session_uid, workspace_id=workspace_id,
+                       expected_generation=None, request_id=request_id, replace=True, reason=reason)
 
 
 def fencing_mode():
