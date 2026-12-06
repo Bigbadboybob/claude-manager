@@ -89,7 +89,7 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    It turns authoritative after a week of clean logs and Owner's go.
 
    Implementation: `9c355bb8` (plus headless compatibility tests in
-   `89d6d888`). The independent top-level `task_object_scope` setting in
+   `89d6d888`; review fixes in `7b9a1c1d`). The independent top-level `task_object_scope` setting in
    `~/.cm/daemon.toml` accepts `"task_tree"` (legacy only, no observation),
    `"shadow"` (default: legacy result, including exact errors, decides), and
    `"item"` (item result decides). Change it with `daemon.reload_config` or
@@ -108,22 +108,25 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    item cache is distinct (`item_cache_unavailable`). Reparenting checks
    both the task and its new parent. Unplaced/archived links grant nothing.
 
-   Each host appends and syncs JSON records to
-   `~/.cm/task-object-scope.jsonl` (mode 0600). Each disagreement names the
-   caller, caller member, method, task/new parent, board/item IDs and numbers,
-   old/new answers, reasons, mode and path (`native`, `TUI`, `direct`). Read
-   disagreements with:
+   Request threads build disagreement rows and enqueue them on a bounded
+   1,024-row channel; a dedicated writer appends and syncs them outside the
+   daemon state lock. The file is `~/.cm/task-object-scope.jsonl` (mode 0600),
+   rotating before 10 MiB with three files total (active, `.1`, `.2`). Each
+   disagreement names the caller, caller member, method, task/new parent,
+   board/item IDs and numbers, old/new answers, reasons, mode and path
+   (`native`, `TUI`, `direct`). Read all retained disagreements with:
 
    ```sh
-   jq -c 'select(.old_answer != .new_answer)' ~/.cm/task-object-scope.jsonl
+   jq -c 'select(.old_answer != .new_answer)' ~/.cm/task-object-scope.jsonl*
    ```
 
-   Placed-item agreements produce no rows. No-item fallbacks are counted
-   even on agreement so step 5 can decide their future: select
-   `.target_reason == "no_item_fallback"` or
-   `.parent_reason == "no_item_fallback"` and group by path/method/task.
-   Preserve logs from every host for the full week; audit-write failures
-   also emit the complete record to the brain's stderr.
+   Agreements produce no per-call rows. Counters by method/path, including
+   `no_item_fallback_agreements`, flush as one `type="summary"` row per hour.
+   `daemon.health.task_object_scope_audit` exposes cumulative counts,
+   `dropped` (queue overflow), `written` and `write_errors`. A nonzero drop or
+   write-error count means audit coverage is incomplete and needs review
+   before cutover. Preserve/export the rotated generations throughout the
+   observation week. Writer failures also emit the complete row to stderr.
 
    Deploy the API's read-only `GET /items/task-object-scope`, then the brain,
    MCP payload and laptop TUI. Item facts share the existing org-cache
@@ -131,9 +134,13 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    `~/.cm/session-scope-cache.json` persistence. Failed/partial refreshes keep
    prior facts, including across brain restarts; shadow never adds an API
    dependency to authorization. The MCP direct-API path's new auth-only RPC
-   (`task.object_scope_check`) preserves today's behavior on an old or
-   unreachable brain, even in item mode, as does the TUI mirror. Thus full
-   enforcement/observation requires the complete rollout and reachable brains.
+   (`task.object_scope_check`) and the TUI mirror cache the last advertised
+   mode by daemon ID. An explicit unknown-method response identifies an old
+   brain and retains legacy behavior. A transport failure retains legacy
+   behavior only if the last mode was not `item`; a known item-mode brain
+   instead returns retryable `authorization check unavailable` (`conflict`).
+   The TUI uses HostPool's Unix/SSH or authenticated TLS RPC route. Complete
+   observation/enforcement requires the full client/brain rollout.
    The direct path's existing reparent guard remains fail-closed on rollback.
    `create_subtask`, `list_subtasks` and generic `task.scope_check` retain task
    scope and are follow-up work for steps 2/5.
