@@ -1,8 +1,9 @@
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 import json
 from pathlib import Path
 
-from dispatch.compute_scheduler import Box, Policy, limit_reason, queue_eta, queue_order, select_box, slots_needed
+from dispatch.compute_scheduler import Box, Policy, limit_reason, queue_eta, queue_order, reservation_state, select_box, slots_needed
 
 NOW = datetime(2026, 11, 25, tzinfo=timezone.utc)
 POLICY = Policy(cpus_per_slot=2, mem_gb_per_slot=16, max_slots_per_session=8,
@@ -128,3 +129,145 @@ def test_affined_waiter_cannot_trigger_soft_cap_on_another_box():
     assert limit_reason(request, rows, policy, [live]) is None
     assert select_box(request, rows, [live], policy) == (live, ('1,9',))
     assert select_box(other, rows, [live], policy) is None
+
+
+def test_whole_box_long_request_is_placed_only_where_overrides_admit_it():
+    slots = tuple(f'{i},{i+44}' for i in range(44))
+    normal = Box('normal', 'normal', slots)
+    whole = Box('whole', 'whole', slots, policy_overrides={
+        'max_slots_per_lease': 44, 'max_slots_per_session': 44,
+        'max_slots_per_team': 44, 'long_max_seconds': 18000})
+    policy = replace(POLICY, burst_max_seconds=1800, long_max_seconds=14400)
+    request = lease('whole', cpus=88, mem_gb=704, **{'class': 'long', 'duration_seconds': 18000})
+    assert select_box(request, [], [normal], policy) is None
+    assert select_box(request, [], [normal, whole], policy) == (whole, slots)
+    # Each cap independently restricts placement, including on equally large boxes.
+    for key in whole.policy_overrides:
+        reduced = replace(whole, policy_overrides={k: v for k, v in whole.policy_overrides.items() if k != key})
+        if key == 'max_slots_per_team':  # a soft cap requires another team's eligible waiter
+            rows = [request, lease('other')]
+        else:
+            rows = [request]
+        assert select_box(request, rows, [reduced], policy) is None
+    assert select_box(lease('small'), [], [normal, whole], policy) == (normal, slots[:1])
+    assert select_box(lease('small'), [], [whole, normal], policy) == (whole, slots[:1])
+
+
+def test_overridden_session_and_team_caps_count_occupied_slots_on_all_boxes():
+    policy = Policy(2, 16, 1, 4, 1)
+    normal = Box('normal', 'normal', BOX.slots)
+    raised = Box('raised', 'raised', BOX.slots, policy_overrides={
+        'max_slots_per_session': 3, 'max_slots_per_team': 3})
+    request = lease('request', owner='same', team='a', cpus=4, mem_gb=32)
+    occupied = lease('busy', owner='same', team='a', status='releasing', box='normal', slot_ids=['0,8'])
+    assert select_box(request, [occupied], [normal, raised], policy) == (raised, BOX.slots[:2])
+    occupied.update(cpus=4, mem_gb=32, slot_ids=['0,8', '1,9'])
+    assert select_box(request, [occupied], [normal, raised], policy) is None
+    request['owner'] = 'different'
+    other = lease('other', team='b')
+    rows = [occupied, request, other]
+    assert limit_reason(request, rows, policy, [raised], box=raised) == 'soft_team'
+    assert select_box(request, rows, [raised], policy) is None
+    occupied.update(cpus=2, mem_gb=16, slot_ids=['0,8'])
+    assert select_box(request, rows, [raised], policy) == (raised, BOX.slots[:2])
+
+
+def test_waiter_eligibility_uses_its_own_target_box_policy():
+    policy = Policy(2, 16, 1, 1, 1, 1800, 14400)
+    normal = Box('normal', 'normal', BOX.slots)
+    raised = Box('raised', 'raised', BOX.slots, policy_overrides={
+        'max_slots_per_session': 4, 'max_slots_per_lease': 4, 'long_max_seconds': 18000})
+    active = lease('active', team='a', status='active', box='normal', slot_ids=['0,8'])
+    request = lease('request', team='a')
+    other = lease('other', team='b', cpus=8, mem_gb=64, **{'class': 'long', 'duration_seconds': 18000})
+    rows = [active, request, other]
+    assert limit_reason(request, rows, policy, [normal]) is None
+    assert limit_reason(request, rows, policy, [normal, raised], box=normal) == 'soft_team'
+    assert select_box(request, rows, [normal], policy, enabled_boxes=[normal, raised]) is None
+    # A duration override does not widen burst duration.
+    other['class'] = 'burst'
+    assert select_box(other, rows, [raised], policy) is None
+    assert limit_reason(request, rows, policy, [normal, raised], box=normal) is None
+
+
+def test_lower_overrides_apply_without_changing_other_boxes():
+    restricted = Box('restricted', 'restricted', BOX.slots, policy_overrides={
+        'max_slots_per_session': 1, 'max_slots_per_lease': 1, 'long_max_seconds': 60})
+    policy = replace(POLICY, long_max_seconds=14400)
+    request = lease('request', cpus=4, mem_gb=32, **{'class': 'long', 'duration_seconds': 300})
+    assert select_box(request, [], [restricted, BOX], policy) == (BOX, BOX.slots[:2])
+
+
+def test_memory_per_slot_uses_target_box_for_fit_and_reserved_slot_count():
+    slots = tuple(f'{i},{i+8}' for i in range(8))
+    jd_cpu = Box('jd-cpu', 'jd-cpu', slots, policy_overrides={'mem_gb_per_slot': 7})
+    normal = Box('normal', 'normal', slots)
+    request = lease('jd', cpus=16, mem_gb=48, justification='whole-box validation')
+    assert select_box(request, [], [jd_cpu], POLICY) == (jd_cpu, slots)
+    request['mem_gb'] = 64
+    assert select_box(request, [], [jd_cpu], POLICY) is None
+    assert select_box(request, [], [jd_cpu, normal], POLICY) == (normal, slots)
+    request.update(cpus=2, mem_gb=48)
+    assert select_box(request, [], [jd_cpu], POLICY) == (jd_cpu, slots[:7])
+    request.update(status='active', box='jd-cpu', slot_ids=list(slots[:7]))
+    assert reservation_state(jd_cpu, [request], POLICY) == (set(slots[:7]), None)
+    assert select_box(lease('small', mem_gb=7), [request], [jd_cpu], POLICY) == (jd_cpu, slots[7:])
+    # This can also be an older three-slot reservation made before the override.
+    request['slot_ids'] = list(slots[:3])
+    assert reservation_state(jd_cpu, [request], POLICY) == (set(slots[:3]), None)
+    request['slot_ids'] = [slots[0], slots[0]]
+    assert reservation_state(jd_cpu, [request], POLICY)[1] is not None
+
+
+def test_memory_overrides_preserve_source_reservations_in_cross_box_caps():
+    slots = tuple(f'{i},{i+8}' for i in range(8))
+    jd_cpu = Box('jd-cpu', 'jd-cpu', slots, policy_overrides={'mem_gb_per_slot': 7})
+    memory = Box('memory', 'memory', slots, policy_overrides={'mem_gb_per_slot': 32})
+    occupied = lease('busy', owner='same', team='a', cpus=2, mem_gb=48,
+                     status='active', box='normal', slot_ids=list(slots[:3]))
+    request = lease('request', owner='same', team='a', mem_gb=28)
+    # Source uses three slots, target needs four: seven fits the session cap.
+    assert select_box(request, [occupied], [jd_cpu], POLICY) == (jd_cpu, slots[:4])
+    occupied.update(box='jd-cpu', slot_ids=list(slots[:7]))
+    request['mem_gb'] = 64  # two target slots plus seven source slots exceeds eight
+    assert select_box(request, [occupied], [memory], POLICY) is None
+    request['owner'] = 'different'
+    other = lease('other', team='b')
+    policy = replace(POLICY, max_slots_per_team=8)
+    rows = [occupied, request, other]
+    assert limit_reason(request, rows, policy, [memory], box=memory) == 'soft_team'
+    assert select_box(request, rows, [memory], policy) is None
+
+
+def test_recorded_reservations_survive_memory_override_changes():
+    slots = tuple(f'{i},{i+8}' for i in range(8))
+    active = lease('busy', status='active', box='box', mem_gb=48, slot_ids=list(slots[:3]))
+    for memory in (7, 16, 32):
+        box = Box('box', 'box', slots, policy_overrides={'mem_gb_per_slot': memory})
+        assert reservation_state(box, [active], POLICY) == (set(slots[:3]), None)
+        request = lease('new', mem_gb=memory)
+        assert select_box(request, [active], [box], POLICY) == (box, slots[3:4])
+        assert active['slot_ids'] == list(slots[:3])
+    overlapping = lease('overlap', status='granting', box='box', slot_ids=[slots[2]])
+    assert reservation_state(box, [active, overlapping], POLICY)[1] is not None
+
+
+def test_missing_slot_claim_uses_recorded_cpuset_or_conservative_hold():
+    policy = Policy(2, 16, 4, 4, 4)
+    target = Box('target', 'target', BOX.slots, policy_overrides={'mem_gb_per_slot': 32})
+    occupied = lease('busy', owner='same', team='a', mem_gb=28, status='active', box='source',
+                     slot_ids=None, cpuset='0,8,1,9,2,10,3,11')
+    request = lease('new', owner='same', team='a')
+    assert select_box(request, [occupied], [target], policy) is None
+    request['owner'] = 'different'
+    other = lease('other', team='b')
+    assert limit_reason(request, [occupied, request, other], policy, [target], box=target) == 'soft_team'
+    request['owner'] = 'same'
+    occupied['cpuset'] = '0,8,1,9,2,10'
+    assert select_box(request, [occupied], [target], policy) == (target, target.slots[:1])
+    occupied.update(cpus=8, cpuset='0,8')  # too narrow to be a valid grant-time claim
+    assert select_box(request, [occupied], [target], policy) is None
+    occupied['cpus'] = 2
+    for cpuset in (None, 'bad', '0,0', '0', '-1,8'):
+        occupied['cpuset'] = cpuset
+        assert select_box(request, [occupied], [target], policy) is None

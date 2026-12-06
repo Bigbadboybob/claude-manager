@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Run one command against a fresh, socket-only PostgreSQL in a lease workdir."""
+import argparse
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import pwd
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote, urlencode
+
+PG_ROOT = Path('/usr/lib/postgresql')
+SCRUB = {'REPLICA_CONNECTION_STRING', 'BT_ENV_CONNECTION_STRING', 'CAPTURE_REPLAY_TEST_DSN'}
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+class SetupError(Exception):
+    pass
+
+
+class Interrupted(BaseException):
+    def __init__(self, signum):
+        self.signum = signum
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(description=__doc__, usage='%(prog)s [OPTIONS] -- CMD [ARGS...]')
+    parser.add_argument('--pg', choices=('16', '17'), default='17')
+    parser.add_argument('--timescaledb', action='store_true')
+    parser.add_argument('--db', default='lease')
+    parser.add_argument('--setup-sql', action='append', default=[], metavar='FILE')
+    parser.add_argument('--keep-data', action='store_true')
+    # Split explicitly so command options are never parsed as helper options.
+    if '--' not in argv:
+        parser.parse_args(argv)  # Preserve --help and ordinary argument diagnostics.
+        parser.error('expected -- CMD [ARGS...]')
+    split = argv.index('--')
+    args = parser.parse_args(argv[:split])
+    args.command = argv[split + 1:]
+    if not args.command:
+        parser.error('expected a command after --')
+    if not args.db or '\0' in args.db or len(args.db.encode()) > 63:
+        parser.error('--db must contain 1 to 63 UTF-8 bytes and no NUL')
+    return args
+
+
+def binaries(version, timescaledb):
+    bindir = PG_ROOT / version / 'bin'
+    for name in ('initdb', 'pg_ctl', 'createdb', 'psql'):
+        path = bindir / name
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise SetupError(f'missing PostgreSQL executable: {path}')
+    library = PG_ROOT / version / 'lib' / 'timescaledb.so'
+    if timescaledb and not library.is_file():
+        raise SetupError(f'missing TimescaleDB library: {library}')
+    return bindir
+
+
+def marker(path, keep):
+    path.joinpath('OWNER.md').write_text(
+        f'session: cm-lease-pg pid {os.getpid()}\n'
+        f'created: {datetime.now(timezone.utc).isoformat()}\n'
+        f'workdir: {Path.cwd()}\n'
+        'purpose: private PostgreSQL for one lease command\n'
+        f'keep: {keep}\n'
+        'delete-after: command exit; if --keep-data, after manual review\n')
+
+
+def socket_directory(root):
+    local = root / 's'
+    # pg_ctl internally quotes paths with double quotes before invoking a shell.
+    # A short alias also protects its data/log paths when the workdir has shell
+    # metacharacters. Actual data always remains beneath the lease workdir.
+    unsafe = any(char in str(root) for char in '"\\$`\n\r')
+    if not unsafe and len(os.fsencode(local / '.s.PGSQL.54999')) < 107:
+        local.mkdir(mode=0o700)
+        return local
+    fallback = Path(tempfile.mkdtemp(prefix='cmpg.', dir='/tmp'))
+    try:
+        marker(fallback, 'none (temporary Unix socket directory)')
+    except BaseException:
+        shutil.rmtree(fallback)
+        raise
+    return fallback
+
+
+def free_port(sockdir):
+    # Reserve no TCP socket: each cluster has its own private socket directory.
+    for _ in range(100):
+        port = 54000 + secrets.randbelow(1000)
+        path = sockdir / f'.s.PGSQL.{port}'
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(str(path))
+            except OSError:
+                continue
+        path.unlink()
+        return port
+    raise SetupError(f'could not select a free Unix socket in {sockdir}')
+
+
+def dsn(user, database, sockdir, port):
+    # libpq URI decoding requires %20 for spaces; form-style '+' is literal.
+    query = urlencode({'host': str(sockdir), 'port': port}, quote_via=quote)
+    return f'postgresql://{quote(user, safe="")}@/{quote(database, safe="")}?{query}'
+
+
+def looks_like_database_connection(value):
+    lowered = value.strip().lower()
+    return (lowered.startswith(('postgres://', 'postgresql://'))
+            or ('host=' in lowered and 'dbname=' in lowered))
+
+
+def environment(user, database, sockdir, port, bindir):
+    # PGHOSTADDR bypasses PGHOST; services/options/password files must not leak in.
+    env = {key: value for key, value in os.environ.items()
+           if key not in SCRUB and not key.startswith('PG')
+           and not looks_like_database_connection(value)}
+    connection = dsn(user, database, sockdir, port)
+    env.update(POSTGRES_CONNECTION_STRING=connection, LOCAL_POSTGRES_CONNECTION_STRING=connection,
+               PGHOST=str(sockdir), PGPORT=str(port), PGDATABASE=database, PGUSER=user)
+    env['PATH'] = str(bindir) + os.pathsep + env.get('PATH', os.defpath)
+    return env
+
+
+def stop_child(child, signum=signal.SIGTERM):
+    if child.poll() is None:
+        try:
+            os.killpg(child.pid, signum)
+        except ProcessLookupError:
+            pass
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+
+
+def checked(command, env, logfile):
+    with logfile.open('ab') as output:
+        child = subprocess.Popen([str(arg) for arg in command], env=env,
+                                 stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                                 start_new_session=True)
+        try:
+            status = child.wait(timeout=90)
+        except BaseException:
+            stop_child(child)
+            raise
+    if status:
+        raise SetupError(f'{Path(command[0]).name} failed (exit {status})')
+
+
+def log_tail(logfile):
+    if logfile and logfile.exists():
+        # Seek from the end instead of reading the whole setup/server log.
+        with logfile.open('rb') as stream:
+            stream.seek(0, os.SEEK_END)
+            remaining = stream.tell()
+            tail = b''
+            while remaining and tail.count(b'\n') <= 40:
+                size = min(8192, remaining)
+                remaining -= size
+                stream.seek(remaining)
+                tail = stream.read(size) + tail
+        print('\n'.join(tail.decode(errors='replace').splitlines()[-40:]), file=sys.stderr)
+
+
+def main(argv=None):
+    args = arguments(sys.argv[1:] if argv is None else argv)
+    root = sockdir = logfile = bindir = env = child = control_data = None
+    status = 97
+    old_handlers = {}
+    stopped = True
+
+    def interrupt(signum, frame):
+        raise Interrupted(signum)
+
+    try:
+        for signum in SIGNALS:
+            old_handlers[signum] = signal.signal(signum, interrupt)
+        bindir = binaries(args.pg, args.timescaledb)
+        user = pwd.getpwuid(os.getuid()).pw_name
+        parent = Path.cwd() / '.cm-lease-pg'
+        if parent.is_symlink():
+            raise SetupError(f'private data parent must not be a symlink: {parent}')
+        parent.mkdir(mode=0o700, exist_ok=True)
+        marker(parent, 'per-command directories only when --keep-data is requested')
+        root = Path(tempfile.mkdtemp(dir=parent))
+        marker(root, 'data, server.log (--keep-data)' if args.keep_data else 'none')
+        data = root / 'data'
+        logfile = root / 'server.log'
+        sockdir = socket_directory(root)
+        port = free_port(sockdir)
+        env = environment(user, args.db, sockdir, port, bindir)
+        print(f'cm-lease-pg: PostgreSQL {args.pg} socket={sockdir} port={port} db={args.db}',
+              file=sys.stderr, flush=True)
+        checked([bindir / 'initdb', '-D', data, '--auth=trust', '-U', user,
+                 '--no-sync', '-E', 'UTF8', '--locale=C'], env, logfile)
+        control_data, control_log = data, logfile
+        if any(char in str(root) for char in '"\\$`\n\r'):
+            control_data, control_log = sockdir / 'cluster', sockdir / 'server.log'
+            control_data.symlink_to(data, target_is_directory=True)
+            control_log.symlink_to(logfile)
+        # PostgreSQL parses this GUC as a list; quote a single directory even if
+        # the lease workdir contains spaces, apostrophes, commas or double quotes.
+        socket_setting = '"' + str(sockdir).replace('"', '""') + '"'
+        settings = ['listen_addresses=', f'unix_socket_directories={socket_setting}',
+                    f'port={port}', 'fsync=off', 'synchronous_commit=off',
+                    'full_page_writes=off', 'max_connections=100']
+        if args.timescaledb:
+            settings += ['shared_preload_libraries=timescaledb', 'timescaledb.telemetry_level=off']
+        options = shlex.join([part for setting in settings for part in ('-c', setting)])
+        checked([bindir / 'pg_ctl', '-D', control_data, '-l', control_log, '-w', '-t', '60',
+                 '-o', options, 'start'], env, logfile)
+        checked([bindir / 'createdb', '--maintenance-db', dsn(user, 'postgres', sockdir, port),
+                 '--', args.db], env, logfile)
+        psql = [bindir / 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '--dbname',
+                env['POSTGRES_CONNECTION_STRING']]
+        if args.timescaledb:
+            checked([*psql, '-c', 'CREATE EXTENSION timescaledb'], env, logfile)
+        for setup in args.setup_sql:
+            checked([*psql, '-f', setup], env, logfile)
+        child = subprocess.Popen(args.command, env=env, start_new_session=True)
+        result = child.wait()
+        status = result if result >= 0 else 128 - result
+    except Interrupted as exc:
+        if child:
+            stop_child(child, exc.signum)
+        status = 128 + exc.signum
+    except (SetupError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f'cm-lease-pg: {exc}', file=sys.stderr)
+        log_tail(logfile)
+        status = 97
+    finally:
+        # Repeated signals must not interrupt pg_ctl or directory removal.
+        for signum in old_handlers:
+            signal.signal(signum, signal.SIG_IGN)
+        try:
+            if root and (root / 'data' / 'postmaster.pid').exists():
+                try:
+                    checked([bindir / 'pg_ctl', '-D', control_data, '-w', '-t', '60',
+                             '-m', 'immediate', 'stop'], env, logfile)
+                except (SetupError, OSError, subprocess.TimeoutExpired) as exc:
+                    print(f'cm-lease-pg: could not stop cluster: {exc}; retaining {root}', file=sys.stderr)
+                    log_tail(logfile)
+                    args.keep_data = True
+                    stopped = False
+                    marker(root, 'data, server.log and socket aliases: stop failed; stop before deleting')
+                    status = 97
+            if sockdir and stopped:
+                shutil.rmtree(sockdir)
+            if root:
+                if args.keep_data:
+                    print(f'cm-lease-pg: kept data at {root}', file=sys.stderr)
+                else:
+                    shutil.rmtree(root)
+        except OSError as exc:
+            print(f'cm-lease-pg: cleanup failed: {exc}', file=sys.stderr)
+            status = 97
+        finally:
+            for signum, handler in old_handlers.items():
+                signal.signal(signum, handler)
+    return status
+
+
+if __name__ == '__main__':
+    sys.exit(main())

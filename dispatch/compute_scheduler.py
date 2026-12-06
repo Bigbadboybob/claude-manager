@@ -4,7 +4,7 @@ All resource claims (including claims being granted or released) must be read
 and written under the same database advisory lock by the caller. In particular,
 absence of a confirmed node release is never treated as free capacity.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import logging
 from typing import Mapping, Sequence
@@ -22,6 +22,7 @@ class Box:
     slots: tuple[str, ...]
     configured_enabled: bool = True
     run_argv: tuple[str, ...] | None = None
+    policy_overrides: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,25 @@ class Policy:
     max_slots_per_session: int
     max_slots_per_lease: int
     max_slots_per_team: int
+    burst_max_seconds: int | None = None
+    long_max_seconds: int | None = None
+
+
+def effective_policy(policy: Policy, box: Box) -> Policy:
+    return replace(policy, **box.policy_overrides)
+
+
+def scheduling_policy(policy: Policy, boxes: Sequence[Box]) -> Policy:
+    # Without overrides, preserve admission-time duration checks for queued
+    # work even if the operator later lowers a global class maximum.
+    return policy if any(box.policy_overrides for box in boxes) else replace(
+        policy, burst_max_seconds=None, long_max_seconds=None)
+
+
+def duration_exceeded(lease: Mapping, policy: Policy) -> bool:
+    lease_class = lease.get('class', lease.get('lease_class'))
+    maximum = {'burst': policy.burst_max_seconds, 'long': policy.long_max_seconds}.get(lease_class)
+    return maximum is not None and lease.get('duration_seconds', lease.get('duration', 0)) > maximum
 
 
 def slots_needed(lease: Mapping, policy: Policy) -> int:
@@ -55,31 +75,62 @@ def queue_order(leases: Sequence[Mapping]) -> list[Mapping]:
 
 def session_cap_blocked(lease: Mapping, leases: Sequence[Mapping], policy: Policy) -> bool:
     occupied = (x for x in leases if x['status'] in OCCUPYING and x['owner'] == lease['owner'])
-    return sum(slots_needed(x, policy) for x in occupied) + slots_needed(lease, policy) > policy.max_slots_per_session
+    return sum(_occupied_slots(x, policy) for x in occupied) + slots_needed(lease, policy) > policy.max_slots_per_session
+
+
+def _occupied_slots(lease: Mapping, policy: Policy) -> int:
+    # Reservations retain their source box's slot count even when the target
+    # box uses a different memory size per slot. A legacy missing slot list
+    # can still have an immutable CPU binding; never size it with target memory.
+    if lease.get('slot_ids'):
+        return len(lease['slot_ids'])
+    cpuset = lease.get('cpuset')
+    if isinstance(cpuset, str):
+        try:
+            cpus = [int(cpu) for cpu in cpuset.split(',')]
+        except ValueError:
+            pass
+        else:
+            if (all(cpu >= 0 for cpu in cpus) and len(cpus) >= lease['cpus'] and len(set(cpus)) == len(cpus)
+                    and len(cpus) % policy.cpus_per_slot == 0):
+                return len(cpus) // policy.cpus_per_slot
+    # Unknown occupying claims retain enough capacity to block another grant
+    # for their owner/team until reconciliation establishes the reservation.
+    return max(policy.max_slots_per_session, policy.max_slots_per_team)
 
 
 def justification_missing(lease: Mapping, policy: Policy) -> bool:
     return slots_needed(lease, policy) > policy.max_slots_per_lease and not str(lease.get('justification') or '').strip()
 
 
+def box_admits(lease: Mapping, box: Box, policy: Policy, *, check_justification: bool = True) -> bool:
+    effective = effective_policy(policy, box)
+    count = slots_needed(lease, effective)
+    return (not lease.get('iteration_affinity_box') or lease['iteration_affinity_box'] == box.name) and (
+        count <= len(box.slots) and count <= effective.max_slots_per_session and
+        not duration_exceeded(lease, effective) and
+        (not check_justification or not justification_missing(lease, effective)))
+
+
 def limit_reason(lease: Mapping, leases: Sequence[Mapping], policy: Policy,
-                 enabled_boxes: Sequence[Box]) -> str | None:
+                 enabled_boxes: Sequence[Box], *, box: Box | None = None) -> str | None:
     """Distinguish the team soft cap from limits that must retain queue order."""
-    count = slots_needed(lease, policy)
-    if justification_missing(lease, policy):
+    effective = effective_policy(policy, box) if box else policy
+    count = slots_needed(lease, effective)
+    if justification_missing(lease, effective):
         return 'justification'
     occupied = [x for x in leases if x["status"] in OCCUPYING]
-    if session_cap_blocked(lease, leases, policy):
+    if session_cap_blocked(lease, leases, effective):
         return 'session_cap'
     team = lease.get("team")
     other_waiters = team and any(x["status"] == "queued" and x.get("team") != team and
-        not session_cap_blocked(x, leases, policy) and not justification_missing(x, policy) and
-        any(box.configured_enabled and (not x.get('iteration_affinity_box') or x['iteration_affinity_box'] == box.name)
-            and len(box.slots) >= slots_needed(x, policy) for box in enabled_boxes)
+        any(candidate.configured_enabled and box_admits(x, candidate, policy) and
+            not session_cap_blocked(x, leases, effective_policy(policy, candidate))
+            for candidate in enabled_boxes)
         for x in leases)
     # Gate work bypasses the team soft cap, never the session hard cap above.
     if (lease.get('priority') != 'v221-gate' and other_waiters and
-            sum(slots_needed(x, policy) for x in occupied if x.get("team") == team) + count > policy.max_slots_per_team):
+            sum(_occupied_slots(x, effective) for x in occupied if x.get("team") == team) + count > effective.max_slots_per_team):
         return 'soft_team'
     return None
 
@@ -89,7 +140,7 @@ def reservation_state(box: Box, leases: Sequence[Mapping], policy: Policy) -> tu
     for current in leases:
         if current['status'] in OCCUPYING and current.get('box') == box.name:
             reservation = current.get('slot_ids')
-            if (not reservation or len(reservation) != slots_needed(current, policy)
+            if (not reservation
                     or len(set(reservation)) != len(reservation)
                     or not set(reservation).issubset(set(box.slots)) or used.intersection(reservation)):
                 return used, f"reservation {current.get('id')} does not match configured slots"
@@ -100,12 +151,11 @@ def reservation_state(box: Box, leases: Sequence[Mapping], policy: Policy) -> tu
 def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
                policy: Policy, *, enabled_boxes: Sequence[Box] | None = None) -> tuple[Box, tuple[str, ...]] | None:
     """Find capacity without oversubscription. Slot lists are disjoint CPU sets."""
-    if limit_reason(lease, leases, policy, boxes if enabled_boxes is None else enabled_boxes):
-        return None
-    count = slots_needed(lease, policy)
     for box in boxes:
-        if lease.get('iteration_affinity_box') and lease['iteration_affinity_box'] != box.name:
+        if not box_admits(lease, box, policy) or limit_reason(
+                lease, leases, policy, boxes if enabled_boxes is None else enabled_boxes, box=box):
             continue
+        count = slots_needed(lease, effective_policy(policy, box))
         used, reason = reservation_state(box, leases, policy)
         if reason:
             seen = _logged_quarantines.setdefault(box.name, set())

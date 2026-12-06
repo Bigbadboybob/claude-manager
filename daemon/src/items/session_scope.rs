@@ -15,6 +15,7 @@ pub struct Cache {
     pub graph: Snapshot,
     pub daemon_id: String,
     pub version: Option<u64>,
+    pub task_objects: Option<super::task_object_scope::Snapshot>,
 }
 
 impl Cache {
@@ -87,7 +88,7 @@ pub fn refresh(state: &Arc<Mutex<DaemonState>>) -> bool {
                     if let (Some(graph), Some(version)) = (Snapshot::from_org_snapshot(&saved["snapshot"]), saved["snapshot"]["version"].as_u64()) {
                         let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
                         if s.session_scope_cache.version.is_none() {
-                            s.session_scope_cache = Cache { graph, daemon_id: daemon_id.clone(), version: Some(version) };
+                            s.session_scope_cache = Cache { graph, daemon_id: daemon_id.clone(), version: Some(version), task_objects: saved.get("task_objects").and_then(super::task_object_scope::Snapshot::parse) };
                         }
                     }
                 }
@@ -112,12 +113,17 @@ pub fn refresh(state: &Arc<Mutex<DaemonState>>) -> bool {
     }
     let Some(graph) = Snapshot::from_org_snapshot(&value) else { return false };
     let Some(version) = value.get("version").and_then(serde_json::Value::as_u64) else { return false };
+    // The same refresh gate, API identity, persistence and outage behavior as
+    // session scope. An older API can lack this endpoint without clearing facts.
+    let task_objects = api.get("/items/task-object-scope", &[]).ok()
+        .as_ref().and_then(super::task_object_scope::Snapshot::parse);
     let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
     if s.config.api_url != url || s.config.api_token != token
         || s.session_scope_cache.version.is_some_and(|current| current > version) { return false; }
-    s.session_scope_cache = Cache { graph, daemon_id: daemon_id.clone(), version: Some(version) };
+    let task_objects = task_objects.or_else(|| s.session_scope_cache.task_objects.clone());
+    s.session_scope_cache = Cache { graph, daemon_id: daemon_id.clone(), version: Some(version), task_objects: task_objects.clone() };
     drop(s);
-    let saved = serde_json::json!({"daemon_id": daemon_id, "api_url": api_identity, "snapshot": value});
+    let saved = serde_json::json!({"daemon_id": daemon_id, "api_url": api_identity, "snapshot": value, "task_objects": task_objects});
     if let Ok(text) = serde_json::to_string(&saved) {
         if let Err(e) = crate::state::write_json_atomic(&path, &text, true) {
             eprintln!("cm-daemon: could not persist session scope cache: {e}");
@@ -167,11 +173,15 @@ mod tests {
         let response = Arc::new(Mutex::new(serde_json::Value::Null));
         let (flag, value) = (down.clone(), response.clone());
         let (url, _) = super::super::org::test_stub(move |_, path, _| {
-            if path != "/org/snapshot" || flag.load(Ordering::SeqCst) {
+            if flag.load(Ordering::SeqCst) {
                 (503, "{}".into())
-            } else {
+            } else if path == "/items/task-object-scope" {
+                (200, json!({"schema":1,"items":[{"id":1,"task_id":"task","board":"board","n":1,
+                    "holders":[{"pid":"agent:old:worker","member_id":"report","role":"owner"}],
+                    "admin_pids":[],"admin_members":[]}]}).to_string())
+            } else if path == "/org/snapshot" {
                 (200, value.lock().unwrap().to_string())
-            }
+            } else { (404, "{}".into()) }
         });
         let mut st = DaemonState::default();
         st.messaging_root = root.path().into();
@@ -196,7 +206,13 @@ mod tests {
         assert!(state.lock().unwrap().session_scope_cache.reaches("main", "worker"));
         down.store(true, Ordering::SeqCst);
         assert!(!refresh(&state));
+        assert_eq!(state.lock().unwrap().session_scope_cache.task_objects.as_ref().unwrap().items[0].task_id, "task");
+        // Simulate a brain restart during the outage: the identity-bound disk
+        // snapshot restores BOTH org relationships and item authority.
+        state.lock().unwrap().session_scope_cache = Cache::default();
+        assert!(!refresh(&state));
         let mut st = state.lock().unwrap();
+        assert_eq!(st.session_scope_cache.task_objects.as_ref().unwrap().items[0].holders[0].member_id.as_deref(), Some("report"));
         assert!(st.session_scope_cache.reaches("main", "worker"));
         assert!(!st.session_scope_cache.reaches("main", "new-worker"));
         let mut p = crate::session::SpawnParams::new("new-worker", "new-worker", "/bin/sleep");

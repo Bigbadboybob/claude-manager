@@ -412,6 +412,9 @@ pub struct DaemonConfig {
     /// Session authorization rule; task_tree is the rollback setting.
     #[serde(default)]
     pub session_scope: SessionScope,
+    /// Task-object auth: task_tree rollback, observational shadow, or item.
+    #[serde(default)]
+    pub task_object_scope: TaskObjectScope,
     /// Automatically resume a Claude session once after a proven subscription
     /// limit clears. Set false and reload config to disable new attempts.
     #[serde(default = "default_claude_limit_recovery")]
@@ -637,10 +640,21 @@ pub enum SessionScope {
     TaskTree,
 }
 
+/// Independent of session control; shadow preserves the entire legacy result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskObjectScope {
+    TaskTree,
+    #[default]
+    Shadow,
+    Item,
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             session_scope: SessionScope::default(),
+            task_object_scope: TaskObjectScope::default(),
             claude_limit_recovery: true,
             codex_recovery: Default::default(),
             claude_limit_menu_clear: default_claude_limit_menu_clear(),
@@ -947,6 +961,16 @@ mode = "ssh-trust"
     /// — the doc-prescribed shape parses back to byte-equal
     /// values across the field set.
     #[test]
+    fn task_object_scope_defaults_to_shadow_and_accepts_hot_modes() {
+        assert_eq!(toml::from_str::<DaemonConfig>("").unwrap().task_object_scope, TaskObjectScope::Shadow);
+        for (name, expected) in [("task_tree", TaskObjectScope::TaskTree), ("shadow", TaskObjectScope::Shadow), ("item", TaskObjectScope::Item)] {
+            let cfg: DaemonConfig = toml::from_str(&format!("task_object_scope = \"{name}\"")).unwrap();
+            assert_eq!(cfg.task_object_scope, expected);
+        }
+        assert!(toml::from_str::<DaemonConfig>("task_object_scope = \"union\"").is_err());
+    }
+
+    #[test]
     fn session_scope_defaults_to_manager_chain_and_accepts_rollback() {
         let default: DaemonConfig = toml::from_str("").unwrap();
         assert_eq!(default.session_scope, SessionScope::ManagerChain);
@@ -959,6 +983,7 @@ mode = "ssh-trust"
     fn serde_round_trip() {
         let original = DaemonConfig {
             session_scope: SessionScope::TaskTree,
+            task_object_scope: Default::default(),
             claude_limit_recovery: true,
             codex_recovery: Default::default(),
             claude_limit_menu_clear: false,

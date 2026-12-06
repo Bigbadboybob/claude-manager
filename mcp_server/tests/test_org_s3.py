@@ -221,6 +221,36 @@ class OrgS3Db(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.item(1))["status"], "open")
 
     # ---- placement and the mirror -------------------------------------
+    async def test_task_object_scope_snapshot_live_links_member_keys_and_admins(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO members (id, handle, kind, manager_member_id)
+                VALUES ('mem_holder', 'holder', 'agent', 'mem_owner'),
+                       ('mem_admin', 'admin', 'agent', 'mem_owner')""")
+            await conn.execute("""INSERT INTO incarnations(member_id,role,pid,daemon_id,session_uid)
+                VALUES ('mem_holder','main',$1,'d1','lane-uid'),
+                       ('mem_admin','main',$2,'d1','orch-uid')""", LANE["pid"], ORCH["pid"])
+        task = await self.task("placed")
+        unplaced = await self.task("not placed")
+        await self.place(task, holder=LANE)
+        response = await self.http.get("/items/task-object-scope")
+        self.assertEqual(response.status_code, 200, response.text)
+        facts = response.json()
+        self.assertEqual(facts["schema"], 1)
+        item, = facts["items"]
+        self.assertEqual(item["task_id"], task)
+        self.assertNotEqual(item["task_id"], unplaced)
+        self.assertEqual(item["holders"][0]["member_id"], "mem_holder")
+        self.assertEqual(item["admin_pids"], [ORCH["pid"]])
+        self.assertEqual(item["admin_members"], ["mem_admin"])
+        # Member-keyed holds survive the historical session's loss of occupancy.
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE item_holders SET member_id='mem_holder'")
+            await conn.execute("UPDATE incarnations SET ended_at=now() WHERE member_id='mem_holder'")
+        facts = (await self.http.get("/items/task-object-scope")).json()
+        self.assertEqual(facts["items"][0]["holders"][0]["member_id"], "mem_holder")
+        await self.http.post(f"/tasks/{task}/unplace", json={"actor": ORCH})
+        self.assertEqual((await self.http.get("/items/task-object-scope")).json()["items"], [])
+
     async def test_place_mirror_close_unplace_and_replace(self):
         t = await self.task("ship it")
         r = await self.place(t, holder=LANE)

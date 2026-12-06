@@ -2009,7 +2009,7 @@ def get_task(task_id: str) -> dict:
     return _shape_task(task, full=True)
 
 
-def _require_reparent_in_scope(task_id: str, new_parent: str) -> None:
+def _require_reparent_in_scope(task_id: str, new_parent: str, *, native: bool = False) -> None:
     """A reparent moves a task between trees, so both the task and its new
     parent must be the caller's task or descendants of it (or the caller
     holds global perms). The daemon answers from the tree it scopes every
@@ -2018,12 +2018,17 @@ def _require_reparent_in_scope(task_id: str, new_parent: str) -> None:
     Fails closed when the daemon can't answer.
     """
     try:
-        answer = control_client.call("task.scope_check", {"task_ids": [task_id, new_parent]})
+        params = {"task_ids": [task_id, new_parent]}
+        if native:
+            params["task_object_preflight"] = True
+        answer = control_client.call("task.scope_check", params)
     except Exception as exc:  # noqa: BLE001 — any failure refuses the move
         raise ValueError(
             f"update_task: can't verify the reparent of {task_id} under {new_parent} "
             f"(scope check unavailable: {exc}); a task can only be moved within your own tree"
         ) from exc
+    if native and answer.get("task_object_scope") == "item":
+        return  # the native write performs the authoritative item check
     in_scope = answer.get("in_scope") or {}
     outside = [t for t in (task_id, new_parent) if not in_scope.get(t)]
     if outside:
@@ -2130,8 +2135,6 @@ def update_task(
         fields["parent_task_id"] = None if parent_task_id == "null" else parent_task_id
     if not fields:
         raise ValueError("No fields to update — pass at least one field.")
-    if fields.get("parent_task_id"):
-        _require_reparent_in_scope(task_id, fields["parent_task_id"])
     try:
         client = PlanningClient()
     except Exception:
@@ -2149,10 +2152,21 @@ def update_task(
         #
         # (The standalone `set_subtask_status` tool remains for callers that
         # deliberately want the minimal {task_id, status} shape + no re-read.)
+        if fields.get("parent_task_id"):
+            _require_reparent_in_scope(task_id, fields["parent_task_id"], native=True)
         return _shape_task(
             control_client.call("update_task", {"task_id": task_id, "fields": fields}),
             full=True,
         )
+    # This route historically allowed all non-reparent updates. Shadow logs
+    # the item answer while preserving that result; an older/unreachable brain
+    # keeps the same behavior. Explicit item-mode denials must propagate.
+    scope = control_client.task_object_scope_check(task_id, fields.get("parent_task_id"))
+    if scope and scope.get("task_object_scope") == "item":
+        if not scope.get("allowed"):
+            raise ValueError(scope.get("error") or "task-object item scope refused")
+    elif fields.get("parent_task_id"):
+        _require_reparent_in_scope(task_id, fields["parent_task_id"])
     return _shape_task(client.update_task(task_id, **fields), full=True)
 
 

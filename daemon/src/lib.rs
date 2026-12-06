@@ -961,9 +961,9 @@ pub fn run() -> anyhow::Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 if SIGTERM_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     eprintln!(
-                        "cm-daemon: SIGTERM (holder stop sequence) — persisting \
-                         durable state and exiting; the holder stops the children"
+                        "cm-daemon: SIGTERM — draining audit, persisting durable state and exiting"
                     );
+                    let _audit_drain = crate::items::task_object_audit::checkpoint(&state_for_hup);
                     let st = state_for_hup.lock().unwrap_or_else(|p| p.into_inner());
                     st.persist_sessions_best_effort();
                     if let Err(e) = st.save_daemon_tombstones_checked(

@@ -4,9 +4,9 @@ Status: design draft, 2026-11-25 (Swarm-Coord); re-checked against main
 55729fad on 2026-12-06 (S8-Lead, who owns it from now). Follows
 [one-session-hierarchy.md §9](one-session-hierarchy.md#9-after-this-tasks-become-board-items-only)
 and closes org-model close-out piece 5 (S7–S8,
-[org-model.md](org-model.md) §13). Step 1 is built (edc64458); steps 2–5
-below are not built yet. §7
-has the plan and its owner.
+[org-model.md](org-model.md) §13). Step 1 is built (edc64458; lifecycle fixes
+in 53d0fcb7), and step 4 is implemented in shadow (see below). Steps 2, 3
+and 5 are not built yet; §7 has the remaining plan and its owner.
 
 ## 1. Where we are
 
@@ -110,7 +110,79 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
 4. **Item-scoped auth.** `update_task`, `mark_subtask_done` and
    `set_subtask_status` authorize on item holder, manager chain or board admin,
    and log where the old task check would have answered differently (shadow).
-   It turns authoritative after a week of clean logs, the same pattern as S7.
+   It turns authoritative after a week of clean logs and Owner's go.
+
+   Implementation: `9c355bb8` (plus headless compatibility tests in
+   `89d6d888`; review fixes in `7b9a1c1d` and `3c347667`). The independent top-level `task_object_scope` setting in
+   `~/.cm/daemon.toml` accepts `"task_tree"` (legacy only, no observation),
+   `"shadow"` (default: legacy result, including exact errors, decides), and
+   `"item"` (item result decides). Change it with `daemon.reload_config` or
+   SIGHUP to the brain. Keep `shadow` throughout the observation week; only
+   after the log review and Owner's go set `task_object_scope = "item"` and
+   reload. Roll back to `shadow` or `task_tree` the same way. `session_scope`
+   remains independent.
+
+   Item authority reads live placement links, every holder role's member,
+   that member's manager chain, and the board's explicit or inferred
+   orchestrator/steward. A member's assistant has the same work authority;
+   this grants no approval or session-control authority. Global permissions
+   bypass in item mode; trusted Owner routes retain their existing bypass.
+   A task with **no live item** falls back to that surface's old rule
+   (`no_item_fallback`, S8-Lead decision 2026-12-06); an unavailable cold
+   item cache is distinct (`item_cache_unavailable`). Reparenting checks
+   both the task and its new parent. Unplaced/archived links grant nothing.
+
+   Request threads build disagreement rows and enqueue them on a bounded
+   1,024-row channel; a dedicated writer appends and syncs them outside the
+   daemon state lock. The file is `~/.cm/task-object-scope.jsonl` (mode 0600),
+   rotating before 10 MiB with three files total (active, `.1`, `.2`). Each
+   disagreement names the caller, caller member, method, task/new parent,
+   board/item IDs and numbers, old/new answers, reasons, mode and path
+   (`native`, `TUI`, `direct`). Read all retained disagreements with:
+
+   ```sh
+   jq -c 'select(.old_answer != .new_answer)' ~/.cm/task-object-scope.jsonl*
+   ```
+
+   Agreements produce no per-call rows. Counters by method/path, including
+   `no_item_fallback_agreements`, flush as one `type="summary"` row per hour.
+   `daemon.health.task_object_scope_audit` exposes cumulative counts,
+   `dropped` (lost/unconfirmed observations), `undurable`, `written` and
+   `write_errors`. A nonzero drop or
+   write-error count means audit coverage is incomplete and needs review
+   before cutover. Preserve/export the rotated generations throughout the
+   observation week. Writer failures also emit the complete row to stderr.
+   Planned brain restart, re-exec/migration and holder-mode SIGTERM pause observation
+   admission and drain for up to two seconds outside the state lock, including
+   a `partial=true` summary for the current hour. An aborted restart resumes
+   admission. On timeout, outstanding observations increment `dropped` and a
+   stderr diagnostic records the unconfirmed count. A monolithic daemon
+   retains its original default SIGTERM stop behavior and may lose queued
+   audit rows or partial-hour counters on stop; it is the rollback path only.
+   Every checkpoint row records `checkpoint_at`. A writer startup emits
+   `type="coverage_resumed"`, `previous_checkpoint_at` (from the last row,
+   when available) and `started_at`; an aborted restart also emits a resume
+   marker when admission reopens. Observations between the checkpoint and
+   resume timestamps are not recorded. Include every such gap in the week's
+   review; a null previous checkpoint means its boundary is unknown.
+
+   Deploy the API's read-only `GET /items/task-object-scope`, then the brain,
+   MCP payload and laptop TUI. Item facts share the existing org-cache
+   refresh gate, five-minute/org-event cadence and identity-bound
+   `~/.cm/session-scope-cache.json` persistence. Failed/partial refreshes keep
+   prior facts, including across brain restarts; shadow never adds an API
+   dependency to authorization. The MCP direct-API path's new auth-only RPC
+   (`task.object_scope_check`) and the TUI mirror cache the last advertised
+   mode by daemon ID. An explicit unknown-method response identifies an old
+   brain and retains legacy behavior. Transport failures and structured RPC
+   errors (including a caller not yet in the registry) retain legacy behavior
+   only if the last mode was not `item`; a known item-mode brain
+   instead returns retryable `authorization check unavailable` (`conflict`).
+   The TUI uses HostPool's Unix/SSH or authenticated TLS RPC route. Complete
+   observation/enforcement requires the full client/brain rollout.
+   The direct path's existing reparent guard remains fail-closed on rollback.
+   `create_subtask`, `list_subtasks` and generic `task.scope_check` retain task
+   scope and are follow-up work for steps 2/5.
 5. **Retire task scope (irreversible, announced in #cm-general first).**
    - Remove `session_scope = "task_tree"`, `agent_task_edges` and the
      task→workspace binding as an auth input.
