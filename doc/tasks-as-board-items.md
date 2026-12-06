@@ -89,7 +89,7 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    It turns authoritative after a week of clean logs and Owner's go.
 
    Implementation: `9c355bb8` (plus headless compatibility tests in
-   `89d6d888`; review fixes in `7b9a1c1d`). The independent top-level `task_object_scope` setting in
+   `89d6d888`; review fixes in `7b9a1c1d` and `3c347667`). The independent top-level `task_object_scope` setting in
    `~/.cm/daemon.toml` accepts `"task_tree"` (legacy only, no observation),
    `"shadow"` (default: legacy result, including exact errors, decides), and
    `"item"` (item result decides). Change it with `daemon.reload_config` or
@@ -123,10 +123,17 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    Agreements produce no per-call rows. Counters by method/path, including
    `no_item_fallback_agreements`, flush as one `type="summary"` row per hour.
    `daemon.health.task_object_scope_audit` exposes cumulative counts,
-   `dropped` (queue overflow), `written` and `write_errors`. A nonzero drop or
+   `dropped` (lost/unconfirmed observations), `undurable`, `written` and
+   `write_errors`. A nonzero drop or
    write-error count means audit coverage is incomplete and needs review
    before cutover. Preserve/export the rotated generations throughout the
    observation week. Writer failures also emit the complete row to stderr.
+   Planned brain restart, re-exec/migration and SIGTERM pause observation
+   admission and drain for up to two seconds outside the state lock, including
+   a `partial=true` summary for the current hour. An aborted restart resumes
+   admission. On timeout, outstanding observations increment `dropped` and a
+   stderr diagnostic records the unconfirmed count. SIGTERM uses this graceful
+   path in both split and monolithic daemons.
 
    Deploy the API's read-only `GET /items/task-object-scope`, then the brain,
    MCP payload and laptop TUI. Item facts share the existing org-cache
@@ -136,8 +143,9 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    dependency to authorization. The MCP direct-API path's new auth-only RPC
    (`task.object_scope_check`) and the TUI mirror cache the last advertised
    mode by daemon ID. An explicit unknown-method response identifies an old
-   brain and retains legacy behavior. A transport failure retains legacy
-   behavior only if the last mode was not `item`; a known item-mode brain
+   brain and retains legacy behavior. Transport failures and structured RPC
+   errors (including a caller not yet in the registry) retain legacy behavior
+   only if the last mode was not `item`; a known item-mode brain
    instead returns retryable `authorization check unavailable` (`conflict`).
    The TUI uses HostPool's Unix/SSH or authenticated TLS RPC route. Complete
    observation/enforcement requires the full client/brain rollout.
