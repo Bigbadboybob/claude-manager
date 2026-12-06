@@ -97,6 +97,33 @@ class UpdateTaskHeadlessFallbackTests(unittest.TestCase):
             {"task_id": "t1", "fields": {"status": "blocked", "priority": 1}},
         )
 
+    def test_headless_reparent_preserves_old_denial_in_shadow_and_on_old_brains(self):
+        from mcp_server import server, control_client
+        for mode in ("shadow", "task_tree", None):
+            calls = []
+            def fake_call(method, params, **kwargs):
+                calls.append((method, params))
+                return {"task_object_scope": mode, "in_scope": {"foreign": False, "parent": True}}
+            with mock.patch.object(server, "PlanningClient", side_effect=_raise_planning_unavailable), \
+                    mock.patch.object(control_client, "call", side_effect=fake_call):
+                with self.assertRaisesRegex(ValueError, "foreign not the caller's task or a descendant"):
+                    server.update_task(task_id="foreign", parent_task_id="parent")
+            self.assertEqual([c[0] for c in calls], ["task.scope_check"])
+            self.assertTrue(calls[0][1]["task_object_preflight"])
+
+    def test_headless_item_reparent_defers_to_native_write_authorization(self):
+        from mcp_server import server, control_client
+        calls = []
+        def fake_call(method, params, **kwargs):
+            calls.append((method, params))
+            if method == "task.scope_check":
+                return {"task_object_scope": "item", "in_scope": {"foreign": False, "parent": False}}
+            return {"id": "foreign"}
+        with mock.patch.object(server, "PlanningClient", side_effect=_raise_planning_unavailable), \
+                mock.patch.object(control_client, "call", side_effect=fake_call):
+            server.update_task(task_id="foreign", parent_task_id="parent")
+        self.assertEqual([c[0] for c in calls], ["task.scope_check", "update_task"])
+
 
 if __name__ == "__main__":
     unittest.main()

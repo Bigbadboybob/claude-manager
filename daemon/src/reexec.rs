@@ -352,6 +352,7 @@ pub fn perform_reexec(
         guard.abort();
         return err;
     }
+    let _audit_drain = crate::items::task_object_audit::checkpoint(state);
     crate::messaging::startup::checkpoint_for_restart(state);
 
     // ---- Step (c): gate freezes, on this thread, lock-free. ----
@@ -4006,6 +4007,14 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         let state = Arc::new(Mutex::new(DaemonState::new()));
 
+        let audit_root = tempfile::tempdir().unwrap();
+        let audit = {
+            let mut st = state.lock().unwrap();
+            st.messaging_root = audit_root.path().into();
+            st.task_object_audit.clone()
+        };
+        audit.observe(audit_root.path(), "update_task", "native", true, None);
+
         // A delivery unit that never finishes — the stand-in for a
         // `write_all` wedged against a full PTY input buffer.
         let wedged_unit = crate::writer_gate::unit_permit();
@@ -4039,6 +4048,11 @@ mod tests {
             !crate::writer_gate::pause_requested(),
             "abort must drop the writer pause (door reopened)"
         );
+
+        assert_eq!(audit.health()["undurable"], 0, "planned re-exec drains the partial audit period");
+        audit.observe(audit_root.path(), "update_task", "native", true, None);
+        assert_eq!(audit.health()["undurable"], 1, "abort resumes audit admission");
+        assert!(audit.quiesce(Duration::from_secs(1)).completed);
 
         // The gate itself is unharmed: with the wedged unit released,
         // a fresh pause + freeze succeeds.
