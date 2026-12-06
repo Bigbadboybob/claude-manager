@@ -395,6 +395,7 @@ DAEMON_METHODS: frozenset[str] = frozenset({
     # Org model S2 (doc/org-core-api.md): daemon-only proxies to /org.
     "org.snapshot",
     "org.member",
+    "org.who", "org.directory", "org.owner_of",
     "org.team",
     "org.roster",
     "org.roster_apply",

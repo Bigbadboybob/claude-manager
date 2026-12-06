@@ -282,7 +282,7 @@ def _shape_member(row) -> dict:
         "mandate": _profile_value(profile, "mandate") or "",
         "focus_pinned": _profile_value(profile, "focus_pinned"),
         "focus_note": _profile_value(profile, "focus_note"),
-        "focus": None,  # derived from S5
+        "focus": None,  # Full derived projection is returned by member detail.
         "manager_member_id": r["manager_member_id"],
         "manager_handle": r.get("manager_handle"),
         "primary_team_id": _json_safe(r["primary_team_id"]),
@@ -308,8 +308,11 @@ def member_summary(member: dict | None) -> dict | None:
         "manager_handle", "primary_team_id")}
 
 
-async def _members(conn, where: str = "", *args) -> list[dict]:
-    rows = await conn.fetch(f"{_MEMBER_SELECT} {where} ORDER BY m.created_at, m.id", *args)
+async def _members(conn, where: str = "", *args, limit: int | None = None) -> list[dict]:
+    sql = f"{_MEMBER_SELECT} {where} ORDER BY m.created_at, m.id"
+    if limit is not None:
+        sql += f" LIMIT {int(limit)}"
+    rows = await conn.fetch(sql, *args)
     return [_shape_member(r) for r in rows]
 
 
@@ -351,8 +354,11 @@ def _shape_team(row) -> dict:
     }
 
 
-async def _teams(conn, where: str = "", *args) -> list[dict]:
-    rows = await conn.fetch(f"{_TEAM_SELECT} {where} ORDER BY i.created_at, i.slug", *args)
+async def _teams(conn, where: str = "", *args, limit: int | None = None) -> list[dict]:
+    sql = f"{_TEAM_SELECT} {where} ORDER BY i.created_at, i.slug"
+    if limit is not None:
+        sql += f" LIMIT {int(limit)}"
+    rows = await conn.fetch(sql, *args)
     return [_shape_team(r) for r in rows]
 
 
@@ -455,11 +461,14 @@ async def _chain(conn, member_id: str) -> list[dict]:
     return chain
 
 
-async def _detail(conn, member_id: str) -> dict:
+async def _detail(conn, member_id: str, *, viewer_pid=None) -> dict:
     found = await _members(conn, "WHERE m.id = $1", member_id)
     if not found:
         raise _err(404, "not_found", f"no member {member_id}")
     member = found[0]
+    from dispatch import org_profiles
+    derived = await org_profiles.projection(conn, member, viewer_pid=viewer_pid)
+    member.update({k: derived[k] for k in ("focus", "focus_note", "mandate_stale", "ask_me_about")})
     reports = await _members(conn, "WHERE m.manager_member_id = $1 AND m.status <> 'retired'",
                              member_id)
     teams = await _teams(
@@ -476,23 +485,28 @@ async def _detail(conn, member_id: str) -> dict:
         "chain": await _chain(conn, member_id),
         "reports": [member_summary(r) for r in reports],
         "teams": teams,
+        **derived,
         "version": await version(conn),
     }
 
 
-async def get_member(pool, ref: str) -> dict:
+async def get_member(pool, ref: str, *, viewer_pid=None) -> dict:
     async with pool.acquire() as conn:
+        from dispatch import org_profiles
+        await org_profiles.refresh(conn)
         member_id = await _resolve_member_id(conn, ref)
         if not member_id:
             raise _err(404, "not_found", f"no member {ref!r}")
-        return await _detail(conn, member_id)
+        return await _detail(conn, member_id, viewer_pid=viewer_pid)
 
 
-async def member_for_pid(pool, pid: str) -> dict:
+async def member_for_pid(pool, pid: str, *, viewer_pid=None) -> dict:
     """Whom a session works as: the member whose open main row it is
     (`acting_as: main`), else the member whose assistant its daemon reports
     it to be (`acting_as: assistant`, O5), else none."""
     async with pool.acquire() as conn:
+        from dispatch import org_profiles
+        await org_profiles.refresh(conn)
         member_id = await conn.fetchval(
             """SELECT member_id FROM incarnations
                 WHERE pid = $1 AND role = 'main' AND ended_at IS NULL""", pid)
@@ -503,11 +517,11 @@ async def member_for_pid(pool, pid: str) -> dict:
                      JOIN members m ON m.id = f.member_id
                     WHERE f.pid = $1 AND f.acting_as IN ('assistant', 'worker')""", pid)
             if row:
-                detail = await _detail(conn, row["member_id"])
+                detail = await _detail(conn, row["member_id"], viewer_pid=viewer_pid)
                 return {"pid": pid, "acting_as": row["acting_as"], **detail}
             return {"pid": pid, "member": None, "acting_as": None,
                     "version": await version(conn)}
-        detail = await _detail(conn, member_id)
+        detail = await _detail(conn, member_id, viewer_pid=viewer_pid)
         return {"pid": pid, "acting_as": "main", **detail}
 
 
@@ -2116,21 +2130,32 @@ async def hire(pool, actor: dict, *, handle: str, kind: str = "agent", title=Non
         return {**response, "version": await version(conn)}
 
 
-PROFILE_FIELDS = {"title": TITLE_MAX, "mandate": MANDATE_MAX}
+PROFILE_FIELDS = {"title": TITLE_MAX, "mandate": MANDATE_MAX,
+                  "focus_pinned": 120, "focus_note": 120, "ask_me_about": 8}
 
 
 async def update_profile(pool, actor: dict, ref: str, changes: dict, *, reason=None,
                          expected_revision: int | None = None,
                          request_id: str | None = None) -> dict:
-    """Edit a member's authored title and/or mandate (doc/org-model.md §8.2):
-    Owner, or a member up its manager chain acting as its main session (the
-    check move uses; never the member itself). Each value is stored as
-    `{value, set_by, via, set_at}`; an empty value clears it. One
-    `profile_set` org event records what changed."""
+    """Edit authored profile fields (§8.2), with provenance and CAS.
+
+    Title, mandate and focus pin belong to the manager chain. Focus notes
+    and tags belong to the member's main session. Every changed field also
+    appends a profile_events history row, including explicit clears.
+    """
     unknown = set(changes) - set(PROFILE_FIELDS)
     if unknown or not changes:
         raise _err(422, "invalid_field", f"editable profile fields: {sorted(PROFILE_FIELDS)}")
-    values = {field: _authored(changes[field], PROFILE_FIELDS[field], field) for field in changes}
+    values = {}
+    for field, value in changes.items():
+        if field == "ask_me_about":
+            value = value or []
+            if not isinstance(value, list) or len(value) > 8 or any(
+                    not isinstance(tag, str) or not re.fullmatch(r"[a-z0-9 ./_-]{1,40}", tag) for tag in value):
+                raise _err(422, "invalid_tags", "ask_me_about is at most 8 tags matching [a-z0-9 ./_-]{1,40}")
+            values[field] = list(dict.fromkeys(value))
+        else:
+            values[field] = _authored(value, PROFILE_FIELDS[field], field)
 
     async def body(conn):
         member_id = await _resolve_member_id(conn, ref)
@@ -2139,7 +2164,13 @@ async def update_profile(pool, actor: dict, ref: str, changes: dict, *, reason=N
         row = await conn.fetchrow("SELECT * FROM members WHERE id = $1", member_id)
         if row["status"] == "retired":
             raise _err(409, "retired", f"{row['handle']} is retired; reinstate it first")
-        await _require_chain(conn, actor, member_id, "edit the profile of")
+        if set(values) & {"title", "mandate", "focus_pinned"}:
+            await _require_chain(conn, actor, member_id, "edit the profile of")
+        if set(values) & {"focus_note", "ask_me_about"} and not _is_owner(actor):
+            own = await conn.fetchval(
+                "SELECT member_id FROM incarnations WHERE pid=$1 AND ended_at IS NULL AND role='main'", actor.get("pid"))
+            if own != member_id:
+                raise _err(403, "self_only", "focus_note and ask_me_about are written by the member's main session")
         if expected_revision is not None and row["revision"] != expected_revision:
             raise _err(409, "revision_conflict", "the member changed; re-read it",
                        current_revision=row["revision"])
@@ -2147,22 +2178,22 @@ async def update_profile(pool, actor: dict, ref: str, changes: dict, *, reason=N
         now = utcnow().isoformat()
         prev, new = {}, {}
         for field, value in values.items():
-            before = _profile_value(profile, field) or ""
+            before = _profile_value(profile, field) or ([] if field == "ask_me_about" else "")
             if before == value:
                 continue
             prev[field], new[field] = before, value
-            if value:
-                profile[field] = {"value": value, "set_by": actor.get("pid"), "via": "profile",
-                                  "set_at": now}
-            else:
-                profile.pop(field, None)
+            authored = {"value": value, "set_by": actor.get("pid"), "via": "profile", "set_at": now}
+            await conn.execute(
+                """INSERT INTO profile_events (member_id, field, previous, authored, revision)
+                   VALUES ($1,$2,$3,$4,$5)""", member_id, field, profile.get(field), authored, row["revision"]+1)
+            profile[field] = authored
         if new:
             await conn.execute(
                 """UPDATE members SET profile = $2, revision = revision + 1, updated_at = now()
                     WHERE id = $1""", member_id, profile)
             await _event(conn, "member", member_id, "profile_set", actor, prev=prev, new=new,
                          reason=reason, request_id=request_id)
-        detail = await _detail(conn, member_id)
+        detail = await _detail(conn, member_id, viewer_pid=actor.get("pid"))
         return {**detail, "changed": sorted(new)}
 
     return await _member_write(pool, actor, request_id, "profile", body)
@@ -2320,7 +2351,7 @@ async def team_update(pool, actor: dict, ref: str, changes: dict, *, reason=None
 # ---- heartbeat ---------------------------------------------------------------
 
 async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities=None,
-                           acked_mark_ids=()) -> dict:
+                           acked_mark_ids=(), reports=()) -> dict:
     """The org half of a daemon heartbeat: record per-session facts, record
     capabilities, confirm acked home marks, and return
     `{members: {session_uid: member summary}, workspace_marks: [...]}` for
@@ -2528,7 +2559,13 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
             members = await conn.fetch(
                 f"""{_MEMBER_SELECT}
                      WHERE inc.daemon_id = $1 AND left(inc.pid, length($2)) = $2""", daemon_id, prefix)
+    from dispatch import org_profiles
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            reports_acked = await org_profiles.ingest_reports(conn, daemon_id, reports)
     return {
+        "profiles_v1": True,
+        "reports_acked": reports_acked,
         "members": {r["main_session_uid"]: {**member_summary(_shape_member(r)), "acting_as": "main"}
                     for r in members},
         "assignments": {r["session_uid"]: r["member_id"] for r in assignments},

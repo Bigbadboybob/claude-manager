@@ -25,6 +25,7 @@ mod rebuild;
 mod checkpoint;
 mod read_model;
 mod search;
+pub(crate) use search::evidence_overlap;
 mod reactions;
 use read_model::{ReadState, ReadModel, ReadCursor};
 mod task_subscriptions;

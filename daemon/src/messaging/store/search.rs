@@ -81,6 +81,27 @@ pub(super) struct SearchIndex {
 fn words(text: &str) -> Vec<String> {
     normalize(text).unicode_words().map(str::to_owned).collect()
 }
+
+/// Reuse the messaging word postings for bounded non-chat evidence. Inputs
+/// have already been visibility/intent filtered; no messaging store or DMs
+/// are read by this index. Each score counts distinct whole query words.
+pub(crate) fn evidence_overlap(query: &str, bodies: &[String]) -> Option<(usize, Vec<usize>)> {
+    let mut terms = words(query);
+    terms.sort_unstable();
+    terms.dedup();
+    if terms.is_empty() { return None; }
+    let mut index = ConversationSearch::default();
+    for (i, body) in bodies.iter().enumerate() {
+        index.document(ReadCursor { logical_time: i as u64, event_id: i.to_string() }, i, "", body, false);
+    }
+    let mut scores = vec![0; bodies.len()];
+    for term in &terms {
+        if let Some(posting) = index.words.get(term) {
+            for &id in &posting.arrivals { scores[id] += 1; }
+        }
+    }
+    Some((terms.len(), scores))
+}
 impl ConversationSearch {
     fn header_bytes(&self) -> usize {
         self.documents.capacity() * std::mem::size_of::<(ReadCursor, usize)>()

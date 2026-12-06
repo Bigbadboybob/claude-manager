@@ -370,6 +370,7 @@ pub(crate) const RESTART_BARRIER_READ_ONLY_METHODS: &[&str] = &[
     "org.member",
     "org.team",
     "org.roster",
+    "org.who", "org.directory", "org.owner_of",
 ];
 
 /// Coordinator-adjacent methods that must NOT count as mutations even
@@ -1111,7 +1112,7 @@ pub fn dispatch_request_with_peer_pid(
         "org.snapshot" | "org.continuous_status" | "org.member" | "org.team" | "org.roster" | "org.roster_apply"
         | "org.adopt" | "org.team_create" | "org.team_update" | "org.move" | "org.retire"
         | "org.reinstate" | "org.close_assistant" | "org.reassign" | "org.promote" | "org.rebind_main" | "org.hire"
-        | "org.member_update" | "org.team_mark_continuous" => {
+        | "org.member_update" | "org.team_mark_continuous" | "org.who" | "org.directory" | "org.owner_of" => {
             DispatchOutcome::Done(crate::items::org::dispatch(state, req))
         }
         // Gate receipts (doc/gate-receipts.md §9): same proxy shape as items.

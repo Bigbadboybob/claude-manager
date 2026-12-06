@@ -76,6 +76,7 @@ pub(crate) struct Snapshot {
     pub daemon_id: String,
     pub host_label: Option<String>,
     pub sessions: Vec<Value>,
+    pub reports: Vec<Value>,
     pub api: Option<Api>,
     pub root: PathBuf,
     s4_epoch: Option<u64>,
@@ -121,6 +122,7 @@ fn capture(state: &Arc<Mutex<DaemonState>>) -> Option<Snapshot> {
     };
     let s = state.lock().unwrap_or_else(|p| p.into_inner());
     let now = crate::agent_state::unix_now();
+    let reports = profile_reports(&s, &daemon_id);
     let mut sessions: Vec<Value> = s
         .sessions
         .iter()
@@ -182,10 +184,65 @@ fn capture(state: &Arc<Mutex<DaemonState>>) -> Option<Snapshot> {
         daemon_id,
         host_label: host_label(),
         sessions,
+        reports,
         api,
         root: s.messaging_root.clone(),
         s4_epoch: s.config.s4_min_write.then(super::s4_attribution::config_epoch),
     })
+}
+
+/// Pending evidence survives new input and exits in the opaque org object.
+fn profile_reports(s: &DaemonState, daemon: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let records = s.sessions.iter().map(|(uid, session)| (uid.as_str(), session.org.as_ref()))
+        .chain(s.recently_exited.iter().map(|t| (t.session_uid.as_str(), t.org.as_ref())));
+    for (uid, org) in records {
+        if let Some(rows) = org.and_then(|o| o.get("profile_reports")).and_then(Value::as_array) {
+            for r in rows {
+                let mut r = r.clone();
+                r["pid"] = json!(format!("agent:{daemon}:{uid}"));
+                out.push(r);
+                if out.len() == 1000 { return out; }
+            }
+        }
+    }
+    // Reports recorded before S5 have no pending queue; their existing exit
+    // tombstone is still a durable producer. Replays are deduped by the API.
+    for t in &s.recently_exited {
+        if org_has_report_queue(t.org.as_ref()) { continue; }
+        if let (Some(at), Some(reason)) = (t.reported_done_at, &t.report_reason) {
+            let member = t.org.as_ref().and_then(|o| o.get("member_id")).cloned()
+                .or_else(|| t.scope_member.as_ref().map(|m| json!(m)));
+            out.push(json!({"pid": format!("agent:{daemon}:{}", t.session_uid),
+                "report_key": format!("{}:{at:.6}", t.session_uid), "reported_done_at": at,
+                "report_reason": clip(reason, 400), "member_id": member}));
+            if out.len() == 1000 { break; }
+        }
+    }
+    out
+}
+
+fn org_has_report_queue(org: Option<&cm_holder_proto::org::OrgObject>) -> bool {
+    org.is_some_and(|o| o.contains_key("profile_reports"))
+}
+
+fn ack_profile_reports(state: &Arc<Mutex<DaemonState>>, keys: &Value) {
+    let Some(keys) = keys.as_array() else { return };
+    if keys.is_empty() { return; }
+    let keys: BTreeSet<&str> = keys.iter().filter_map(Value::as_str).collect();
+    let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
+    for session in s.sessions.values_mut() {
+        if let Some(rows) = session.org.as_mut().and_then(|o| o.get_mut("profile_reports")).and_then(Value::as_array_mut) {
+            rows.retain(|r| !r["report_key"].as_str().is_some_and(|k| keys.contains(k)));
+        }
+    }
+    for tomb in &mut s.recently_exited {
+        if let Some(rows) = tomb.org.as_mut().and_then(|o| o.get_mut("profile_reports")).and_then(Value::as_array_mut) {
+            rows.retain(|r| !r["report_key"].as_str().is_some_and(|k| keys.contains(k)));
+        }
+    }
+    s.persist_sessions_best_effort();
+    let _ = s.save_daemon_tombstones_checked(&crate::state::default_daemon_tombstones_path());
 }
 
 /// This machine's name for the board's host column.
@@ -261,6 +318,7 @@ pub(crate) struct Beat {
     /// Home/stream workspace marks applied since the last successful beat
     /// (org model S2), acked on the next one as `acked_mark_ids`.
     mark_acks: BTreeSet<i64>,
+    profiles_v1: bool,
     warned: bool,
     /// When an API that predates `HeartbeatBody.capabilities` last refused
     /// the field (its body model forbids unknown keys). The beat then goes
@@ -298,6 +356,9 @@ impl Beat {
             "exited": [],
             "acked_push_ids": acked,
         });
+        if self.profiles_v1 && !snap.reports.is_empty() {
+            body["org_reports"] = json!(snap.reports);
+        }
         if !lease_acked.is_empty() {
             body["observed_lease_push_ids"] = json!(lease_acked);
         }
@@ -338,6 +399,14 @@ impl Beat {
                 }
             }
         }
+        if let Err((crate::control::protocol::ErrorCode::InvalidParams, message)) = &result {
+            if message.contains("org_reports") {
+                // API rollback: retain the durable queue and the normal beat.
+                body.as_object_mut().map(|b| b.remove("org_reports"));
+                self.profiles_v1 = false;
+                result = api.post(&path, &body);
+            }
+        }
         let reply = match result {
             Ok(reply) => reply,
             Err((_, message)) => {
@@ -345,6 +414,8 @@ impl Beat {
                 return;
             }
         };
+        self.profiles_v1 = reply["org"]["profiles_v1"].as_bool().unwrap_or(false);
+        ack_profile_reports(state, &reply["org"]["reports_acked"]);
         for id in &acked {
             self.acks.remove(id);
         }
@@ -542,6 +613,35 @@ fn push_acknowledged(push: &Value, event: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_reports_and_legacy_tombstones_are_forwarded_with_stable_keys() {
+        use super::*;
+        let mut state = DaemonState::default();
+        let mut tomb: crate::state::ExitedTombstone = serde_json::from_value(json!({
+            "session_uid":"ended", "generation":1, "session_type":"codex", "workspace_id":"w",
+            "label":"Lane", "global_perms":false, "exited_at":20.0, "killed":false,
+            "reported_done_at":19.0, "report_reason":"Legacy summary", "scope_member":"mem_lane"
+        })).unwrap();
+        state.recently_exited.push_back(tomb.clone());
+        let legacy = profile_reports(&state, "d1");
+        assert_eq!(legacy[0]["report_key"], "ended:19.000000");
+        assert_eq!(legacy[0]["member_id"], "mem_lane");
+        cm_holder_proto::org::set(&mut tomb.org, "profile_reports", json!([
+            {"report_key":"ended:first", "reported_done_at":17.0, "report_reason":"First", "member_id":"mem_lane"},
+            {"report_key":"ended:second", "reported_done_at":19.0, "report_reason":"Second", "member_id":"mem_lane"}
+        ]));
+        state.recently_exited.clear();
+        state.recently_exited.push_back(tomb);
+        let rows = profile_reports(&state, "d1");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["pid"], "agent:d1:ended");
+        assert_eq!(rows[1]["report_key"], "ended:second");
+        // Round-trip the same opaque state that restart/exit persistence uses.
+        let saved = serde_json::to_value(&state.recently_exited[0]).unwrap();
+        state.recently_exited[0] = serde_json::from_value(saved).unwrap();
+        assert_eq!(profile_reports(&state, "d1"), rows);
+    }
+
     #[test]
     fn lease_push_requires_observed_delivery() {
         use serde_json::json;

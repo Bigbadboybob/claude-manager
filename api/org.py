@@ -6,7 +6,7 @@ shared bearer token, as the items API does. Roster approval, adoption and
 team writes are Owner-only in S2; a member's manager chain may also move it.
 """
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -210,12 +210,45 @@ class HireBody(_Strict):
 
 
 class ProfileBody(_Strict):
-    actor: Actor
+    actor: AttributedActor
     title: Annotated[str, Field(max_length=1000)] | None = None
     mandate: Annotated[str, Field(max_length=4000)] | None = None
+    focus_pinned: Annotated[str, Field(max_length=120)] | None = None
+    focus_note: Annotated[str, Field(max_length=120)] | None = None
+    ask_me_about: Annotated[list[str], Field(max_length=8)] | None = None
     reason: Annotated[str, Field(max_length=500)] | None = None
     expected_revision: int | None = None
     request_id: RequestId | None = None
+
+
+class CommitEvidence(_Strict):
+    sha: Annotated[str, Field(pattern=r"^[0-9a-f]{40,64}$")]
+    title: Annotated[str, Field(max_length=400)]
+    authored_at: Annotated[str, Field(max_length=50)]
+    member_id: Annotated[str, Field(max_length=80)] | None = None
+    session_uid: Annotated[str, Field(max_length=200)] | None = None
+    reverts: Annotated[str, Field(pattern=r"^[0-9a-f]{40,64}$")] | None = None
+    paths: Annotated[list[Annotated[str, Field(max_length=1000)]], Field(max_length=500)]
+
+
+class CommitBatch(_Strict):
+    repo: Annotated[str, Field(min_length=1, max_length=1000)]
+    ref: Annotated[str, Field(min_length=1, max_length=200)]
+    head: Annotated[str, Field(pattern=r"^[0-9a-f]{40,64}$")]
+    expected_head: Annotated[str, Field(max_length=64)] | None = None
+    commits: Annotated[list[CommitEvidence], Field(max_length=500)] = Field(default_factory=list)
+    removed: Annotated[list[Annotated[str, Field(pattern=r"^[0-9a-f]{40,64}$")]], Field(max_length=2000)] = Field(default_factory=list)
+    finalize: bool = True
+
+
+class DiscoveryBody(_Strict):
+    actor: Actor
+    mode: Literal["who", "directory", "owner_of"] = "who"
+    intent: Literal["explain", "owner", "approve"] = "explain"
+    scope: Literal["team", "org"] = "team"
+    team: Annotated[str, Field(max_length=200)] | None = None
+    project: Annotated[str, Field(max_length=200)] | None = None
+    repo: Annotated[str, Field(max_length=1000)] | None = None
 
 
 class TeamCreateBody(_Strict):
@@ -272,6 +305,27 @@ async def snapshot(request: Request,
     return result
 
 
+@router.get("/commit-cursor")
+async def commit_cursor(request: Request, repo: str = Query(..., max_length=1000), ref: str = Query(..., max_length=200)):
+    from dispatch import org_profiles
+    return await _call(org_profiles.commit_cursor(_pool(request), repo, ref))
+
+
+@router.post("/commit-evidence")
+async def commit_evidence(body: CommitBatch, request: Request):
+    """Trusted hub ingester only, under the API bearer; no agent-supplied actor."""
+    from dispatch import org_profiles
+    return await _call(org_profiles.ingest_commits(_pool(request), **body.model_dump()))
+
+
+@router.post("/discovery")
+async def discovery(body: DiscoveryBody, request: Request):
+    from dispatch import org_discovery
+    fields = body.model_dump()
+    actor = fields.pop("actor")
+    return await _call(org_discovery.candidates(_pool(request), actor, **fields))
+
+
 @router.get("/changes")
 async def changes(request: Request, since: int = Query(0, ge=0, le=2**63 - 1),
                   limit: int = Query(500, ge=1, le=2000)):
@@ -280,8 +334,9 @@ async def changes(request: Request, since: int = Query(0, ge=0, le=2**63 - 1),
 
 @router.get("/members/by-pid")
 async def member_by_pid(request: Request,
-                        pid: str = Query(..., min_length=1, max_length=300)):
-    return await _call(org_db.member_for_pid(_pool(request), pid))
+                        pid: str = Query(..., min_length=1, max_length=300),
+                        viewer_pid: str | None = Query(None, max_length=300)):
+    return await _call(org_db.member_for_pid(_pool(request), pid, viewer_pid=viewer_pid))
 
 
 @router.post("/workspaces/reserve")
@@ -311,8 +366,8 @@ async def reconcile_workspaces(body: WorkspaceReconcileBody, request: Request):
 
 
 @router.get("/members/{ref:path}")
-async def get_member(ref: Ref, request: Request):
-    return await _call(org_db.get_member(_pool(request), ref))
+async def get_member(ref: Ref, request: Request, viewer_pid: str | None = Query(None, max_length=300)):
+    return await _call(org_db.get_member(_pool(request), ref, viewer_pid=viewer_pid))
 
 
 @router.post("/members")

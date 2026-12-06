@@ -51,6 +51,7 @@ const LEAKED_SESSION_VARS: &[&str] = &[
     // LAUNCHER's uid would authenticate to the MCP as the launcher.
     // Agent spawns always inject their own value after inheritance.
     "CM_TUI_SESSION_ID",
+    "CM_MEMBER_ID",
 ];
 
 /// Remove every leaked session-identity var from this process's
@@ -84,6 +85,7 @@ mod tests {
         std::env::set_var("CLAUDE_CODE_SESSION_ID", "64b95f94-dead-beef");
         std::env::set_var("ANTIGRAVITY_UNKNOWN_FUTURE_SESSION_MARKER", "fake");
         std::env::set_var("CLAUDE_CODE_CHILD_SESSION", "1");
+        std::env::set_var("CM_MEMBER_ID", "mem_launcher");
         std::env::remove_var("CLAUDE_CODE_MESSAGING_SOCKET");
 
         let scrubbed = scrub_inherited_session_env();
@@ -94,6 +96,7 @@ mod tests {
         assert!(std::env::var_os("CLAUDE_CODE_SESSION_ID").is_none());
         assert!(std::env::var_os("CLAUDE_CODE_CHILD_SESSION").is_none());
         assert!(std::env::var_os("ANTIGRAVITY_UNKNOWN_FUTURE_SESSION_MARKER").is_none());
+        assert!(std::env::var_os("CM_MEMBER_ID").is_none());
 
         // Idempotent: a second scrub finds nothing.
         assert!(scrub_inherited_session_env().is_empty());

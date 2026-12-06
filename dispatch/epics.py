@@ -503,6 +503,8 @@ async def _close_apply(pool, ref: str, actor: dict, plan_id: int, revision: int,
                 uuid.UUID(board["id"]), sub)
             record = {"outcome": plan["outcome"], "choices": choices, "pending": pending,
                       "skipped": skipped,
+                      "poc_member_id": await conn.fetchval(
+                          "SELECT lead_member_id FROM initiatives WHERE id=$1", uuid.UUID(g.team_id)) if g.team_id else None,
                       "contributors": sorted(r["actor_pid"] for r in holders),
                       "closed_at": iso(now)}
             await conn.execute(

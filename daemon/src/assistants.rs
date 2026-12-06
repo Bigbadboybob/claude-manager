@@ -129,6 +129,16 @@ pub fn membership(uid: &str, org: Option<&OrgObject>) -> Option<Membership> {
     stamped(org).map(|(member_id, acting_as)| Membership { member_id, acting_as })
 }
 
+/// Author identity for the commit-trailer hook, refreshed on every spawn.
+pub(crate) fn author_env(uid: &str, engine: &str, org: Option<&OrgObject>, env: &mut std::collections::HashMap<String, String>) {
+    env.remove("CM_MEMBER_ID");
+    if engine != "bash" {
+        if let Some(member) = membership(uid, org) {
+            env.insert("CM_MEMBER_ID".into(), member.member_id);
+        }
+    }
+}
+
 pub fn of_session(sess: &DaemonSession) -> Option<Membership> {
     membership(&sess.uid, sess.org.as_ref())
 }

@@ -726,8 +726,8 @@ ingestion is idempotent.
 | items closed / handed off; reviewer and approver holds | exists (`item_events`, `closed_by`); credit the owner-role holder, not whoever clicked done | S5 |
 | epics closed | new with epics | S3/S5 |
 | gate receipts | exists (`item_receipts`) | S5 |
-| `report_done` reasons | exists (tombstones); daemon → API forwarder to build | S5 |
-| commits authored | **to build**: a `prepare-commit-msg` hook (chained like CM's post-checkout hook) adds `CM-Member:` / `CM-Session:` trailers; a hub-side `git log` cursor per repo ingests them. Credits authors, not landers. Evidence starts at hook install; an optional low-confidence backfill from branch → workspace is allowed | hook S1, ingestion S5 |
+| `report_done` reasons | S5 D1: durable daemon queue → API forwarder, plus existing tombstones; private session visibility | S5 |
+| commits authored | S1 hook is implemented by `scripts/worktree_lineage.py:install_trailer_hook`; worktree cleanup calls `lineage.install_hooks(path)` to install it. S5 D1 adds the rerunnable hub scanner (`python -m dispatch.org_commit_scan`) and API cursor. Credits member/session author trailers, never merge landers; existing assistant session trailers resolve through daemon org facts and reassignment history. Unknown or ambiguous attribution stays uncredited | hook S1, ingestion S5 D1 |
 | rulings answered / superseded | **external prerequisite** (doc/rulings.md has no code yet) | when rulings ship |
 | OWNER.md files, VM labels | **to build**, owns-now only: a per-host scanner, a minimal parse contract (a session-id line), text treated as untrusted, mapped to members via occupancy | later |
 | mention edges | **to build**; routing evidence only, never proof of expertise | later |
@@ -748,6 +748,24 @@ of the team's routed questions (smaller teams use the load penalty only).
 
 No language model on the read path. v1 matching is token overlap using the
 messaging whole-word index.
+
+S5 D1's commit contribution cap is **10 points per ingested repo/ref**, a
+documented provisional constant (`COMMIT_REF_CAP`, approved S8-Lead,
+2026-12-06). The hook does not preserve the author's original branch, so the
+cap names its actual scope. The hub scanner reads only the configured merged
+trunk (`--ref`, default `origin/main`), skips merge commits, and advances an
+API compare-and-set cursor only after all batches finish. Interrupted and
+competing scans cannot publish partial reachability. Git reverts, reverts of
+reverts, and commits removed by rewritten history retain visible corrections.
+Commit subjects and paths are evidence of authorship, never approval grants.
+
+The CM deploy owner must deploy the brain's `CM_MEMBER_ID` spawn export.
+Existing sessions retain their old environment; session-trailer fallback
+covers known mains and assistants. Repository maintainers must confirm the
+chained hook on each authoring checkout (checkout-local/managed hooks can
+refuse installation). Scheduling the scanner against a hub clone, for
+example with a timer on cm-manager using that service's API credentials, is
+a separate deploy decision; D1 installs no timer or always-on process.
 
 ### 8.4 Standing rules and their delivery
 
@@ -838,6 +856,39 @@ ruling is the only authority; agents reach Owner through `notify_user` or the
 Owner agenda.
 
 ## 10. Discovery tools (MCP)
+
+S5 D2 uses the messaging `ConversationSearch` word postings and Unicode
+normalization for bounded evidence documents. The API filters caller team
+scope, intent and visibility first; the daemon repeats proof-type filters
+before indexing. Sources are board items/roles, epics/team leads, gate grants,
+and D1's public work/commit evidence. Channel/DM ingestion is not added here;
+private report summaries are excluded even for Owner. Authored text is never
+an approval grant.
+
+`available=True` means a fresh main that is **idle or working**. Local daemon
+state overrides heartbeat state; other hosts use the fresh heartbeat (90 s),
+with unknown/exited/vacant/needs-human/errored contacts excluded by that
+filter. With `available=False`, unavailable authorities remain visible with
+their deputy (`null` when none exists). Team scope includes all current
+primary, lead and guest memberships; a caller with none gets an empty result
+and a hint to use org scope. There is no implicit scope broadening.
+
+Overlap is the fraction of distinct query words matched. Explain scores use
+the provisional evidence weights, multiplied by availability (idle 1,
+working .8, needs-human/errored/unknown .3, vacant/exited 0) and the load
+penalty `1 / (1 + .25 * open held items)`. Repeated item/review evidence shares
+one bucket; matching commit evidence is capped at 10 per repo/ref. Self tags
+stay in a lower tier with score zero. Verified grant contacts precede
+unverified approver contacts; `owner_of` puts current custodians before
+authors and matches literal path boundaries in links/jobs or commit paths.
+It does not infer custody from an item title or commit subject alone.
+
+Directory filters apply team/project before matching. Responses report
+backfill completeness and truncation (200 members, 200 positive evidence
+rows per member, 20,000 documents; display bodies ≤8,192 chars). A result has
+at most three `why` refs with titles ≤80 chars. `chat_people` optionally adds
+nullable member/title/team from its local cache, without changing control
+authority. F6's topic UI can call the same `org.who` daemon RPC.
 
 ```
 org(view="me")                    # my member, manager chain, reports, assistants, teams, epics, standing rules
@@ -993,7 +1044,7 @@ clients working. Permission changes run in shadow before they enforce.
 |---|---|---|
 | **S0a guards** | NULL-safe `prompt` readers (`/workers`, CLI, `worker/startup.sh`); TUI adoption keeps taskless sessions; `propose_task` keeps filing into the backlog (Owner, 2026-10-25: proposals must not all wait for an A-a accept), and its docstrings and the agent guide stop saying "draft" | API/CLI/TUI only; ships before S1 |
 | **S0b bridge** | the §12 `org` preservation object and `org_preserve_v1` on brain and holder; `daemon.upgrade_holder` on cm-manager, cm-sessions and Owner's laptop; `workspace_kind` in local records (all existing = unclassified; new isolated mints recorded `ephemeral`) | needed before S2's `home` push and S3; does not block S1. **The holder upgrade runs only on Owner's explicit call** (planned into a deploy, not run without it) |
-| **S1 prompt → description** | inventory (real instructions in prompts, empty descriptions, continuous contracts → continuous standing instructions); the compatibility table below; one marker-gated backfill appends real prompts under `## Instructions`; description-only delivery after the backfill and every dispatch path read description; commit trailer hook installed | the `prompt` column is never dropped (`sql/003` alters it on every start); the MCP param stays as a deprecated alias |
+| **S1 prompt → description** | inventory (real instructions in prompts, empty descriptions, continuous contracts → continuous standing instructions); the compatibility table below; one marker-gated backfill appends real prompts under `## Instructions`; description-only delivery after the backfill and every dispatch path read description; commit trailer hook implemented in `scripts/worktree_lineage.py` and chained by worktree cleanup | the `prompt` column is never dropped (`sql/003` alters it on every start); the MCP param stays as a deprecated alias. Per-checkout hook coverage remains an operational check for each repo's maintainer; D1 adds the missing daemon member-env export and hub ingestion, with scheduling decided at deploy (see §8.3) |
 | **S2 org core** | `members`, `incarnations`, `team_memberships`, manager tree, team columns (`coordinator_task_id` nullable + API models, `status`, `standing_rules`); Owner-approved roster (continuous members, initiative/division leads, long-lived lanes; dedupe by pid, coordinator and continuous ownership; handle collisions get a suffix, never steal an alias); an Owner-only **adopt** action (roster screen and `org(action="adopt")`) that binds a live session to a new member, so members can be added after the roster; roster and adopted workspaces marked `home` centrally **and pushed to each owning daemon**, which confirms; `org`, `ping`, A-i and F6 read members and managers | holds stay pid-keyed; nothing enforces |
 | **S3 epics, groups, placement** | `groups` with headings and epics; PoC as a member id with a real team; staffing flow; epic close plan (§7.6); link-first placement (§7.1) with field ownership, status mirror, translated legacy writes, `terminal_via=item` and the lock order; item roles, single owner, holder migration; description revisions; launch grants for owner-role holders; `possible_duplicate`; the planning view's read-only "on boards" section. **Lifecycle guard:** the terminal sweep skips `terminal_via=item` closes for non-ephemeral sessions; the sweep and `mark_subtask_done` teardown both skip members' main sessions and never remove `home`/`stream`/pinned workspaces; ephemeral and unclassified workspaces keep today's teardown | per host: daemons ship and advertise `lifecycle_guard_v1` first; central mirroring for a task turns on only when every daemon holding its sessions advertises it. Rollback with placed tasks: mirroring off, links kept |
 | **S4 daemon stamping** | daemons stamp `member_id` and `acting_as` (`org_stamp_v1`); standing-rules delivery (§8.4) | occupancy rows and fencing wait for S6 (`occupancy_v1`) |
@@ -1001,6 +1052,36 @@ clients working. Permission changes run in shadow before they enforce.
 | **S6 members become real** | occupancy rows and generations on spawn, revive and Fresh fires, fencing at the API (`occupancy_v1`); spawn defaults and `hire` (§4.2); `@handle` → main session; qualified body mentions; holds by member with every consumer updated together (holder checks, flags, capacity, pushes retargeted, orchestrator/steward, gate grantor and editor allowlists); handover checklist; offline standby; member workspace records and `cm-ws/` branches; `start_session(item=…)`; models resolve member before task; bootstrap allow rules (§6.3) | consumers roll before inherited holds turn on |
 | **S7 scope cutover** | per host, after a week of shadow logs with only expected differences: manager-chain scope and the new board-edit rule authoritative | rollback = shadow with bootstrap rules (§6.3) |
 | **S8 cleanup** | retire `agent_task_edges` and task bindings for scope (irreversible, announced); Task sub-view becomes a filter; full convergence of tasks into items (O6, §16.1 preconditions) | |
+
+S5 agent profiles **D1 is implemented, pending deploy**, in
+`ac994253c7f4c9d4a4e80f9e51fdd2c767d1630a` plus
+`8982976162ecdb93884fa532f99e07225fdb0ecf` (SQL 049, API, daemon,
+MCP and lease tests; the latter preserves late-committing evidence).
+Review fixes in `1c457661` fence private reads on current roles, preserve
+historical assistant attribution and recorded holder members, keep
+unattributed revert topology, skip malformed trailer identities, and wrap
+new string fields by default.
+`org(view="member")` and the member portion of `me`
+return the four facts, doing-now, derived viewer-specific focus, provenance,
+history, expertise, unverified self tags and the 60-day mandate-stale flag.
+`profile_set` adds manager pins and seven-day self notes with compare-and-set.
+Evidence covers recorded owner handoffs/closes, review/approver holds, gate
+receipts, closed epics, private report summaries and authored merged commits.
+Reopen/drop/revert corrections remain visible. Historical evidence without
+recorded attribution is left uncredited; bounded backfill reports
+`evidence_complete=false` until caught up. Every agent-authored display field
+in these MCP responses is marked `untrusted_text`.
+
+S5 agent discovery **D2 is implemented, pending deploy**, in
+`585fcfbb306f9a86cfb3698ac9c9846f43b0786b`: `who`, directory and `owner_of`
+use public evidence with intent/scope filtering and messaging word overlap
+as described in §10. This also adds nullable local-cache member/title/team
+metadata to `chat_people`. API, brain and the complete MCP payload must roll
+together; old brains return a deploy hint. F6 remains a separate TUI slice.
+Other authored fields proposed for later are `on_call` windows,
+`not_my_area` redirects, a validated member `deputy`, and expiring
+`availability_note`; D1 does not add them. Drift notifications and routing
+metrics are also separate from D1's staleness display.
 
 **2026-11-21 (Owner):** S7 and S8's session half are brought forward as one change: sessions get one hierarchy (the org chart), board items keep their own, and session control moves to the manager chain. See [one-session-hierarchy.md](one-session-hierarchy.md).
 
