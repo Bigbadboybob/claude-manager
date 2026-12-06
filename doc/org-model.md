@@ -1057,6 +1057,10 @@ S5 agent profiles **D1 is implemented, pending deploy**, in
 `ac994253c7f4c9d4a4e80f9e51fdd2c767d1630a` plus
 `8982976162ecdb93884fa532f99e07225fdb0ecf` (SQL 049, API, daemon,
 MCP and lease tests; the latter preserves late-committing evidence).
+Review fixes in `1c457661` fence private reads on current roles, preserve
+historical assistant attribution and recorded holder members, keep
+unattributed revert topology, skip malformed trailer identities, and wrap
+new string fields by default.
 `org(view="member")` and the member portion of `me`
 return the four facts, doing-now, derived viewer-specific focus, provenance,
 history, expertise, unverified self tags and the 60-day mandate-stale flag.
@@ -1068,7 +1072,12 @@ recorded attribution is left uncredited; bounded backfill reports
 `evidence_complete=false` until caught up. Every agent-authored display field
 in these MCP responses is marked `untrusted_text`.
 
-D2 discovery (`who`, directory and `owner_of`) and F6 remain separate slices.
+S5 agent discovery **D2 is implemented, pending deploy**, in
+`585fcfbb306f9a86cfb3698ac9c9846f43b0786b`: `who`, directory and `owner_of`
+use public evidence with intent/scope filtering and messaging word overlap
+as described in §10. This also adds nullable local-cache member/title/team
+metadata to `chat_people`. API, brain and the complete MCP payload must roll
+together; old brains return a deploy hint. F6 remains a separate TUI slice.
 Other authored fields proposed for later are `on_call` windows,
 `not_my_area` redirects, a validated member `deputy`, and expiring
 `availability_note`; D1 does not add them. Drift notifications and routing
