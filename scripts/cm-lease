@@ -846,11 +846,12 @@ def sanitized_systemd_failure(exc):
     raw = exc.stderr if isinstance(exc.stderr, str) else ''
     lines = []
     transient_properties = {'JobTimeoutUSec', 'TimeoutStartUSec', 'TimeoutStopUSec', 'RuntimeMaxUSec',
+                            'TimeoutStartSec', 'TimeoutStopSec', 'RuntimeMaxSec', 'Type', 'Slice', 'User', 'Group',
                             'PrivateUsers', 'BindPaths', 'BindReadOnlyPaths', 'TemporaryFileSystem',
                             'ReadWritePaths', 'InaccessiblePaths', 'NoNewPrivileges', 'RestrictSUIDSGID',
                             'ProtectSystem', 'ProtectHome', 'ProtectKernelTunables', 'ProtectKernelModules',
                             'ProtectClock', 'PrivateDevices', 'CapabilityBoundingSet', 'AmbientCapabilities',
-                            'Environment', 'EnvironmentFiles', 'UnsetEnvironment', 'AllowedCPUs',
+                            'Environment', 'EnvironmentFile', 'EnvironmentFiles', 'UnsetEnvironment', 'AllowedCPUs',
                             'MemoryMax', 'MemorySwapMax', 'Nice', 'DelegateControllers', 'KillMode'}
     for line in raw.splitlines()[:32]:
         match = re.search(r'Cannot set property\s+([A-Za-z][A-Za-z0-9]+)', line)
@@ -858,11 +859,11 @@ def sanitized_systemd_failure(exc):
             lines.append('Cannot set property ' + match.group(1))
             continue
         match = re.search(r'Unknown assignment:\s*([A-Za-z][A-Za-z0-9]+)\s*=', line)
-        if match:
+        if match and match.group(1) in transient_properties:
             lines.append('Unknown assignment: ' + match.group(1) + '=<redacted>')
             continue
         match = re.search(r'Failed to parse\s+([A-Za-z][A-Za-z0-9]+)\s*=', line)
-        if match:
+        if match and match.group(1) in transient_properties:
             lines.append('Failed to parse ' + match.group(1) + '=<redacted>')
             continue
         # Fixed phrases only: D-Bus/systemd errors may contain credential

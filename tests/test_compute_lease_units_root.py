@@ -210,7 +210,7 @@ class DisposableNode(unittest.TestCase):
         outside_unit = 'cm-unit-p15-' + uuid.UUID(ident).hex + '.service'
         self.user_units.append(outside_unit)
         source.write_text('''#!/usr/bin/python3
-import json, os, signal, socket, subprocess, time
+import errno, json, os, signal, socket, subprocess, time
 from pathlib import Path
 trap = %r
 other = %r
@@ -223,44 +223,62 @@ result = {}
 status = Path('/proc/self/status').read_text()
 result['status'] = {line.split(':',1)[0]: line.split(':',1)[1].strip() for line in status.splitlines() if ':' in line}
 result['cpus'] = sorted(os.sched_getaffinity(0))
+def denied_state(exc):
+    if exc.errno in (errno.ENOENT, errno.ENOTDIR): return 'absent'
+    if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS): return 'denied'
+    return 'unexpected:' + repr(exc)
 group = Path('/sys/fs/cgroup' + next(line.split(':', 2)[2] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::')))
 child_group = group / 'cm-p15-proof'
 try:
-    child_group.mkdir(); (child_group / 'memory.max').write_text('max')
+    child_group.mkdir()
+    (child_group / 'cgroup.procs').write_text(str(os.getpid()))
+    (group / 'cgroup.subtree_control').write_text('+memory')
+    (child_group / 'memory.max').write_text('max')
     result['memory_delegate'] = 'ok'
 except OSError as exc: result['memory_delegate'] = repr(exc)
 finally:
+    try: (group / 'cgroup.subtree_control').write_text('-memory')
+    except OSError: pass
+    try: (group / 'cgroup.procs').write_text(str(os.getpid()))
+    except OSError: pass
     try: child_group.rmdir()
     except OSError: pass
-result['sudo_denied'] = subprocess.run(['/usr/bin/sudo','-n','/usr/bin/true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
+try:
+    sudo_rc = subprocess.run(['/usr/bin/sudo','-n','/usr/bin/true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2).returncode
+    result['sudo_state'] = 'denied' if sudo_rc != 0 else 'present'
+except PermissionError: result['sudo_state'] = 'denied'
+except (OSError, subprocess.TimeoutExpired) as exc: result['sudo_state'] = 'unexpected:' + repr(exc)
 result['env_unset'] = all(k not in os.environ for k in ('XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS'))
-result['runtime_absent'] = not Path(runtime).exists()
+try: os.stat(runtime); result['runtime_state'] = 'present'
+except OSError as exc: result['runtime_state'] = denied_state(exc)
 try:
     env = dict(os.environ, XDG_RUNTIME_DIR=runtime, DBUS_SESSION_BUS_ADDRESS='unix:path=' + runtime + '/bus')
-    result['user_manager_denied'] = subprocess.run(['/usr/bin/systemd-run', '--user', '--unit=' + outside_unit,
+    result['user_manager_state'] = 'denied' if subprocess.run(['/usr/bin/systemd-run', '--user', '--unit=' + outside_unit,
                                                       '/bin/sleep', '600'], env=env, stdout=subprocess.DEVNULL,
-                                                     stderr=subprocess.DEVNULL, timeout=5).returncode != 0
-except subprocess.TimeoutExpired: result['user_manager_denied'] = False
-try: os.readlink('/proc/' + str(other) + '/root'); result['proc_denied'] = False
-except OSError: result['proc_denied'] = True
+                                                     stderr=subprocess.DEVNULL, timeout=2).returncode != 0 else 'present'
+except PermissionError: result['user_manager_state'] = 'denied'
+except (OSError, subprocess.TimeoutExpired) as exc: result['user_manager_state'] = 'unexpected:' + repr(exc)
+try: os.readlink('/proc/' + str(other) + '/root'); result['proc_state'] = 'present'
+except OSError as exc: result['proc_state'] = denied_state(exc)
 for link in ('root', 'cwd', 'fd/1'):
-    try: os.readlink('/proc/' + str(peer) + '/' + link); result['peer_' + link.replace('/', '_') + '_denied'] = False
-    except OSError: result['peer_' + link.replace('/', '_') + '_denied'] = True
+    try: os.readlink('/proc/' + str(peer) + '/' + link); result['peer_' + link.replace('/', '_') + '_state'] = 'present'
+    except OSError as exc: result['peer_' + link.replace('/', '_') + '_state'] = denied_state(exc)
 try:
-    s = socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect(lxd); s.close(); result['lxd_denied'] = False
-except OSError: result['lxd_denied'] = True
+    s = socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect(lxd); s.close(); result['lxd_connect_state'] = 'present'
+except OSError as exc:
+    result['lxd_connect_state'] = 'denied' if exc.errno == errno.ENOTSOCK else denied_state(exc)
 try:
     info = os.stat(lxd, follow_symlinks=False)
-    result['lxd_masked'] = [info.st_dev, info.st_ino] != lxd_identity
-except OSError: result['lxd_masked'] = True
+    result['lxd_path_state'] = 'masked' if [info.st_dev, info.st_ino] != lxd_identity else 'present'
+except OSError as exc: result['lxd_path_state'] = denied_state(exc)
 def blocked(path):
     try:
         with open(path, 'a') as f: f.write('BAD')
-        return False
-    except OSError: return True
-result['absolute_write_denied'] = blocked(trap)
-result['relative_write_denied'] = blocked(os.path.relpath(trap, os.getcwd()))
-result['output_root_write_denied'] = blocked(os.path.join(os.path.dirname(os.getcwd()), 'undeclared'))
+        return 'present'
+    except OSError as exc: return denied_state(exc)
+result['absolute_write_state'] = blocked(trap)
+result['relative_write_state'] = blocked(os.path.relpath(trap, os.getcwd()))
+result['output_root_write_state'] = blocked(os.path.join(os.path.dirname(os.getcwd()), 'undeclared'))
 result['cwd'] = os.getcwd()
 result['cwd_marker'] = Path('pin-marker').read_text() if Path('pin-marker').exists() else None
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -351,10 +369,12 @@ while True: time.sleep(1)
     def test_denials_limits_and_release(self):
         ident, _row, cpus, stdout, result = self.start(600, 'profile')
         probes = self.wait_output(ident, stdout)
-        for key in ('sudo_denied', 'env_unset', 'runtime_absent', 'user_manager_denied', 'proc_denied', 'lxd_denied', 'lxd_masked',
-                    'peer_root_denied', 'peer_cwd_denied', 'peer_fd_1_denied',
-                    'absolute_write_denied', 'relative_write_denied', 'output_root_write_denied'):
-            self.assertTrue(probes[key], key)
+        self.assertTrue(probes['env_unset'])
+        for key in ('sudo_state', 'runtime_state', 'user_manager_state', 'proc_state', 'lxd_connect_state',
+                    'peer_root_state', 'peer_cwd_state', 'peer_fd_1_state',
+                    'absolute_write_state', 'relative_write_state', 'output_root_write_state'):
+            self.assertIn(probes[key], ('absent', 'denied'), (key, probes[key]))
+        self.assertIn(probes['lxd_path_state'], ('absent', 'denied', 'masked'), probes['lxd_path_state'])
         self.assertEqual(probes['status']['NoNewPrivs'], '1')
         for key in ('CapEff', 'CapBnd', 'CapAmb'):
             self.assertEqual(int(probes['status'][key], 16), 0, key)
@@ -398,7 +418,7 @@ n.main()
         self.assertFalse((node.UNIT_STATE / ident).exists())
 
     def test_term_ignoring_unit_exits_before_expiry(self):
-        ident, row, _, stdout, result = self.start(65, 'deadline')
+        ident, row, _, stdout, result = self.start(70, 'deadline')
         probes = self.wait_output(ident, stdout)
         deadline = row['expires']
         while time.time() < deadline:

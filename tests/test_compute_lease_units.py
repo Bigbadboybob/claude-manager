@@ -628,6 +628,7 @@ def test_systemd_start_failure_does_not_echo_environment(context, monkeypatch):
 def test_sanitized_systemd_diagnostics_are_bounded_and_never_include_values():
     exc = subprocess.CalledProcessError(1, ['secret-command'], stderr=(
         'Unknown assignment: Environment=SUPER_SECRET=hidden\n'
+        'Unknown assignment: SECRETIDENTIFIER=hidden\n'
         'Failed to parse EnvironmentFile=/root/credential=secret\n'
         'Failed to start transient service unit: Cannot set property JobTimeoutUSec, or unknown property.\n'
         'Failed to start transient service unit: secret data follows\n' + 'hidden' * 2000))
@@ -637,7 +638,7 @@ def test_sanitized_systemd_diagnostics_are_bounded_and_never_include_values():
     assert 'Failed to parse EnvironmentFile=<redacted>' in result['stderr']
     assert 'Cannot set property JobTimeoutUSec' in result['stderr']
     assert 'Failed to start transient service unit' in result['stderr']
-    assert all(value not in result['stderr'] for value in ('SUPER_SECRET', 'hidden', '/root/credential', 'secret data'))
+    assert all(value not in result['stderr'] for value in ('SUPER_SECRET', 'SECRETIDENTIFIER', 'hidden', '/root/credential', 'secret data'))
     assert len(result['stderr']) <= 2048
 
 
