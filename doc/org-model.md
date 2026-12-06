@@ -1020,6 +1020,27 @@ clients working. Permission changes run in shadow before they enforce.
 | **S7 scope cutover** | per host, after a week of shadow logs with only expected differences: manager-chain scope and the new board-edit rule authoritative | rollback = shadow with bootstrap rules (§6.3) |
 | **S8 cleanup** | retire `agent_task_edges` and task bindings for scope (irreversible, announced); Task sub-view becomes a filter; full convergence of tasks into items (O6, §16.1 preconditions) | |
 
+S5 agent profiles **D1 is implemented, pending deploy**, in
+`ac994253c7f4c9d4a4e80f9e51fdd2c767d1630a` plus
+`8982976162ecdb93884fa532f99e07225fdb0ecf` (SQL 049, API, daemon,
+MCP and lease tests; the latter preserves late-committing evidence).
+`org(view="member")` and the member portion of `me`
+return the four facts, doing-now, derived viewer-specific focus, provenance,
+history, expertise, unverified self tags and the 60-day mandate-stale flag.
+`profile_set` adds manager pins and seven-day self notes with compare-and-set.
+Evidence covers recorded owner handoffs/closes, review/approver holds, gate
+receipts, closed epics, private report summaries and authored merged commits.
+Reopen/drop/revert corrections remain visible. Historical evidence without
+recorded attribution is left uncredited; bounded backfill reports
+`evidence_complete=false` until caught up. Every agent-authored display field
+in these MCP responses is marked `untrusted_text`.
+
+D2 discovery (`who`, directory and `owner_of`) and F6 remain separate slices.
+Other authored fields proposed for later are `on_call` windows,
+`not_my_area` redirects, a validated member `deputy`, and expiring
+`availability_note`; D1 does not add them. Drift notifications and routing
+metrics are also separate from D1's staleness display.
+
 **2026-11-21 (Owner):** S7 and S8's session half are brought forward as one change: sessions get one hierarchy (the org chart), board items keep their own, and session control moves to the manager chain. See [one-session-hierarchy.md](one-session-hierarchy.md).
 
 ### 13.1 v1 cut line
