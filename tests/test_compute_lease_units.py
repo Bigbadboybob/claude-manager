@@ -877,8 +877,17 @@ def test_sudo_policy_is_interpreted_by_sudo_and_fails_closed(monkeypatch):
     assert not node.user_has_nopasswd_sudo('cmunit', {'safe'})
     assert calls[0][:4] == ['/usr/bin/sudo', '-n', '-l', '-U']
     monkeypatch.setattr(node.subprocess, 'run', lambda *args, **kwargs:
-                        SimpleNamespace(returncode=0, stdout='allowed', stderr=''))
+                        SimpleNamespace(returncode=0, stdout='User cmunit is not allowed to run sudo on host.', stderr=''))
+    assert not node.user_has_nopasswd_sudo('cmunit', {'safe'})
+    monkeypatch.setattr(node.subprocess, 'run', lambda *args, **kwargs:
+                        SimpleNamespace(returncode=0, stdout='User cmunit may run the following commands on host:\n (ALL) ALL', stderr=''))
     assert node.user_has_nopasswd_sudo('cmunit', {'safe'})
+    monkeypatch.setattr(node.subprocess, 'run', lambda *args, **kwargs:
+                        SimpleNamespace(returncode=0, stdout='(ALL) NOPASSWD: /usr/bin/id', stderr=''))
+    assert node.user_has_nopasswd_sudo('cmunit', {'safe'})
+    monkeypatch.setattr(node.subprocess, 'run', lambda *args, **kwargs:
+                        SimpleNamespace(returncode=0, stdout='unrecognized output', stderr=''))
+    with pytest.raises(node.Refused, match='cannot verify'): node.user_has_nopasswd_sudo('cmunit', {'safe'})
     monkeypatch.setattr(node.subprocess, 'run', lambda *args, **kwargs:
                         SimpleNamespace(returncode=1, stdout='', stderr='policy unavailable'))
     with pytest.raises(node.Refused, match='cannot verify'): node.user_has_nopasswd_sudo('cmunit', {'safe'})

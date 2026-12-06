@@ -231,9 +231,13 @@ def user_has_nopasswd_sudo(user, groups):
                                 text=True, timeout=10, env={'LC_ALL': 'C', 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise Refused('cannot verify unit.user sudo policy') from exc
-    if result.returncode == 0:
+    output = result.stdout + '\n' + result.stderr
+    lower = output.lower()
+    if ('may run the following commands' in lower or
+            re.search(r'^\s*\([^\n)]*\)\s+\S', output, re.MULTILINE)):
         return True
-    if result.returncode == 1 and 'not allowed to run sudo' in (result.stdout + result.stderr).lower():
+    # sudo -l -U may return 0 even when the listed user has no privileges.
+    if result.returncode in (0, 1) and 'not allowed to run sudo' in lower:
         return False
     raise Refused('cannot verify unit.user sudo policy')
 
