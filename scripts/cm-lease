@@ -6,13 +6,18 @@ sudoers entry. It deliberately never accepts an arbitrary unit name or path.
 """
 import argparse
 import array
+import ctypes
+import errno
 import fcntl
+import grp
 import hashlib
 import json
 import math
 import os
+import platform
 import pwd
 import re
+import selectors
 import shutil
 import signal
 import socket
@@ -33,8 +38,27 @@ CGROUP = Path('/sys/fs/cgroup')
 # Executables need traversal by unit.user; lease records remain private in STATE.
 UNIT_STATE = Path('/run/cm-lease-unit')
 CREDENTIAL_ROOT = Path('/etc/cm-lease/credentials')
+LINGER_ROOT = Path('/var/lib/systemd/linger')
+USER_RUNTIME_ROOT = Path('/run/user')
 UNIT_IO_TIMEOUT = 30
 UNIT_OUTPUT_TIMEOUT = 10
+UNIT_STOP_TIMEOUT = 40
+UNIT_HELPER_STDERR_CAP = 64 * 1024
+UNIT_HELPER_OUTPUT_CAP = 64 * 1024 ** 2 + 1
+UNIT_MAX_STAGE_ENTRIES = 32
+UNIT_MAX_STAGE_BYTES = 64 * 1024 ** 2
+UNIT_MAX_LEASE_STAGE_BYTES = 256 * 1024 ** 2
+UNIT_MAX_TAR_ENTRIES = 10000
+UNIT_MAX_TAR_DEPTH = 32
+UNIT_START_TIMEOUT = 90
+UNIT_HELPER_MEMORY = 512 * 1024 ** 2
+# Deliberate fail-closed guard until the root integration gate passes.
+UNIT_START_ENABLED = False
+SYS_OPEN_TREE = 428
+SYS_MOVE_MOUNT = 429
+AT_EMPTY_PATH = 0x1000
+OPEN_TREE_CLONE = 1
+MOVE_MOUNT_F_EMPTY_PATH = 0x00000004
 
 
 class Refused(Exception):
@@ -51,7 +75,7 @@ def lease_id(value):
     return canonical
 
 
-def config():
+def config(validate_unit=True):
     # The sudo boundary must not read user-controlled config or follow a link.
     st = CONFIG.lstat()
     if not CONFIG.is_file() or CONFIG.is_symlink() or st.st_uid != 0 or st.st_mode & 0o022:
@@ -69,7 +93,7 @@ def config():
         data['workdir_root'] = str(workdir_root(data))
     except Refused:
         pass
-    if 'unit' in data:
+    if validate_unit and 'unit' in data:
         unit_config(data, validate_credentials=False)
     return data
 
@@ -170,6 +194,56 @@ def open_directory(path):
         raise
 
 
+def check_path_ancestors(path, user_uid):
+    current = path
+    while True:
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            current = current.parent
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise Refused('path ancestor must not be a symlink')
+        if not stat.S_ISDIR(info.st_mode):
+            raise Refused('path ancestor must be a directory without symlinks')
+        if info.st_uid not in (0, user_uid) or info.st_mode & 0o022:
+            raise Refused('path ancestor is writable by another non-root user')
+        for attribute in ('system.posix_acl_access', 'system.posix_acl_default'):
+            try:
+                os.getxattr(current, attribute, follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                    raise
+            else:
+                raise Refused('path ancestor has an extended ACL')
+        if current == Path('/'):
+            return
+        current = current.parent
+
+
+def user_has_nopasswd_sudo(user, groups):
+    # Delegate aliases, includes, netgroups and NSS policy to sudo itself.
+    # Refuse *any* privilege, even password-protected, to fail closed.
+    try:
+        result = subprocess.run(['/usr/bin/sudo', '-n', '-l', '-U', user],
+                                stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=10, env={'LC_ALL': 'C', 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refused('cannot verify unit.user sudo policy') from exc
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1 and 'not allowed to run sudo' in (result.stdout + result.stderr).lower():
+        return False
+    raise Refused('cannot verify unit.user sudo policy')
+
+
+def check_credential_ancestors(path):
+    for ancestor in (path, *path.parents):
+        info = ancestor.lstat()
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise Refused('credential directory ancestors must be root-controlled')
+
+
 def unit_config(cfg, validate_credentials=True):
     if 'unit' not in cfg:
         raise Refused('unit class not enabled on this box')
@@ -185,6 +259,47 @@ def unit_config(cfg, validate_credentials=True):
         raise Refused('unit.user does not exist') from exc
     if account.pw_uid == 0:
         raise Refused('unit.user must not be root')
+    try:
+        admin_uid = pwd.getpwnam('lucas').pw_uid
+    except KeyError:
+        admin_uid = None
+    if user == 'lucas' or account.pw_uid == admin_uid:
+        raise Refused('unit.user must not be lucas')
+    try:
+        lease_uid = pwd.getpwnam(cfg['user']).pw_uid
+    except (KeyError, TypeError) as exc:
+        raise Refused('cannot verify lease user') from exc
+    if user == cfg.get('user') or account.pw_uid == lease_uid:
+        raise Refused('unit.user must be a dedicated account, not the lease user')
+    home = absolute_path(account.pw_dir)
+    if home == Path('/home/lucas') or home.is_relative_to(Path('/home/lucas')):
+        raise Refused('unit.user home must not be under /home/lucas')
+    if not home.is_dir() or home.is_symlink() or home.stat().st_uid != account.pw_uid:
+        raise Refused('unit.user home must exist and be owned by unit.user')
+    if home.stat().st_mode & 0o077:
+        raise Refused('unit.user home must be private (mode 0700 or stricter)')
+    check_path_ancestors(home, account.pw_uid)
+    try:
+        group_names = {grp.getgrgid(gid).gr_name for gid in os.getgrouplist(user, account.pw_gid)}
+    except KeyError as exc:
+        raise Refused('unit.user has an unknown supplementary group') from exc
+    forbidden = {'sudo', 'google-sudoers', 'lxd', 'adm', 'docker'}
+    if group_names & forbidden:
+        raise Refused('unit.user has a privileged group: ' + ','.join(sorted(group_names & forbidden)))
+    linger = LINGER_ROOT / user
+    if linger.exists() or linger.is_symlink():
+        raise Refused('unit.user has systemd linger enabled')
+    if (USER_RUNTIME_ROOT / str(account.pw_uid)).exists():
+        raise Refused('unit.user has an active runtime directory')
+    try:
+        state = run('/usr/bin/systemctl', 'show', 'user@' + str(account.pw_uid) + '.service',
+                    '--property=ActiveState', '--value', timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refused('cannot verify unit.user manager state') from exc
+    if state not in ('inactive', 'failed'):
+        raise Refused('unit.user has an active or unknown user manager')
+    if user_has_nopasswd_sudo(user, group_names):
+        raise Refused('unit.user has a NOPASSWD sudoers rule')
     limit = value.get('max_units_per_lease', 4)
     if type(limit) is not int or limit <= 0:
         raise Refused('max_units_per_lease must be a positive integer')
@@ -195,6 +310,13 @@ def unit_config(cfg, validate_credentials=True):
     if len(roots) != len(set(roots)):
         raise Refused('duplicate unit.output_roots')
     credentials = value.get('credentials', {})
+    for root in roots:
+        real = absolute_path(root)
+        validate_output_location(real)
+        check_path_ancestors(real, account.pw_uid)
+        info = real.lstat()
+        if info.st_uid != account.pw_uid or info.st_mode & 0o077:
+            raise Refused('output root must be unit.user-owned and private (mode 0700 or stricter)')
     if not validate_credentials:
         # A rotated/missing credential must never obstruct recovery or reads.
         return {**value, 'output_roots': roots, 'credentials': credentials, 'max_units_per_lease': limit}
@@ -209,6 +331,7 @@ def unit_config(cfg, validate_credentials=True):
         try:
             parent = open_directory(path.parent)
             try:
+                check_credential_ancestors(path.parent)
                 fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             finally:
                 os.close(parent)
@@ -221,6 +344,11 @@ def unit_config(cfg, validate_credentials=True):
         except OSError as exc:
             raise Refused('credential must be a root-owned 0600 regular file without symlinks') from exc
     return {**value, 'output_roots': roots, 'credentials': credentials, 'max_units_per_lease': limit}
+
+
+def validate_output_location(path):
+    if path == Path('/home') or path.is_relative_to(Path('/home')) or path == Path('/run') or path.is_relative_to(Path('/run')):
+        raise Refused('output roots must not be under /home or /run')
 
 
 # User-controlled I/O always executes after dropping root. Paths are opened by
@@ -252,9 +380,34 @@ def regular(path, writing=False):
     if not stat.S_ISREG(os.fstat(result).st_mode):
         os.close(result); raise RuntimeError('expected a regular file')
     return result
+def authorized(path, anchor):
+    root = anchor['path']
+    if anchor['directory']:
+        fd = directory(root)
+        try:
+            info = os.fstat(fd)
+            if [info.st_dev, info.st_ino] != anchor['identity']:
+                raise RuntimeError('declared output directory identity changed')
+            if path == root: return os.dup(fd)
+            if not path.startswith(root + '/'): raise RuntimeError('path outside declared output')
+            parts = path[len(root) + 1:].split('/')
+            for part in parts[:-1]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd); fd = child
+            result = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            return result
+        finally: os.close(fd)
+    if path != root: raise RuntimeError('path outside declared output')
+    fd = regular(path)
+    info = os.fstat(fd)
+    if [info.st_dev, info.st_ino] != anchor['identity'] or info.st_nlink != 1:
+        os.close(fd); raise RuntimeError('declared output file identity changed')
+    return fd
 op = request['op']
 if op == 'read':
-    fd = regular(request['path'])
+    fd = authorized(request['path'], request['anchor']) if 'anchor' in request else regular(request['path'])
+    if not stat.S_ISREG(os.fstat(fd).st_mode) or ('anchor' in request and os.fstat(fd).st_nlink != 1):
+        os.close(fd); raise RuntimeError('expected a regular file')
     with os.fdopen(fd, 'rb') as stream:
         data = stream.read(request['limit'] + (0 if request.get('truncate') else 1))
     if len(data) > request['limit']: raise RuntimeError('file exceeds byte limit')
@@ -286,8 +439,10 @@ elif op == 'outputs':
     try:
         descriptors.append(directory(request['working_directory']))
         descriptors.extend(regular(request[key], True) for key in ('stdout', 'stderr'))
+        descriptors.extend(directory(path) for path in request.get('mkdirs', []))
+        descriptors.extend(regular(path) for path in request.get('staged', []))
         with socket.socket(fileno=int(sys.argv[1])) as sock:
-            data = json.dumps({'cwd': '/proc/' + str(os.getpid()) + '/fd/' + str(descriptors[0])}).encode()
+            data = json.dumps({'count': len(descriptors)}).encode()
             sock.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', descriptors))])
             sock.recv(1)  # keep the user-owned cwd descriptor alive until Type=exec completes
     finally:
@@ -298,23 +453,32 @@ elif op == 'tar':
             if self.tell() + len(data) > request['limit']: raise RuntimeError('tar exceeds byte limit')
             return super().write(data)
     output = Bounded()
-    def add(tar, directory_fd, prefix):
-        for name in sorted(os.listdir(directory_fd)):
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
-            try:
-                info = os.fstat(fd)
-                item = tarfile.TarInfo(prefix + name)
-                item.mode = stat.S_IMODE(info.st_mode); item.mtime = info.st_mtime
-                if stat.S_ISDIR(info.st_mode):
-                    item.type = tarfile.DIRTYPE; tar.addfile(item)
-                    add(tar, fd, prefix + name + '/')
-                elif stat.S_ISREG(info.st_mode):
-                    item.size = info.st_size
-                    if item.size > request['limit'] - output.tell(): raise RuntimeError('tar exceeds byte limit')
-                    with os.fdopen(os.dup(fd), 'rb') as stream: tar.addfile(item, stream)
-                else: raise RuntimeError('tar refuses symlinks and special files')
-            finally: os.close(fd)
-    fd = directory(request['path'])
+    count = [0]
+    def add(tar, directory_fd, prefix, depth=0):
+        if depth > request.get('max_depth', 32): raise RuntimeError('tar exceeds depth limit')
+        with os.scandir('/proc/self/fd/' + str(directory_fd)) as entries:
+            for entry in entries:
+                name = entry.name
+                count[0] += 1
+                if count[0] > request.get('max_entries', 10000): raise RuntimeError('tar exceeds entry limit')
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+                try:
+                    info = os.fstat(fd)
+                    item = tarfile.TarInfo(prefix + name)
+                    item.mode = stat.S_IMODE(info.st_mode); item.mtime = info.st_mtime
+                    if stat.S_ISDIR(info.st_mode):
+                        item.type = tarfile.DIRTYPE; tar.addfile(item)
+                        add(tar, fd, prefix + name + '/', depth + 1)
+                    elif stat.S_ISREG(info.st_mode):
+                        if info.st_nlink != 1: raise RuntimeError('tar refuses hard-linked files')
+                        item.size = info.st_size
+                        if item.size > request['limit'] - output.tell(): raise RuntimeError('tar exceeds byte limit')
+                        with os.fdopen(os.dup(fd), 'rb') as stream: tar.addfile(item, stream)
+                    else: raise RuntimeError('tar refuses symlinks and special files')
+                finally: os.close(fd)
+    fd = authorized(request['path'], request['anchor']) if 'anchor' in request else directory(request['path'])
+    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+        os.close(fd); raise RuntimeError('expected a directory')
     try:
         with tarfile.open(fileobj=output, mode='w') as tar: add(tar, fd, '')
     finally: os.close(fd)
@@ -336,56 +500,112 @@ def kill_unit_helper(process):
         pass  # a stuck kernel I/O wait must not keep the node lock indefinitely
 
 
-def unit_io(user, request, pass_fds=()):
-    process = subprocess.Popen(['/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
+def unit_io(user, request, pass_fds=(), deadline=None):
+    process = subprocess.Popen(['/usr/bin/prlimit', '--as=' + str(UNIT_HELPER_MEMORY), '--cpu=35', '--',
+                                '/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
                                 UNIT_IO, *map(str, pass_fds)], pass_fds=pass_fds, start_new_session=True,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    selector = selectors.DefaultSelector()
     try:
-        output, error = process.communicate(json.dumps(request).encode(), timeout=UNIT_IO_TIMEOUT)
+        payload = memoryview(json.dumps(request).encode())
+        os.set_blocking(process.stdin.fileno(), False)
+        selector.register(process.stdin, selectors.EVENT_WRITE, 'stdin')
+        selector.register(process.stdout, selectors.EVENT_READ, 'stdout')
+        selector.register(process.stderr, selectors.EVENT_READ, 'stderr')
+        chunks = []; errors = []; output_bytes = 0; error_bytes = 0
+        deadline = min(deadline or float('inf'), time.monotonic() + UNIT_IO_TIMEOUT)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0: raise TimeoutError
+            for key, _ in selector.select(remaining):
+                if key.data == 'stdin':
+                    sent = os.write(key.fileobj.fileno(), payload[:65536])
+                    payload = payload[sent:]
+                    if not payload:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                    continue
+                block = os.read(key.fileobj.fileno(), 65536)
+                if not block:
+                    selector.unregister(key.fileobj)
+                    continue
+                if key.data == 'stdout':
+                    output_bytes += len(block)
+                    if output_bytes > min(UNIT_HELPER_OUTPUT_CAP, int(request.get('limit', UNIT_HELPER_OUTPUT_CAP)) + 1):
+                        kill_unit_helper(process)
+                        raise Refused('unit helper output exceeded its byte cap')
+                    chunks.append(block)
+                else:
+                    error_bytes += len(block)
+                    if error_bytes > UNIT_HELPER_STDERR_CAP:
+                        kill_unit_helper(process)
+                        raise Refused('unit helper stderr exceeded its byte cap')
+                    errors.append(block)
+        process.wait(timeout=max(0, deadline - time.monotonic()))
         if process.returncode:
-            # Do not include the command/request (which can contain file bytes).
-            reason = error.decode(errors='replace').splitlines()[-1:]
+            reason = b''.join(errors).decode(errors='replace').splitlines()[-1:]
             raise Refused('unit file operation refused: ' + ''.join(reason))
-        return output
-    except subprocess.TimeoutExpired:
+        return b''.join(chunks)
+    except TimeoutError:
         kill_unit_helper(process)
         raise Refused('unit file operation exceeded its hard timeout') from None
+    except (BrokenPipeError, subprocess.TimeoutExpired):
+        kill_unit_helper(process)
+        raise Refused('unit file operation failed under its hard timeout') from None
     finally:
+        selector.close()
+        if process.poll() is None:
+            kill_unit_helper(process)
+        try: process.stdin.close()
+        except (OSError, ValueError): pass
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:
                 stream.close()
 
 
-def unit_outputs(user, spec):
+def unit_outputs(user, spec, deadline=None):
     sender, receiver = socket.socketpair()
     process = None
     fds = []
     try:
-        process = subprocess.Popen(['/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
+        process = subprocess.Popen(['/usr/bin/prlimit', '--as=' + str(UNIT_HELPER_MEMORY), '--cpu=35', '--',
+                                    '/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
                                     UNIT_IO, str(sender.fileno()), json.dumps({'op': 'outputs',
-                                    **{key: spec[key] for key in ('working_directory', 'stdout', 'stderr')}})],
+                                    **{key: spec[key] for key in ('working_directory', 'stdout', 'stderr')},
+                                    'mkdirs': spec.get('mkdirs', []),
+                                    'staged': [s['dest'] for s in spec.get('stage', [])]})],
                                    pass_fds=(sender.fileno(),), start_new_session=True,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         sender.close()
-        receiver.settimeout(UNIT_OUTPUT_TIMEOUT)
-        data, ancillary, flags, _ = receiver.recvmsg(4096, socket.CMSG_SPACE(3 * array.array('i').itemsize),
+        timeout = min(UNIT_OUTPUT_TIMEOUT, (deadline or float('inf')) - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError
+        receiver.settimeout(timeout)
+        count = 3 + len(spec.get('mkdirs', [])) + len(spec.get('stage', []))
+        data, ancillary, flags, _ = receiver.recvmsg(4096, socket.CMSG_SPACE(count * array.array('i').itemsize),
                                                     socket.MSG_CMSG_CLOEXEC)
         for level, kind, payload in ancillary:
             if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
                 values = array.array('i'); values.frombytes(payload)
                 fds.extend(values)
-        if flags & socket.MSG_CTRUNC or len(fds) != 3:
+        if flags & socket.MSG_CTRUNC or len(fds) != count or json.loads(data).get('count') != count:
             raise Refused('could not pin working directory and output files; check paths and permissions')
         # The helper shares unit.user with arbitrary unit code. Never reopen a
         # read-only/O_PATH descriptor with root's greater write permissions.
         if not stat.S_ISDIR(os.fstat(fds[0]).st_mode):
             raise Refused('invalid working directory descriptor')
-        for fd in fds[1:]:
+        for fd in fds[1:3]:
             access = fcntl.fcntl(fd, fcntl.F_GETFL)
             if (not stat.S_ISREG(os.fstat(fd).st_mode) or access & os.O_ACCMODE != os.O_WRONLY
                     or not access & os.O_APPEND or access & os.O_PATH):
                 raise Refused('output descriptor must already be writable as unit.user in append mode')
-        return fds, json.loads(data)['cwd'], process, receiver
+        for fd in fds[3:3 + len(spec.get('mkdirs', []))]:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise Refused('invalid writable tree descriptor')
+        for fd in fds[3 + len(spec.get('mkdirs', [])):]:
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
+                raise Refused('invalid staged file descriptor')
+        return fds, process, receiver
     except BaseException as exc:
         sender.close(); receiver.close()
         for fd in fds: os.close(fd)
@@ -471,9 +691,13 @@ def unit_spec(spec, row, cfg):
         under_roots(path, cfg['output_roots'])
     if len(mkdirs) != len(set(mkdirs)):
         raise Refused('duplicate mkdirs')
+    if len(mkdirs) > UNIT_MAX_STAGE_ENTRIES:
+        raise Refused('mkdirs exceeds the entry limit')
+    if not any(Path(spec['working_directory']).is_relative_to(Path(path)) for path in mkdirs):
+        raise Refused('working_directory must be within a freshly declared mkdirs tree')
     stages = spec.get('stage', [])
-    if not isinstance(stages, list):
-        raise Refused('stage must be a list')
+    if not isinstance(stages, list) or len(stages) > UNIT_MAX_STAGE_ENTRIES:
+        raise Refused('stage must be a list within the entry limit')
     for stage in stages:
         if not isinstance(stage, dict) or set(stage) != {'src', 'sha256', 'dest', 'mode'}:
             raise Refused('invalid stage keys')
@@ -481,6 +705,10 @@ def unit_spec(spec, row, cfg):
         sha256_value(stage['sha256'])
         under_roots(stage['dest'], cfg['output_roots'])
         stage_mode(stage['mode'])
+    paths = [spec['working_directory'], spec['stdout'], spec['stderr'], *mkdirs,
+             *[stage['dest'] for stage in stages]]
+    if any(any(ch.isspace() or ch in ':\\' for ch in path) for path in paths):
+        raise Refused('unit bind paths may not contain whitespace, colon or backslash')
     return spec
 
 
@@ -519,7 +747,11 @@ def clean_unit_scripts(ident):
     fd = sealed_directory(ident)
     try:
         for name in os.listdir(fd):
-            os.unlink(name, dir_fd=fd)
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode) and name.startswith('mount-'):
+                cleanup_unit_mounts(UNIT_STATE / ident / name)
+            else:
+                os.unlink(name, dir_fd=fd)
     finally:
         os.close(fd)
     (UNIT_STATE / ident).rmdir()
@@ -529,8 +761,75 @@ def service_unit(ident, name):
     return 'cmlease-unit-' + uuid.UUID(ident).hex + '-' + name + '.service'
 
 
+def cleanup_unit_mounts(directory):
+    """Remove only root-owned targets in our private mount directory."""
+    fd = open_directory(directory)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+            raise Refused('unit mount directory must be root-owned mode 0700')
+        libc = ctypes.CDLL(None, use_errno=True)
+        for name in os.listdir(fd):
+            if not re.fullmatch(r'pin-[0-9]+', name):
+                raise Refused('unexpected unit mount target')
+            target = directory / name
+            if libc.umount2(os.fsencode(target), 2) != 0:
+                err = ctypes.get_errno()
+                if err not in (errno.EINVAL, errno.ENOENT):
+                    raise OSError(err, os.strerror(err))
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode): os.rmdir(name, dir_fd=fd)
+            elif stat.S_ISREG(info.st_mode): os.unlink(name, dir_fd=fd)
+            else: raise Refused('invalid unit mount target')
+    finally:
+        os.close(fd)
+    directory.rmdir()
+
+
+def create_unit_mounts(ident, name, fds):
+    if platform.machine() != 'x86_64':
+        raise Refused('private bind mounts require x86_64 open_tree/move_mount support')
+    directory = UNIT_STATE / ident / ('mount-' + name + '-' + uuid.uuid4().hex)
+    directory.mkdir(mode=0o700)
+    target_dir = open_directory(directory)
+    libc = ctypes.CDLL(None, use_errno=True)
+    mounted = []
+    try:
+        for index, source in enumerate(fds):
+            target = 'pin-' + str(index)
+            info = os.fstat(source)
+            if stat.S_ISDIR(info.st_mode):
+                os.mkdir(target, 0o700, dir_fd=target_dir)
+            elif stat.S_ISREG(info.st_mode):
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=target_dir)
+                os.close(fd)
+            else:
+                raise Refused('unit mount source is not a regular file or directory')
+            tree = libc.syscall(SYS_OPEN_TREE, source, ctypes.c_char_p(b''),
+                                AT_EMPTY_PATH | OPEN_TREE_CLONE | os.O_CLOEXEC)
+            if tree < 0:
+                err = ctypes.get_errno(); raise OSError(err, 'open_tree: ' + os.strerror(err))
+            try:
+                if libc.syscall(SYS_MOVE_MOUNT, tree, ctypes.c_char_p(b''), target_dir,
+                                ctypes.c_char_p(os.fsencode(target)), MOVE_MOUNT_F_EMPTY_PATH) < 0:
+                    err = ctypes.get_errno(); raise OSError(err, 'move_mount: ' + os.strerror(err))
+            finally:
+                os.close(tree)
+            mounted.append(str(directory / target))
+        return directory, mounted
+    except BaseException:
+        cleanup_unit_mounts(directory)
+        raise
+    finally:
+        os.close(target_dir)
+
+
 def unit_start(args, cfg):
+    # Phase 1.5 development guard: never run a partially assembled sandbox.
+    if not UNIT_START_ENABLED:
+        raise Refused('unit sandbox implementation is not complete')
     import base64
+    deadline = time.monotonic() + UNIT_START_TIMEOUT
     enabled = unit_config(cfg)
     row = load(args.lease_id)
     if not row:
@@ -543,14 +842,28 @@ def unit_start(args, cfg):
     if len(units) >= enabled['max_units_per_lease']:
         raise Refused('max_units_per_lease reached')
     expected = sha256_value(args.spec_sha256)
-    data = unit_io(row['user'], {'op': 'read', 'path': work_file(args.spec, row, direct=True), 'limit': 1024 ** 2})
+    data = unit_io(row['user'], {'op': 'read', 'path': work_file(args.spec, row, direct=True), 'limit': 1024 ** 2}, deadline=deadline)
     if hashlib.sha256(data).hexdigest() != expected:
         raise Refused('spec sha256 mismatch')
     spec = unit_spec(json.loads(data), row, enabled)
     if any(item['name'] == spec['name'] for item in units):
         raise Refused('unit name is already recorded for this lease')
     script = spec['exec_script']
-    script_bytes = unit_io(row['user'], {'op': 'read', 'path': script['path'], 'limit': 64 * 1024 ** 2})
+    script_bytes = unit_io(row['user'], {'op': 'read', 'path': script['path'], 'limit': 64 * 1024 ** 2}, deadline=deadline)
+    prior_bytes = sum(item.get('stage_bytes', 0) for item in units)
+    staged_contents = []
+    staged_bytes = 0
+    for stage in spec.get('stage', []):
+        remaining = min(UNIT_MAX_STAGE_BYTES - staged_bytes, UNIT_MAX_LEASE_STAGE_BYTES - prior_bytes - staged_bytes)
+        if remaining < 0:
+            raise Refused('aggregate stage byte limit exceeded')
+        content = unit_io(row['user'], {'op': 'read', 'path': stage['src'], 'limit': remaining}, deadline=deadline)
+        staged_bytes += len(content)
+        if staged_bytes > UNIT_MAX_STAGE_BYTES or prior_bytes + staged_bytes > UNIT_MAX_LEASE_STAGE_BYTES:
+            raise Refused('aggregate stage byte limit exceeded')
+        if hashlib.sha256(content).hexdigest() != sha256_value(stage['sha256']):
+            raise Refused('stage source sha256 mismatch')
+        staged_contents.append(content)
     directory = sealed_directory(args.lease_id)
     copy_name = spec['name'] + '-' + uuid.uuid4().hex + '.exec'
     copy_path = UNIT_STATE / args.lease_id / copy_name
@@ -570,28 +883,53 @@ def unit_start(args, cfg):
     recorded = False
     fds = []
     holder = control = None
+    mount_dir = None
     try:
-        unit_io(enabled['user'], {'op': 'prepare', 'mkdirs': spec.get('mkdirs', [])})
-        for stage in spec.get('stage', []):
-            content = unit_io(row['user'], {'op': 'read', 'path': stage['src'], 'limit': 64 * 1024 ** 2})
+        name = service_unit(args.lease_id, spec['name'])
+        entry = {'name': spec['name'], 'unit': name, 'spec_sha256': expected, 'script_sha256': script_sha,
+                 'script_copy': str(copy_path), 'output_trees': [], 'user': enabled['user'],
+                 'stage_bytes': staged_bytes, 'started_at': int(time.time()), 'state': 'preparing'}
+        units.append(entry)
+        save(args.lease_id, row)  # reserve count and staging budget before side effects
+        recorded = True
+        unit_io(enabled['user'], {'op': 'prepare', 'mkdirs': spec.get('mkdirs', [])}, deadline=deadline)
+        for stage, content in zip(spec.get('stage', []), staged_contents):
             unit_io(enabled['user'], {'op': 'stage', **stage, 'sha256': sha256_value(stage['sha256']),
                                      'mode': stage_mode(stage['mode']),
-                                     'data': base64.b64encode(content).decode()})
-        # PID 1 opens append paths as root. Pass references to already-opened
-        # descriptors instead of letting it follow mutable output paths again.
-        fds, cwd, holder, control = unit_outputs(enabled['user'], spec)
+                                     'data': base64.b64encode(content).decode()}, deadline=deadline)
+        fds, holder, control = unit_outputs(enabled['user'], spec, deadline=deadline)
+        account = pwd.getpwnam(enabled['user'])
+        for index, fd in enumerate(fds):
+            info = os.fstat(fd)
+            if info.st_uid != account.pw_uid or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+                raise Refused('unit output must be unit.user-owned with no hard links')
+        mount_dir, pins = create_unit_mounts(args.lease_id, spec['name'], fds)
         runtime = min(spec['runtime_max_seconds'], row['expires'] - int(time.time()) - 60)
         if runtime <= 0:
             raise Refused('lease expires too soon to start a unit')
-        account = pwd.getpwnam(enabled['user'])
-        name = service_unit(args.lease_id, spec['name'])
+        if deadline - time.monotonic() <= 20:
+            raise Refused('unit start exceeded its preparation budget')
         props = [f'RuntimeMaxSec={runtime}', 'Type=exec', 'KillMode=control-group', 'MemorySwapMax=0',
                  'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes',
+                 'PrivateUsers=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=',
+                 'ProtectSystem=strict', 'ProtectHome=yes', 'PrivateDevices=yes',
+                 'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectClock=yes',
+                 'TimeoutStartSec=20s', 'TimeoutStopSec=30s',
                  'UnsetEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS',
-                 'InaccessiblePaths=-/run/user/' + str(account.pw_uid),
-                 'WorkingDirectory=' + cwd,
-                 'StandardOutput=append:/proc/' + str(os.getpid()) + '/fd/' + str(fds[1]),
-                 'StandardError=append:/proc/' + str(os.getpid()) + '/fd/' + str(fds[2])]
+                 'InaccessiblePaths=-/run/user -/var/lib/lxd/unix.socket -/var/snap/lxd/common/lxd/unix.socket',
+                 'WorkingDirectory=' + spec['working_directory'],
+                 'StandardOutput=append:' + pins[1], 'StandardError=append:' + pins[2]]
+        trees = []
+        declared = [*[(path, True, 3 + index) for index, path in enumerate(spec.get('mkdirs', []))],
+                    (spec['stdout'], False, 1), (spec['stderr'], False, 2),
+                    *[(stage['dest'], False, 3 + len(spec.get('mkdirs', [])) + index)
+                      for index, stage in enumerate(spec.get('stage', []))]]
+        for path, directory, index in declared:
+            props.append('BindPaths=' + pins[index] + ':' + path)
+            props.append('ReadWritePaths=' + path)
+            if index:
+                info = os.fstat(fds[index])
+                trees.append({'path': path, 'directory': directory, 'identity': [info.st_dev, info.st_ino]})
         for key, prop in [('allowed_cpus', 'AllowedCPUs'), ('memory_max_mb', 'MemoryMax'), ('nice', 'Nice')]:
             if key in spec:
                 props.append(prop + '=' + str(spec[key]) + ('M' if key == 'memory_max_mb' else ''))
@@ -601,24 +939,19 @@ def unit_start(args, cfg):
             props.append('Environment=' + json.dumps(key + '=' + value, ensure_ascii=False))
         if spec.get('delegate_memory', False):
             props.append('Delegate=memory')
-        trees = [{'path': p, 'directory': True} for p in spec.get('mkdirs', [])]
-        trees += [{'path': p, 'directory': False} for p in
-                  [spec['stdout'], spec['stderr'], *[s['dest'] for s in spec.get('stage', [])]]]
-        entry = {'name': spec['name'], 'unit': name, 'spec_sha256': expected, 'script_sha256': script_sha,
-                 'script_copy': str(copy_path), 'output_trees': trees, 'user': enabled['user'],
-                 'started_at': int(time.time()), 'runtime_max_seconds': runtime}
-        units.append(entry)
-        save(args.lease_id, row)  # uncertainty consumes capacity and remains stoppable
-        recorded = True
+        entry.update(output_trees=trees, runtime_max_seconds=runtime, mount_dir=str(mount_dir), state='starting')
+        save(args.lease_id, row)
         audit('unit-start', args.lease_id, {'name': spec['name'], 'spec_sha256': expected})
         try:
             run('/usr/bin/systemd-run', '--quiet', '--unit=' + name, '--slice=' + row['slice'],
                 '--uid=' + enabled['user'], '--gid=' + str(account.pw_gid),
                 *['--property=' + prop for prop in props], '--', str(copy_path),
-                *[arg.replace('$', '$$') for arg in spec.get('args', [])], timeout=UNIT_IO_TIMEOUT)
+                *[arg.replace('$', '$$') for arg in spec.get('args', [])], timeout=min(UNIT_IO_TIMEOUT, deadline - time.monotonic()))
         except (OSError, subprocess.SubprocessError):
             # CalledProcessError includes argv, including Environment properties.
             raise Refused('systemd could not confirm unit start; reservation retained; use unit-status or unit-stop') from None
+        entry['state'] = 'started'
+        save(args.lease_id, row)
         return {'lease_id': args.lease_id, **entry}
     finally:
         if control is not None:
@@ -635,7 +968,8 @@ def unit_start(args, cfg):
 
 
 def lease_units(ident, cfg, name=None):
-    unit_config(cfg, validate_credentials=False)
+    if 'unit' not in cfg:
+        raise Refused('unit class not enabled on this box')
     row = load(ident)
     if not row:
         raise Refused('unknown lease')
@@ -685,7 +1019,7 @@ def unit_stop(ident, cfg, name):
     values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
     if values.get('LoadState') != 'loaded' or values.get('Slice') != unit(ident):
         raise Refused('recorded unit is not loaded in this lease slice')
-    run('/usr/bin/systemctl', 'stop', entry['unit'], timeout=UNIT_IO_TIMEOUT)
+    run('/usr/bin/systemctl', 'stop', entry['unit'], timeout=UNIT_STOP_TIMEOUT)
     audit('unit-stop', ident, {'name': name, 'spec_sha256': entry['spec_sha256']})
     return {'lease_id': ident, 'name': name, 'stopped': True}
 
@@ -696,13 +1030,16 @@ def unit_read(ident, cfg, path, max_bytes=4 * 1024 ** 2, tar=False):
     cap = 64 * 1024 ** 2 if tar else 4 * 1024 ** 2
     if type(max_bytes) is not int or not 0 < max_bytes <= cap:
         raise Refused('max-bytes must be positive and no greater than ' + str(cap))
-    matches = [entry for entry in units if any(
-        (path.is_relative_to(Path(tree['path'])) if tree['directory'] else not tar and str(path) == tree['path'])
-        for tree in entry['output_trees'])]
+    matches = [(entry, tree) for entry in units for tree in entry['output_trees'] if
+        (path.is_relative_to(Path(tree['path'])) if tree['directory'] else not tar and str(path) == tree['path'])]
     if not matches:
         raise Refused('path is not in this lease units declared output trees')
-    data = unit_io(matches[0]['user'], {'op': 'tar' if tar else 'read', 'path': str(path),
-                                      'limit': max_bytes, 'truncate': True})
+    entry, tree = max(matches, key=lambda pair: len(pair[1]['path']))
+    if 'identity' not in tree:
+        raise Refused('unit output tree has no recorded identity')
+    data = unit_io(entry['user'], {'op': 'tar' if tar else 'read', 'path': str(path), 'anchor': tree,
+                                  'limit': max_bytes, 'truncate': True,
+                                  'max_entries': UNIT_MAX_TAR_ENTRIES, 'max_depth': UNIT_MAX_TAR_DEPTH})
     audit('unit-read', ident, {'path': str(path), 'bytes': len(data), 'tar': tar})
     return data
 
@@ -1338,6 +1675,15 @@ def reap(cfg):
                     cleanups.append(cleanup_checkout(path.stem, cfg))
             except Exception as exc:
                 failed.append({'lease_id': path.stem, 'error': str(exc)})
+    if UNIT_STATE.is_dir() and not UNIT_STATE.is_symlink():
+        for path in UNIT_STATE.iterdir():
+            try:
+                ident = lease_id(path.name)
+                if not load(ident):
+                    probe(ident)  # never detach mounts while a slice may still run
+                    clean_unit_scripts(ident)
+            except (argparse.ArgumentTypeError, Refused, OSError, ValueError, subprocess.SubprocessError) as exc:
+                failed.append({'lease_id': path.name, 'error': str(exc)})
     audit('reap', '*')
     return {'released': released, 'failed': failed, 'cleanups': cleanups}
 
@@ -1522,7 +1868,10 @@ def main():
     args = parser().parse_args()
     if os.geteuid() != 0:
         raise Refused('must run as root')
-    cfg = config()
+    if args.action in ('release', 'reap', 'probe', 'unit-stop', 'unit-status', 'unit-read'):
+        cfg = config(validate_unit=False)
+    else:
+        cfg = config()
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     state_info = STATE.lstat()
     if STATE.is_symlink() or state_info.st_uid != 0 or state_info.st_mode & 0o077:

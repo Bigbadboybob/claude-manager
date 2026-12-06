@@ -21,6 +21,8 @@ node = importlib.util.module_from_spec(spec)
 loader.exec_module(node)
 LEASE = '21da6f57-0d54-4e75-a19d-4a9faab79aaa'
 REAL_IO = node.unit_io
+REAL_CHECK_PATH = node.check_path_ancestors
+REAL_CHECK_LOCATION = node.validate_output_location
 REAL_SUBPROCESS_RUN = subprocess.run
 REAL_POPEN = subprocess.Popen
 
@@ -38,14 +40,27 @@ def context(tmp_path, monkeypatch):
     lease_work = work / LEASE
     lease_work.mkdir()
     out = tmp_path / 'outputs'
-    out.mkdir()
+    out.mkdir(mode=0o700)
+    home = tmp_path / 'unit-home'
+    home.mkdir(mode=0o700)
     monkeypatch.setattr(node, 'STATE', state)
+    monkeypatch.setattr(node, 'UNIT_START_ENABLED', True)
     monkeypatch.setattr(node, 'UNIT_STATE', tmp_path / 'unit-state')
     monkeypatch.setattr(node, 'CLEANUP_STATE', tmp_path / 'cleanup')
+    monkeypatch.setattr(node, 'LINGER_ROOT', tmp_path / 'linger')
+    monkeypatch.setattr(node, 'USER_RUNTIME_ROOT', tmp_path / 'runtime')
     monkeypatch.setattr(node, 'LOG', tmp_path / 'audit.log')
     monkeypatch.setattr(node, 'CGROUP', tmp_path / 'cgroups')
     monkeypatch.setattr(node.time, 'time', lambda: 1000)
-    monkeypatch.setattr(node.pwd, 'getpwnam', lambda name: SimpleNamespace(pw_uid=1001, pw_gid=1002))
+    monkeypatch.setattr(node.pwd, 'getpwnam', lambda name: SimpleNamespace(
+        pw_uid=(99999 if name == 'lucas' else 99998 if name == 'lease-user' else os.getuid()),
+        pw_gid=1002, pw_dir=str(home)))
+    monkeypatch.setattr(node.os, 'getgrouplist', lambda user, gid: [gid])
+    monkeypatch.setattr(node.grp, 'getgrgid', lambda gid: SimpleNamespace(gr_name='unit-user'))
+    monkeypatch.setattr(node, 'user_has_nopasswd_sudo', lambda user, groups: False)
+    monkeypatch.setattr(node, 'check_path_ancestors', lambda *args: None)
+    monkeypatch.setattr(node, 'check_credential_ancestors', lambda *args: None)
+    monkeypatch.setattr(node, 'validate_output_location', lambda path: None)
     row = {'lease_id': LEASE, 'configured': True, 'expires': 2000, 'workdir': str(lease_work),
                'user': 'lease-user', 'owner': 'agent:test', 'pin': '2,3,10,11', 'mem_gb': 8, 'slots': 2, 'slice': node.unit(LEASE)}
     node.save(LEASE, row)
@@ -54,10 +69,11 @@ def context(tmp_path, monkeypatch):
     script = b'#!/bin/sh\nexec /bin/true "$@"\n'
     (lease_work / 'start.sh').write_bytes(script)
     definition = {'name': 'run', 'exec_script': {'path': str(lease_work / 'start.sh'), 'sha256': digest(script)},
-                      'args': ['one', 'two spaces', '$HOME', '%n'], 'working_directory': str(out),
+                      'args': ['one', 'two spaces', '$HOME', '%n'], 'working_directory': str(out / 'run'),
+                      'mkdirs': [str(out / 'run')],
                       'stdout': str(out / 'stdout'), 'stderr': str(out / 'stderr'), 'runtime_max_seconds': 5000}
     calls, users = [], []
-    def local_io(user, request, pass_fds=()):
+    def local_io(user, request, pass_fds=(), deadline=None):
         users.append((user, copy.deepcopy(request)))
         # Execute precisely the production payload, retaining descriptor transfer.
         result = REAL_SUBPROCESS_RUN(['/usr/bin/python3', '-I', '-c', node.UNIT_IO, *map(str, pass_fds)],
@@ -66,17 +82,35 @@ def context(tmp_path, monkeypatch):
             raise node.Refused(result.stderr.decode().splitlines()[-1])
         return result.stdout
     def systemd(*args, **kwargs):
-        calls.append(args)
         if args[:2] == ('/usr/bin/systemctl', 'show'):
+            if args[2].startswith('user@'):
+                return 'inactive'
+            calls.append(args)
             return 'LoadState=loaded\nSlice=' + node.unit(LEASE)
+        calls.append(args)
         return ''
     def local_holder(argv, **kwargs):
-        if argv[0] == '/usr/sbin/runuser':
-            users.append((argv[2], {'op': 'outputs'}))
-            argv = argv[4:]
+        if '/usr/sbin/runuser' in argv:
+            pos = argv.index('/usr/sbin/runuser')
+            users.append((argv[pos + 2], {'op': 'outputs'}))
+            argv = argv[pos + 4:]
         return REAL_POPEN(argv, **kwargs)
+    def fake_mounts(ident, name, fds):
+        path = node.UNIT_STATE / ident / ('mount-' + name)
+        path.mkdir(mode=0o700)
+        pins = []
+        for index, fd in enumerate(fds):
+            pin = path / ('pin-' + str(index))
+            pin.symlink_to('/proc/' + str(os.getpid()) + '/fd/' + str(fd))
+            pins.append(str(pin))
+        return path, pins
+    def fake_cleanup(path):
+        for child in path.iterdir(): child.unlink()
+        path.rmdir()
     monkeypatch.setattr(node, 'unit_io', local_io)
     monkeypatch.setattr(node, 'run', systemd)
+    monkeypatch.setattr(node, 'create_unit_mounts', fake_mounts)
+    monkeypatch.setattr(node, 'cleanup_unit_mounts', fake_cleanup)
     monkeypatch.setattr(node.subprocess, 'Popen', local_holder)
     def start(value=None, sha=None):
         path = lease_work / 'spec.json'
@@ -102,10 +136,13 @@ def test_start_seals_script_clips_runtime_and_records_no_environment(context):
                  'AllowedCPUs=2,10', 'MemoryMax=4096M', 'Nice=19', 'Delegate=memory', 'Type=exec',
                  'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes',
                  'UnsetEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS',
-                 'InaccessiblePaths=-/run/user/1001'):
+                 'InaccessiblePaths=-/run/user -/var/lib/lxd/unix.socket -/var/snap/lxd/common/lxd/unix.socket',
+                 'PrivateUsers=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=',
+                 'ProtectSystem=strict', 'ProtectHome=yes', 'TimeoutStartSec=20s', 'TimeoutStopSec=30s'):
         assert '--property=' + prop in argv
-    assert any(arg.startswith('--property=StandardOutput=append:/proc/') for arg in argv)
-    assert any(arg.startswith('--property=WorkingDirectory=/proc/') for arg in argv)
+    assert any(arg.startswith('--property=StandardOutput=append:' + str(node.UNIT_STATE)) for arg in argv)
+    assert '--property=WorkingDirectory=' + str(c.out / 'run') in argv
+    assert all('/proc/' not in arg for arg in argv if arg.startswith('--property='))
     script = node.Path(result['script_copy'])
     assert script.read_bytes() == (c.work / 'start.sh').read_bytes()
     assert stat.S_IMODE(script.stat().st_mode) == 0o755
@@ -269,13 +306,14 @@ def test_stage_refusals(context, change, reason):
     with pytest.raises(node.Refused, match=reason): c.start()
 
 
-def test_stage_sha_checked_after_write(context):
+def test_stage_sha_checked_after_write(context, monkeypatch):
     c = context
-    c.definition['stage'] = [{'src': str(c.work / 'start.sh'), 'sha256': '0' * 64,
+    c.definition['stage'] = [{'src': str(c.work / 'start.sh'), 'sha256': c.definition['exec_script']['sha256'],
                               'dest': str(c.out / 'bad-copy'), 'mode': '0644'}]
+    monkeypatch.setattr(node, 'UNIT_IO', node.UNIT_IO.replace('stream.write(data);', "stream.write(data + b'x');"))
     with pytest.raises(node.Refused, match='after write'): c.start()
     assert (c.out / 'bad-copy').exists()
-    assert not c.calls and not node.load(LEASE).get('units')
+    assert not c.calls and node.load(LEASE)['units'][0]['state'] == 'preparing'
 
 
 @pytest.mark.parametrize('kind', ['directory-exists', 'stage-exists', 'stage-symlink', 'stage-ancestor',
@@ -344,7 +382,11 @@ def test_unit_cap_names_and_uncertain_start_consume_capacity(context, monkeypatc
     c.start()
     with pytest.raises(node.Refused, match='already recorded'): c.start()
     c.definition['name'] = 'sampler'
-    def fail(*args, **kwargs): raise subprocess.CalledProcessError(1, args)
+    c.definition['mkdirs'] = [str(c.out / 'sampler')]
+    c.definition['working_directory'] = str(c.out / 'sampler')
+    def fail(*args, **kwargs):
+        if args[0] == '/usr/bin/systemctl': return 'inactive'
+        raise subprocess.CalledProcessError(1, args)
     monkeypatch.setattr(node, 'run', fail)
     with pytest.raises(node.Refused, match='reservation retained'): c.start()
     assert len(node.load(LEASE)['units']) == 2
@@ -419,7 +461,7 @@ def test_probe_refuses_recorded_unit_residue(context, monkeypatch):
     ({'output_roots': ['relative']}, 'absolute path'), ({'output_roots': ['/data', '/data']}, 'duplicate'),
     ({'output_roots': ['/data/../etc']}, 'absolute path'), ({'extra': 1}, 'configuration keys')])
 def test_unit_config_refusals(context, change, reason):
-    cfg = {'unit': {**context.cfg['unit'], **change}}
+    cfg = {'user': 'lease-user', 'unit': {**context.cfg['unit'], **change}}
     with pytest.raises(node.Refused, match=reason): node.unit_config(cfg)
 
 
@@ -493,7 +535,9 @@ def test_unit_io_drops_privileges_and_hides_payload_on_error(monkeypatch):
     monkeypatch.setattr(node.subprocess, 'Popen', failed)
     with pytest.raises(node.Refused, match='safe reason') as error:
         REAL_IO('unit-user', {'op': 'stage', 'data': 'private file bytes'})
-    assert calls[0][0][:5] == ['/usr/sbin/runuser', '-u', 'unit-user', '--', '/usr/bin/python3']
+    pos = calls[0][0].index('/usr/sbin/runuser')
+    assert calls[0][0][pos:pos + 5] == ['/usr/sbin/runuser', '-u', 'unit-user', '--', '/usr/bin/python3']
+    assert calls[0][0][0] == '/usr/bin/prlimit'
     assert calls[0][1]['start_new_session'] is True
     assert 'private file bytes' not in str(error.value)
 
@@ -538,6 +582,7 @@ def test_pinned_outputs_and_sealed_script_survive_path_swap(context, monkeypatch
     victim = c.tmp / 'victim'
     victim.write_text('keep')
     def systemd(*args, **kwargs):
+        if args[0] == '/usr/bin/systemctl': return 'inactive'
         stdout = c.out / 'stdout'
         stdout.rename(c.out / 'original-stdout')
         stdout.symlink_to(victim)
@@ -545,7 +590,7 @@ def test_pinned_outputs_and_sealed_script_survive_path_swap(context, monkeypatch
         path = next(arg.split('append:', 1)[1] for arg in args if arg.startswith('--property=StandardOutput='))
         with open(path, 'a') as stream: stream.write('safe output')
         cwd = next(arg.split('=', 2)[2] for arg in args if arg.startswith('--property=WorkingDirectory='))
-        assert node.Path(cwd).resolve() == c.out
+        assert node.Path(cwd).resolve() == c.out / 'run'
         staged = node.Path(args[args.index('--') + 1])
         assert staged.read_text().startswith('#!/bin/sh')
     monkeypatch.setattr(node, 'run', systemd)
@@ -557,7 +602,9 @@ def test_pinned_outputs_and_sealed_script_survive_path_swap(context, monkeypatch
 def test_systemd_start_failure_does_not_echo_environment(context, monkeypatch):
     c = context
     c.definition['environment'] = {'RUN_VALUE': 'private-value'}
-    def fail(*args, **kwargs): raise subprocess.CalledProcessError(1, args, stderr='private-value')
+    def fail(*args, **kwargs):
+        if args[0] == '/usr/bin/systemctl': return 'inactive'
+        raise subprocess.CalledProcessError(1, args, stderr='private-value')
     monkeypatch.setattr(node, 'run', fail)
     with pytest.raises(node.Refused) as error: c.start()
     assert 'private-value' not in str(error.value)
@@ -578,9 +625,9 @@ def test_output_holder_cannot_send_readonly_or_opath_descriptors(context, monkey
     victim.write_text('keep')
     code = '''import array,json,os,socket,sys
 json.loads(sys.argv[2])
-fds = [os.open(%r, os.O_RDONLY|os.O_DIRECTORY), os.open(%r, %s), os.open(%r, %s)]
+fds = [os.open(%r, os.O_RDONLY|os.O_DIRECTORY), os.open(%r, %s), os.open(%r, %s), os.open(%r, os.O_RDONLY|os.O_DIRECTORY)]
 with socket.socket(fileno=int(sys.argv[1])) as sock:
-    sock.sendmsg([json.dumps({'cwd': %r}).encode()], [(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',fds))])
+    sock.sendmsg([json.dumps({'count': 4}).encode()], [(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',fds))])
     sock.recv(1)
 ''' % (str(c.out), str(victim), access, str(victim), access, str(c.out))
     monkeypatch.setattr(node, 'UNIT_IO', code)
@@ -639,7 +686,7 @@ def test_unit_read_unlocks_before_writing_to_a_slow_caller(context, monkeypatch)
                 fcntl.flock(another, fcntl.LOCK_EX | fcntl.LOCK_NB)
             assert data == b'bounded output'
     monkeypatch.setattr(node, 'STATE', RootOwnedState())
-    monkeypatch.setattr(node, 'config', lambda: c.cfg)
+    monkeypatch.setattr(node, 'config', lambda **kwargs: c.cfg)
     monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
     monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'unit-read', '--lease-id', LEASE, '--path', str(c.out / 'stdout')])
     monkeypatch.setattr(node.sys, 'stdout', SlowOutput())
@@ -697,3 +744,98 @@ def test_bad_credentials_do_not_block_config_or_unit_recovery(context, monkeypat
     node.save(LEASE, row)
     assert node.reap(loaded)['released'][0]['released']
     assert ('/usr/bin/systemctl', 'stop', node.unit(LEASE)) in c.calls
+
+
+@pytest.mark.parametrize('group', ['sudo', 'google-sudoers', 'lxd', 'adm', 'docker'])
+def test_privileged_groups_refused(context, monkeypatch, group):
+    monkeypatch.setattr(node.grp, 'getgrgid', lambda gid: SimpleNamespace(gr_name=group))
+    with pytest.raises(node.Refused, match='privileged group'): node.unit_config(context.cfg)
+
+
+def test_lucas_and_lease_uid_alias_refused(context, monkeypatch):
+    context.cfg['unit']['user'] = 'lucas'
+    with pytest.raises(node.Refused, match='lucas'): node.unit_config(context.cfg)
+    context.cfg['unit']['user'] = 'unit-user'
+    monkeypatch.setattr(node.pwd, 'getpwnam', lambda name: SimpleNamespace(
+        pw_uid=99999 if name == 'lucas' else os.getuid(), pw_gid=1002, pw_dir=str(context.tmp / 'unit-home')))
+    with pytest.raises(node.Refused, match='dedicated'): node.unit_config(context.cfg)
+
+
+def test_sudo_linger_runtime_and_active_manager_refused(context, monkeypatch):
+    c = context
+    monkeypatch.setattr(node, 'user_has_nopasswd_sudo', lambda *args: True)
+    with pytest.raises(node.Refused, match='NOPASSWD'): node.unit_config(c.cfg)
+    monkeypatch.setattr(node, 'user_has_nopasswd_sudo', lambda *args: False)
+    node.LINGER_ROOT.mkdir()
+    (node.LINGER_ROOT / 'unit-user').touch()
+    with pytest.raises(node.Refused, match='linger'): node.unit_config(c.cfg)
+    (node.LINGER_ROOT / 'unit-user').unlink()
+    node.USER_RUNTIME_ROOT.mkdir()
+    (node.USER_RUNTIME_ROOT / str(os.getuid())).mkdir()
+    with pytest.raises(node.Refused, match='runtime directory'): node.unit_config(c.cfg)
+    (node.USER_RUNTIME_ROOT / str(os.getuid())).rmdir()
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: 'active')
+    with pytest.raises(node.Refused, match='user manager'): node.unit_config(c.cfg)
+
+
+def test_unsafe_home_and_output_root_modes_refused(context):
+    c = context
+    home = c.tmp / 'unit-home'
+    home.chmod(0o770)
+    with pytest.raises(node.Refused, match='home must be private'): node.unit_config(c.cfg)
+    home.chmod(0o700)
+    c.out.chmod(0o750)
+    with pytest.raises(node.Refused, match='output root must be'): node.unit_config(c.cfg)
+
+
+def test_output_location_and_writable_ancestors_refused(context):
+    for path in ('/home/lucas/data', '/home/other/data', '/run/user/1234'):
+        with pytest.raises(node.Refused, match='output roots'): REAL_CHECK_LOCATION(node.Path(path))
+    unsafe = context.tmp / 'unsafe'
+    unsafe.mkdir(mode=0o777)
+    unsafe.chmod(0o777)
+    with pytest.raises(node.Refused, match='writable'): REAL_CHECK_PATH(unsafe, os.getuid())
+
+
+@pytest.mark.parametrize('which', ['stdout', 'stderr'])
+def test_parent_limits_chatty_helper_output(context, monkeypatch, which):
+    monkeypatch.setattr(node, 'UNIT_IO', "import os; os.write(" + ('1' if which == 'stdout' else '2') + ", b'x' * 4096)")
+    monkeypatch.setattr(node, 'UNIT_HELPER_OUTPUT_CAP', 128)
+    monkeypatch.setattr(node, 'UNIT_HELPER_STDERR_CAP', 128)
+    with pytest.raises(node.Refused, match='byte cap'):
+        REAL_IO('unit-user', {'op': 'read', 'path': str(context.work / 'start.sh'), 'limit': 128})
+
+
+def test_large_stdin_to_stopped_helper_times_out(context, monkeypatch):
+    monkeypatch.setattr(node, 'UNIT_IO', 'import os,signal; os.kill(os.getpid(), signal.SIGSTOP)')
+    monkeypatch.setattr(node, 'UNIT_IO_TIMEOUT', .2)
+    with pytest.raises(node.Refused, match='hard timeout'):
+        REAL_IO('unit-user', {'op': 'stage', 'data': 'x' * 500000})
+
+
+def test_stage_count_and_aggregate_limits(context, monkeypatch):
+    c = context
+    item = {'src': str(c.work / 'start.sh'), 'sha256': c.definition['exec_script']['sha256'],
+            'dest': str(c.out / 'staged'), 'mode': '0600'}
+    c.definition['stage'] = [item] * (node.UNIT_MAX_STAGE_ENTRIES + 1)
+    with pytest.raises(node.Refused, match='entry limit'): c.start()
+    c.definition['stage'] = [item]
+    monkeypatch.setattr(node, 'UNIT_MAX_STAGE_BYTES', 3)
+    with pytest.raises(node.Refused, match='exceeds byte limit|aggregate stage'): c.start()
+    assert not (c.out / 'staged').exists()
+
+
+def test_read_rejects_replaced_declared_tree_and_hardlinks(context):
+    c = context
+    c.start()
+    run = c.out / 'run'
+    file = run / 'result'
+    file.write_text('approved')
+    assert node.unit_read(LEASE, c.cfg, str(file)) == b'approved'
+    os.link(file, run / 'alias')
+    with pytest.raises(node.Refused, match='regular file'): node.unit_read(LEASE, c.cfg, str(file))
+    (run / 'alias').unlink()
+    run.rename(c.out / 'original')
+    run.mkdir()
+    (run / 'result').write_text('replacement')
+    with pytest.raises(node.Refused, match='identity changed'): node.unit_read(LEASE, c.cfg, str(run / 'result'))
