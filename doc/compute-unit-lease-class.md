@@ -1,0 +1,200 @@
+# Compute lease class `unit`: long-lived services inside a lease
+
+Status: design, 2026-12-06. Owner rulings: OWNER-EVERYTHING-ON-LEASES-1206 and
+OWNER-RUN4-NO-LEASE-EXCEPTION-1206. Work runs on leases only. A job that needs a
+detached service and a database credential gets them from the lease system
+itself, not from a wider `cmlease` sudo grant or a direct-path exception.
+Operator: Swarm-Coord. Policy and capacity: Compute-Manager. Policy sign-off: EP.
+
+## Problem
+
+`cm-lease run` executes one command per call, inside a per-call scope in the
+lease slice, as the job user `cmlease`, with no credentials. Run-4's START
+(`start-full.t.sh`) needs three things that model cannot give:
+
+1. two detached system units (the run and a memory sampler) that outlive the
+   ssh call for ~4 h and are stopped or queried later;
+2. the units run as the box user (`lucas`, `/home/lucas/venv/bin/python`);
+3. the run reads the replica through a `replica_ro` environment file.
+
+Separately, `max_slots_per_lease` (4), `max_slots_per_session` (8) and
+`max_slots_per_team` (12) are global. A single-purpose box such as regen2b
+(44 slots) cannot be leased whole.
+
+## Design
+
+### 1. Per-box policy (API, `compute-pool.json`)
+
+A box entry may carry `policy_overrides` with any of `max_slots_per_lease`,
+`max_slots_per_session`, `max_slots_per_team`. Each value must be between 1
+and the box's slot count. An override applies only to leases placed on that
+box. A request whose size fits only under an override is placed only on boxes
+that grant it. Unknown keys are refused at load (503 with a clear message, as
+today).
+
+A box entry may also carry `unit_class`:
+
+```json
+"unit_class": {"user": "lucas", "credentials": ["replica_ro"]}
+```
+
+Only boxes with `unit_class` accept `class: "unit"` leases. Each credential
+name is approved by EP/Owner and recorded with its ruling id in the pool-config
+change note. The API never sees credential contents.
+
+### 2. Lease request and grant
+
+`compute_request` gains `lease_class` (`"job"` default, or `"unit"`) and
+`credential` (optional, unit class only). The API refuses:
+
+- `unit` on a box set where no enabled box has `unit_class`;
+- a credential that is not in a candidate box's `unit_class.credentials`.
+
+Placement filters candidates to boxes that allow the class and the credential.
+The lease row stores both fields. Grant passes them to the node:
+
+```
+cm-lease grant ... --class unit [--credential replica_ro]
+```
+
+The node refuses unless its own `/etc/cm-lease.json` has a matching `unit`
+section (below). The node and the API must both allow it: defence in depth,
+and a pool-config mistake alone cannot grant a credential.
+
+### 3. Node configuration
+
+`/etc/cm-lease.json` gains:
+
+```json
+"unit": {
+  "user": "lucas",
+  "credentials": {"replica_ro": "/etc/cm-lease/credentials/replica_ro.env"},
+  "output_roots": ["/data", "/home/lucas/.cm-full-start"],
+  "max_units_per_lease": 4
+}
+```
+
+- Credential files: root-owned, mode 0600, under `/etc/cm-lease/credentials/`.
+  They are installed by the operator from the existing lucas credential file
+  on that box, by copy, never printed. `cm-lease` refuses a credential path
+  outside that directory or one not owned by root with mode 0600.
+- `output_roots`: the only prefixes a spec may name for
+  StandardOutput/StandardError, WorkingDirectory, or created run dirs.
+
+### 4. Node actions
+
+All three are reachable through the agent route (`cmlease` sudoers gains
+exactly these three verbs), and each is validated against the lease record:
+
+```
+cm-lease unit-start  --lease-id ID --spec PATH --spec-sha256 HEX
+cm-lease unit-status --lease-id ID [--name NAME]
+cm-lease unit-stop   --lease-id ID --name NAME
+```
+
+`unit-start`:
+
+1. Load the lease record and refuse unless `class == "unit"`, the lease is
+   configured, unexpired, and under `max_units_per_lease`.
+2. Read PATH, which must be a regular file inside the lease workdir and not a
+   symlink. Its sha256 must equal `--spec-sha256`, the GO'd hash, so what was
+   reviewed is what runs.
+3. Validate the spec (JSON). Allowed keys:
+   - `name`: `[a-z0-9-]{1,40}`.
+   - `argv`: the first element is an absolute path, not under the workdir
+     unless it is a sealed copy, with no NUL.
+   - `working_directory`: under `output_roots` or the workdir.
+   - `environment`: a map of non-secret variables; names matching
+     `(?i)token|secret|password|key|dsn` are refused.
+   - `stdout` and `stderr`: `append:` paths under `output_roots`.
+   - `credential`: must equal the lease's credential.
+   - `runtime_max_seconds`.
+   Any other key is refused. No free-form systemd properties.
+4. Start the service:
+   `systemd-run --unit=cmlease-unit-<lease8>-<name>.service --slice=<lease slice>
+   --uid=<unit.user> --gid=<its group>`, with:
+   - `--property=RuntimeMaxSec=min(spec, lease expiry − now − 60)`
+   - `--property=KillMode=control-group`
+   - `--property=MemorySwapMax=0`
+   - `--property=EnvironmentFile=<credential file>` (systemd reads it as root;
+     the caller never receives it)
+   - the spec's WorkingDirectory, Environment and StandardOutput/StandardError
+
+   CPU and memory limits come from the lease slice (AllowedCPUs, MemoryMax),
+   which the service inherits and cannot widen.
+5. Record unit name, spec sha and start time in the lease record. Audit
+   `unit-start` with the spec sha.
+
+`unit-status` returns `ActiveState`, `SubState`, `ExecMainStatus`, start and
+exit timestamps, and the memory and CPU of each unit in the lease. It never
+returns environment. `unit-stop` runs `systemctl stop` on a unit named in the
+record.
+
+### 5. Lifecycle
+
+- **Release / reap / expiry:** stopping the lease slice stops every unit in it
+  (control-group kill), so no unit outlives its lease. `probe` treats a unit as
+  lease residue, as it already does for job scopes.
+- **Extend:** an extend does not lengthen a running unit's RuntimeMaxSec.
+  The spec should ask for its full need up front; the doc for agents says so.
+- **Idle sampling:** unchanged. Units live in the lease slice, so the slice
+  cgroup's CPU counts them.
+- **Workdir purge on release:** unchanged. Unit outputs go under
+  `output_roots`, not the workdir, and are never purged by the lease system.
+
+### 6. Agent tools
+
+- `compute_request(..., lease_class="unit", credential="replica_ro")`
+- `compute_unit_start(lease_id, spec_path, spec_sha256)`: the spec is first
+  copied into the lease workdir by the caller, the same as any input.
+- `compute_unit_status(lease_id, name=None)` and `compute_unit_stop(lease_id, name)`
+
+They route through the lease's `run_prefix` (`ssh lease-<box> sudo -n
+/usr/local/bin/cm-lease unit-…`), so the executor does not change.
+
+## Security notes (for the independent review)
+
+- **New grant 1:** `cmlease` may ask root to start a service as `unit.user`
+  with a credential. This is bounded by:
+  - a unit-class lease, granted only on boxes whose API config *and* node
+    config allow it;
+  - a spec whose sha the caller must name, with an argv the spec fixes and no
+    free-form properties;
+  - CPU and memory capped by the lease slice;
+  - runtime capped by lease expiry.
+- **Residual risk:** whoever can write the spec can run arbitrary code as
+  `unit.user` with that credential. The control is the GO on the spec hash.
+  That makes unit-class leases suitable only for boxes where `unit.user`
+  already holds that credential today (regen2b: lucas does).
+- The credential file is never readable by `cmlease`; systemd injects it. A
+  running unit can read its own environment, which is inherent.
+- Refusals are fail-closed with a reason; every action is audited in
+  `/var/log/cm-lease.log` with the spec sha.
+
+## Tests (run on a lease, never on cm/f-sessions)
+
+- **API:** override bounds and placement; unit class and credential
+  allow/refuse; the request fields round-trip.
+- **Node:** spec sha mismatch, symlink spec, path outside the workdir, refused
+  keys and env names, output outside the roots, credential not in node config,
+  a credential file with the wrong mode or owner, unit count cap, a job-class
+  lease refused.
+- **Lifecycle on a disposable lease** (`unit.user` = a throwaway user and a
+  dummy credential file): start, status, stop; release kills a running unit;
+  expiry kills it; RuntimeMaxSec is clipped to expiry; the slice's
+  AllowedCPUs and MemoryMax are applied inside the unit; status never shows
+  env.
+
+## Rollout
+
+1. Implement on a branch (Codex Sol). Run the tests on a lease. Independent
+   security review.
+2. Owner yes on the regen2b `replica_ro` unit_class entry (credential and user).
+3. Deploy the API to cm-manager, then the node `cm-lease`, unit config and
+   credential file on regen2b. Other boxes get the new `cm-lease` with no
+   `unit` section, so unit class is refused there.
+4. Smoke test on regen2b with a no-op spec, then run-4 START-t5 re-cut as a
+   sealed unit spec.
+
+Rollback: remove `unit_class` from the pool config (new unit leases refused at
+once), release the unit leases, and reinstall the previous `cm-lease`.
