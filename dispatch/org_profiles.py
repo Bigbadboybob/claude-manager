@@ -23,7 +23,9 @@ def authored_field(entry):
     return {**entry, "value": untrusted(entry.get("value"))} if isinstance(entry, dict) else untrusted(entry)
 
 
-async def member_at(conn, pid, at, attribution=None):
+async def member_at(conn, pid, at, attribution=None, *, recorded_member_id=None):
+    if recorded_member_id:
+        return await conn.fetchval("SELECT id FROM members WHERE id=$1", recorded_member_id)
     if pid == "owner":
         return "mem_owner"
     if isinstance(attribution, dict) and attribution.get("member_id"):
@@ -56,19 +58,43 @@ async def commit_cursor(pool, repo, ref):
 
 async def commit_session_member(conn, uid, at):
     matches = await conn.fetch(
-        """SELECT DISTINCT member_id FROM incarnations WHERE session_uid=$1
+        """SELECT DISTINCT pid, member_id FROM incarnations WHERE session_uid=$1
            AND started_at<=$2 AND (ended_at IS NULL OR ended_at>=$2)""", uid, at)
     members = {r["member_id"] for r in matches}
+    occupied_pids = {r["pid"] for r in matches}
     facts = await conn.fetch(
-        """SELECT pid, member_id FROM org_session_facts WHERE session_uid=$1
-           AND acting_as IN ('assistant','worker') AND member_id IS NOT NULL AND spawned_at<=$2""", uid, at)
+        """SELECT f.pid, f.member_id, f.acting_as FROM org_session_facts f
+           JOIN session_states s ON s.pid=f.pid WHERE f.session_uid=$1
+           AND f.member_id IS NOT NULL AND f.spawned_at<=$2
+           AND (s.exited_at IS NULL OR s.exited_at>=$2)""", uid, at)
     for fact in facts:
-        # Reassignment events preserve the prior member. A commit predating
-        # a move belongs to that member, not whoever owns the assistant now.
-        later = await conn.fetchrow(
-            """SELECT prev FROM org_events WHERE type IN ('assistant_joined','assistant_reassigned')
-               AND new->>'pid'=$1 AND at>$2 ORDER BY at,id LIMIT 1""", fact["pid"], at)
-        member = (later["prev"] or {}).get("member_id") if later else fact["member_id"]
+        if fact["pid"] in occupied_pids:
+            continue
+        # Historical author attribution is separate from current private-read
+        # authority. Later closes/promotions must not erase earlier work.
+        previous = await conn.fetchrow(
+            """SELECT * FROM org_events WHERE type IN ('assistant_joined','assistant_reassigned',
+                   'assistant_promoted','close_assistant','assistant_killed')
+               AND (new->>'pid'=$1 OR prev->>'assistant'=$1) AND at<=$2
+               ORDER BY at DESC,id DESC LIMIT 1""", fact["pid"], at)
+        if previous:
+            member = None
+            if previous["type"] in ("assistant_joined", "assistant_reassigned"):
+                member = (previous["new"] or {}).get("member_id") or previous["subject_id"]
+        else:
+            later = await conn.fetchrow(
+                """SELECT * FROM org_events WHERE type IN ('assistant_joined','assistant_reassigned',
+                       'assistant_promoted','close_assistant','assistant_killed')
+                   AND (new->>'pid'=$1 OR prev->>'assistant'=$1) AND at>$2
+                   ORDER BY at,id LIMIT 1""", fact["pid"], at)
+            if later:
+                member = None
+                if later["type"] == "assistant_reassigned":
+                    member = (later["prev"] or {}).get("member_id")
+                elif later["type"] != "assistant_joined":
+                    member = later["subject_id"]
+            else:
+                member = fact["member_id"] if fact["acting_as"] in ("assistant", "worker") else None
         if member:
             members.add(member)
     return next(iter(members)) if len(members) == 1 else None
@@ -118,6 +144,8 @@ async def ingest_commits(pool, *, repo, ref, head, expected_head=None, commits=(
                 """INSERT INTO org_commit_pending (repo,ref,head,sha,source_key) VALUES ($1,$2,$3,$4,$5)
                    ON CONFLICT (repo,ref,head,sha) DO UPDATE SET removed=false""", repo, ref, head, c["sha"], key)
             if c.get("reverts"):
+                await conn.execute("""INSERT INTO org_commit_reverts (source_key,target_key)
+                    VALUES ($1,$2) ON CONFLICT DO NOTHING""", key, f"commit:{repo}:{c['reverts']}")
                 originals = await conn.fetch("SELECT * FROM org_evidence WHERE source_key=$1 AND kind='commit'",
                                              f"commit:{repo}:{c['reverts']}")
                 for original in originals:
@@ -175,17 +203,20 @@ async def ingest_event(conn, event):
         """SELECT new->>'title' FROM item_events WHERE item_id=$1 AND id<=$2
            AND new ? 'title' ORDER BY id DESC LIMIT 1""", item["id"], e["id"]) or item["title"]
     attrs = {h["pid"]: h.get("attribution") for h in e.get("holder_attributions") or []}
-    for h in before.get("holder_roles", []) + after.get("holder_roles", []):
+    recorded = {}
+    roles = e.get("holder_roles") or after.get("holder_roles", before.get("holder_roles", []))
+    for h in before.get("holder_roles", []) + roles:
+        if h.get("member_id"):
+            recorded[h["pid"]] = h["member_id"]
         if h.get("attribution"):
             attrs[h["pid"]] = h["attribution"]
-    roles = after.get("holder_roles", before.get("holder_roles", []))
     key = f"item_event:{e['id']}"
     ref = {"type": "item_event", "id": e["id"], "board": item["slug"], "n": item["number"]}
     closing = after.get("status") == "done"
     handing = "owner" in after and owner_before and owner_before != owner_after
     if closing or handing:
         owner = owner_before if handing else owner_after
-        member = await member_at(conn, owner, e["created_at"], attrs.get(owner))
+        member = await member_at(conn, owner, e["created_at"], attrs.get(owner), recorded_member_id=recorded.get(owner))
         weight = 3.0 if closing else 0.0
         if closing and owner == e["actor_pid"] and e["created_at"] - item["created_at"] < timedelta(minutes=2):
             weight /= 2
@@ -196,7 +227,7 @@ async def ingest_event(conn, event):
     if closing:
         for h in roles:
             if h.get("role") in ("reviewer", "approver"):
-                member = await member_at(conn, h["pid"], e["created_at"], attrs.get(h["pid"]))
+                member = await member_at(conn, h["pid"], e["created_at"], attrs.get(h["pid"]), recorded_member_id=recorded.get(h["pid"]))
                 await put(conn, key=key, role=h["role"], member=member, kind="review",
                           at=e["created_at"], title=title, ref=ref, weight=2,
                           board=item["board_id"], item=item["id"])
@@ -205,7 +236,7 @@ async def ingest_event(conn, event):
         old = {(h["pid"], h.get("role")) for h in before.get("holder_roles", [])}
         for h in after["holder_roles"]:
             if h.get("role") in ("reviewer", "approver") and (h["pid"], h["role"]) not in old:
-                member = await member_at(conn, h["pid"], e["created_at"], attrs.get(h["pid"]))
+                member = await member_at(conn, h["pid"], e["created_at"], attrs.get(h["pid"]), recorded_member_id=recorded.get(h["pid"]))
                 await put(conn, key=key, role=h["role"], member=member, kind="review",
                           at=e["created_at"], title=title, ref=ref, weight=2,
                           board=item["board_id"], item=item["id"])
@@ -278,7 +309,7 @@ async def refresh(conn):
                JOIN items i ON i.id=h.item_id JOIN boards b ON b.id=i.board_id
                WHERE h.role IN ('reviewer','approver')""")
         for h in holds:
-            member = await member_at(conn, h["pid"], h["added_at"], h["attribution"] or {"member_id": h["member_id"]})
+            member = await member_at(conn, h["pid"], h["added_at"], h["attribution"], recorded_member_id=h["member_id"])
             await put(conn, key=f"hold:{h['item_id']}:{h['pid']}:{h['added_at'].isoformat()}",
                       role=h["role"], member=member, kind="review", at=h["added_at"],
                       title=h["title"], board=h["board_id"], item=h["item_id"], weight=2,
@@ -349,9 +380,18 @@ async def projection(conn, member, *, viewer_pid=None):
     if viewer_pid and not can_read_reports:
         # Same member or a manager's main session, matching CM session scope.
         from dispatch import org_db
-        viewer = await conn.fetchval("SELECT member_id FROM incarnations WHERE pid=$1 AND ended_at IS NULL", viewer_pid)
-        can_read_reports = viewer == mid or viewer in {m["id"] for m in await org_db._chain(conn, mid)}
-        can_read_reports |= bool(await conn.fetchval("SELECT 1 FROM org_session_facts WHERE pid=$1 AND member_id=$2", viewer_pid, mid))
+        # The open main incarnation wins over any stale assistant fact left
+        # by promotion. Closed/promoted facts never authorize a read.
+        viewer = await conn.fetchval("""SELECT i.member_id FROM incarnations i JOIN members m ON m.id=i.member_id
+            WHERE i.pid=$1 AND i.role='main' AND i.ended_at IS NULL AND m.status='active'""", viewer_pid)
+        if viewer:
+            can_read_reports = viewer == mid or viewer in {m["id"] for m in await org_db._chain(conn, mid)}
+        else:
+            can_read_reports = bool(await conn.fetchval("""SELECT 1 FROM org_session_facts f
+                JOIN members m ON m.id=f.member_id JOIN session_states s ON s.pid=f.pid
+                WHERE f.pid=$1 AND f.member_id=$2 AND f.acting_as IN ('assistant','worker')
+                  AND m.status='active' AND s.exited_at IS NULL AND s.state<>'exited'
+                  AND NOT EXISTS(SELECT 1 FROM incarnations i WHERE i.pid=f.pid AND i.ended_at IS NULL)""", viewer_pid, mid))
     rows = await conn.fetch(
         """SELECT e.*, i.status AS item_status, CASE WHEN e.kind='commit' THEN
                NOT EXISTS(SELECT 1 FROM org_commit_sources s WHERE s.source_key=e.source_key AND s.active)
@@ -370,6 +410,8 @@ async def projection(conn, member, *, viewer_pid=None):
         WHERE e.ref->>'type'='commit_revert' AND EXISTS(SELECT 1 FROM org_commit_scans s
           WHERE s.repo=e.ref->>'repo' AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head')"""):
         edges.setdefault(correction["corrects"], set()).add(correction["ref"]["source_key"])
+    for edge in await conn.fetch("SELECT source_key,target_key FROM org_commit_reverts"):
+        edges.setdefault(edge["target_key"], set()).add(edge["source_key"])
     valid_commits = current_commits(active, edges)
     rows = [dict(r) for r in rows]
     for r in rows:

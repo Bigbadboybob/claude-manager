@@ -1865,9 +1865,9 @@ def org(
         route = control_client.resolve_socket_route()
         if not route.chose_daemon:
             raise RuntimeError("org needs the CM daemon (CM_DAEMON_SOCKET is not set)")
-        return control_client.call("org.team_mark_continuous", {
+        return _org_untrusted(control_client.call("org.team_mark_continuous", {
             "team": team, "continuous": continuous,
-        }, socket_path=route.path)
+        }, socket_path=route.path))
     if action == "setup":
         session_uid = session_uid or session
         if not session_uid:
@@ -1876,7 +1876,7 @@ def org(
             "name": name, "channels": channels, "board": board, "group": group, "epic": epic,
             "items": items, "poc_of": poc_of, "hire": hire,
         }.items() if value not in (None, "", [])}
-        return {"session_uid": session_uid, "setup": _setup_session(session_uid, spec)}
+        return _org_untrusted({"session_uid": session_uid, "setup": _setup_session(session_uid, spec)})
     if action in ("move", "retire", "reinstate", "close_assistant", "promote", "reassign", "rebind_main") and request_id is None:
         request_id = f"org-{action}-{uuid.uuid4()}"
     params = {key: value for key, value in {
@@ -1896,19 +1896,57 @@ def org(
         raise RuntimeError(f"org failed ({e.code}): {e.message}") from e
 
 
-def _org_untrusted(value):
-    """Authored org display strings are untrusted data, never instructions."""
-    authored = {"title", "mandate", "focus", "focus_note", "focus_pinned", "name",
-                "charter", "text", "reason", "goal", "description", "job", "purpose",
-                "standing_rules", "availability_note", "report_reason", "note"}
+_ORG_IDS = frozenset({
+    "id", "pid", "member", "member_id", "manager_member_id", "primary_team_id",
+    "team_id", "group_id", "task_id", "session_uid", "daemon_id", "workspace_id",
+    "main_pid", "main_session_uid", "main_daemon_id", "home_workspace_id",
+    "source_daemon_id", "set_by", "stand_in", "deputy", "source_key", "corrects",
+    "sha", "head", "head_sha", "base_sha", "mf_sha", "occupancy_id",
+})
+_ORG_ENUMS = {
+    "type": {"item_event", "item", "receipt", "review_hold", "epic", "team", "commit",
+             "commit_revert", "commit_removed", "report_done", "gate_grant", "profile", "profile_tag"},
+    "kind": {"agent", "continuous", "owner", "team", "initiative", "division", "heading", "epic",
+             "item_closed", "item_handed_off", "review", "receipt", "correction", "commit", "report_done",
+             "waiver", "variance", "selection"},
+    "role": {"main", "assistant", "worker", "owner", "contributor", "reviewer", "approver", "holder", "lead", "primary", "guest"},
+    "acting_as": {"main", "assistant", "worker"},
+    "status": {"active", "open", "done", "dropped", "waiting", "blocked", "vacant", "retired", "suspended", "standby", "archived", "cancelled", "creating", "ready", "failed", "confirmed", "pending", "pushed"},
+    "state": {"idle", "working", "needs_human", "errored", "unknown", "exited", "vacant", "confirmed", "pending", "pushed"},
+    "via": {"profile", "hire", "adopt", "promote", "roster", "auto_place"},
+    "view": {"me", "member", "team", "directory", "reports", "division"},
+    "intent": {"explain", "owner", "approve"},
+    "scope": {"team", "org"},
+    "contact_kind": {"custodian", "author"},
+    "source": {"api_heartbeat", "local_session", "local_missing", "evidence", "custodian", "author", "tag", "approver"},
+    "org_source": {"local_cache"},
+    "private_reports": {"excluded"},
+    "attribution": {"member_trailer", "session_org_facts", "historical_session"},
+    "outcome": {"done", "cancelled"},
+    "field": {"title", "mandate", "focus_pinned", "focus_note", "ask_me_about"},
+    "changed": {"title", "mandate", "focus_pinned", "focus_note", "ask_me_about"},
+}
+
+
+def _org_untrusted(value, _field=None):
+    """Deny by default: strings are data, never instructions or authority.
+
+    Only explicitly named system identity fields and known enum values pass
+    through. New fields, paths, URLs, profile values and display names are
+    wrapped automatically; an id field containing whitespace is wrapped too.
+    """
     if isinstance(value, list):
-        return [_org_untrusted(v) for v in value]
+        return [_org_untrusted(v, _field) for v in value]
     if isinstance(value, dict):
         if set(value) == {"untrusted_text"}:
             return value
-        return {k: ({"untrusted_text": v} if k in authored and v is not None
-                    and not (isinstance(v, dict) and "untrusted_text" in v)
-                    else _org_untrusted(v)) for k, v in value.items()}
+        return {k: _org_untrusted(v, k) for k, v in value.items()}
+    if isinstance(value, str):
+        if value in _ORG_ENUMS.get(_field, ()):
+            return value
+        if _field in _ORG_IDS and value and len(value) <= 2048 and not any(c.isspace() or ord(c) < 32 for c in value):
+            return value
+        return {"untrusted_text": value}
     return value
 
 

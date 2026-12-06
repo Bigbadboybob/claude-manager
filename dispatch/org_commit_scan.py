@@ -15,6 +15,23 @@ from pathlib import Path
 
 import httpx
 
+MEMBER_TRAILER = re.compile(r"mem_[a-z0-9_]{1,60}\Z")
+SESSION_TRAILER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
+
+
+def identities(member, session):
+    """A bad/ambiguous identity cannot poison an otherwise valid Git batch.
+
+    Clear both claims when either is invalid. Keeping one could silently
+    turn a conflicting or malformed identity into credited work.
+    """
+    members, sessions = member.strip().splitlines(), session.strip().splitlines()
+    if len(members) > 1 or len(sessions) > 1:
+        return None, None
+    if (members and not MEMBER_TRAILER.fullmatch(members[0])) or (sessions and not SESSION_TRAILER.fullmatch(sessions[0])):
+        return None, None
+    return members[0] if members else None, sessions[0] if sessions else None
+
 
 def git(repo, *args, check=True):
     return subprocess.run(["git", "-C", str(repo), *args], check=check,
@@ -33,12 +50,12 @@ def scan(repo: Path, ref: str, old: str | None):
         # as identities. Conflicting duplicate trailers are left unattributed.
         fmt = "%s%x00%aI%x00%(trailers:key=CM-Member,valueonly)%x00%(trailers:key=CM-Session,valueonly)%x00%B"
         title, at, member, session, body = git(repo, "show", "-s", f"--format={fmt}", sha).stdout.decode(errors="replace").split("\0", 4)
-        member, session = member.strip().splitlines(), session.strip().splitlines()
+        member, session = identities(member, session)
         paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", sha).stdout.split(b"\0")
         reverts = re.search(r"^This reverts commit ([0-9a-f]{40,64})\.$", body, re.MULTILINE)
         commits.append({"sha": sha, "title": title[:400], "authored_at": at.strip(),
-                        "member_id": member[0] if len(member) == 1 else None,
-                        "session_uid": session[0] if len(session) == 1 and len(member) <= 1 else None,
+                        "member_id": member,
+                        "session_uid": session,
                         "reverts": reverts[1] if reverts else None,
                         "paths": [p.decode(errors="replace")[:1000] for p in paths if p][:500]})
     return head, commits
@@ -58,12 +75,16 @@ def run(repo, ref, api_url, api_token, *, rescan=False, repo_id=None):
         if cursor["head"] and git(repo, "merge-base", "--is-ancestor", cursor["head"], head, check=False).returncode:
             removed = [sha for sha in cursor["known"] if git(repo, "merge-base", "--is-ancestor", sha, head, check=False).returncode]
         batches = max(1, (len(commits)+499)//500, (len(removed)+1999)//2000)
+        attributed, unattributed = 0, 0
         for i in range(batches):
             response = client.post("/org/commit-evidence", json={"repo": identity, "ref": ref,
                 "head": head, "expected_head": cursor["head"], "commits": commits[i*500:(i+1)*500],
                 "removed": removed[i*2000:(i+1)*2000], "finalize": i == batches-1})
             response.raise_for_status()
-    return {"head": head, "scanned": len(commits), "removed": len(removed)}
+            attributed += response.json()["attributed"]
+            unattributed += response.json()["unattributed"]
+    return {"head": head, "scanned": len(commits), "removed": len(removed),
+            "attributed": attributed, "unattributed": unattributed}
 
 
 def main():

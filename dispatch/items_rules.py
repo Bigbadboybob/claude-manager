@@ -194,6 +194,7 @@ class Item:
             "holders": [h["pid"] for h in self.holders],
             "owner": next((h["pid"] for h in self.holders if h.get("role") == "owner"), None),
             "holder_roles": [{"pid": h["pid"], "role": h.get("role"),
+                              "member_id": h.get("member_id"),
                               "attribution": h.get("attribution")} for h in self.holders],
         }
 
@@ -459,6 +460,7 @@ class BoardTx:
     def _event(self, it: Item, type_: str, prev=None, new=None, reason=None):
         self.events.append({
             "n": it.n, "type": type_, "prev": prev, "new": new, "reason": reason,
+            "holder_roles": it.snapshot()["holder_roles"],
             "holder_attributions": [{"pid": h["pid"], "attribution": dict(h["attribution"])}
                                     for h in it.holders if h.get("attribution") is not None],
         })

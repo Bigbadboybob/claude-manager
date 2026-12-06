@@ -1,5 +1,6 @@
 -- S5 derived profiles. Rerunnable DDL only; evidence backfill runs in the API.
 ALTER TABLE member_workspaces ADD COLUMN IF NOT EXISTS purpose TEXT;
+ALTER TABLE item_events ADD COLUMN IF NOT EXISTS holder_roles JSONB;
 CREATE TABLE IF NOT EXISTS org_evidence (
     source_key TEXT NOT NULL,
     attribution_role TEXT NOT NULL,
@@ -68,3 +69,10 @@ CREATE TABLE IF NOT EXISTS org_commit_scans (
     completed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (repo, ref, head)
 );
+-- Revert topology is independent of author attribution. An unattributed
+-- intermediate revert must still participate in a revert-of-revert chain.
+CREATE TABLE IF NOT EXISTS org_commit_reverts (
+    source_key TEXT PRIMARY KEY,
+    target_key TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS org_commit_reverts_target ON org_commit_reverts(target_key);

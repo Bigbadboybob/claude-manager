@@ -210,7 +210,7 @@ class HireBody(_Strict):
 
 
 class ProfileBody(_Strict):
-    actor: Actor
+    actor: AttributedActor
     title: Annotated[str, Field(max_length=1000)] | None = None
     mandate: Annotated[str, Field(max_length=4000)] | None = None
     focus_pinned: Annotated[str, Field(max_length=120)] | None = None
