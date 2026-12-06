@@ -995,6 +995,7 @@ mode = "ssh-trust"
     #[test]
     fn serde_round_trip() {
         let original = DaemonConfig {
+            occupancy_admission: OccupancyAdmission::Off,
             session_scope: SessionScope::TaskTree,
             task_object_scope: Default::default(),
             claude_limit_recovery: true,

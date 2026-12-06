@@ -11936,6 +11936,7 @@ mod tests {
         {
             let mut st = state.lock().unwrap();
             st.config = crate::config::DaemonConfig {
+                occupancy_admission: crate::config::OccupancyAdmission::Off,
                 session_scope: crate::config::SessionScope::TaskTree,
                 task_object_scope: Default::default(),
                 claude_limit_recovery: true,
@@ -12160,6 +12161,7 @@ mod tests {
     fn set_stub_api_config(state: &Arc<Mutex<DaemonState>>, port: u16) {
         let mut st = state.lock().unwrap();
         st.config = crate::config::DaemonConfig {
+            occupancy_admission: crate::config::OccupancyAdmission::Off,
             session_scope: crate::config::SessionScope::TaskTree,
             task_object_scope: Default::default(),
             claude_limit_recovery: true,

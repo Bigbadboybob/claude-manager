@@ -25325,6 +25325,7 @@ mod tests {
                 },
             );
             s.config = crate::config::DaemonConfig {
+                occupancy_admission: crate::config::OccupancyAdmission::Off,
                 session_scope: crate::config::SessionScope::TaskTree,
                 task_object_scope: Default::default(),
                 claude_limit_recovery: true,
