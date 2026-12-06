@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import threading
 import struct
 import uuid
 from pathlib import Path
@@ -674,3 +675,37 @@ def _read_exact(sock: socket.socket, n: int) -> bytes:
             raise TransportError(f"unexpected EOF at byte {len(buf)} of {n}")
         buf.extend(chunk)
     return bytes(buf)
+
+
+# Last mode is tied to the daemon identity, with an endpoint->identity binding
+# so a transport outage can retain the last successful answer for that brain.
+_task_scope_lock = threading.Lock()
+_task_scope_brains: dict[str, str] = {}
+_task_scope_modes: dict[str, str] = {}
+
+
+def task_object_scope_check(task_id: str, parent_task_id: str | None = None):
+    endpoint = str(resolve_socket_for_method("task.object_scope_check"))
+    def remember(answer):
+        brain = answer.get("daemon_id") or "old:" + endpoint
+        mode = answer.get("task_object_scope") or "task_tree"
+        with _task_scope_lock:
+            _task_scope_brains[endpoint] = brain
+            _task_scope_modes[brain] = mode
+    try:
+        answer = call("task.object_scope_check", {"task_id": task_id, "parent_task_id": parent_task_id})
+        if not isinstance(answer, dict):
+            raise TransportError("task-object authorization reply is not an object")
+    except ControlError as exc:
+        if exc.code not in ("unknown_method", "method_not_found"):
+            raise
+        remember({})  # an older brain explicitly lacks this operation
+        return None
+    except TransportError as exc:
+        with _task_scope_lock:
+            mode = _task_scope_modes.get(_task_scope_brains.get(endpoint, ""))
+        if mode == "item":
+            raise ControlError("conflict", "authorization check unavailable; retry when the daemon is reachable") from exc
+        return None
+    remember(answer)
+    return answer

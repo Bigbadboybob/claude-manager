@@ -2,7 +2,7 @@
 use crate::{config::TaskObjectScope, control::protocol::ErrorCode, state::DaemonState};
 use cm_holder_proto::session_scope::session_key;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, io::Write};
+use std::collections::HashSet;
 
 pub type AuthResult = Result<(), (ErrorCode, String)>;
 
@@ -168,24 +168,18 @@ pub fn authorize(
             answer.reason = "no_item_fallback";
         }
     }
-    // No-item fallback is deliberately counted even when both rules agree;
-    // step 5 needs these counts before retiring task authority altogether.
-    if old.is_ok() != answer.allowed
-        || target_reason == "no_item_fallback"
-        || parent_reason == Some("no_item_fallback")
-    {
-        let row = serde_json::json!({
+    let fallback = target_reason == "no_item_fallback" || parent_reason == Some("no_item_fallback");
+    let row = (old.is_ok() != answer.allowed).then(|| serde_json::json!({
             "at": chrono::Utc::now().to_rfc3339(), "caller":caller,
             "caller_member":caller_member(state, caller), "method":method, "path":path,
             "task":task, "new_parent":parent.map(|p| p.0), "items":answer.items,
             "old_answer":old.is_ok(), "new_answer":answer.allowed,
             "old_error":old.as_ref().err().map(|(c, m)| serde_json::json!({"code":c,"message":m})),
             "reason":answer.reason, "target_reason":target_reason, "parent_reason":parent_reason, "mode":state.config.task_object_scope,
-        });
-        if let Err(e) = append_audit(&state.messaging_root.join("task-object-scope.jsonl"), &row) {
-            eprintln!("cm-daemon: task-object scope audit write failed: {e}; record={row}");
-        }
-    }
+        }));
+    state
+        .task_object_audit
+        .observe(&state.messaging_root, method, path, fallback, row);
     if state.config.task_object_scope != TaskObjectScope::Item {
         return old;
     }
@@ -201,24 +195,6 @@ pub fn authorize(
             ),
         ))
     }
-}
-
-fn append_audit(path: &std::path::Path, row: &serde_json::Value) -> std::io::Result<()> {
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(path)?;
-    let mut bytes = serde_json::to_vec(row)?;
-    bytes.push(b'\n');
-    // One O_APPEND write per row. No store lock or API call; every row is
-    // synced before returning so a brain restart retains the week's evidence.
-    if file.write(&bytes)? != bytes.len() {
-        return Err(std::io::ErrorKind::WriteZero.into());
-    }
-    file.sync_data()
 }
 
 /// Legacy native checks kept intact, including the historically missing global
@@ -344,7 +320,8 @@ mod tests {
     fn deny() -> AuthResult {
         Err((ErrorCode::Unauthorized, "old bytes".into()))
     }
-    fn rows(root: &std::path::Path) -> Vec<serde_json::Value> {
+    fn rows(root: &std::path::Path, state: &DaemonState) -> Vec<serde_json::Value> {
+        state.task_object_audit.flush();
         std::fs::read_to_string(root.join("task-object-scope.jsonl"))
             .unwrap_or_default()
             .lines()
@@ -537,11 +514,9 @@ mod tests {
             None
         )
         .is_err());
-        let rows = rows(root.path());
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|r| r["reason"] == "no_item_fallback"));
-        assert_eq!(rows[0]["old_answer"], true);
-        assert_eq!(rows[1]["old_answer"], false);
+        assert!(rows(root.path(), &state).is_empty());
+        let health = state.task_object_audit.health();
+        assert_eq!(health["counts"][0]["no_item_fallback_agreements"], 2);
     }
 
     #[test]
@@ -561,7 +536,7 @@ mod tests {
             Ok(())
         );
         assert!(
-            rows(root.path()).is_empty(),
+            rows(root.path(), &state).is_empty(),
             "no agreement spam for placed tasks"
         );
         assert_eq!(
@@ -598,7 +573,7 @@ mod tests {
             ),
             Ok(())
         );
-        let rows = rows(root.path());
+        let rows = rows(root.path(), &state);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["caller_member"], "holder");
         assert_eq!(rows[0]["method"], "mark_subtask_done");

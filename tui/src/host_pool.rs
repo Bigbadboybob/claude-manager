@@ -1120,6 +1120,12 @@ fn format_stderr_dump(buf: &Arc<Mutex<VecDeque<String>>>) -> String {
 /// from `HostsConfig`; immutable after construction (entries
 /// have interior-mutable state for lazy ssh-tunnel spawn, but
 /// the keyset doesn't change).
+#[derive(Default)]
+struct TaskScopeModes {
+    endpoints: HashMap<HostId, String>,
+    brains: HashMap<String, String>,
+}
+
 pub struct HostPool {
     entries: HashMap<HostId, ConnectionHandle>,
     default_host_id: HostId,
@@ -1137,6 +1143,7 @@ pub struct HostPool {
     /// [`HostPool::operator_token_for`]). Hosts with no entry fall
     /// back to the local token.
     tokens: HashMap<HostId, HostToken>,
+    task_scope_modes: Mutex<TaskScopeModes>,
 }
 
 /// Where a host's operator token comes from. Built once per host in
@@ -1389,7 +1396,72 @@ impl HostPool {
             tracked_hosts,
             reachability: ReachabilityCache::new(BackoffConfig::prod()),
             tokens,
+            task_scope_modes: Mutex::default(),
         })
+    }
+
+    /// One framed RPC over the configured Unix, SSH-Unix, or TCP/TLS route.
+    pub fn rpc(&self, host: &HostId, request: &cm_daemon::control::protocol::Request,
+        timeout: Duration) -> io::Result<cm_daemon::control::protocol::Response> {
+        fn exchange(stream: &mut (impl io::Read + io::Write), request: &cm_daemon::control::protocol::Request)
+            -> io::Result<cm_daemon::control::protocol::Response> {
+            cm_daemon::control::wire::write_request(stream, request)?;
+            stream.flush()?;
+            cm_daemon::control::wire::read_response(stream)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed the RPC connection"))
+        }
+        let handle = self.for_host(host)?;
+        if let Some(spec) = handle.tls_dialer_spec() {
+            let mut stream = crate::tls_dialer::TlsDialer::new(spec).dial()?;
+            stream.sock.set_read_timeout(Some(timeout))?;
+            stream.sock.set_write_timeout(Some(timeout))?;
+            exchange(&mut stream, request)
+        } else {
+            let socket = handle.socket_path().ok_or_else(|| io::Error::other("host route unavailable"))?;
+            let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+            exchange(&mut stream, request)
+        }
+    }
+
+    fn remember_task_scope(&self, host: &HostId, answer: &serde_json::Value) {
+        let brain = answer["daemon_id"].as_str().filter(|s| !s.is_empty())
+            .map(str::to_owned).unwrap_or_else(|| format!("old:{}", host.as_str()));
+        let mode = answer["task_object_scope"].as_str().unwrap_or("task_tree");
+        let mut cache = self.task_scope_modes.lock().unwrap_or_else(|p| p.into_inner());
+        cache.endpoints.insert(host.clone(), brain.clone());
+        cache.brains.insert(brain, mode.into());
+    }
+
+    /// Unknown methods identify old brains. Transport failures preserve legacy
+    /// behavior only until this brain has advertised authoritative item mode.
+    pub fn task_object_scope(&self, host: &HostId, caller: &str, task: &str, old: bool)
+        -> io::Result<Option<serde_json::Value>> {
+        use cm_daemon::control::protocol::{Caller, ErrorCode, Request};
+        let request = Request { id: format!("task-scope-{}", caller),
+            caller: Caller::operator(self.operator_token_for(host)), method:"task.object_scope_check".into(),
+            params:serde_json::json!({"caller_uid":caller,"task_id":task,"old_allowed":old}) };
+        match self.rpc(host, &request, Duration::from_secs(1)) {
+            Ok(response) if response.ok => {
+                let answer = response.result.unwrap_or(serde_json::Value::Null);
+                self.remember_task_scope(host, &answer);
+                Ok(Some(answer))
+            }
+            Ok(response) if response.error.as_ref().is_some_and(|e| e.code == ErrorCode::UnknownMethod) => {
+                self.remember_task_scope(host, &serde_json::Value::Null);
+                Ok(None)
+            }
+            Ok(response) => Err(io::Error::other(format!("authorization check refused: {:?}", response.error))),
+            Err(error) => {
+                let cache = self.task_scope_modes.lock().unwrap_or_else(|p| p.into_inner());
+                let mode = cache.endpoints.get(host).and_then(|brain| cache.brains.get(brain));
+                if mode.is_some_and(|m| m == "item") {
+                    Err(io::Error::new(io::ErrorKind::WouldBlock,
+                        format!("authorization check unavailable; retry when the daemon is reachable: {error}")))
+                } else { Ok(None) }
+            }
+        }
     }
 
     /// The operator token to present to `host_id`'s daemon. Resolution:
@@ -1937,6 +2009,60 @@ mod tests {
             }],
         };
         HostPool::from_config(&cfg).expect("pool")
+    }
+
+    fn task_scope_pool(socket: PathBuf) -> HostPool {
+        HostPool::from_config(&HostsConfig { hosts:vec![HostConfig {
+            id:HostId::local(), transport:HostTransport::Unix { socket }, default:true,
+            operator_token:None, operator_token_file:None,
+        }]}).unwrap()
+    }
+    fn task_scope_server(socket: &Path, replies: Vec<cm_daemon::control::protocol::Response>) -> JoinHandle<()> {
+        let listener = UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            for mut reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = cm_daemon::control::wire::read_request(&mut stream).unwrap().unwrap();
+                assert_eq!(request.method, "task.object_scope_check");
+                assert_eq!(request.params["old_allowed"], true);
+                reply.id = request.id;
+                cm_daemon::control::wire::write_response(&mut stream, &reply).unwrap();
+            }
+        })
+    }
+    #[test]
+    fn task_object_scope_item_denial_survives_next_transport_failure() {
+        use cm_daemon::control::protocol::Response;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("scope.sock");
+        let pool = task_scope_pool(socket.clone());
+        let server = task_scope_server(&socket, vec![Response::ok("1".into(), serde_json::json!({
+            "daemon_id":"a","task_object_scope":"item","allowed":false
+        }))]);
+        assert_eq!(pool.task_object_scope(&HostId::local(), "caller", "foreign", true).unwrap().unwrap()["allowed"], false);
+        server.join().unwrap();
+        let denied = pool.task_object_scope(&HostId::local(), "caller", "foreign", true).unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::WouldBlock);
+        assert!(denied.to_string().contains("authorization check unavailable"));
+    }
+    #[test]
+    fn task_object_scope_shadow_outage_and_explicit_old_brain_keep_legacy() {
+        use cm_daemon::control::protocol::{Response, ErrorCode};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("scope.sock");
+        let pool = task_scope_pool(socket.clone());
+        let server = task_scope_server(&socket, vec![Response::ok("1".into(), serde_json::json!({
+            "daemon_id":"a","task_object_scope":"shadow","allowed":true
+        }))]);
+        pool.task_object_scope(&HostId::local(), "caller", "foreign", true).unwrap();
+        server.join().unwrap();
+        assert!(pool.task_object_scope(&HostId::local(), "caller", "foreign", true).unwrap().is_none());
+        pool.remember_task_scope(&HostId::local(), &serde_json::json!({"daemon_id":"a","task_object_scope":"item"}));
+        std::fs::remove_file(&socket).unwrap();
+        let server = task_scope_server(&socket, vec![Response::err("2".into(), ErrorCode::UnknownMethod, "old brain")]);
+        assert!(pool.task_object_scope(&HostId::local(), "caller", "foreign", true).unwrap().is_none());
+        server.join().unwrap();
+        assert!(pool.task_object_scope(&HostId::local(), "caller", "foreign", true).unwrap().is_none());
     }
 
     /// Write an executable stub standing in for `ssh`.
@@ -3047,6 +3173,7 @@ remote_socket = "/home/lucas/.cm/daemon.sock"
             tracked_hosts: tracked,
             reachability: ReachabilityCache::new(BackoffConfig::prod()),
             tokens: HashMap::new(),
+            task_scope_modes: Mutex::default(),
         };
 
         let result = pool.for_host(&host_id);
@@ -3577,6 +3704,7 @@ exit 255
             tracked_hosts: tracked,
             reachability: ReachabilityCache::new(BackoffConfig::prod()),
             tokens: HashMap::new(),
+            task_scope_modes: Mutex::default(),
         };
         (pool, host_id)
     }

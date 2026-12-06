@@ -494,6 +494,9 @@ pub fn dispatch_request_with_peer_pid(
     };
     match req.method.as_str() {
         "task.object_scope_check" => {
+            let messaging = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
+            let daemon_id = messaging.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+                .map(|store| store.daemon_id.clone());
             let st = state.lock().unwrap_or_else(|p| p.into_inner());
             let (caller, path, old) = match &req.caller {
                 Caller::Operator(_) => {
@@ -529,6 +532,7 @@ pub fn dispatch_request_with_peer_pid(
             DispatchOutcome::Done(Response::ok(req.id.clone(), json!({
                 "allowed":decision.is_ok(), "error":decision.err().map(|(_, e)| e),
                 "task_object_scope":st.config.task_object_scope,
+                "daemon_id":daemon_id.unwrap_or_else(|| st.session_scope_cache.daemon_id.clone()),
             })))
         }
         "session.scope_check" => {

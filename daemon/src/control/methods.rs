@@ -4878,6 +4878,7 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         "messaging_sync": messaging_sync,
         "messaging_sync_state": messaging_sync_state,
         "owner_notifications": state.owner_notifications.health(),
+        "task_object_scope_audit": state.task_object_audit.health(),
         "sessions": total,
         "sessions_with_transcript": with_transcript,
         "sessions_by_state": sessions_by_state,

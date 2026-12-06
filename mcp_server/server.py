@@ -2145,12 +2145,7 @@ def update_task(
     # This route historically allowed all non-reparent updates. Shadow logs
     # the item answer while preserving that result; an older/unreachable brain
     # keeps the same behavior. Explicit item-mode denials must propagate.
-    try:
-        scope = control_client.call("task.object_scope_check", {
-            "task_id": task_id, "parent_task_id": fields.get("parent_task_id"),
-        })
-    except Exception:
-        scope = None
+    scope = control_client.task_object_scope_check(task_id, fields.get("parent_task_id"))
     if scope and scope.get("task_object_scope") == "item":
         if not scope.get("allowed"):
             raise ValueError(scope.get("error") or "task-object item scope refused")
