@@ -984,7 +984,6 @@ def unit_start(args, cfg):
                  'StandardOutput=append:' + pins[1], 'StandardError=append:' + pins[2]]
         for output_root in enabled['output_roots']:
             props.append('TemporaryFileSystem=' + output_root + ':rw,mode=0755')
-            props.append('ReadWritePaths=' + output_root)
         trees = []
         declared = [*[(path, True, 3 + index) for index, path in enumerate(spec.get('mkdirs', []))],
                     (spec['stdout'], False, 1), (spec['stderr'], False, 2),
@@ -992,6 +991,7 @@ def unit_start(args, cfg):
                       for index, stage in enumerate(spec.get('stage', []))]]
         for path, directory, index in declared:
             props.append('BindPaths=' + pins[index] + ':' + path)
+            props.append('ReadWritePaths=' + path)
             if index:
                 info = os.fstat(fds[index])
                 trees.append({'path': path, 'directory': directory, 'identity': [info.st_dev, info.st_ino]})

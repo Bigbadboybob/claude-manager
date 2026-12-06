@@ -147,6 +147,9 @@ def test_start_seals_script_clips_runtime_and_records_no_environment(context):
     assert any(arg.startswith('--property=StandardOutput=append:' + str(node.UNIT_STATE)) for arg in argv)
     assert '--property=WorkingDirectory=' + str(c.out / 'run') in argv
     assert '--property=TemporaryFileSystem=' + str(c.out) + ':rw,mode=0755' in argv
+    assert '--property=ReadWritePaths=' + str(c.out) not in argv
+    for path in (c.out / 'run', c.out / 'stdout', c.out / 'stderr'):
+        assert '--property=ReadWritePaths=' + str(path) in argv
     assert all('/proc/' not in arg for arg in argv if arg.startswith('--property='))
     script = node.Path(result['script_copy'])
     assert script.read_bytes() == (c.work / 'start.sh').read_bytes()

@@ -259,6 +259,15 @@ while True: time.sleep(1)
         specfile = work / 'spec.json'; specfile.write_bytes(data)
         os.chown(specfile, self.lease_user.pw_uid, self.lease_user.pw_gid)
         original_mounts = node.create_unit_mounts
+        original_run = node.run
+        def fixture_run(*args, **kwargs):
+            try:
+                return original_run(*args, **kwargs)
+            except subprocess.CalledProcessError as exc:
+                if args and args[0] == '/usr/bin/systemd-run':
+                    print('fixture systemd-run stderr:', exc.stderr, flush=True)
+                raise
+        node.run = fixture_run
         if race:
             def swap_parent(lease, name, fds):
                 (cwd / 'pin-marker').write_text('pinned')
@@ -274,8 +283,18 @@ while True: time.sleep(1)
         try:
             result = node.unit_start(SimpleNamespace(lease_id=ident, spec=str(specfile),
                                     spec_sha256=hashlib.sha256(data).hexdigest()), self.cfg)
+        except BaseException:
+            # Disposable fixture uses only dummy credentials. Preserve unit
+            # diagnostics even when cm-lease intentionally redacts failures.
+            service = node.service_unit(ident, label)
+            status = cmd('/usr/bin/systemctl', 'status', service, '--no-pager', '--full', check=False)
+            print('fixture systemctl status:', status.stdout, status.stderr, flush=True)
+            logs = cmd('/usr/bin/journalctl', '-u', service, '--no-pager', '-n', '30', check=False)
+            print('fixture journal:', logs.stdout, logs.stderr, flush=True)
+            raise
         finally:
             node.create_unit_mounts = original_mounts
+            node.run = original_run
         return ident, row, cpus, stdout, result
 
     def wait_output(self, ident, stdout):
