@@ -773,14 +773,18 @@ fn start_session_with_origin(
     }
 
     let org_was_supplied=p.org.is_some();
+    let existing_uid={let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
+        s.sessions.contains_key(&p.uid) || s.exited_tombstone(&p.uid).is_some()
+            || s.workspaces.values().any(|w|w.sessions.iter().any(|e|e.uid==p.uid))};
     let incoming_org={
         let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
         let mut org=p.org.clone().or_else(||persisted_org(&s,&p.uid));
         crate::assistants::stamp_spawn(&s,&p.uid,p.managed_by_uid.as_deref(),&p.session_type,&mut org);
         org
     };
-    let use_occupancy = params.get("member").is_some() || crate::items::org::cache_loaded()
-        || incoming_org.as_ref().is_some_and(|o|o.get("member_id").is_some());
+    let use_occupancy = !existing_uid && crate::occupancy::admission_needed(
+        params.get("member").is_some(), crate::items::org::cache_loaded(),
+        incoming_org.as_ref().is_some_and(|o|o.get("member_id").is_some()));
     let standby_guard=if occupancy_admitted || !use_occupancy {p.org=incoming_org;None} else {
         match crate::occupancy::observe_or_defer(state_arc,&p.uid,&p.session_type,&p.workspace_id,
             incoming_org,"raw",params)? {
@@ -13044,7 +13048,10 @@ pub(crate) fn restore_one_session_launch(
         return Err((ErrorCode::Conflict, reason));
     }
     let standby_plan=json!({"uid":e.uid,"workspace_id":workspace_id,"working_dir":worktree,"entry":e,"fork":fork,"label":e.label,"session_type":e.session_type});
-    let (org,standby_guard)=if crate::items::org::cache_loaded() || e.org.as_ref().is_some_and(|o|o.get("member_id").is_some()) {
+    let existing_uid={let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
+        s.sessions.contains_key(&e.uid) || s.exited_tombstone(&e.uid).is_some()
+            || s.workspaces.values().any(|w|w.sessions.iter().any(|entry|entry.uid==e.uid))};
+    let (org,standby_guard)=if !existing_uid && (crate::items::org::cache_loaded() || e.org.as_ref().is_some_and(|o|o.get("member_id").is_some())) {
         match crate::occupancy::observe_or_defer(state_arc,&e.uid,&e.session_type,workspace_id,
             e.org.clone(),"restore",&standby_plan)? {
             crate::occupancy::Observation::Ready(org,guard)=>(org,guard),

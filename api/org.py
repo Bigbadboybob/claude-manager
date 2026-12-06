@@ -217,6 +217,14 @@ class OccupancyObserveBody(_Strict):
     sessions: list[OccupancySession] = Field(max_length=10000)
 
 
+class OccupancyReleaseBody(_Strict):
+    actor: AttributedActor
+    daemon_id: Short
+    session_uid: Short
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
+    request_id: RequestId
+
+
 class ReinstateBody(_Strict):
     actor: Actor
     reason: Annotated[str, Field(min_length=1, max_length=500)] | None = None
@@ -423,6 +431,13 @@ async def claim_occupancy(body: OccupancyClaimBody, request: Request):
 async def observe_occupancy(body: OccupancyObserveBody, request: Request):
     return await _call(occupancy.observe(_pool(request), body.daemon_id,
                                        [s.model_dump(exclude_unset=True) for s in body.sessions]))
+
+
+@router.post("/occupancy/release")
+async def release_occupancy(body: OccupancyReleaseBody, request: Request):
+    return await _call(occupancy.release(_pool(request), body.actor.model_dump(exclude_unset=True),
+                                         daemon_id=body.daemon_id, session_uid=body.session_uid,
+                                         reason=body.reason, request_id=body.request_id))
 
 
 @router.post("/members/{ref:path}/reinstate")

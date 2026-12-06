@@ -2342,7 +2342,7 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
         uid = _clip(raw.get("session_uid"), 200)
         if not uid:
             continue
-        requires_org_lock |= raw.get("occupancy_protocol") == 1
+        requires_org_lock |= raw.get("occupancy_protocol") == 1 and "occupancy_v1" in (capabilities or ())
         if raw.get("auto_place_unresolved") is True:
             unresolved.append(pid)
         requires_org_lock |= any(raw.get(key) for key in (
@@ -2488,7 +2488,8 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
                     auto_placed.append({"pid": row["pid"], "member_id": member_id,
                                         "handle": handle})
             occupancy_rows = {}
-            occupancy_sessions = [s for s in sessions or [] if isinstance(s, dict)
+            occupancy_capable = "occupancy_v1" in (capabilities or ())
+            occupancy_sessions = [s for s in sessions or [] if occupancy_capable and isinstance(s, dict)
                                   and s.get("occupancy_protocol") == 1
                                   and s.get("pid") == f"agent:{daemon_id}:{s.get('session_uid')}"]
             if occupancy_sessions:

@@ -16,6 +16,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 type Result<T> = std::result::Result<T, (ErrorCode, String)>;
 pub const REASON: &str = "waiting for the API to admit the main session";
 pub const TIMEOUT_SECS: f64 = 1800.0;
+
+/// Legacy hosts without the org cache keep the pre-S6 spawn path.
+pub(crate) fn admission_needed(member_param: bool, cache_loaded: bool, stamped_member: bool) -> bool {
+    member_param || cache_loaded || stamped_member
+}
+
+#[cfg(test)]
+mod tests {
+    use super::admission_needed;
+
+    #[test]
+    fn legacy_host_without_org_cache_keeps_the_existing_spawn_path() {
+        assert!(!admission_needed(false, false, false));
+        assert!(admission_needed(true, false, false));
+        assert!(admission_needed(false, true, false));
+        assert!(admission_needed(false, false, true));
+    }
+}
 const QUEUE_UID: &str = "__occupancy_launches__";
 
 thread_local! { static CALLER:std::cell::RefCell<Option<String>>=const{std::cell::RefCell::new(None)}; }
@@ -41,6 +59,8 @@ pub struct Launch {
     pub result: Option<Value>,
     #[serde(default)]
     pub worktree_path: Option<PathBuf>,
+    #[serde(default)]
+    pub release_pending: bool,
 }
 
 impl Launch {
@@ -122,8 +142,11 @@ pub(crate) fn cancel(state: &Arc<Mutex<DaemonState>>, uid: &str, caller: Option<
         }
         record.state="cancelled".into();
         record.reason="cancelled by Owner or the launcher".into();
+        record.release_pending=true;
     }
     persist(state)?;
+    let record=state.lock().unwrap_or_else(|p|p.into_inner()).occupancy_launches.get(uid).cloned();
+    if let Some(record)=record {let admission=Admission{record,key:"cancel-release".into()};let _=admission.release(state);}
     Ok(Some(json!({"ok":true,"cancelled":true,"session_uid":uid,"launched":false})))
 }
 
@@ -136,6 +159,7 @@ impl Admission {
         {
             let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
             let r=s.occupancy_launches.get_mut(&self.record.uid).unwrap();
+            if r.state=="cancelled" { return Ok(()); }
             r.state="running".into(); r.result=Some(result); r.reason="admitted and launched".into();
         }
         persist(state)
@@ -144,9 +168,27 @@ impl Admission {
         {
             let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
             let r=s.occupancy_launches.get_mut(&self.record.uid).unwrap();
+            if r.state=="cancelled" { return Ok(()); }
             r.state="failed".into();r.reason=reason.into();
+            r.release_pending=true;
         }
-        persist(state)
+        persist(state)?;
+        let _ = self.release(state);
+        Ok(())
+    }
+
+    pub fn release(&self,state:&Arc<Mutex<DaemonState>>) -> Result<bool> {
+        let (api,daemon)=api(state)?;
+        let body=json!({"actor":{"pid":"owner","name":"Owner"},"daemon_id":daemon,
+            "session_uid":self.record.uid,"reason":self.record.reason,"request_id":format!("release:{}",self.record.request_id)});
+        let reply=api.post("/org/occupancy/release",&body)?;
+        let released=reply["released"].as_bool().unwrap_or(false);
+        if released || reply.is_object() {
+            let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
+            if let Some(r)=s.occupancy_launches.get_mut(&self.record.uid){r.release_pending=false;}
+            persist(state)?;
+        }
+        Ok(released)
     }
     pub fn admitting(&self,state:&Arc<Mutex<DaemonState>>, claim:Option<Value>) -> Result<bool> {
         {
@@ -183,7 +225,7 @@ pub(crate) fn begin(state:&Arc<Mutex<DaemonState>>, uid:&str, request_id:&str,
             if !matches!(prior.state.as_str(),"standby"|"admitting") {return Ok(Begin::Existing(prior.public(now)))};
         }
         let record=prior.unwrap_or_else(||Launch {uid:uid.into(),request_id:request_id.into(),caller_uid:caller.map(str::to_owned),
-            kind:kind.into(),params:params.clone(),created_at:now,deadline:now+TIMEOUT_SECS,state:"standby".into(),reason:REASON.into(),claim:None,result:None,worktree_path:None});
+            kind:kind.into(),params:params.clone(),created_at:now,deadline:now+TIMEOUT_SECS,state:"standby".into(),reason:REASON.into(),claim:None,result:None,worktree_path:None,release_pending:false});
         let key=format!("{}:{}",s.messaging_root.display(),record.uid);
         if !flights().lock().unwrap_or_else(|p|p.into_inner()).insert(key.clone()) {
             return Ok(Begin::Existing(record.public(now)));
@@ -430,6 +472,8 @@ pub(crate) fn tick(state:&Arc<Mutex<DaemonState>>) {
             }
         }
     }
+    let releases:Vec<Launch>={let s=state.lock().unwrap_or_else(|p|p.into_inner());s.occupancy_launches.values().filter(|r|r.release_pending).cloned().collect()};
+    for record in releases {let admission=Admission{record,key:"release-retry".into()};let _=admission.release(state);}
     // Refresh age/reason for connected viewers even while the hub stays down.
     let _=persist(state);
 }

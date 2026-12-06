@@ -290,7 +290,7 @@ mod tests {
             ["org_preserve_v1", "lifecycle_guard_v1", "org_stamp_v1", "occupancy_v1", "org_marks_v1",
              "assistant_guard_v1"],
         );
-        assert_eq!(brain(), ["org_preserve_v1", "org_marks_v1", "lifecycle_guard_v1", "assistant_guard_v1"]);
+        assert_eq!(brain(), ["org_preserve_v1", "org_marks_v1", "lifecycle_guard_v1", "assistant_guard_v1", "occupancy_v1"]);
         assert_eq!(LIFECYCLE_GUARD_V1, crate::lifecycle_guard::CAPABILITY);
     }
 

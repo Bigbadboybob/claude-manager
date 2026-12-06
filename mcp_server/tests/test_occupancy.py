@@ -42,6 +42,7 @@ class OccupancyDb(unittest.IsolatedAsyncioTestCase):
         self.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t",
                                       headers={"Authorization": f"Bearer {os.environ['CM_API_TOKEN']}"})
         async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO org_daemons(daemon_id,capabilities) VALUES('d1',ARRAY['occupancy_v1']),('d2',ARRAY['occupancy_v1'])")
             for member, manager in [("mgr", "owner"), ("subject", "mgr")]:
                 await conn.execute("""INSERT INTO members(id,handle,kind,manager_member_id,occupancy_generation)
                     VALUES($1,$2,'agent',$3,1)""", f"mem_{member}", member, f"mem_{manager}")
@@ -144,11 +145,16 @@ class OccupancyDb(unittest.IsolatedAsyncioTestCase):
     async def test_backfill_is_marker_gated_and_uses_only_current_occupancy(self):
         item, push = await self.seed_hold_and_push()
         async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO incarnations(member_id,role,occupancy_generation,pid,daemon_id,session_uid)
+                VALUES('mem_subject','standby',1,'agent:d1:standby','d1','standby')""")
+            standby_item = await conn.fetchval("INSERT INTO items(board_id,number,title,status) SELECT board_id,2,'Standby','active' FROM items WHERE id=$1 RETURNING id", item)
+            await conn.execute("INSERT INTO item_holders(item_id,pid,role) VALUES($1,'agent:d1:standby','owner')", standby_item)
             await conn.execute("DELETE FROM migrations_applied WHERE name=$1", occupancy.BACKFILL)
         await asyncio.gather(occupancy.backfill(self.pool), occupancy.backfill(self.pool))
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval("SELECT member_id FROM item_holders WHERE item_id=$1", item), "mem_subject")
             self.assertEqual(await conn.fetchval("SELECT member_id FROM item_pushes WHERE id=$1", push), "mem_subject")
+            self.assertIsNone(await conn.fetchval("SELECT member_id FROM item_holders WHERE item_id=$1", standby_item))
             await conn.execute("UPDATE item_holders SET member_id=NULL WHERE item_id=$1", item)
         await occupancy.backfill(self.pool)
         async with self.pool.acquire() as conn:
@@ -188,6 +194,28 @@ class OccupancyDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted((first.status_code, second.status_code)), [200, 409])
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval("SELECT count(*) FROM incarnations WHERE member_id='mem_subject' AND role='main' AND ended_at IS NULL"), 1)
+
+    async def test_release_after_claim_closes_the_claim_idempotently(self):
+        claimed = await self.claim("to-release")
+        self.assertEqual(claimed.status_code, 200, claimed.text)
+        response = await self.http.post("/org/occupancy/release", json={
+            "actor": OWNER, "daemon_id": "d1", "session_uid": "to-release",
+            "reason": "spawn_failed", "request_id": "release-to-release"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["released"])
+        replay = await self.http.post("/org/occupancy/release", json={
+            "actor": OWNER, "daemon_id": "d1", "session_uid": "to-release",
+            "reason": "spawn_failed", "request_id": "release-to-release"})
+        self.assertEqual(replay.json(), response.json())
+        async with self.pool.acquire() as conn:
+            self.assertIsNone(await conn.fetchval("SELECT pid FROM incarnations WHERE member_id='mem_subject' AND role='main' AND ended_at IS NULL"))
+
+    async def test_old_host_without_occupancy_capability_refuses_claim_without_mutating(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM org_daemons WHERE daemon_id='d1'")
+        response = await self.claim("legacy-host")
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"]["code"], "occupancy_unsupported")
 
     def test_member_no_checkout_refusal_names_member_and_host(self):
         self.assertEqual(

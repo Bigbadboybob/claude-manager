@@ -96,6 +96,9 @@ async def claim(pool, actor, ref, *, daemon_id, session_uid, workspace_id,
                "reason": reason, "replace": replace, "continuous_id": continuous_id}
     async with pool.acquire() as conn, conn.transaction():
         await org_db._lock(conn)
+        capable = await conn.fetchval("SELECT $2 = ANY(capabilities) FROM org_daemons WHERE daemon_id=$1", daemon_id, "occupancy_v1")
+        if capable is not True:
+            raise org_db._err(409, "occupancy_unsupported", "this host does not advertise occupancy_v1")
         await fence(conn, actor, "occupancy.claim")
         stored = await conn.fetchrow("SELECT * FROM occupancy_claims WHERE daemon_id=$1 AND request_id=$2",
                                     daemon_id, request_id)
@@ -134,6 +137,24 @@ async def claim_continuous(pool, actor, *, daemon_id, continuous_id, session_uid
     return await claim(pool, actor, None, daemon_id=daemon_id, continuous_id=continuous_id,
                        session_uid=session_uid, workspace_id=workspace_id,
                        expected_generation=None, request_id=request_id, replace=True, reason=reason)
+
+
+async def release(pool, actor, *, daemon_id, session_uid, reason, request_id):
+    async with pool.acquire() as conn, conn.transaction():
+        await org_db._lock(conn)
+        stored = await org_db._stored_request(conn, request_id, actor, "occupancy.release")
+        if stored is not None:
+            return stored
+        pid = f"agent:{daemon_id}:{session_uid}"
+        row = await conn.fetchrow("""SELECT i.*,m.id AS member_id FROM incarnations i
+            JOIN members m ON m.id=i.member_id WHERE i.pid=$1 AND i.role='main' AND i.ended_at IS NULL FOR UPDATE""", pid)
+        if row:
+            await conn.execute("UPDATE incarnations SET ended_at=now(),end_reason=$2 WHERE id=$1", row["id"], f"occupancy:{reason[:180]}")
+            await conn.execute("UPDATE org_session_facts SET acting_as='closed' WHERE pid=$1", pid)
+        response={"released":bool(row),"session_uid":session_uid,"member_id":row["member_id"] if row else None,
+                  "reason":reason}
+        await org_db._store_request(conn, request_id, actor, "occupancy.release", response)
+        return response
 
 
 def fencing_mode():
@@ -284,7 +305,7 @@ async def backfill(pool):
                           AND NOT EXISTS(SELECT 1 FROM incarnations i WHERE i.pid=f.pid AND i.ended_at IS NULL)
                        ON CONFLICT DO NOTHING RETURNING pid,member_id),
                    current AS (
-                       SELECT pid,member_id FROM incarnations WHERE ended_at IS NULL
+                       SELECT pid,member_id FROM incarnations WHERE ended_at IS NULL AND role <> 'standby'
                        UNION SELECT pid,member_id FROM assistants),
                    holds AS (
                        UPDATE item_holders h SET member_id=c.member_id FROM current c
