@@ -21,7 +21,7 @@ impl App {
                     .workspaces
                     .iter()
                     .enumerate()
-                    .filter(|(_, w)| w.host_id == h.id)
+                    .filter(|(_, w)| w.host_id == h.id && w.standby_launch().is_none())
                     .map(|(wi, w)| {
                         (
                             w.id.clone(),

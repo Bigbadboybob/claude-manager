@@ -1270,6 +1270,7 @@ impl App {
         let Some(wi) = self.active_workspace_index() else {
             return;
         };
+        if self.cancel_standby_workspace(wi){return;}
         // Tombstone every session before dropping. Helper persists the
         // manifest as a side-effect so a TUI crash mid-close doesn't
         // resurrect tombstoned sessions.
@@ -1898,6 +1899,7 @@ impl App {
         let workspaces: Vec<(String, Option<String>, u64)> = self
             .workspaces
             .iter()
+            .filter(|w|w.standby_launch().is_none())
             .map(|w| {
                 (
                     w.id.clone(),

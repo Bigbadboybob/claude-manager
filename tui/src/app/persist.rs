@@ -107,6 +107,7 @@ impl App {
         }
         let mut workspaces: HashMap<String, ManifestWorkspace> = HashMap::new();
         for ws in &self.workspaces {
+            if ws.standby_launch().is_some(){continue;}
             let mut entries: Vec<ManifestEntry> = ws
                 .sessions
                 .iter()

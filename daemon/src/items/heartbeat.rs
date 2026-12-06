@@ -273,6 +273,7 @@ const CAPS_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl Beat {
     pub(crate) fn run(&mut self, state: &Arc<Mutex<DaemonState>>) {
+        crate::occupancy::tick(state);
         // Retry a failed local proposal write even while the API is down.
         {
             let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -374,6 +375,7 @@ impl Beat {
         let applied = {
             let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
             let applied = super::org::apply_marks(&mut s, &reply);
+            if crate::occupancy::absorb(&mut s,&reply["org"]["occupancies"]) {s.persist_sessions_best_effort();}
             // The API's explicit assignments outlive a lost RPC response or
             // brain restart and override an older locally persisted stamp.
             if !crate::assistants::reconcile_assignments(&mut s, &reply["org"]["assignments"]).is_empty() {

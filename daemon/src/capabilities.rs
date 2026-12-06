@@ -49,7 +49,7 @@ pub const KNOWN: [&str; 6] = [
 /// that build. `assistant_guard_v1` likewise lights up only once the
 /// rollback pin has it, so a rollback never reaches a brain that would close
 /// an assistant this one keeps.
-pub const BRAIN_ONLY: &[&str] = &[ORG_MARKS_V1, LIFECYCLE_GUARD_V1, ASSISTANT_GUARD_V1];
+pub const BRAIN_ONLY: &[&str] = &[ORG_MARKS_V1, LIFECYCLE_GUARD_V1, ASSISTANT_GUARD_V1, OCCUPANCY_V1];
 
 /// What this brain build implements: the record capabilities it shares with
 /// the holder (holder-proto) plus [`BRAIN_ONLY`].

@@ -106,6 +106,7 @@ pub struct ManifestSnapshotPayload {
     pub sidebar_assignments: Option<std::collections::BTreeMap<String, cm_daemon::sidebar::Assignment>>,
     pub owner_attention: Option<std::collections::BTreeMap<String, cm_daemon::owner_attention::Alert>>,
     pub notification_health: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    pub occupancy_launches: Option<Vec<serde_json::Value>>,
     /// `agent_states: {uid: agent_state}` (doc/SESSION_STATE.md); None from
     /// daemons that predate it.
     pub agent_states: Option<std::collections::BTreeMap<String, serde_json::Value>>,
@@ -648,6 +649,7 @@ fn parse_snapshot_payload(
             .transpose().map_err(|e| format!("invalid Owner attention snapshot: {e}"))?,
         notification_health: payload.get("notification_health").and_then(|v| v.as_object())
             .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        occupancy_launches: payload.get("occupancy_launches").and_then(|v|v.as_array()).cloned(),
         agent_states: payload.get("agent_states").and_then(|v| v.as_object())
             .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
         received_at: std::time::Instant::now(),

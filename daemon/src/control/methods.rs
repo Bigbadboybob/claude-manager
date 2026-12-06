@@ -660,7 +660,7 @@ pub(crate) fn start_session_with_spawn_fn(
     params: &Value,
     watcher_spawn_fn: crate::session_watch::WatcherSpawnFn,
 ) -> MethodResult {
-    start_session_with_origin(state_arc, params, watcher_spawn_fn, false)
+    start_session_with_origin(state_arc, params, watcher_spawn_fn, false, false)
 }
 
 fn start_session_with_origin(
@@ -668,8 +668,9 @@ fn start_session_with_origin(
     params: &Value,
     watcher_spawn_fn: crate::session_watch::WatcherSpawnFn,
     local_mcp_spawn: bool,
+    occupancy_admitted: bool,
 ) -> MethodResult {
-    let p: StartSessionParams = serde_json::from_value(params.clone())
+    let mut p: StartSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("params: {}", e)))?;
     // Uid sanity check (10c-e-3b-fix): the TUI is the source of
     // truth for uid identity. We sanity-check the format here so a
@@ -770,6 +771,23 @@ fn start_session_with_origin(
             ),
         ));
     }
+
+    let org_was_supplied=p.org.is_some();
+    let incoming_org={
+        let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
+        let mut org=p.org.clone().or_else(||persisted_org(&s,&p.uid));
+        crate::assistants::stamp_spawn(&s,&p.uid,p.managed_by_uid.as_deref(),&p.session_type,&mut org);
+        org
+    };
+    let use_occupancy = params.get("member").is_some() || crate::items::org::cache_loaded()
+        || incoming_org.as_ref().is_some_and(|o|o.get("member_id").is_some());
+    let standby_guard=if occupancy_admitted || !use_occupancy {p.org=incoming_org;None} else {
+        match crate::occupancy::observe_or_defer(state_arc,&p.uid,&p.session_type,&p.workspace_id,
+            incoming_org,"raw",params)? {
+            crate::occupancy::Observation::Ready(org,guard)=>{p.org=org;guard},
+            crate::occupancy::Observation::Deferred(result)=>return Ok(result),
+        }
+    };
 
     // Lock just for workspace lookup (with optional auto-register),
     // then drop. We must NOT hold the state lock across
@@ -899,7 +917,7 @@ fn start_session_with_origin(
         let recorded = st.workspaces.values().any(|w| w.sessions.iter().any(|e| e.uid == session_uid))
             || st.exited_tombstone(&session_uid).is_some()
             || crate::resume_identity::lookup_uid(&st, &session_uid).ok().flatten().is_some();
-        if !recorded && p.org.is_none() && p.transcript_path.is_none()
+        if !recorded && !org_was_supplied && p.transcript_path.is_none()
             && params.get("resume_id").and_then(Value::as_str).is_none()
         {
             cm_holder_proto::org::set(&mut org, crate::assistants::PLACEMENT_V1, json!(true));
@@ -1580,6 +1598,9 @@ fn start_session_with_origin(
     let mut response = json!({ "session_uid": session_uid });
     if let Some(cg) = verified_cgroup_path {
         response["cgroup_path"] = Value::String(cg);
+    }
+    if let Some(guard)=standby_guard {
+        if let Err((_,warning))=guard.finish(state_arc,response.clone()) {response["occupancy_warning"]=json!(warning);}
     }
     Ok(response)
 }
@@ -2562,6 +2583,7 @@ pub fn kill_session(
 ) -> MethodResult {
     let p: KillSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("kill_session params: {}", e)))?;
+    if let Some(result)=crate::occupancy::cancel(state_arc,&p.session_uid,caller_uid)? {return Ok(result);}
 
     let recovery_gate = crate::claude_recovery::lifecycle_gate(&p.session_uid);
     let _recovery_read = recovery_gate.try_write().map_err(|_| (
@@ -2966,6 +2988,7 @@ pub fn list_sessions(
     params: &Value,
     caller_uid: Option<&str>,
 ) -> MethodResult {
+    crate::occupancy::load(state_arc)?;
     // `null` is treated as default (no params) — the Python
     // MCP tool calls control_client.call("list_sessions", {…})
     // with the params object, but synthetic / Operator callers
@@ -3355,6 +3378,7 @@ pub fn list_sessions(
     }
     // Stable order for deterministic test assertions and for
     // human-debuggable output.
+    sessions.extend(crate::occupancy::snapshot(&state,caller_uid));
     sessions.sort_by(|a, b| {
         a["session_uid"].as_str().unwrap_or("").cmp(b["session_uid"].as_str().unwrap_or(""))
     });
@@ -4755,6 +4779,7 @@ pub fn register_agent_subtask(
 // parity, pinned by a test). This is Operator-only.
 
 pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
+    let occupancy_error=crate::occupancy::load(state_arc).err().map(|e|e.1);
     // Read the already-open store without projecting names or touching disk.
     // Drop this lock before taking state again: delivery can hold the store
     // while it needs state, and health must not wait on that path.
@@ -4891,6 +4916,8 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         "owner_notifications": state.owner_notifications.health(),
         "task_object_scope_audit": state.task_object_audit.health(),
         "sessions": total,
+        "occupancy_launches": crate::occupancy::snapshot(&state,None),
+        "occupancy_queue_error": occupancy_error,
         "sessions_with_transcript": with_transcript,
         "sessions_by_state": sessions_by_state,
         "workspaces": state.workspaces.len(),
@@ -8293,6 +8320,8 @@ struct McpStartSessionParams {
     #[serde(default)]
     task_id: Option<String>,
     #[serde(default)]
+    member: Option<String>,
+    #[serde(default)]
     item: Option<i64>,
     #[serde(default)]
     board: Option<String>,
@@ -10506,6 +10535,9 @@ fn start_agent_with_context(
     if p.item.is_some() && (p.task_id.is_some() || operator_launch.is_some() || p.allow_shared_workspace) {
         return Err((ErrorCode::InvalidParams, "pass item or task_id, never both".into()));
     }
+    if p.member.is_some() && (p.item.is_some() || p.task_id.is_some() || operator_launch.is_some() || p.allow_shared_workspace) {
+        return Err((ErrorCode::InvalidParams,"member main fill cannot also name item/task_id or a shared checkout".into()));
+    }
     let staffing = {
         let s = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = s.staffing.lock().unwrap_or_else(|p| p.into_inner())
@@ -10594,7 +10626,7 @@ fn start_agent_with_context(
     // three cap fields off the caller's `DaemonSession`. None
     // for an uncapped caller; the wrap is a passthrough then.
     let (
-        workspace_resolution,
+        mut workspace_resolution,
         caller_task_id,
         cap_inherit,
         caller_cols,
@@ -10873,6 +10905,16 @@ fn start_agent_with_context(
     // anything is spawned into it (`ensure_ready_worktree`): a reaped
     // worktree is re-created from its branch, an unrecoverable one fails
     // the call. Pre-fix this arm trusted state's `worktree_path` blindly.
+    let member_plan=if p.member.is_some() {
+        if !matches!(p.type_.as_str(),"claude-code"|"codex") {return Err((ErrorCode::InvalidParams,"a member main must be a Claude or Codex agent".into()));}
+        match crate::occupancy::member_plan(state_arc,params,caller_uid.unwrap())? {
+            crate::occupancy::MemberAdmission::Ready(plan)=>{
+                workspace_resolution=WorkspaceResolution::Ready {workspace_id:plan.workspace_id.clone(),working_dir:plan.worktree_path.clone(),shared_with_caller:false};
+                Some(plan)
+            }
+            crate::occupancy::MemberAdmission::Deferred(result)=>return Ok(result),
+        }
+    }else{None};
     let mut item_workspace = if let Some(n) = p.item {
         if p.type_ == "bash" {
             return Err((ErrorCode::InvalidParams, "item-first spawn requires an agent, not bash".into()));
@@ -10914,7 +10956,7 @@ fn start_agent_with_context(
     // ux-5c: resolve the task binding BEFORE the spawn so the
     // auto-delivery lookup and the response can both use it.
     // (`start_session` gets the same value via `full_params`.)
-    let task_id_for_spawn = if p.item.is_some() { None } else { p.task_id.clone().or(caller_task_id) };
+    let task_id_for_spawn = if p.item.is_some() || p.member.is_some() { None } else { p.task_id.clone().or(caller_task_id) };
 
     // ux-5c: effective prompt + its provenance.
     //
@@ -11110,7 +11152,8 @@ fn start_agent_with_context(
     // Generate a fresh uid in the TUI format. Same generator
     // shape as `tui/src/app.rs::new_session_uid` —
     // `ts-<nanos>-<counter>`.
-    let session_uid = operator_launch.map(|c| c.uid.clone()).unwrap_or_else(new_daemon_minted_session_uid);
+    let session_uid = member_plan.as_ref().map(|m|m.admission.record.uid.clone())
+        .or_else(||operator_launch.map(|c|c.uid.clone())).unwrap_or_else(new_daemon_minted_session_uid);
 
     // Build raw argv via the daemon-local mcp_config helper.
     // Writes the per-session claude.json (claude) or builds
@@ -11200,6 +11243,7 @@ fn start_agent_with_context(
     // pipeline in one place (validation, two-phase spawn,
     // reaper, registry insert).
     let mut full_params = serde_json::Map::new();
+    if let Some(plan)=&member_plan {full_params.insert("org".into(),Value::Object(plan.org.clone()));}
     if let Some(ws) = item_workspace.as_ref() {
         full_params.insert("org".into(), Value::Object(ws.org()));
     }
@@ -11279,8 +11323,12 @@ fn start_agent_with_context(
     }
 
     if let Some(ws) = item_workspace.as_mut() { ws.validate()?; }
-    let mut start_result = start_session_with_origin(state_arc, &Value::Object(full_params),
-        crate::session_watch::default_watcher_spawn_fn(), s4_supported_caller)?;
+    let mut start_result = match start_session_with_origin(state_arc, &Value::Object(full_params),
+        crate::session_watch::default_watcher_spawn_fn(), s4_supported_caller, member_plan.is_some()) {
+        Ok(result)=>result,
+        Err(error)=>{if let Some(plan)=&member_plan {let _=plan.admission.fail(state_arc,&error.1);} return Err(error);}
+    };
+    if start_result.get("launched") == Some(&json!(false)) {return Ok(start_result);}
     if let Some(warning) = item_workspace.as_mut().and_then(|ws| ws.spawned()) {
         start_result["workspace_warning"] = json!(warning);
     }
@@ -11513,6 +11561,11 @@ fn start_agent_with_context(
     // Logged once the spawn has happened, like the §6.3 bootstrap rules.
     if let (Some(grant), Some(uid)) = (&launch_grant, caller_uid) {
         crate::items::grants::log_use(grant, uid);
+    }
+    if let Some(plan)=member_plan {
+        response["member"]=Value::Object(plan.org.clone());response["launched"]=json!(true);
+        response["request_id"]=json!(plan.admission.record.request_id);
+        if let Err((_,warning))=plan.admission.finish(state_arc,response.clone()) {response["occupancy_warning"]=json!(warning);}
     }
     Ok(response)
 }
@@ -12990,6 +13043,16 @@ pub(crate) fn restore_one_session_launch(
     if let Some(reason) = crate::claude_recovery::admission_refusal(&e.uid) {
         return Err((ErrorCode::Conflict, reason));
     }
+    let standby_plan=json!({"uid":e.uid,"workspace_id":workspace_id,"working_dir":worktree,"entry":e,"fork":fork,"label":e.label,"session_type":e.session_type});
+    let (org,standby_guard)=if crate::items::org::cache_loaded() || e.org.as_ref().is_some_and(|o|o.get("member_id").is_some()) {
+        match crate::occupancy::observe_or_defer(state_arc,&e.uid,&e.session_type,workspace_id,
+            e.org.clone(),"restore",&standby_plan)? {
+            crate::occupancy::Observation::Ready(org,guard)=>(org,guard),
+            crate::occupancy::Observation::Deferred(result)=>return Ok(result),
+        }
+    } else {(e.org.clone(),None)};
+    let mut admitted_entry=e.clone();admitted_entry.org=org;
+    let e=&admitted_entry;
     let resume = e.transcript_id.as_deref();
 
     // Snapshot existing transcript ids BEFORE the spawn so the detector armed
@@ -13027,7 +13090,7 @@ pub(crate) fn restore_one_session_launch(
             entry: e.clone(), transcript_ids: Default::default(),
         }) { eprintln!("cm-daemon: restore identity archive: {err}"); }
     }
-    let mut result = start_session(state_arc, &params)?;
+    let mut result = start_session_with_origin(state_arc,&params,crate::session_watch::default_watcher_spawn_fn(),false,true)?;
     if let Some(obj) = result.as_object_mut() {
         worktree_report.decorate(obj);
     }
@@ -13100,7 +13163,29 @@ pub(crate) fn restore_one_session_launch(
             t.in_flight = None;
         });
     }
+    if let Some(guard)=standby_guard {
+        if let Err((_,warning))=guard.finish(state_arc,result.clone()) {result["occupancy_warning"]=json!(warning);}
+    }
     Ok(result)
+}
+
+pub(crate) fn retry_occupancy_launch(state:&Arc<Mutex<DaemonState>>,record:&crate::occupancy::Launch)->MethodResult {
+    match record.kind.as_str() {
+        "member"=>{
+            let mut params=record.params.clone();
+            params["_occupancy_retry_uid"]=json!(record.uid);
+            mcp_start_session(state,&params,record.caller_uid.as_deref())
+        }
+        "raw"=>start_session(state,&record.params),
+        "restore"=>{
+            let entry:crate::manifest::ManifestEntry=serde_json::from_value(record.params["entry"].clone())
+                .map_err(|e|(ErrorCode::Internal,format!("invalid queued restore: {e}")))?;
+            let path=PathBuf::from(record.params["working_dir"].as_str().unwrap_or_default());
+            restore_one_session_launch(state,record.params["workspace_id"].as_str().unwrap_or_default(),&path,&entry,None,
+                record.params["fork"].as_bool().unwrap_or(false))
+        }
+        _=>Err((ErrorCode::InvalidParams,"unsupported queued occupancy launch kind".into())),
+    }
 }
 
 /// Params for `session.revive` — operator-triggered resurrection of one

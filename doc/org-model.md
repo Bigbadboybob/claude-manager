@@ -976,13 +976,17 @@ Rules:
 - Both task→workspace reconstruction paths (`state.rs` rehydration and the
   `methods.rs` restore path) are gated on `binding_epoch`.
 - **Offline spawns.** If the API is unreachable when a member's main session
-  would start, the session starts as an **unbound standby**: no work delivered,
-  no member-scoped capabilities, no writes to the member's home workspace. It
-  becomes main only after an atomic occupancy claim succeeds (generation
-  compare-and-set on `occupancy_generation` at the API); a losing session stays an assistant and never
-  executes the disputed assignment. The API checks the caller's occupancy generation on
-  every member-scoped write, so a stale main on another host is fenced the
-  moment a replacement commits.
+  would start, CM writes a durable queued launch record with no live process or
+  checkout work. The record is visible as `standby` with its reason and age,
+  retries with the same uid and idempotency key when the API returns, and
+  becomes a visible failed launch after its bounded deadline; Owner or its
+  launcher may cancel it. It becomes main only after an atomic occupancy claim
+  succeeds (generation compare-and-set on `occupancy_generation` at the API);
+  a losing claim is dropped and never executes the disputed assignment. This
+  queued-record form is an S8-Lead design change (2026-12-06), chosen because
+  a live idle PTY cannot enforce the no-home-writes rule. The API checks the
+  caller's occupancy generation on every member-scoped write, so a stale main
+  on another host is fenced the moment a replacement commits.
 
 ## 13. Migration
 
@@ -998,7 +1002,7 @@ clients working. Permission changes run in shadow before they enforce.
 | **S3 epics, groups, placement** | `groups` with headings and epics; PoC as a member id with a real team; staffing flow; epic close plan (§7.6); link-first placement (§7.1) with field ownership, status mirror, translated legacy writes, `terminal_via=item` and the lock order; item roles, single owner, holder migration; description revisions; launch grants for owner-role holders; `possible_duplicate`; the planning view's read-only "on boards" section. **Lifecycle guard:** the terminal sweep skips `terminal_via=item` closes for non-ephemeral sessions; the sweep and `mark_subtask_done` teardown both skip members' main sessions and never remove `home`/`stream`/pinned workspaces; ephemeral and unclassified workspaces keep today's teardown | per host: daemons ship and advertise `lifecycle_guard_v1` first; central mirroring for a task turns on only when every daemon holding its sessions advertises it. Rollback with placed tasks: mirroring off, links kept |
 | **S4 daemon stamping** | daemons stamp `member_id` and `acting_as` (`org_stamp_v1`); standing-rules delivery (§8.4) | occupancy rows and fencing wait for S6 (`occupancy_v1`) |
 | **S5 profiles, discovery, shadow scope** | `profile_set`, `org(view=member/team/directory)`, `who` over items, epics, receipts, `report_done`, commits and tags; staleness display; manager-chain scope and new board-edit rule computed and logged beside the old rules (observational) | end of v1 |
-| **S6 members become real** | occupancy rows and generations on spawn, revive and Fresh fires, fencing at the API (`occupancy_v1`); spawn defaults and `hire` (§4.2); `@handle` → main session; qualified body mentions; holds by member with every consumer updated together (holder checks, flags, capacity, pushes retargeted, orchestrator/steward, gate grantor and editor allowlists); handover checklist; offline standby; member workspace records and `cm-ws/` branches; `start_session(item=…)`; models resolve member before task; bootstrap allow rules (§6.3) | consumers roll before inherited holds turn on |
+| **S6 members become real** | C1 occupancy rows/generations and spawn/revive/Fresh admission, API CAS fencing (`occupancy_v1`, shadow by default); C2 holds/consumers follow members; C3 handles and handover. Spawn defaults and `hire` (§4.2); offline standby queued records; member workspaces and `cm-ws/` branches; `start_session(item=…)`; bootstrap allow rules (§6.3) | consumers roll before inherited holds turn on |
 | **S7 scope cutover** | per host, after a week of shadow logs with only expected differences: manager-chain scope and the new board-edit rule authoritative | rollback = shadow with bootstrap rules (§6.3) |
 | **S8 cleanup** | retire `agent_task_edges` and task bindings for scope (irreversible, announced); Task sub-view becomes a filter; full convergence of tasks into items (O6, §16.1 preconditions) | |
 

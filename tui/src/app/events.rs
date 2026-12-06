@@ -1958,6 +1958,7 @@ impl App {
         &mut self,
         snapshot: crate::manifest_watch::ManifestSnapshotPayload,
     ) {
+        if let Some(rows)=&snapshot.occupancy_launches {self.receive_occupancy_launches(&snapshot.host,rows);}
         // Reconcile FIRST (borrows the payload; the merge below consumes
         // it): agent-spawned, non-workflow rows on the snapshot's host
         // that the daemon no longer lists — or lists as exited — are
@@ -2211,6 +2212,12 @@ impl App {
         diff: cm_daemon::manifest::ManifestDiff,
     ) {
         use cm_daemon::manifest::ManifestDiff;
+        if let ManifestDiff::Updated {uid,entry}=&diff {
+            if uid=="__occupancy_launches__" {
+                if let Some(rows)=entry["occupancy_launches"].as_array(){self.receive_occupancy_launches(&host,rows);}
+                return;
+            }
+        }
         match diff {
             ManifestDiff::Exited { uid, last_exit } => {
                 // A-R force-restart: this exit is the restart's own
@@ -3915,6 +3922,7 @@ mod apply_manifest_diff_tests {
             owner_attention: None,
             notification_health: None,
             agent_states: None,
+            occupancy_launches: None,
             sidebar_assignments: None,
             listed_uids: listed.iter().map(|u| u.to_string()).collect(),
             session_last_exits: listed
@@ -4863,6 +4871,7 @@ mod apply_manifest_diff_tests {
             owner_attention: None,
             notification_health: None,
             agent_states: None,
+            occupancy_launches: None,
             sidebar_assignments: None,
             received_at: std::time::Instant::now(),
         };
@@ -4897,6 +4906,7 @@ mod apply_manifest_diff_tests {
             owner_attention: None,
             notification_health: None,
             agent_states: None,
+            occupancy_launches: None,
             sidebar_assignments: None,
             received_at: std::time::Instant::now(),
             session_last_exits: vec![(
@@ -4945,6 +4955,7 @@ mod apply_manifest_diff_tests {
             owner_attention: None,
             notification_health: None,
             agent_states: None,
+            occupancy_launches: None,
             sidebar_assignments: None,
             received_at: std::time::Instant::now(),
             session_last_exits: vec![(
@@ -5111,6 +5122,7 @@ mod apply_manifest_diff_tests {
             owner_attention: None,
             notification_health: None,
             agent_states: None,
+            occupancy_launches: None,
             sidebar_assignments: None,
             received_at: std::time::Instant::now(),
             session_last_exits: vec![(
@@ -5157,6 +5169,7 @@ mod apply_manifest_diff_tests {
             owner_attention: None,
             notification_health: None,
             agent_states: None,
+            occupancy_launches: None,
             sidebar_assignments: None,
             received_at: std::time::Instant::now(),
             session_last_exits: vec![(

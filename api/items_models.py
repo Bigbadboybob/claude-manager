@@ -28,6 +28,10 @@ class Actor(_Strict):
     daemon_id: Short | None = None
     task_id: Short | None = None
     global_perms: bool = False
+    member_id: Short | None = None
+    acting_as: Short | None = None
+    occupancy_id: int | None = Field(default=None, ge=1)
+    occupancy_generation: int | None = Field(default=None, ge=0)
 
 
 class AttributedActor(Actor):

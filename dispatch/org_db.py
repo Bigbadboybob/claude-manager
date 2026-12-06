@@ -224,6 +224,8 @@ async def _replay_under_lock(conn, request_id, actor, method) -> None:
     stored = await _stored_request(conn, request_id, actor, method)
     if stored is not None:
         raise _Replayed(stored)
+    from dispatch import occupancy
+    await occupancy.fence(conn, actor, method)
 
 
 # ---- reads ---------------------------------------------------------------------
@@ -240,7 +242,7 @@ SELECT m.*,
        (SELECT coalesce(array_agg(a.alias ORDER BY a.created_at, a.alias), '{}')
           FROM member_aliases a WHERE a.member_id = m.id AND a.alias <> m.handle) AS aliases,
        inc.pid AS main_pid, inc.daemon_id AS main_daemon_id, inc.session_uid AS main_session_uid,
-       inc.occupancy_generation AS main_generation, inc.started_at AS main_started_at,
+       inc.id AS main_occupancy_id, inc.occupancy_generation AS main_generation, inc.started_at AS main_started_at,
        inc.workspace_id AS main_workspace_id,
        hm.daemon_id AS home_daemon_id, hm.workspace_id AS home_workspace_id,
        hm.path AS home_path, hm.state AS home_state,
@@ -264,6 +266,7 @@ def _shape_member(row) -> dict:
             "pid": r["main_pid"], "daemon_id": r["main_daemon_id"],
             "session_uid": r["main_session_uid"],
             "occupancy_generation": r["main_generation"],
+            "occupancy_id": r["main_occupancy_id"],
             "workspace_id": r["main_workspace_id"],
             "since": _json_safe(r["main_started_at"]),
         }
@@ -294,6 +297,8 @@ def _shape_member(row) -> dict:
         "aliases": list(r.get("aliases") or []),
         "standing_rules": r.get("standing_rules") or [],
         "revision": r["revision"],
+        "occupancy_id": r.get("main_occupancy_id"),
+        "occupancy_generation": r["occupancy_generation"],
         "created_at": _json_safe(r["created_at"]),
         "retired_at": _json_safe(r["retired_at"]),
     }
@@ -305,7 +310,7 @@ def member_summary(member: dict | None) -> dict | None:
         return None
     return {key: member.get(key) for key in (
         "id", "handle", "qualified", "kind", "status", "title", "manager_member_id",
-        "manager_handle", "primary_team_id")}
+        "manager_handle", "primary_team_id", "occupancy_id", "occupancy_generation")}
 
 
 async def _members(conn, where: str = "", *args) -> list[dict]:
@@ -594,7 +599,7 @@ async def _roster_inputs(conn, continuous_states) -> dict:
             WHERE s.exited_at IS NULL AND s.state <> 'exited'
             ORDER BY s.pid""")]
     member_pids = {r["pid"]: r["member_id"] for r in await conn.fetch(
-        "SELECT pid, member_id FROM incarnations WHERE ended_at IS NULL")}
+        "SELECT pid, member_id FROM incarnations WHERE role='main' AND ended_at IS NULL")}
     mapped = {(r["daemon_id"], r["continuous_id"]) for r in await conn.fetch(
         "SELECT daemon_id, continuous_id FROM continuous_members")}
     taken = {r["alias"] for r in await conn.fetch(
@@ -848,6 +853,9 @@ async def _stored_request(conn, request_id, actor, method):
         """SELECT response FROM org_requests
             WHERE actor_pid = $1 AND method = $2 AND request_id = $3""",
         (actor or {}).get("pid") or "", method, request_id)
+    if row:
+        from dispatch import occupancy
+        await occupancy.fence(conn, actor, method)
     return row["response"] if row else None
 
 
@@ -1034,8 +1042,9 @@ async def _create_member(conn, actor, *, handle, kind, title, manager_ref, team_
         raise _err(422, "unknown_manager", f"no member {manager_ref!r}")
     session = None
     if pid:
-        if await conn.fetchval("SELECT 1 FROM incarnations WHERE pid = $1 AND ended_at IS NULL", pid):
+        if await conn.fetchval("SELECT 1 FROM incarnations WHERE pid = $1 AND role='main' AND ended_at IS NULL", pid):
             raise _err(409, "pid_already_member", f"{pid} is already a member's session")
+        await conn.execute("UPDATE incarnations SET ended_at=now(),end_reason='became_main' WHERE pid=$1 AND role='assistant' AND ended_at IS NULL", pid)
         session = await conn.fetchrow(
             """SELECT s.pid, s.daemon_id, s.session_uid, f.workspace_id
                  FROM session_states s LEFT JOIN org_session_facts f ON f.pid = s.pid
@@ -1359,7 +1368,8 @@ async def authority_batch(pool, actor: dict, targets: list[dict], *, self_ok: bo
 
 
 async def rebind_main(pool, actor: dict, ref: str, *, session: str,
-                      reason: str, request_id: str | None = None) -> dict:
+                      reason: str, request_id: str | None = None,
+                      expected_generation: int | None = None) -> dict:
     """Move a member seat to another live agent session.
 
     The member identity and manager chain stay put; only its open main
@@ -1374,7 +1384,7 @@ async def rebind_main(pool, actor: dict, ref: str, *, session: str,
         if not member_id or member_id == OWNER_ID:
             raise _err(404, "not_found", f"no rebindable member {ref!r}")
         member = await conn.fetchrow("SELECT * FROM members WHERE id = $1", member_id)
-        if member["status"] != "active":
+        if member["status"] not in ("active", "vacant"):
             raise _err(409, "retired", f"{member['handle']} is not active")
         await _require_chain(conn, actor, member_id, "rebind the main of")
         target = await conn.fetchrow(
@@ -1386,33 +1396,20 @@ async def rebind_main(pool, actor: dict, ref: str, *, session: str,
             raise _err(404, "not_found", f"{session} is not a live session")
         if target["engine"] in ("bash", "shell"):
             raise _err(422, "agent_only", "a main must be an agent session; shells are excluded")
-        if await conn.fetchval("SELECT 1 FROM incarnations WHERE pid = $1 AND ended_at IS NULL", session):
-            raise _err(409, "already_member", f"{session} is already an active member session")
-        old = await conn.fetchrow(
-            """SELECT * FROM incarnations WHERE member_id = $1 AND role = 'main' AND ended_at IS NULL
-                FOR UPDATE""", member_id)
+        from dispatch import occupancy
+        old = await occupancy.current(conn, member_id)
         if old is None:
             raise _err(409, "no_main", f"{member['handle']} has no open main incarnation")
+        claim = await occupancy.claim_locked(
+            conn, actor, member, dict(target),
+            expected_generation=expected_generation if expected_generation is not None else member["occupancy_generation"],
+            reason=reason, replace=True, request_id=request_id)
         if old["pid"] == session:
             return await _detail(conn, member_id)
-        generation = int(member["occupancy_generation"] or 0) + 1
+        generation = claim["occupancy_generation"]
         holds = await hand_back_holds(conn, actor, old["pid"], session,
                                       reason=f"main rebound: {reason}")
-        await conn.execute(
-            """UPDATE incarnations SET ended_at = now(), end_reason = $2
-                WHERE id = $1""", old["id"], f"rebound:{reason[:180]}")
-        incarnation = await conn.fetchval(
-            """INSERT INTO incarnations (member_id, role, occupancy_generation, pid, daemon_id,
-                                         session_uid, workspace_id, predecessor)
-               VALUES ($1, 'main', $2, $3, $4, $5, $6, $7) RETURNING id""",
-            member_id, generation, target["pid"], target["daemon_id"], target["session_uid"],
-            target["workspace_id"], old["id"])
-        await conn.execute("UPDATE members SET occupancy_generation = $2, revision = revision + 1, updated_at = now() WHERE id = $1",
-                           member_id, generation)
-        await conn.execute("UPDATE org_session_facts SET acting_as = 'closed' WHERE pid = $1", old["pid"])
-        await conn.execute(
-            """UPDATE org_session_facts SET member_id = $2, acting_as = 'main'
-                WHERE pid = $1""", target["pid"], member_id)
+        incarnation = claim["occupancy_id"]
         await _event(conn, "member", member_id, "main_rebound", actor,
                      prev={"pid": old["pid"], "session_uid": old["session_uid"], "incarnation": old["id"]},
                      new={"pid": target["pid"], "session_uid": target["session_uid"], "incarnation": incarnation,
@@ -1559,6 +1556,7 @@ async def close_assistant(pool, actor: dict, *, pid: str, member_id: str, reason
                                               reason=f"assistant closed: {reason}")
                 await conn.execute(
                     "UPDATE org_session_facts SET acting_as = 'closed' WHERE pid = $1", pid)
+                await conn.execute("UPDATE incarnations SET ended_at=now(),end_reason='assistant_closed' WHERE pid=$1 AND role='assistant' AND ended_at IS NULL", pid)
                 await _event(conn, "member", member_id,
                              "assistant_killed" if ended_by else "close_assistant", actor,
                              prev={"assistant": pid}, new={"holds": holds},
@@ -1596,7 +1594,7 @@ async def _promote_home(conn, facts, pid: str, boss: str, refused: str | None):
     other_main = await conn.fetchval(
         """SELECT 1 FROM org_session_facts f
              JOIN session_states s ON s.pid = f.pid AND s.exited_at IS NULL AND s.state <> 'exited'
-             JOIN incarnations i ON i.pid = f.pid AND i.ended_at IS NULL
+             JOIN incarnations i ON i.pid = f.pid AND i.role='main' AND i.ended_at IS NULL
             WHERE f.pid <> $1 AND s.daemon_id = $2
               AND (f.workspace_id = $3 OR ($4::text IS NOT NULL AND f.worktree_path = $4))
             LIMIT 1""", pid, home["daemon_id"], home["workspace_id"], home.get("path"))
@@ -1658,6 +1656,8 @@ async def _reassign_tree(conn, actor, pid, destination, reason, request_id, *, i
                      new={"pid": row["pid"], "member_id": destination}, reason=reason, request_id=request_id)
         moved.append({"pid": row["pid"], "session_uid": row["session_uid"], "previous_member_id": row["member_id"]})
     if moved:
+        from dispatch import occupancy
+        await occupancy.sync_facts(conn,[r["pid"] for r in moved])
         for member_id in sorted({destination, *(r["member_id"] for r in selected)}):
             await conn.execute("SELECT org_changes_note('member', $1, 'upsert')", member_id)
     return moved
@@ -2342,6 +2342,7 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
         uid = _clip(raw.get("session_uid"), 200)
         if not uid:
             continue
+        requires_org_lock |= raw.get("occupancy_protocol") == 1
         if raw.get("auto_place_unresolved") is True:
             unresolved.append(pid)
         requires_org_lock |= any(raw.get(key) for key in (
@@ -2486,6 +2487,13 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
                         row["pid"], member_id)
                     auto_placed.append({"pid": row["pid"], "member_id": member_id,
                                         "handle": handle})
+            occupancy_rows = {}
+            occupancy_sessions = [s for s in sessions or [] if isinstance(s, dict)
+                                  and s.get("occupancy_protocol") == 1
+                                  and s.get("pid") == f"agent:{daemon_id}:{s.get('session_uid')}"]
+            if occupancy_sessions:
+                from dispatch import occupancy
+                occupancy_rows = await occupancy.observe_locked(conn, daemon_id, occupancy_sessions)
             await conn.execute(
                 """DELETE FROM org_session_facts
                     WHERE daemon_id = $1 AND reported_at < $2 AND NOT (pid = ANY($3::text[]))""",
@@ -2535,6 +2543,7 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
         "workspace_marks": marks,
         "auto_placed": auto_placed,
         "capable": bool(capable),
+        "occupancies": occupancy_rows,
     }
 
 

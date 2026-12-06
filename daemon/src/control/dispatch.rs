@@ -448,6 +448,7 @@ pub fn dispatch_request_with_peer_pid(
     // Snapshot provenance before any operation or lifecycle gate. Failure to
     // take either short try-lock is merely unknown and never changes the RPC.
     let _s4 = crate::items::s4_attribution::begin(state, req);
+    let _occupancy_caller = crate::occupancy::caller_scope(req.caller.session_uid());
     #[cfg(test)]
     TEST_AFTER_S4.with(|h| { if let Some(hook) = h.borrow_mut().as_mut() { hook(); } });
     // Reserved board credentials never fall through legacy fail-open Operator
@@ -3708,6 +3709,7 @@ fn dispatch_manifest_watch(state: &mut DaemonState, req: &Request) -> DispatchOu
             .map_err(|e| eprintln!("cm-daemon: notification health snapshot unavailable: {e}"))
             .ok(),
         "agent_states": crate::agent_state::snapshot(state),
+        "occupancy_launches": crate::occupancy::snapshot(state,None),
         "workspaces": state.workspaces,
         "bindings": state.bindings,
         "messaging_names": state.messaging_names,
