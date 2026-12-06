@@ -50,7 +50,7 @@ UNIT_MAX_STAGE_BYTES = 64 * 1024 ** 2
 UNIT_MAX_LEASE_STAGE_BYTES = 256 * 1024 ** 2
 UNIT_MAX_TAR_ENTRIES = 10000
 UNIT_MAX_TAR_DEPTH = 32
-UNIT_START_TIMEOUT = 90
+UNIT_START_TIMEOUT = 120
 UNIT_HELPER_MEMORY = 512 * 1024 ** 2
 # Deliberate fail-closed guard until the root integration gate passes.
 UNIT_START_ENABLED = False
@@ -244,6 +244,22 @@ def check_credential_ancestors(path):
             raise Refused('credential directory ancestors must be root-controlled')
 
 
+def check_output_root_parents(path):
+    # The unit owns the root itself, but cannot rename or replace it while
+    # PID 1 builds a private filesystem over that path.
+    for ancestor in (path.parent, *path.parent.parents):
+        info = ancestor.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise Refused('output root ancestors must be root-controlled')
+        for attribute in ('system.posix_acl_access', 'system.posix_acl_default'):
+            try:
+                os.getxattr(ancestor, attribute, follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP): raise
+            else:
+                raise Refused('output root ancestor has an extended ACL')
+
+
 def unit_config(cfg, validate_credentials=True):
     if 'unit' not in cfg:
         raise Refused('unit class not enabled on this box')
@@ -309,11 +325,16 @@ def unit_config(cfg, validate_credentials=True):
     roots = [str(absolute_path(p)) for p in roots]
     if len(roots) != len(set(roots)):
         raise Refused('duplicate unit.output_roots')
+    if any(Path(a).is_relative_to(Path(b)) for a in roots for b in roots if a != b):
+        raise Refused('unit.output_roots must not overlap')
     credentials = value.get('credentials', {})
     for root in roots:
         real = absolute_path(root)
+        if any(ch.isspace() or ch in ':\\' for ch in root):
+            raise Refused('output root may not contain whitespace, colon or backslash')
         validate_output_location(real)
         check_path_ancestors(real, account.pw_uid)
+        check_output_root_parents(real)
         info = real.lstat()
         if info.st_uid != account.pw_uid or info.st_mode & 0o077:
             raise Refused('output root must be unit.user-owned and private (mode 0700 or stricter)')
@@ -907,18 +928,21 @@ def unit_start(args, cfg):
         runtime = min(spec['runtime_max_seconds'], row['expires'] - int(time.time()) - 60)
         if runtime <= 0:
             raise Refused('lease expires too soon to start a unit')
-        if deadline - time.monotonic() <= 20:
+        if deadline - time.monotonic() <= UNIT_IO_TIMEOUT + UNIT_STOP_TIMEOUT:
             raise Refused('unit start exceeded its preparation budget')
         props = [f'RuntimeMaxSec={runtime}', 'Type=exec', 'KillMode=control-group', 'MemorySwapMax=0',
                  'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes',
                  'PrivateUsers=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=',
                  'ProtectSystem=strict', 'ProtectHome=yes', 'PrivateDevices=yes',
                  'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectClock=yes',
-                 'TimeoutStartSec=20s', 'TimeoutStopSec=30s',
+                 'JobTimeoutSec=20s', 'TimeoutStartSec=20s', 'TimeoutStopSec=10s',
                  'UnsetEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS',
                  'InaccessiblePaths=-/run/user -/var/lib/lxd/unix.socket -/var/snap/lxd/common/lxd/unix.socket',
                  'WorkingDirectory=' + spec['working_directory'],
                  'StandardOutput=append:' + pins[1], 'StandardError=append:' + pins[2]]
+        for output_root in enabled['output_roots']:
+            props.append('TemporaryFileSystem=' + output_root + ':rw,mode=0755')
+            props.append('ReadWritePaths=' + output_root)
         trees = []
         declared = [*[(path, True, 3 + index) for index, path in enumerate(spec.get('mkdirs', []))],
                     (spec['stdout'], False, 1), (spec['stderr'], False, 2),
@@ -926,7 +950,6 @@ def unit_start(args, cfg):
                       for index, stage in enumerate(spec.get('stage', []))]]
         for path, directory, index in declared:
             props.append('BindPaths=' + pins[index] + ':' + path)
-            props.append('ReadWritePaths=' + path)
             if index:
                 info = os.fstat(fds[index])
                 trees.append({'path': path, 'directory': directory, 'identity': [info.st_dev, info.st_ino]})
@@ -948,7 +971,26 @@ def unit_start(args, cfg):
                 *['--property=' + prop for prop in props], '--', str(copy_path),
                 *[arg.replace('$', '$$') for arg in spec.get('args', [])], timeout=min(UNIT_IO_TIMEOUT, deadline - time.monotonic()))
         except (OSError, subprocess.SubprocessError):
-            # CalledProcessError includes argv, including Environment properties.
+            # Cancel an accepted but uncertain start, including a queued job.
+            # Retain the reservation/mounts if either cancellation or its
+            # verification is uncertain. Never expose the command/environment.
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0: raise TimeoutError
+                run('/usr/bin/systemctl', 'stop', name, timeout=min(UNIT_STOP_TIMEOUT, remaining))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0: raise TimeoutError
+                output = run('/usr/bin/systemctl', 'show', name, '--property=LoadState',
+                             '--property=ActiveState', '--property=ControlGroup', '--no-pager',
+                             timeout=min(10, remaining))
+                values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
+                if (values.get('LoadState') not in ('loaded', 'not-found') or
+                        values.get('ActiveState') not in ('inactive', 'failed') or values.get('ControlGroup') != ''):
+                    raise Refused('unit start cancellation is unconfirmed')
+                entry['state'] = 'cancelled'
+                save(args.lease_id, row)
+            except (OSError, ValueError, subprocess.SubprocessError, Refused, TimeoutError):
+                pass
             raise Refused('systemd could not confirm unit start; reservation retained; use unit-status or unit-stop') from None
         entry['state'] = 'started'
         save(args.lease_id, row)
@@ -979,6 +1021,12 @@ def lease_units(ident, cfg, name=None):
         if not units:
             raise Refused('unit is not recorded for this lease')
     return units
+
+
+def unit_preflight(cfg):
+    enabled = unit_config(cfg)
+    return {'enabled': True, 'user': enabled['user'], 'output_roots': enabled['output_roots'],
+            'credential_names': sorted(enabled['credentials']), 'sandbox_ready': UNIT_START_ENABLED}
 
 
 UNIT_FIELDS = ('LoadState', 'ActiveState', 'SubState', 'Result', 'ExecMainStatus', 'MainPID',
@@ -1020,6 +1068,21 @@ def unit_stop(ident, cfg, name):
     if values.get('LoadState') != 'loaded' or values.get('Slice') != unit(ident):
         raise Refused('recorded unit is not loaded in this lease slice')
     run('/usr/bin/systemctl', 'stop', entry['unit'], timeout=UNIT_STOP_TIMEOUT)
+    mount = entry.get('mount_dir')
+    if mount:
+        path = absolute_path(mount)
+        if (path.parent != UNIT_STATE / ident or
+                not re.fullmatch('mount-' + re.escape(name) + '-[0-9a-f]{32}', path.name)):
+            raise Refused('invalid recorded unit mount directory')
+        if path.exists():
+            cleanup_unit_mounts(path)
+        row = load(ident)
+        for item in row['units']:
+            if item['name'] == name:
+                item['state'] = 'stopped'
+                item.pop('mount_dir', None)
+                break
+        save(ident, row)
     audit('unit-stop', ident, {'name': name, 'spec_sha256': entry['spec_sha256']})
     return {'lease_id': ident, 'name': name, 'stopped': True}
 
@@ -1836,6 +1899,7 @@ def parser():
     e.add_argument('--expires-epoch', type=int, required=True)
     sub.add_parser('reap')
     sub.add_parser('drain-check')
+    sub.add_parser('unit-preflight')
     return p
 
 
@@ -1880,6 +1944,8 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.action == 'grant':
             result = grant(args, cfg)
+        elif args.action == 'unit-preflight':
+            result = unit_preflight(cfg)
         elif args.action == 'unit-start':
             result = unit_start(args, cfg)
         elif args.action == 'unit-status':

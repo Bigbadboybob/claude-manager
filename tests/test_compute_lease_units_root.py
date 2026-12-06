@@ -39,6 +39,9 @@ def stop_group(process):
         process.wait(timeout=10)
 
 
+@unittest.skipUnless(os.geteuid() == 0 and socket.gethostname() == HOST and
+                     os.environ.get('CM_UNIT_P15_VM') == HOST,
+                     'requires explicit root disposable-VM integration authorization')
 class DisposableNode(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -55,6 +58,7 @@ class DisposableNode(unittest.TestCase):
         cls.states = cls.base / 'state'
         cls.unitstate = Path('/run') / ('cm-unit-p15-' + uuid.uuid4().hex)
         cls.units = []
+        cls.user_units = []
         cls.created_user = False
         cls.admin = None
         cls.unit_peer = None
@@ -133,6 +137,12 @@ class DisposableNode(unittest.TestCase):
                 print('cleanup mount failed:', exc, flush=True)
         stop_group(cls.admin)
         stop_group(cls.unit_peer)
+        for service in cls.user_units:
+            runtime = '/run/user/' + str(cls.account.pw_uid)
+            cmd('/usr/bin/env', 'XDG_RUNTIME_DIR=' + runtime,
+                'DBUS_SESSION_BUS_ADDRESS=unix:path=' + runtime + '/bus',
+                '/usr/sbin/runuser', '-p', '-u', cls.user, '--', '/usr/bin/systemctl', '--user',
+                'stop', service, check=False)
         if cls.fake_lxd:
             cls.fake_lxd.close()
             cls.lxd_path.unlink(missing_ok=True)
@@ -169,12 +179,14 @@ class DisposableNode(unittest.TestCase):
         node.save(ident, row)
         return ident, work, row, cpus
 
-    def start(self, lifetime, label):
+    def start(self, lifetime, label, race=False):
         ident, work, row, cpus = self.new_lease(lifetime)
         rundir = self.out / (label + '-' + ident)
         stdout = self.out / (label + '-' + ident + '.out')
         stderr = self.out / (label + '-' + ident + '.err')
         source = work / 'start.py'
+        outside_unit = 'cm-unit-p15-' + uuid.UUID(ident).hex + '.service'
+        self.user_units.append(outside_unit)
         source.write_text('''#!/usr/bin/python3
 import json, os, signal, socket, subprocess, time
 from pathlib import Path
@@ -183,13 +195,29 @@ other = %r
 peer = %r
 runtime = %r
 lxd = %r
+outside_unit = %r
 result = {}
 status = Path('/proc/self/status').read_text()
 result['status'] = {line.split(':',1)[0]: line.split(':',1)[1].strip() for line in status.splitlines() if ':' in line}
 result['cpus'] = sorted(os.sched_getaffinity(0))
+group = Path('/sys/fs/cgroup' + next(line.split(':', 2)[2] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::')))
+child_group = group / 'cm-p15-proof'
+try:
+    child_group.mkdir(); (child_group / 'memory.max').write_text('max')
+    result['memory_delegate'] = 'ok'
+except OSError as exc: result['memory_delegate'] = repr(exc)
+finally:
+    try: child_group.rmdir()
+    except OSError: pass
 result['sudo_denied'] = subprocess.run(['/usr/bin/sudo','-n','/usr/bin/true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
 result['env_unset'] = all(k not in os.environ for k in ('XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS'))
 result['runtime_absent'] = not Path(runtime).exists()
+try:
+    env = dict(os.environ, XDG_RUNTIME_DIR=runtime, DBUS_SESSION_BUS_ADDRESS='unix:path=' + runtime + '/bus')
+    result['user_manager_denied'] = subprocess.run(['/usr/bin/systemd-run', '--user', '--unit=' + outside_unit,
+                                                      '/bin/sleep', '600'], env=env, stdout=subprocess.DEVNULL,
+                                                     stderr=subprocess.DEVNULL, timeout=5).returncode != 0
+except subprocess.TimeoutExpired: result['user_manager_denied'] = False
 try: os.readlink('/proc/' + str(other) + '/root'); result['proc_denied'] = False
 except OSError: result['proc_denied'] = True
 for link in ('root', 'cwd', 'fd/1'):
@@ -206,24 +234,44 @@ def blocked(path):
     except OSError: return True
 result['absolute_write_denied'] = blocked(trap)
 result['relative_write_denied'] = blocked(os.path.relpath(trap, os.getcwd()))
+result['output_root_write_denied'] = blocked(os.path.join(os.path.dirname(os.getcwd()), 'undeclared'))
 result['cwd'] = os.getcwd()
+result['cwd_marker'] = Path('pin-marker').read_text() if Path('pin-marker').exists() else None
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 result['child_pid'] = subprocess.Popen(['/bin/sleep', '600']).pid
 print(json.dumps(result), flush=True)
 while True: time.sleep(1)
 ''' % (str(self.trap), self.admin.pid, self.unit_peer.pid,
-       '/run/user/' + str(self.account.pw_uid), str(self.lxd_path)))
+       '/run/user/' + str(self.account.pw_uid), str(self.lxd_path), outside_unit))
         os.chown(source, self.lease_user.pw_uid, self.lease_user.pw_gid)
         import hashlib
+        cwd = rundir / 'cwd' if race else rundir
         definition = {'name': label, 'exec_script': {'path': str(source), 'sha256': hashlib.sha256(source.read_bytes()).hexdigest()},
-                      'working_directory': str(rundir), 'mkdirs': [str(rundir)],
+                      'working_directory': str(cwd), 'mkdirs': [str(rundir), str(cwd)] if race else [str(rundir)],
                       'stdout': str(stdout), 'stderr': str(stderr), 'credential': 'dummy',
-                      'runtime_max_seconds': 600, 'memory_max_mb': 512, 'allowed_cpus': ','.join(map(str, cpus))}
+                      'runtime_max_seconds': 600, 'memory_max_mb': 512, 'allowed_cpus': ','.join(map(str, cpus)),
+                      'delegate_memory': True}
         data = json.dumps(definition).encode()
         specfile = work / 'spec.json'; specfile.write_bytes(data)
         os.chown(specfile, self.lease_user.pw_uid, self.lease_user.pw_gid)
-        result = node.unit_start(SimpleNamespace(lease_id=ident, spec=str(specfile),
-                                spec_sha256=hashlib.sha256(data).hexdigest()), self.cfg)
+        original_mounts = node.create_unit_mounts
+        if race:
+            def swap_parent(lease, name, fds):
+                (cwd / 'pin-marker').write_text('pinned')
+                os.chown(cwd / 'pin-marker', self.account.pw_uid, self.account.pw_gid)
+                mounts = original_mounts(lease, name, fds)
+                rundir.rename(rundir.with_name(rundir.name + '-moved'))
+                rundir.mkdir(mode=0o700); os.chown(rundir, self.account.pw_uid, self.account.pw_gid)
+                cwd.mkdir(mode=0o700); os.chown(cwd, self.account.pw_uid, self.account.pw_gid)
+                (cwd / 'pin-marker').write_text('replacement')
+                os.chown(cwd / 'pin-marker', self.account.pw_uid, self.account.pw_gid)
+                return mounts
+            node.create_unit_mounts = swap_parent
+        try:
+            result = node.unit_start(SimpleNamespace(lease_id=ident, spec=str(specfile),
+                                    spec_sha256=hashlib.sha256(data).hexdigest()), self.cfg)
+        finally:
+            node.create_unit_mounts = original_mounts
         return ident, row, cpus, stdout, result
 
     def wait_output(self, ident, stdout):
@@ -247,20 +295,25 @@ while True: time.sleep(1)
     def test_denials_limits_and_release(self):
         ident, _row, cpus, stdout, result = self.start(600, 'profile')
         probes = self.wait_output(ident, stdout)
-        for key in ('sudo_denied', 'env_unset', 'runtime_absent', 'proc_denied', 'lxd_denied', 'lxd_hidden',
+        for key in ('sudo_denied', 'env_unset', 'runtime_absent', 'user_manager_denied', 'proc_denied', 'lxd_denied', 'lxd_hidden',
                     'peer_root_denied', 'peer_cwd_denied', 'peer_fd_1_denied',
-                    'absolute_write_denied', 'relative_write_denied'):
+                    'absolute_write_denied', 'relative_write_denied', 'output_root_write_denied'):
             self.assertTrue(probes[key], key)
         self.assertEqual(probes['status']['NoNewPrivs'], '1')
         for key in ('CapEff', 'CapBnd', 'CapAmb'):
             self.assertEqual(int(probes['status'][key], 16), 0, key)
         self.assertEqual(probes['cpus'], cpus)
+        self.assertEqual(probes['memory_delegate'], 'ok')
         self.assertEqual(self.trap.read_text(), 'outside must stay unchanged\n')
         props = cmd('/usr/bin/systemctl', 'show', result['unit'], '--property=Slice',
-                    '--property=MemoryMax', '--property=ControlGroup').stdout
+                    '--property=MemoryMax', '--property=ControlGroup', '--property=JobTimeoutUSec',
+                    '--property=TimeoutStartUSec', '--property=TimeoutStopUSec').stdout
         self.assertIn('Slice=' + node.unit(ident), props)
         self.assertIn('MemoryMax=536870912', props)
         self.assertIn(node.unit(ident), props)
+        self.assertIn('JobTimeoutUSec=20s', props)
+        self.assertIn('TimeoutStartUSec=20s', props)
+        self.assertIn('TimeoutStopUSec=10s', props)
         # The response pipe is deliberately left undrained; the node lock must
         # be available while the exact reader remains blocked on stdout.
         with stdout.open('ab') as stream: stream.write(b'x' * (1024 * 1024))
@@ -346,6 +399,62 @@ n.main()
             node.UNIT_IO, node.UNIT_IO_TIMEOUT = old_code, old_timeout
             node.UNIT_HELPER_OUTPUT_CAP = old_cap
 
+    def test_parent_swap_after_pinning_keeps_private_working_tree(self):
+        ident, _row, _cpus, stdout, _result = self.start(600, 'race', race=True)
+        probes = self.wait_output(ident, stdout)
+        self.assertEqual(probes['cwd_marker'], 'pinned')
+        self.assertTrue(node.release(ident, self.cfg)['released'])
+        self.assert_dead(probes['child_pid'])
+
+    def test_stopped_start_helper_releases_node_lock_and_its_process_group(self):
+        ident, work, _row, _cpus = self.new_lease(600)
+        config = self.base / 'stopped-helper-config.json'
+        config.write_text(json.dumps(self.cfg)); config.chmod(0o600)
+        pidfile = self.base / 'stopped-helper-pgid'
+        code = '''import importlib.machinery,importlib.util,pathlib,subprocess,sys
+loader=importlib.machinery.SourceFileLoader('n',%r)
+spec=importlib.util.spec_from_loader(loader.name,loader); n=importlib.util.module_from_spec(spec); loader.exec_module(n)
+n.CONFIG=n.Path(%r); n.STATE=n.Path(%r); n.UNIT_STATE=n.Path(%r); n.LOG=n.Path(%r); n.CREDENTIAL_ROOT=n.Path(%r)
+n.UNIT_START_ENABLED=True; n.UNIT_IO_TIMEOUT=1
+n.UNIT_IO='import os,signal; os.kill(os.getpid(),signal.SIGSTOP)'
+real=subprocess.Popen
+def capture(argv,**kwargs):
+    process=real(argv,**kwargs)
+    if argv[0] == '/usr/bin/prlimit': pathlib.Path(%r).write_text(str(process.pid))
+    return process
+subprocess.Popen=capture
+sys.argv=['cm-lease','unit-start','--lease-id',%r,'--spec',%r,'--spec-sha256','0'*64]
+try: n.main()
+except n.Refused as exc: print(str(exc),file=sys.stderr); sys.exit(3)
+''' % (str(ROOT / 'scripts/cm-lease'), str(config), str(self.states), str(self.unitstate),
+       str(node.LOG), str(self.credential_root), str(pidfile), ident, str(work / 'spec.json'))
+        process = subprocess.Popen(['/usr/bin/python3', '-I', '-c', code], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            _stdout, stderr = process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 3, stderr)
+            self.assertIn(b'hard timeout', stderr)
+            pgid = int(pidfile.read_text())
+            for _ in range(50):
+                alive = []
+                for proc in Path('/proc').iterdir():
+                    if not proc.name.isdecimal(): continue
+                    try:
+                        fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+                        if int(fields[2]) == pgid and fields[0] != 'Z': alive.append(int(proc.name))
+                    except (FileNotFoundError, ProcessLookupError, PermissionError):
+                        pass
+                if not alive: break
+                time.sleep(.1)
+            self.assertFalse(alive, 'stopped helper process group survived')
+            with (self.states / '.lock').open('w') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(node.release(ident, self.cfg)['released'])
+        finally:
+            stop_group(process)
+
 
 if __name__ == '__main__':
+    if os.geteuid() != 0 or socket.gethostname() != HOST or os.environ.get('CM_UNIT_P15_VM') != HOST:
+        raise SystemExit('refusing: root, disposable VM hostname and CM_UNIT_P15_VM are required')
     unittest.main(verbosity=2)

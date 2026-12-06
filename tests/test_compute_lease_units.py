@@ -60,6 +60,7 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(node, 'user_has_nopasswd_sudo', lambda user, groups: False)
     monkeypatch.setattr(node, 'check_path_ancestors', lambda *args: None)
     monkeypatch.setattr(node, 'check_credential_ancestors', lambda *args: None)
+    monkeypatch.setattr(node, 'check_output_root_parents', lambda *args: None)
     monkeypatch.setattr(node, 'validate_output_location', lambda path: None)
     row = {'lease_id': LEASE, 'configured': True, 'expires': 2000, 'workdir': str(lease_work),
                'user': 'lease-user', 'owner': 'agent:test', 'pin': '2,3,10,11', 'mem_gb': 8, 'slots': 2, 'slice': node.unit(LEASE)}
@@ -96,7 +97,7 @@ def context(tmp_path, monkeypatch):
             argv = argv[pos + 4:]
         return REAL_POPEN(argv, **kwargs)
     def fake_mounts(ident, name, fds):
-        path = node.UNIT_STATE / ident / ('mount-' + name)
+        path = node.UNIT_STATE / ident / ('mount-' + name + '-' + 'a' * 32)
         path.mkdir(mode=0o700)
         pins = []
         for index, fd in enumerate(fds):
@@ -138,10 +139,12 @@ def test_start_seals_script_clips_runtime_and_records_no_environment(context):
                  'UnsetEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS',
                  'InaccessiblePaths=-/run/user -/var/lib/lxd/unix.socket -/var/snap/lxd/common/lxd/unix.socket',
                  'PrivateUsers=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=',
-                 'ProtectSystem=strict', 'ProtectHome=yes', 'TimeoutStartSec=20s', 'TimeoutStopSec=30s'):
+                 'ProtectSystem=strict', 'ProtectHome=yes', 'JobTimeoutSec=20s',
+                 'TimeoutStartSec=20s', 'TimeoutStopSec=10s'):
         assert '--property=' + prop in argv
     assert any(arg.startswith('--property=StandardOutput=append:' + str(node.UNIT_STATE)) for arg in argv)
     assert '--property=WorkingDirectory=' + str(c.out / 'run') in argv
+    assert '--property=TemporaryFileSystem=' + str(c.out) + ':rw,mode=0755' in argv
     assert all('/proc/' not in arg for arg in argv if arg.startswith('--property='))
     script = node.Path(result['script_copy'])
     assert script.read_bytes() == (c.work / 'start.sh').read_bytes()
@@ -839,3 +842,74 @@ def test_read_rejects_replaced_declared_tree_and_hardlinks(context):
     run.mkdir()
     (run / 'result').write_text('replacement')
     with pytest.raises(node.Refused, match='identity changed'): node.unit_read(LEASE, c.cfg, str(run / 'result'))
+
+
+def test_preflight_reports_guard_and_never_credential_contents(context, monkeypatch):
+    c = context
+    monkeypatch.setattr(node, 'UNIT_START_ENABLED', False)
+    result = node.unit_preflight(c.cfg)
+    assert result == {'enabled': True, 'user': 'unit-user', 'output_roots': [str(c.out)],
+                      'credential_names': [], 'sandbox_ready': False}
+    with pytest.raises(node.Refused, match='sandbox implementation is not complete'):
+        c.start()
+    parsed = node.parser().parse_args(['unit-preflight'])
+    assert parsed.action == 'unit-preflight'
+
+
+def test_output_roots_may_not_overlap(context):
+    c = context
+    c.cfg['unit']['output_roots'] = [str(c.out), str(c.out / 'nested')]
+    with pytest.raises(node.Refused, match='must not overlap'): node.unit_config(c.cfg)
+
+
+def test_sudo_policy_is_interpreted_by_sudo_and_fails_closed(monkeypatch):
+    calls = []
+    def query(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=1, stdout='User cmunit is not allowed to run sudo on host.', stderr='')
+    monkeypatch.setattr(node.subprocess, 'run', query)
+    assert not node.user_has_nopasswd_sudo('cmunit', {'safe'})
+    assert calls[0][:4] == ['/usr/bin/sudo', '-n', '-l', '-U']
+    monkeypatch.setattr(node.subprocess, 'run', lambda *args, **kwargs:
+                        SimpleNamespace(returncode=0, stdout='allowed', stderr=''))
+    assert node.user_has_nopasswd_sudo('cmunit', {'safe'})
+    monkeypatch.setattr(node.subprocess, 'run', lambda *args, **kwargs:
+                        SimpleNamespace(returncode=1, stdout='', stderr='policy unavailable'))
+    with pytest.raises(node.Refused, match='cannot verify'): node.user_has_nopasswd_sudo('cmunit', {'safe'})
+
+
+def test_reap_only_cleans_orphan_mounts_after_probe(context, monkeypatch):
+    c = context
+    node.UNIT_STATE.mkdir(mode=0o711)
+    active = node.UNIT_STATE / LEASE
+    active.mkdir()
+    other = '00000000-0000-4000-8000-000000000001'
+    (node.UNIT_STATE / other).mkdir()
+    calls = []
+    monkeypatch.setattr(node, 'probe', lambda ident: calls.append(('probe', ident)))
+    monkeypatch.setattr(node, 'clean_unit_scripts', lambda ident: calls.append(('clean', ident)))
+    node.reap(c.cfg)
+    assert calls == [('probe', other), ('clean', other)]
+
+
+@pytest.mark.parametrize('verified', [True, False])
+def test_uncertain_start_cancels_and_retains_reservation(context, monkeypatch, verified):
+    c = context
+    calls = []
+    def systemd(*args, **kwargs):
+        calls.append(args)
+        if args[0] == '/usr/bin/systemd-run':
+            raise subprocess.TimeoutExpired(args, 30)
+        if args[:2] == ('/usr/bin/systemctl', 'stop'):
+            return ''
+        if args[2].startswith('user@'):
+            return 'inactive'
+        return ('LoadState=loaded\nActiveState=inactive\nControlGroup=' if verified else
+                'LoadState=loaded\nActiveState=activating\nControlGroup=/busy')
+    monkeypatch.setattr(node, 'run', systemd)
+    with pytest.raises(node.Refused, match='reservation retained'):
+        c.start()
+    entry = node.load(LEASE)['units'][0]
+    assert entry['state'] == ('cancelled' if verified else 'starting')
+    assert ('/usr/bin/systemctl', 'stop', entry['unit']) in calls
+    assert node.Path(entry['mount_dir']).exists()
