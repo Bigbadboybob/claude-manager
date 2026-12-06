@@ -979,3 +979,18 @@ fn expected_subtree_stops_at_a_nested_member_main() {
     kill_st(&mut state);
     crate::items::org::reset_cache_for_test();
 }
+#[test]
+fn author_env_uses_the_spawn_stamp_and_clears_foreign_identity() {
+    let _env = crate::test_support::env_lock();
+    crate::items::org::reset_cache_for_test();
+    let mut org = None;
+    super::stamp(&mut org, "mem_right", super::ASSISTANT, "spawn:parent");
+    let mut env = std::collections::HashMap::from([("CM_MEMBER_ID".into(), "mem_wrong".into())]);
+    super::author_env("new-child", "codex", org.as_ref(), &mut env);
+    assert_eq!(env.get("CM_MEMBER_ID").map(String::as_str), Some("mem_right"));
+    super::author_env("shell", "bash", org.as_ref(), &mut env);
+    assert!(!env.contains_key("CM_MEMBER_ID"));
+    env.insert("CM_MEMBER_ID".into(), "mem_wrong".into());
+    super::author_env("unknown", "codex", None, &mut env);
+    assert!(!env.contains_key("CM_MEMBER_ID"));
+}

@@ -193,6 +193,8 @@ class Item:
             "links": list(self.links),
             "holders": [h["pid"] for h in self.holders],
             "owner": next((h["pid"] for h in self.holders if h.get("role") == "owner"), None),
+            "holder_roles": [{"pid": h["pid"], "role": h.get("role"),
+                              "attribution": h.get("attribution")} for h in self.holders],
         }
 
     def public(self) -> dict:

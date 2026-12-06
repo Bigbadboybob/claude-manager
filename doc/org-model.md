@@ -726,8 +726,8 @@ ingestion is idempotent.
 | items closed / handed off; reviewer and approver holds | exists (`item_events`, `closed_by`); credit the owner-role holder, not whoever clicked done | S5 |
 | epics closed | new with epics | S3/S5 |
 | gate receipts | exists (`item_receipts`) | S5 |
-| `report_done` reasons | exists (tombstones); daemon → API forwarder to build | S5 |
-| commits authored | **to build**: a `prepare-commit-msg` hook (chained like CM's post-checkout hook) adds `CM-Member:` / `CM-Session:` trailers; a hub-side `git log` cursor per repo ingests them. Credits authors, not landers. Evidence starts at hook install; an optional low-confidence backfill from branch → workspace is allowed | hook S1, ingestion S5 |
+| `report_done` reasons | S5 D1: durable daemon queue → API forwarder, plus existing tombstones; private session visibility | S5 |
+| commits authored | S1 hook is implemented by `scripts/worktree_lineage.py:install_trailer_hook`; worktree cleanup calls `lineage.install_hooks(path)` to install it. S5 D1 adds the rerunnable hub scanner (`python -m dispatch.org_commit_scan`) and API cursor. Credits member/session author trailers, never merge landers; existing assistant session trailers resolve through daemon org facts and reassignment history. Unknown or ambiguous attribution stays uncredited | hook S1, ingestion S5 D1 |
 | rulings answered / superseded | **external prerequisite** (doc/rulings.md has no code yet) | when rulings ship |
 | OWNER.md files, VM labels | **to build**, owns-now only: a per-host scanner, a minimal parse contract (a session-id line), text treated as untrusted, mapped to members via occupancy | later |
 | mention edges | **to build**; routing evidence only, never proof of expertise | later |
@@ -748,6 +748,24 @@ of the team's routed questions (smaller teams use the load penalty only).
 
 No language model on the read path. v1 matching is token overlap using the
 messaging whole-word index.
+
+S5 D1's commit contribution cap is **10 points per ingested repo/ref**, a
+documented provisional constant (`COMMIT_REF_CAP`, approved S8-Lead,
+2026-12-06). The hook does not preserve the author's original branch, so the
+cap names its actual scope. The hub scanner reads only the configured merged
+trunk (`--ref`, default `origin/main`), skips merge commits, and advances an
+API compare-and-set cursor only after all batches finish. Interrupted and
+competing scans cannot publish partial reachability. Git reverts, reverts of
+reverts, and commits removed by rewritten history retain visible corrections.
+Commit subjects and paths are evidence of authorship, never approval grants.
+
+The CM deploy owner must deploy the brain's `CM_MEMBER_ID` spawn export.
+Existing sessions retain their old environment; session-trailer fallback
+covers known mains and assistants. Repository maintainers must confirm the
+chained hook on each authoring checkout (checkout-local/managed hooks can
+refuse installation). Scheduling the scanner against a hub clone, for
+example with a timer on cm-manager using that service's API credentials, is
+a separate deploy decision; D1 installs no timer or always-on process.
 
 ### 8.4 Standing rules and their delivery
 
@@ -993,7 +1011,7 @@ clients working. Permission changes run in shadow before they enforce.
 |---|---|---|
 | **S0a guards** | NULL-safe `prompt` readers (`/workers`, CLI, `worker/startup.sh`); TUI adoption keeps taskless sessions; `propose_task` keeps filing into the backlog (Owner, 2026-10-25: proposals must not all wait for an A-a accept), and its docstrings and the agent guide stop saying "draft" | API/CLI/TUI only; ships before S1 |
 | **S0b bridge** | the §12 `org` preservation object and `org_preserve_v1` on brain and holder; `daemon.upgrade_holder` on cm-manager, cm-sessions and Owner's laptop; `workspace_kind` in local records (all existing = unclassified; new isolated mints recorded `ephemeral`) | needed before S2's `home` push and S3; does not block S1. **The holder upgrade runs only on Owner's explicit call** (planned into a deploy, not run without it) |
-| **S1 prompt → description** | inventory (real instructions in prompts, empty descriptions, continuous contracts → continuous standing instructions); the compatibility table below; one marker-gated backfill appends real prompts under `## Instructions`; description-only delivery after the backfill and every dispatch path read description; commit trailer hook installed | the `prompt` column is never dropped (`sql/003` alters it on every start); the MCP param stays as a deprecated alias |
+| **S1 prompt → description** | inventory (real instructions in prompts, empty descriptions, continuous contracts → continuous standing instructions); the compatibility table below; one marker-gated backfill appends real prompts under `## Instructions`; description-only delivery after the backfill and every dispatch path read description; commit trailer hook implemented in `scripts/worktree_lineage.py` and chained by worktree cleanup | the `prompt` column is never dropped (`sql/003` alters it on every start); the MCP param stays as a deprecated alias. Per-checkout hook coverage remains an operational check for each repo's maintainer; D1 adds the missing daemon member-env export and hub ingestion, with scheduling decided at deploy (see §8.3) |
 | **S2 org core** | `members`, `incarnations`, `team_memberships`, manager tree, team columns (`coordinator_task_id` nullable + API models, `status`, `standing_rules`); Owner-approved roster (continuous members, initiative/division leads, long-lived lanes; dedupe by pid, coordinator and continuous ownership; handle collisions get a suffix, never steal an alias); an Owner-only **adopt** action (roster screen and `org(action="adopt")`) that binds a live session to a new member, so members can be added after the roster; roster and adopted workspaces marked `home` centrally **and pushed to each owning daemon**, which confirms; `org`, `ping`, A-i and F6 read members and managers | holds stay pid-keyed; nothing enforces |
 | **S3 epics, groups, placement** | `groups` with headings and epics; PoC as a member id with a real team; staffing flow; epic close plan (§7.6); link-first placement (§7.1) with field ownership, status mirror, translated legacy writes, `terminal_via=item` and the lock order; item roles, single owner, holder migration; description revisions; launch grants for owner-role holders; `possible_duplicate`; the planning view's read-only "on boards" section. **Lifecycle guard:** the terminal sweep skips `terminal_via=item` closes for non-ephemeral sessions; the sweep and `mark_subtask_done` teardown both skip members' main sessions and never remove `home`/`stream`/pinned workspaces; ephemeral and unclassified workspaces keep today's teardown | per host: daemons ship and advertise `lifecycle_guard_v1` first; central mirroring for a task turns on only when every daemon holding its sessions advertises it. Rollback with placed tasks: mirroring off, links kept |
 | **S4 daemon stamping** | daemons stamp `member_id` and `acting_as` (`org_stamp_v1`); standing-rules delivery (§8.4) | occupancy rows and fencing wait for S6 (`occupancy_v1`) |

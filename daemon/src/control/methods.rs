@@ -1049,6 +1049,9 @@ fn start_session_with_origin(
     spawn_params
         .env
         .insert("CM_TUI_SESSION_ID".into(), session_uid.clone());
+    // S5 author trailers use the member stamped at this spawn. Never inherit
+    // the daemon launcher's or a caller-supplied member identity.
+    crate::assistants::author_env(&session_uid, &p.session_type, spawn_params.org.as_ref(), &mut spawn_params.env);
 
     // Coverage can begin only with a fresh conversation launched by a daemon
     // that knows the durable monitor protocol. Reconnecting an old MCP process
@@ -14979,8 +14982,8 @@ pub fn report_done(
     // directly; SessionViewAny omits it). Brief lock, dropped before the disk
     // modify below.
     let (reported, ct_id) = {
-        let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        let session = state.sessions.get(&caller_uid).ok_or_else(|| {
+        let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        let session = state.sessions.get_mut(&caller_uid).ok_or_else(|| {
             (
                 ErrorCode::NotFound,
                 format!(
@@ -14999,6 +15002,18 @@ pub fn report_done(
             session.stamp_reported_done(p.reason.clone()),
             session.continuous_task_id.clone(),
         );
+        // S5: preserve pending reports in the opaque org object, including
+        // when a new prompt supersedes the live Done marker. Heartbeats ack
+        // them only after the API has committed the immutable evidence row.
+        let member_id = session.org.as_ref().and_then(|o| o.get("member_id")).cloned();
+        let queue = session.org.get_or_insert_with(serde_json::Map::new)
+            .entry("profile_reports").or_insert_with(|| json!([]));
+        if let Some(rows) = queue.as_array_mut() {
+            rows.push(json!({"report_key": format!("{}:{:.6}", caller_uid, out.0.at_unix),
+                "reported_done_at": out.0.at_unix,
+                "report_reason": p.reason.as_deref().unwrap_or_default().chars().take(400).collect::<String>(),
+                "member_id": member_id}));
+        }
         // Holder-split phase 4 (R11): the marker is now part of the
         // durable registry entry, so a brain restart's adopt-at-boot
         // restores status="reported" instead of regressing to
@@ -15006,6 +15021,7 @@ pub fn report_done(
         state.persist_sessions_best_effort();
         out
     };
+    crate::items::heartbeat::poke();
 
     // Effect 2 — the continuous-run flip, for callers that are a tick.
     let ct_id = match ct_id {
@@ -21434,6 +21450,11 @@ pub fn org(
                 body["manager_chain"] = found.get("chain").cloned().unwrap_or(Value::Null);
                 body["member_reports"] = found.get("reports").cloned().unwrap_or(Value::Null);
                 body["teams"] = found.get("teams").cloned().unwrap_or(Value::Null);
+                for key in ["owns_now", "worked_on", "reviewed", "may_decide", "doing_now", "evidence",
+                            "expertise_score", "evidence_complete", "authored", "profile_history", "focus",
+                            "focus_note", "ask_me_about", "mandate_stale"] {
+                    if let Some(value) = found.get(key) { body[key] = value.clone(); }
+                }
             }
             Ok(None) => {}
             Err((_, message)) => body["member_error"] = json!(message),
@@ -21457,7 +21478,7 @@ pub fn org(
                 ErrorCode::InvalidParams,
                 "org: view=\"member\" needs member (an id, handle or main/<handle>)".to_string(),
             ))?;
-            let mut found = crate::items::org::member_detail(state_arc, &reference)?;
+            let mut found = crate::items::org::member_detail(state_arc, &reference, caller_uid)?;
             found["view"] = json!("member");
             Ok(found)
         }

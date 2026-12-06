@@ -245,7 +245,7 @@ async def heartbeat(body: HeartbeatBody, request: Request,
     try:
         reply["org"] = await org_db.heartbeat_extras(
             _pool(request), daemon_id, body.sessions, capabilities=body.capabilities,
-            acked_mark_ids=body.acked_mark_ids)
+            acked_mark_ids=body.acked_mark_ids, reports=body.org_reports)
     except Exception:  # noqa: BLE001
         logger.exception("org heartbeat extras failed for %s", daemon_id)
     return reply

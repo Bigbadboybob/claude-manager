@@ -100,10 +100,10 @@ async def reserve(pool, actor, *, board, n, daemon_id, request_id, repos=None):
         row = await conn.fetchrow(
             """INSERT INTO member_workspaces
                    (id, daemon_id, request_id, actor_pid, member_id, board_id, item_number,
-                    project, repo_url, branch, kind, state)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'stream','creating') RETURNING *""",
+                    project, repo_url, branch, kind, state, purpose)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'stream','creating',$11) RETURNING *""",
             ws_id, daemon_id, request_id, actor['pid'], member['id'], uuid.UUID(str(board['id'])),
-            n, project, repo_url, f"cm-ws/{member['handle']}-{ws_id[:7]}")
+            n, project, repo_url, f"cm-ws/{member['handle']}-{ws_id[:7]}", item['title'][:400])
         return _wire(row, board, item, member)
 
 

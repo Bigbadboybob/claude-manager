@@ -554,13 +554,13 @@ fn encode(segment: &str) -> String {
 
 fn member(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, p: &Map<String, Value>) -> RpcResult {
     if let Some(reference) = str_param(p, "member")? {
-        return api(ctx.api.get(&format!("/org/members/{}", encode(&reference)), &[]));
+        return api(ctx.api.get(&format!("/org/members/{}", encode(&reference)), &[("viewer_pid", ctx.pid.clone())]));
     }
     let pid = match (str_param(p, "pid")?, str_param(p, "session_uid")?) {
         (Some(pid), _) => pid,
         (None, Some(uid)) => format!("agent:{}:{uid}", ctx.daemon_id),
         (None, None) if !ctx.owner => ctx.pid.clone(),
-        (None, None) => return api(ctx.api.get("/org/members/owner", &[])),
+        (None, None) => return api(ctx.api.get("/org/members/owner", &[("viewer_pid", ctx.pid.clone())])),
     };
     // An assistant of a member on this daemon (O5) is known here, from its
     // stamp; a member's main session (the cache) still asks the API.
@@ -577,9 +577,13 @@ fn member(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, p: &Map<String, Value>) ->
         }
     });
     if let Some(answer) = local {
+        let reference = answer["member"]["id"].as_str().unwrap_or_default();
+        let detail = api(ctx.api.get(&format!("/org/members/{}", encode(reference)), &[("viewer_pid", ctx.pid.clone())]))?;
+        let mut answer = answer;
+        if let (Some(a), Some(d)) = (answer.as_object_mut(), detail.as_object()) { a.extend(d.clone()); }
         return Ok(answer);
     }
-    api(ctx.api.get("/org/members/by-pid", &[("pid", pid)]))
+    api(ctx.api.get("/org/members/by-pid", &[("pid", pid), ("viewer_pid", ctx.pid.clone())]))
 }
 
 /// `org.close_assistant` (doc/org-model.md §4.3, O5): deliberately close
@@ -1001,7 +1005,8 @@ pub fn member_for_session(state: &Arc<Mutex<DaemonState>>, uid: &str) -> RpcResu
     }
     .ok_or_else(|| (ErrorCode::Internal, "daemon_id_unavailable: messaging store is not open".to_string()))?;
     let client = super::api::Api::from_config(&api_url, &api_token)?;
-    match api(client.get("/org/members/by-pid", &[("pid", format!("agent:{daemon_id}:{uid}"))])) {
+    let pid = format!("agent:{daemon_id}:{uid}");
+    match api(client.get("/org/members/by-pid", &[("pid", pid.clone()), ("viewer_pid", pid)])) {
         Ok(v) => {
             let queues = live_queue_rows(state);
             Ok(Some(decorate_team(state, v, &queues)))
@@ -1027,13 +1032,22 @@ pub fn team_detail(state: &Arc<Mutex<DaemonState>>, reference: &str) -> RpcResul
 }
 
 /// `GET /org/members/{ref}` (the `org` MCP tool's `view="member"`).
-pub fn member_detail(state: &Arc<Mutex<DaemonState>>, reference: &str) -> RpcResult {
+pub fn member_detail(state: &Arc<Mutex<DaemonState>>, reference: &str, caller_uid: Option<&str>) -> RpcResult {
     let (api_url, api_token) = {
         let s = state.lock().unwrap_or_else(|p| p.into_inner());
         (s.config.api_url.clone(), s.config.api_token.clone())
     };
     let client = super::api::Api::from_config(&api_url, &api_token)?;
-    api(client.get(&format!("/org/members/{}", encode(reference)), &[]))
+    let viewer = match caller_uid {
+        None => Some("owner".to_string()),
+        Some(uid) => {
+            let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
+            let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+            slot.as_ref().map(|store| format!("agent:{}:{uid}", store.daemon_id))
+        }
+    };
+    let query = viewer.map(|pid| vec![("viewer_pid", pid)]).unwrap_or_default();
+    api(client.get(&format!("/org/members/{}", encode(reference)), &query))
 }
 
 // ---- heartbeat: facts out, member cache in ----------------------------------
@@ -1452,7 +1466,7 @@ mod tests {
         let (_, snapshot_path, _) = seen.iter().find(|(m, p, _)| m == "GET" && p.starts_with("/org/snapshot")).unwrap();
         assert_eq!(snapshot_path, "/org/snapshot", "live fields force a full delta refresh");
         let (_, path, _) = seen.iter().find(|(_, p, _)| p.starts_with("/org/members/by-pid")).unwrap();
-        assert_eq!(path, &format!("/org/members/by-pid?pid=agent%3A{d}%3Ame-uid"));
+        assert_eq!(path, &format!("/org/members/by-pid?pid=agent%3A{d}%3Ame-uid&viewer_pid=agent%3A{d}%3Ame-uid"));
         let (_, _, body) = seen.iter().find(|(m, _, _)| m == "POST").unwrap();
         assert_eq!(body["actor"]["pid"], format!("agent:{d}:me-uid"));
         assert!(body.get("member").is_none());

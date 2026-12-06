@@ -1727,6 +1727,43 @@
     "task"
    ]
   },
+  "profile_set": {
+   "params": {
+    "ask_me_about": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "expected_revision": {
+     "type": "integer"
+    },
+    "focus_note": {
+     "type": "string"
+    },
+    "focus_pinned": {
+     "type": "string"
+    },
+    "mandate": {
+     "type": "string"
+    },
+    "member": {
+     "type": "string"
+    },
+    "reason": {
+     "type": "string"
+    },
+    "request_id": {
+     "type": "string"
+    },
+    "title": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "expected_revision"
+   ]
+  },
   "propose_initiative": {
    "params": {
     "color": {
