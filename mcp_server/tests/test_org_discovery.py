@@ -136,3 +136,19 @@ class DiscoveryDb(unittest.IsolatedAsyncioTestCase):
         data = await self.discover(mode="owner_of", intent="owner", repo="item-repo")
         self.assertTrue(any(d["source"] == "author" for d in data["documents"]))
         self.assertNotIn("Manifest writer", " ".join(d["text"] for d in data["documents"]))
+
+    async def test_epic_liveness_is_group_owned_with_empty_and_populated_boards(self):
+        await self.fixture()
+        task_id = await self.task("epic board root")
+        async with self.pool.acquire() as conn:
+            board = await conn.fetchrow("""INSERT INTO boards(root_task_id,slug,name)
+                VALUES ($1,'epic-empty-board','Epic empty board') RETURNING id""", uuid.UUID(task_id))
+            await conn.execute("""INSERT INTO groups(board_id,team_id,name,kind,epic_status)
+                VALUES ($1,$2,'Empty-board epic','epic','active')""", board["id"], uuid.UUID(self.init_id))
+        data = await self.discover(intent="owner")
+        self.assertEqual(sum(d["ref"].get("title") == "Empty-board epic" for d in data["documents"]), 1)
+        async with self.pool.acquire() as conn:
+            await conn.executemany("""INSERT INTO items(board_id,number,title,status)
+                VALUES ($1,$2,$3,'active')""", [(board["id"], n, f"epic item {n}") for n in range(1, 4)])
+        data = await self.discover(intent="owner")
+        self.assertEqual(sum(d["ref"].get("title") == "Empty-board epic" for d in data["documents"]), 1)
