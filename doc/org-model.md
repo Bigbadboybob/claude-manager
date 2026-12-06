@@ -1004,6 +1004,19 @@ clients working. Permission changes run in shadow before they enforce.
 | **S5 profiles, discovery, shadow scope** | `profile_set`, `org(view=member/team/directory)`, `who` over items, epics, receipts, `report_done`, commits and tags; staleness display; manager-chain scope and new board-edit rule computed and logged beside the old rules (observational) | end of v1 |
 | **S6 members become real** | C1 occupancy rows/generations and spawn/revive/Fresh admission, API CAS fencing (`occupancy_v1`, shadow by default); C2 holds/consumers follow members; C3 handles and handover. Spawn defaults and `hire` (§4.2); offline standby queued records; member workspaces and `cm-ws/` branches; `start_session(item=…)`; bootstrap allow rules (§6.3) | consumers roll before inherited holds turn on |
 | **S7 scope cutover** | per host, after a week of shadow logs with only expected differences: manager-chain scope and the new board-edit rule authoritative | rollback = shadow with bootstrap rules (§6.3) |
+
+**C1 built in `c46312c8` (2026-12-06; handoff merge includes current main).**
+Occupancy claims use a generation CAS and idempotency key; same-uid recovery
+preserves the row, replacement closes the old main and increments the
+generation, and a replaced uid returns as an assistant with a notice.
+Member-scoped API writes fence in `shadow` by default via
+`CM_OCCUPANCY_FENCING=shadow|enforce`; shadow logs would-refuse decisions and
+keeps the legacy result. Existing pid-keyed item/gate behavior and manual
+`rebind_main` handoff remain unchanged for C2. A marker-gated backfill fills
+member ids on current holds and pending pushes without moving them. Offline
+member starts use visible durable queued records with stable uid/key, bounded
+expiry, cancellation and process-free admission; the TUI displays standby rows
+without attaching to them.
 | **S8 cleanup** | retire `agent_task_edges` and task bindings for scope (irreversible, announced); Task sub-view becomes a filter; full convergence of tasks into items (O6, §16.1 preconditions) | |
 
 **2026-11-21 (Owner):** S7 and S8's session half are brought forward as one change: sessions get one hierarchy (the org chart), board items keep their own, and session control moves to the manager chain. See [one-session-hierarchy.md](one-session-hierarchy.md).
