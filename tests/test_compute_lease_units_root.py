@@ -163,8 +163,12 @@ class DisposableNode(unittest.TestCase):
     def new_lease(self, lifetime):
         ident = str(uuid.uuid4())
         name = node.unit(ident)
-        loaded = cmd('/usr/bin/systemctl', 'show', name, '--property=LoadState', '--value').stdout.strip()
-        self.assertEqual(loaded, 'not-found')
+        details = cmd('/usr/bin/systemctl', 'show', name, '--property=ActiveState',
+                      '--property=ControlGroup', '--no-pager').stdout
+        values = dict(line.split('=', 1) for line in details.splitlines() if '=' in line)
+        self.assertEqual(values.get('ActiveState'), 'inactive')
+        self.assertEqual(values.get('ControlGroup'), '')
+        self.assertFalse(node.record_path(ident).exists())
         self.units.append(ident)
         cmd('/usr/bin/systemctl', 'start', name)
         cpus = sorted(os.sched_getaffinity(0))[:2]
