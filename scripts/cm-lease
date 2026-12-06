@@ -816,6 +816,34 @@ def service_unit(ident, name):
     return 'cmlease-unit-' + uuid.UUID(ident).hex + '-' + name + '.service'
 
 
+def sanitized_systemd_failure(exc):
+    """Keep actionable fixed diagnostics; never return argv or environment."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return {'exit_status': None, 'stderr': 'systemd-run timed out'}
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return {'exit_status': None, 'stderr': 'systemd-run could not be executed'}
+    raw = exc.stderr if isinstance(exc.stderr, str) else ''
+    lines = []
+    for line in raw.splitlines()[:32]:
+        match = re.search(r'Unknown assignment:\s*([A-Za-z][A-Za-z0-9]+)\s*=', line)
+        if match:
+            lines.append('Unknown assignment: ' + match.group(1) + '=<redacted>')
+            continue
+        match = re.search(r'Failed to parse\s+([A-Za-z][A-Za-z0-9]+)\s*=', line)
+        if match:
+            lines.append('Failed to parse ' + match.group(1) + '=<redacted>')
+            continue
+        # Fixed phrases only: D-Bus/systemd errors may contain credential
+        # file data, paths, environment values, or user-supplied arguments.
+        for phrase in ('Failed to start transient service unit', 'Failed to create bus connection',
+                       'Failed to parse argument', 'Unknown property', 'Invalid argument',
+                       'Access denied', 'Permission denied', 'Unit already exists'):
+            if phrase.lower() in line.lower():
+                lines.append(phrase)
+                break
+    return {'exit_status': exc.returncode, 'stderr': ('; '.join(lines) or 'details suppressed')[:2048]}
+
+
 def cleanup_unit_mounts(directory):
     """Remove only root-owned targets in our private mount directory."""
     fd = open_directory(directory)
@@ -1012,7 +1040,8 @@ def unit_start(args, cfg):
                 '--uid=' + enabled['user'], '--gid=' + str(account.pw_gid),
                 *['--property=' + prop for prop in props], '--', str(copy_path),
                 *[arg.replace('$', '$$') for arg in spec.get('args', [])], timeout=min(UNIT_IO_TIMEOUT, deadline - time.monotonic()))
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as exc:
+            failure = sanitized_systemd_failure(exc)
             # Cancel an accepted but uncertain start, including a queued job.
             # Retain the reservation/mounts if either cancellation or its
             # verification is uncertain. Never expose the command/environment.
@@ -1033,7 +1062,9 @@ def unit_start(args, cfg):
                 save(args.lease_id, row)
             except (OSError, ValueError, subprocess.SubprocessError, Refused, TimeoutError):
                 pass
-            raise Refused('systemd could not confirm unit start; reservation retained; use unit-status or unit-stop') from None
+            audit('unit-start-failed', args.lease_id, {'name': spec['name'], 'spec_sha256': expected, **failure})
+            raise Refused('systemd could not confirm unit start; reservation retained; '
+                          'use unit-status or unit-stop; ' + json.dumps(failure)) from None
         entry['state'] = 'started'
         save(args.lease_id, row)
         return {'lease_id': args.lease_id, **entry}

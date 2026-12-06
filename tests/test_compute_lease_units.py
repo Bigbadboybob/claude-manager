@@ -620,7 +620,22 @@ def test_systemd_start_failure_does_not_echo_environment(context, monkeypatch):
     monkeypatch.setattr(node, 'run', fail)
     with pytest.raises(node.Refused) as error: c.start()
     assert 'private-value' not in str(error.value)
+    assert 'private-value' not in node.LOG.read_text()
     assert node.load(LEASE)['units']
+
+
+def test_sanitized_systemd_diagnostics_are_bounded_and_never_include_values():
+    exc = subprocess.CalledProcessError(1, ['secret-command'], stderr=(
+        'Unknown assignment: Environment=SUPER_SECRET=hidden\n'
+        'Failed to parse EnvironmentFile=/root/credential=secret\n'
+        'Failed to start transient service unit: secret data follows\n' + 'hidden' * 2000))
+    result = node.sanitized_systemd_failure(exc)
+    assert result['exit_status'] == 1
+    assert 'Unknown assignment: Environment=<redacted>' in result['stderr']
+    assert 'Failed to parse EnvironmentFile=<redacted>' in result['stderr']
+    assert 'Failed to start transient service unit' in result['stderr']
+    assert all(value not in result['stderr'] for value in ('SUPER_SECRET', 'hidden', '/root/credential', 'secret data'))
+    assert len(result['stderr']) <= 2048
 
 
 def test_unpinned_lease_refuses_unit_cpu_override(context):
