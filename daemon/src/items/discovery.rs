@@ -43,7 +43,7 @@ pub(crate) fn call(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, method: &str, raw
 }
 
 fn factor(state: &str) -> f64 {
-    match state { "idle" | "awaiting_input" => 1.0, "working" => 0.8, "vacant" | "exited" => 0.0, _ => 0.3 }
+    match state { "idle" | "awaiting_input" | "reported" => 1.0, "working" => 0.8, "vacant" | "exited" => 0.0, _ => 0.3 }
 }
 
 fn live_rows(state: &Arc<Mutex<DaemonState>>, daemon: &str, rows: &mut [Value]) {
@@ -58,7 +58,13 @@ fn live_rows(state: &Arc<Mutex<DaemonState>>, daemon: &str, rows: &mut [Value]) 
         if local {
             if let Some(session) = state.sessions.get(uid) {
                 let current = crate::agent_state::current(session);
-                row["availability"] = json!({"state":current.state.as_str(), "seen":true, "source":"local_session"});
+                let state_name = if row["availability"]["state"] == "reported"
+                    && matches!(current.state.as_str(), "idle" | "awaiting_input") {
+                    "reported"
+                } else {
+                    current.state.as_str()
+                };
+                row["availability"] = json!({"state":state_name, "seen":true, "source":"local_session"});
             } else if !present {
                 row["availability"] = json!({"state":"unknown", "seen":false, "source":"local_missing"});
             }
@@ -150,7 +156,7 @@ fn rank(local: Option<(&Arc<Mutex<DaemonState>>, &str)>, mode: &str, intent: &st
         if mode != "directory" && score.proofs.is_empty() { continue; }
         if mode == "directory" && topic.is_some() && score.proofs.is_empty() { continue; }
         let state = row["availability"]["state"].as_str().unwrap_or("unknown");
-        if p.available && (row["main"].is_null() || !["idle", "working", "awaiting_input"].contains(&state)) { continue; }
+        if p.available && (row["main"].is_null() || !["idle", "working", "awaiting_input", "reported"].contains(&state)) { continue; }
         let base: f64 = score.buckets.values().sum();
         let availability = factor(state);
         let penalty = 1.0 / (1.0 + 0.25 * row["load"].as_f64().unwrap_or(0.0));

@@ -37,6 +37,54 @@ async def member_at(conn, pid, at, attribution=None, *, recorded_member_id=None)
              AND (ended_at IS NULL OR ended_at >= $2) ORDER BY started_at DESC LIMIT 1""", pid, at)
 
 
+async def member_at_time(conn, pid, at):
+    """Resolve a pid's historical member assignment, including assistants.
+
+    This is attribution evidence only; it is intentionally separate from the
+    current-role privacy checks in ``projection``.
+    """
+    if pid == "owner":
+        return "mem_owner"
+    main = await conn.fetchval(
+        """SELECT member_id FROM incarnations WHERE pid=$1 AND role='main'
+           AND started_at <= $2 AND (ended_at IS NULL OR ended_at >= $2)
+           ORDER BY started_at DESC LIMIT 1""", pid, at)
+    if main:
+        return main
+    events = await conn.fetch(
+        """SELECT type, subject_id, prev, new FROM org_events
+           WHERE type IN ('assistant_joined','assistant_reassigned','assistant_promoted',
+                          'close_assistant','assistant_killed')
+             AND (new->>'pid'=$1 OR prev->>'assistant'=$1 OR prev->>'pid'=$1)
+             AND at <= $2 ORDER BY at,id""", pid, at)
+    member = None
+    for event in events:
+        new = event["new"] or {}
+        if event["type"] in ("assistant_joined", "assistant_reassigned"):
+            member = new.get("member_id") or event["subject_id"]
+        elif event["type"] == "assistant_promoted":
+            member = new.get("member_id")
+        else:
+            member = None
+    if member:
+        return member
+    future = await conn.fetchrow(
+        """SELECT type, subject_id, prev FROM org_events
+           WHERE type IN ('assistant_joined','assistant_reassigned','assistant_promoted',
+                          'close_assistant','assistant_killed')
+             AND (new->>'pid'=$1 OR prev->>'assistant'=$1 OR prev->>'pid'=$1)
+             AND at > $2 ORDER BY at,id LIMIT 1""", pid, at)
+    if future:
+        if future["type"] == "assistant_reassigned":
+            return (future["prev"] or {}).get("member_id") or future["subject_id"]
+        if future["type"] != "assistant_joined":
+            return future["subject_id"]
+    return await conn.fetchval(
+        """SELECT member_id FROM org_session_facts
+           WHERE pid=$1 AND acting_as IN ('assistant','worker')
+             AND spawned_at <= $2""", pid, at)
+
+
 async def put(conn, *, key, role, member, kind, at, title, ref, weight=0,
               board=None, item=None, corrects=None):
     if not member:
@@ -57,9 +105,8 @@ async def commit_cursor(pool, repo, ref):
 
 
 async def commit_session_member(conn, uid, at):
-    matches = await conn.fetch(
-        """SELECT DISTINCT pid, member_id FROM incarnations WHERE session_uid=$1
-           AND started_at<=$2 AND (ended_at IS NULL OR ended_at>=$2)""", uid, at)
+    matches = await conn.fetch("""SELECT DISTINCT pid, member_id FROM incarnations
+           WHERE session_uid=$1 AND started_at<=$2 AND (ended_at IS NULL OR ended_at>=$2)""", uid, at)
     members = {r["member_id"] for r in matches}
     occupied_pids = {r["pid"] for r in matches}
     facts = await conn.fetch(
@@ -80,39 +127,44 @@ async def commit_session_member(conn, uid, at):
              AND NOT EXISTS(SELECT 1 FROM org_session_facts f WHERE f.pid=a.pid)
              AND (s.started_at IS NULL OR s.started_at<=$2)
              AND (s.exited_at IS NULL OR s.exited_at>=$2)""", uid, at)
-    facts = [*facts, *historical]
-    for fact in facts:
-        if fact["pid"] in occupied_pids:
+    # Facts and events may name the same pid; evaluate each host-qualified
+    # pid once so a reused session UID stays ambiguous.
+    fact_by_pid = {r["pid"]: r for r in facts}
+    for row in historical:
+        fact_by_pid.setdefault(row["pid"], row)
+    for pid, fact in fact_by_pid.items():
+        if pid in occupied_pids:
             continue
-        # Historical author attribution is separate from current private-read
-        # authority. Later closes/promotions must not erase earlier work.
-        previous = await conn.fetchrow(
-            """SELECT * FROM org_events WHERE type IN ('assistant_joined','assistant_reassigned',
-                   'assistant_promoted','close_assistant','assistant_killed')
-               AND (new->>'pid'=$1 OR prev->>'assistant'=$1) AND at<=$2
-               ORDER BY at DESC,id DESC LIMIT 1""", fact["pid"], at)
-        if previous:
-            member = None
-            if previous["type"] in ("assistant_joined", "assistant_reassigned"):
-                member = (previous["new"] or {}).get("member_id") or previous["subject_id"]
-        elif fact["member_id"]:
-            later = await conn.fetchrow(
-                """SELECT * FROM org_events WHERE type IN ('assistant_joined','assistant_reassigned',
-                       'assistant_promoted','close_assistant','assistant_killed')
-                   AND (new->>'pid'=$1 OR prev->>'assistant'=$1) AND at>$2
-                   ORDER BY at,id LIMIT 1""", fact["pid"], at)
-            if later:
-                member = None
-                if later["type"] == "assistant_reassigned":
-                    member = (later["prev"] or {}).get("member_id")
-                elif later["type"] != "assistant_joined":
-                    member = later["subject_id"]
+        events = await conn.fetch(
+            """SELECT type, subject_id, prev, new FROM org_events
+               WHERE type IN ('assistant_joined','assistant_reassigned','assistant_promoted',
+                              'close_assistant','assistant_killed')
+                 AND (new->>'pid'=$1 OR prev->>'assistant'=$1 OR prev->>'pid'=$1)
+                 AND at <= $2 ORDER BY at,id""", pid, at)
+        member = None
+        event_seen = bool(events)
+        for event in events:
+            new = event["new"] or {}
+            if event["type"] in ("assistant_joined", "assistant_reassigned"):
+                member = new.get("member_id") or event["subject_id"]
+            elif event["type"] == "assistant_promoted":
+                member = new.get("member_id")
             else:
-                member = fact["member_id"] if fact["acting_as"] in ("assistant", "worker") else None
-        else:
-            # Without retained lifetime/assignment facts, require an earlier
-            # assignment event; a future close alone cannot prove a start.
-            member = None
+                member = None
+        if not event_seen:
+            future = await conn.fetchrow(
+                """SELECT type, subject_id, prev FROM org_events
+                   WHERE type IN ('assistant_joined','assistant_reassigned','assistant_promoted',
+                                  'close_assistant','assistant_killed')
+                     AND (new->>'pid'=$1 OR prev->>'assistant'=$1 OR prev->>'pid'=$1)
+                     AND at > $2 ORDER BY at,id LIMIT 1""", pid, at)
+            if future:
+                if future["type"] == "assistant_reassigned":
+                    member = (future["prev"] or {}).get("member_id") or future["subject_id"]
+                elif future["type"] != "assistant_joined":
+                    member = future["subject_id"]
+            elif fact["member_id"] and fact["acting_as"] in ("assistant", "worker"):
+                member = fact["member_id"]
         if member:
             members.add(member)
     return next(iter(members)) if len(members) == 1 else None

@@ -308,8 +308,11 @@ def member_summary(member: dict | None) -> dict | None:
         "manager_handle", "primary_team_id")}
 
 
-async def _members(conn, where: str = "", *args) -> list[dict]:
-    rows = await conn.fetch(f"{_MEMBER_SELECT} {where} ORDER BY m.created_at, m.id", *args)
+async def _members(conn, where: str = "", *args, limit: int | None = None) -> list[dict]:
+    sql = f"{_MEMBER_SELECT} {where} ORDER BY m.created_at, m.id"
+    if limit is not None:
+        sql += f" LIMIT {int(limit)}"
+    rows = await conn.fetch(sql, *args)
     return [_shape_member(r) for r in rows]
 
 
@@ -351,8 +354,11 @@ def _shape_team(row) -> dict:
     }
 
 
-async def _teams(conn, where: str = "", *args) -> list[dict]:
-    rows = await conn.fetch(f"{_TEAM_SELECT} {where} ORDER BY i.created_at, i.slug", *args)
+async def _teams(conn, where: str = "", *args, limit: int | None = None) -> list[dict]:
+    sql = f"{_TEAM_SELECT} {where} ORDER BY i.created_at, i.slug"
+    if limit is not None:
+        sql += f" LIMIT {int(limit)}"
+    rows = await conn.fetch(sql, *args)
     return [_shape_team(r) for r in rows]
 
 

@@ -803,6 +803,11 @@ fn execute_with_freshness(
                     item["member"] = member_id.map(Value::String).unwrap_or_else(|| member["id"].clone());
                     item["title"] = if member["title"].is_string() { json!({"untrusted_text":member["title"]}) } else { Value::Null };
                     item["team"] = member["primary_team_id"].clone();
+                    if let Some(doing) = member.get("doing_now").filter(|v| !v.is_null()) {
+                        item["doing_now"] = doing.clone();
+                    } else if let Some(focus) = member.get("focus").filter(|v| !v.is_null()) {
+                        item["doing_now"] = focus.clone();
+                    }
                     item["org_source"] = json!("local_cache");
                 }
                 items.retain(|v| {
@@ -1275,7 +1280,8 @@ mod tests {
         let state = setup(root.path());
         crate::items::org::reset_cache_for_test();
         crate::items::org::absorb_reply(&json!({"org":{"members":{"a":{
-            "id":"mem_a","title":"Lead title","primary_team_id":"team_a","acting_as":"main"
+            "id":"mem_a","title":"Lead title","primary_team_id":"team_a","acting_as":"main",
+            "doing_now":[{"title":{"untrusted_text":"Current parser work"}}]
         }}}}), 1_700_000_000.0);
         {
             let mut s = state.lock().unwrap();
@@ -1300,6 +1306,7 @@ mod tests {
         assert_eq!(a["member"], "mem_a");
         assert_eq!(a["title"], json!({"untrusted_text":"Lead title"}));
         assert_eq!(a["team"], "team_a");
+        assert_eq!(a["doing_now"][0]["title"], json!({"untrusted_text":"Current parser work"}));
         crate::items::org::reset_cache_for_test();
         let refusal = call(&state, "sh", "open", json!({})).unwrap_err();
         assert!(refusal.message.contains("bash is a shell"));
