@@ -204,6 +204,12 @@ struct Receipt {
     alert_reason: Option<String>,
     #[serde(default)]
     alert_id: Option<String>,
+    /// The stop itself can follow the attempted turn (budget exhausted on the
+    /// fork's next failure). Keep that boundary separate from write identity.
+    #[serde(default)]
+    stopped_at: Option<f64>,
+    #[serde(default)]
+    stopped_turn: Option<(String, u64)>,
     #[serde(default)]
     current_model: Option<String>,
     #[serde(default)]
@@ -275,6 +281,7 @@ fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
             if !matches!(receipt.version, 1..=6) || !receipt.claimed_at.is_finite()
                 || receipt.attempts > 3 || (receipt.attempts == 0 && receipt.version < 6)
                 || receipt.failure_at.is_some_and(|at| !at.is_finite())
+                || receipt.stopped_at.is_some_and(|at| !at.is_finite())
                 || receipt.capacity_failures.iter().any(|f| !f.failure_at.is_finite())
                 || receipt.capacity_window_counted_failures.iter().any(|at| !at.is_finite())
             {
@@ -288,6 +295,16 @@ fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
                 receipt.attempts -= 1;
                 receipt.cancel_count = 1;
                 receipt.cancel_cause = Some(CancelCause::LegacyUnknown);
+            }
+            if receipt.phase == "stopped" && receipt.stopped_at.is_none() {
+                // Legacy receipts name the attempted turn, not necessarily the
+                // later failure that exhausted the budget. Their durable write
+                // time fences off that failure without requiring an observed
+                // successful turn between the stop and a later error.
+                receipt.stopped_at = Some(path.metadata()?.modified()?
+                    .duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)?
+                    .as_secs_f64().max(receipt.claimed_at)
+                    .max(receipt.failure_at.unwrap_or(receipt.claimed_at)));
             }
             Ok(Some(receipt))
         }
@@ -304,6 +321,7 @@ fn save(path: &Path, receipt: &Receipt) -> std::io::Result<()> {
 pub(crate) fn status(base: &Path, uid: &str) -> Option<serde_json::Value> {
     let receipt = load(&receipt_path(base, uid)?).ok()??;
     Some(serde_json::json!({"phase": receipt.phase, "attempts": receipt.attempts,
+        "stopped_at":receipt.stopped_at, "stopped_turn":receipt.stopped_turn,
         "cancel_count":receipt.cancel_count, "cancel_cause":receipt.cancel_cause,
         "reason": receipt.reason, "error_kind": receipt.error_kind,
         "current_model":receipt.current_model, "starting_model":receipt.starting_model,
@@ -317,12 +335,23 @@ pub(crate) fn status(base: &Path, uid: &str) -> Option<serde_json::Value> {
         "model_changes":receipt.model_changes}))
 }
 
-/// Only a completed, post-attempt turn rearms the episode. Another failure can
-/// spend a remaining capacity attempt, but cannot reset its budget.
+/// An observed completed, post-attempt turn rearms the episode. An active
+/// episode's next failure spends its remaining capacity budget; stopped
+/// episodes additionally use their durable stop boundary below.
 fn successful_since(agent: &AgentState, receipt: &Receipt) -> bool {
     agent.source == Source::Relay
         && agent.last_turn.status == Some(TurnStatus::Completed)
         && agent.last_turn.ended_at.is_some_and(|at| at > receipt.claimed_at)
+}
+
+fn failure_after_stop(target: &Target, receipt: &Receipt) -> bool {
+    let agent = &target.agent;
+    receipt.phase == "stopped" && receipt.reason == Reason::Capacity
+        && receipt.stopped_turn.as_ref().is_none_or(|(transcript, turn)|
+            *transcript != target.transcript || *turn != agent.turn_seq)
+        && failed_boundary(agent) && receipt.stopped_at.is_some_and(|stopped|
+            agent.last_turn.ended_at.is_some_and(|at| at > stopped.max(receipt.claimed_at)
+                .max(receipt.failure_at.unwrap_or(receipt.claimed_at))))
 }
 
 /// Older live relays expose only `other`/`serverOverloaded`. For those,
@@ -473,6 +502,10 @@ fn stop_and_alert(target: &Target, receipt: &mut Receipt, why: &str) -> std::io:
     if receipt.alert_reason.is_none() {
         receipt.phase = "stopped".into();
         receipt.alert_reason = Some(why.into());
+        receipt.stopped_at = Some(crate::agent_state::unix_now().max(receipt.claimed_at)
+            .max(receipt.failure_at.unwrap_or(receipt.claimed_at))
+            .max(target.agent.last_turn.ended_at.unwrap_or(receipt.claimed_at)));
+        receipt.stopped_turn = Some((target.transcript.clone(), target.agent.turn_seq));
         save(&target.receipt, receipt)?;
         eprintln!("cm-daemon: Codex recovery {} stopped after {} attempts: {why}", target.uid, receipt.attempts);
     }
@@ -481,7 +514,7 @@ fn stop_and_alert(target: &Target, receipt: &mut Receipt, why: &str) -> std::io:
     let st = state.lock().unwrap_or_else(|p| p.into_inner());
     if st.restarting { return Ok(()); }
     let message = format!(
-        "Codex recovery stopped for {} (uid {}): provider capacity refusal ({}) after {} native /fork attempts. {}. Automatic recovery is held until a later successful completed turn.",
+        "Codex recovery stopped for {} (uid {}): provider capacity refusal ({}) after {} native /fork attempts. {}. Automatic recovery is held for this failure; a later completed turn or a new failed turn can rearm capacity recovery.",
         target.label, target.uid, receipt.error_kind.as_deref().unwrap_or("provider capacity refusal"),
         receipt.attempts, receipt.alert_reason.as_deref().unwrap_or(why));
     let history = receipt.model_changes.iter().map(|c|format!("{} → {}",c.from,c.to)).collect::<Vec<_>>().join(", ");
@@ -653,8 +686,11 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
             receipt.phase = "resume_queued".into();
             save(&target.receipt, &receipt)?;
         }
-        if successful_since(&target.agent, &receipt) {
-            // Persist rearming before a later failure; preserve the receipt.
+        let later_stopped_failure = failure_after_stop(&target, &receipt);
+        if successful_since(&target.agent, &receipt) || later_stopped_failure {
+            // Successful boundaries can pass before a brain deploy or between
+            // snapshots. A failure newer than the durable stop is a fresh
+            // episode too; an uncertain in-flight write never takes this path.
             if receipt.phase != "rearmed" {
                 if let (Some(state), Some(id)) = (target.state.upgrade(), receipt.alert_id.as_deref()) {
                     let st = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -662,6 +698,9 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
                 }
                 receipt.phase = "rearmed".into();
                 save(&target.receipt, &receipt)?;
+                if later_stopped_failure {
+                    eprintln!("cm-daemon: Codex recovery {} rearmed for a failed turn newer than the stopped episode (turn {})", target.uid, target.agent.turn_seq);
+                }
             }
         }
         model_changes = receipt.model_changes.clone();
@@ -868,6 +907,7 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         cancel_count:cancelled.map_or(0, |r| r.cancel_count),
         cancel_cause:cancelled.and_then(|r| r.cancel_cause),
         failure_at: target.agent.last_turn.ended_at, alert_reason: None, alert_id: None,
+        stopped_at: None, stopped_turn: None,
         model_request_id:requested_model.as_ref().map(|_|format!("capacity-{}-{}",target.uid,(now*1e6) as u64)),
         requested_model, model_phase:model_phase.into(), current_model:target.model.clone(),
         starting_model:target.starting_model.clone(), prior_model_source:target.model_source.clone(),
@@ -2159,6 +2199,145 @@ mod tests {
             step(restart).unwrap();
             assert!(writes.lock().unwrap().is_empty());
             assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_stopped_episode_does_not_block_a_later_failed_turn() {
+        let d = tempfile::tempdir().unwrap();
+        let now = crate::agent_state::unix_now();
+        let path = d.path().join("receipt.json");
+        let mut old = capacity_receipt("stopped", 3, now - 3600.0);
+        old.version = 5;
+        old.turn_seq = 7;
+        old.relay_turn_seq = Some(7);
+        old.alert_reason = Some("attempt budget exhausted; the session errored again".into());
+        save(&path, &old).unwrap();
+        // The old brain stopped on a subsequent failure, then turns 8–14
+        // completed before this brain observed turn 16's new capacity error.
+        std::fs::File::options().write(true).open(&path).unwrap().set_times(
+            std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs_f64(now - 3500.0)),
+        ).unwrap();
+        let (mut target, writes) = capacity_fixture(d.path(), "legacy-stopped-new-failure");
+        {
+            let cell = target.input.test_agent_state();
+            let mut cell = cell.lock().unwrap();
+            cell.inputs.turn_seq = 16;
+            cell.inputs.relay.as_mut().unwrap().turn_seq = 16;
+            target.agent = cell.recompute(now);
+            target.relay_turn_seq = Some(16);
+        }
+        step(target).unwrap();
+        let receipt = settled(d.path());
+        assert_eq!(receipt.phase, "submitted", "a later failure must start a fresh episode");
+        assert_eq!(receipt.attempts, 1);
+        assert_eq!(receipt.turn_seq, 16);
+        assert_eq!(writes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stopped_episode_stays_terminal_on_the_failure_that_exhausted_it() {
+        let d = tempfile::tempdir().unwrap();
+        let uid = "stopped-same-failure";
+        let now = crate::agent_state::unix_now();
+        let failure = now - 2.0;
+        // The last attempt was on a previous turn; stopping must fence the
+        // subsequent failure too, rather than resetting on every later tick.
+        save(&d.path().join("receipt.json"), &capacity_receipt("resume_queued", 3, now - 60.0)).unwrap();
+        let (mut target, writes) = capacity_fixture(d.path(), uid);
+        failure_at(&mut target, failure);
+        step_at(target, now).unwrap();
+        assert!(writes.lock().unwrap().is_empty());
+        let stopped = load(&d.path().join("receipt.json")).unwrap().unwrap();
+        assert_eq!(stopped.phase, "stopped");
+        assert!(stopped.stopped_at.unwrap() >= failure);
+        for (offset, ended_at) in [(1.0, failure), (3600.0, failure),
+            (3601.0, stopped.stopped_at.unwrap() + 1.0)] {
+            let (mut target, writes) = capacity_fixture(d.path(), uid);
+            failure_at(&mut target, ended_at);
+            step_at(target, now + offset).unwrap();
+            assert!(writes.lock().unwrap().is_empty());
+            let receipt = load(&d.path().join("receipt.json")).unwrap().unwrap();
+            assert_eq!(receipt.phase, "stopped");
+            assert_eq!(receipt.attempts, 3);
+            assert_eq!(receipt.stopped_at, stopped.stopped_at);
+        }
+    }
+
+    #[test]
+    fn new_failure_after_stop_gets_fresh_backoff_and_budget_and_clears_its_alert() {
+        let d = tempfile::tempdir().unwrap();
+        let uid = "stopped-later-failure";
+        let now = crate::agent_state::unix_now();
+        let mut daemon = DaemonState::new();
+        daemon.daemon_sessions_path = Some(d.path().join("daemon-sessions.json"));
+        daemon.messaging_root = d.path().into();
+        let state = Arc::new(Mutex::new(daemon));
+        let mut old = capacity_receipt("resume_queued", 3, now - 3600.0);
+        let (mut target, _) = capacity_fixture(d.path(), uid);
+        target.state = Arc::downgrade(&state);
+        stop_and_alert(&target, &mut old, "attempt budget exhausted").unwrap();
+        let stopped_at = old.stopped_at.unwrap();
+        assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 1);
+        old.cancel_count = MAX_CANCELS_PER_FAILURE;
+        old.model_changes.push(ModelChange {
+            from:"gpt-6.1-sol".into(), to:"gpt-6.1-terra".into(), starting_model:"gpt-6.1-sol".into(),
+            prior_source:Some("explicit".into()), at:now - 100.0, attempt:2,
+            source_transcript:"source".into(), target_transcript:"fork".into(),
+        });
+        save(&target.receipt, &old).unwrap();
+        let failure = stopped_at + 10.0;
+        for offset in [0.0, 19.99, 20.0] {
+            let (mut target, writes) = capacity_fixture(d.path(), uid);
+            {
+                let cell = target.input.test_agent_state();
+                let mut cell = cell.lock().unwrap();
+                cell.inputs.turn_seq = target.agent.turn_seq + 1;
+                target.agent = cell.recompute(now);
+            }
+            target.state = Arc::downgrade(&state);
+            target.config = Config::default();
+            failure_at(&mut target, failure);
+            let input = target.input.clone();
+            step_at(target, failure + offset).unwrap();
+            assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
+            if offset < 20.0 {
+                assert!(writes.lock().unwrap().is_empty());
+                assert_eq!(load(&d.path().join("receipt.json")).unwrap().unwrap().phase, "rearmed");
+                let pending = input.test_agent_state().lock().unwrap().codex_recovery_pending.clone().unwrap();
+                assert_eq!(pending.until, failure + 20.0);
+                assert_eq!(pending.attempt, 1);
+            } else {
+                let receipt = submitted(d.path());
+                assert_eq!(receipt.attempts, 1);
+                assert_eq!(receipt.cancel_count, 0);
+                assert_eq!(receipt.model_changes.len(), 1, "rearming preserves confirmed downgrade history");
+                assert!(receipt.stopped_at.is_none());
+                assert_eq!(receipt.failure_at, Some(failure));
+                assert_eq!(writes.lock().unwrap().len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_stopped_receipt_keeps_the_original_stop_failure_terminal() {
+        let d = tempfile::tempdir().unwrap();
+        let uid = "legacy-stopped-same-failure";
+        let now = crate::agent_state::unix_now();
+        let path = d.path().join("receipt.json");
+        let mut old = capacity_receipt("stopped", 3, now - 60.0);
+        old.alert_reason = Some("attempt budget exhausted".into());
+        let mut value = serde_json::to_value(&old).unwrap();
+        value.as_object_mut().unwrap().remove("stopped_at");
+        std::fs::write(&path, value.to_string()).unwrap();
+        let boundary = load(&path).unwrap().unwrap().stopped_at.unwrap();
+        for _ in 0..2 {
+            let (mut target, writes) = capacity_fixture(d.path(), uid);
+            failure_at(&mut target, boundary - 1.0);
+            step_at(target, boundary + 3600.0).unwrap();
+            assert!(writes.lock().unwrap().is_empty());
+            assert_eq!(load(&path).unwrap().unwrap().phase, "stopped");
         }
     }
 
