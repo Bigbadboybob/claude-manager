@@ -5,8 +5,9 @@ Status: design draft, 2026-11-25 (Swarm-Coord); re-checked against main
 [one-session-hierarchy.md §9](one-session-hierarchy.md#9-after-this-tasks-become-board-items-only)
 and closes org-model close-out piece 5 (S7–S8,
 [org-model.md](org-model.md) §13). Step 1 is built (edc64458; lifecycle fixes
-in 53d0fcb7), and step 4 is implemented in shadow (see below). Steps 2, 3
-and 5 are not built yet; §7 has the remaining plan and its owner.
+in 53d0fcb7), step 2 is built (22db8e5c), and step 4 is implemented in shadow
+(see below). Steps 3 and 5 are not built yet; §7 has the remaining plan and
+its owner.
 
 ## 1. Where we are
 
@@ -106,6 +107,8 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    itself holds the item as owner, with its centrally resolved `member_id`
    also recorded (S8-Lead, 2026-12-06). Holds remain session-keyed until S6;
    the member's main session does not receive the assignment instead.
+
+   **Built in 22db8e5c (2026-12-06).**
 
    `place=False` opts out. No live parent item returns `item:null` without
    resolving or guessing a board. Missing descriptions and existing
