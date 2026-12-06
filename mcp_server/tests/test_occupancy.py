@@ -159,3 +159,38 @@ class OccupancyDb(unittest.IsolatedAsyncioTestCase):
             "actor": OWNER, "pid": "agent:d1:subject", "reason": "same uid"})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["member"]["main"]["occupancy_generation"], 1)
+
+    async def test_fresh_claim_has_generation_plus_one_and_predecessor(self):
+        response = await self.claim("fresh-main")
+        self.assertEqual(response.status_code, 200, response.text)
+        row = response.json()
+        self.assertEqual(row["occupancy_generation"], 2)
+        self.assertIsNotNone(row["predecessor"])
+
+    async def test_persistent_same_uid_does_not_bump_generation_or_add_row(self):
+        first = await self.claim("subject", generation=0)
+        self.assertEqual(first.status_code, 200, first.text)
+        second = await self.claim("subject", generation=0)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.json(), second.json())
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM incarnations WHERE pid='agent:d1:subject'"), 1)
+
+    async def test_dead_persistent_respawn_replaces_main_with_predecessor(self):
+        response = await self.claim("respawned")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["occupancy_generation"], 2)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM incarnations WHERE member_id='mem_subject' AND role='main' AND ended_at IS NULL"), 1)
+
+    async def test_lost_cas_never_accepts_a_second_main(self):
+        first, second = await asyncio.gather(self.claim("winner"), self.claim("loser", daemon="d2"))
+        self.assertEqual(sorted((first.status_code, second.status_code)), [200, 409])
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM incarnations WHERE member_id='mem_subject' AND role='main' AND ended_at IS NULL"), 1)
+
+    def test_member_no_checkout_refusal_names_member_and_host(self):
+        self.assertEqual(
+            occupancy.missing_checkout_message("lane", "sessions"),
+            "member 'lane' has no home or stream checkout on host 'sessions'; create its checkout on that host before filling the seat",
+        )

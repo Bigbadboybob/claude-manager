@@ -15,6 +15,11 @@ logger = logging.getLogger("cm.occupancy")
 BACKFILL = "050_occupancy_member_attribution"
 
 
+def missing_checkout_message(member: str, daemon: str) -> str:
+    return (f"member '{member}' has no home or stream checkout on host '{daemon}'; "
+            "create its checkout on that host before filling the seat")
+
+
 def wire(row, member):
     return {"member_id": row["member_id"], "handle": member["handle"], "kind": member["kind"],
             "occupancy_id": row["id"], "occupancy_generation": row["occupancy_generation"],
