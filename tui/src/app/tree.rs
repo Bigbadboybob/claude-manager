@@ -695,6 +695,63 @@ impl App {
         }
     }
 
+    /// Fold the selected header, or a session's nearest foldable container.
+    /// Resolve parents from the displayed workspace graph, not task ancestry.
+    /// Moving to the header before collapsing also prevents reveal_cursor from
+    /// immediately reopening a container around a now-hidden session.
+    pub(super) fn toggle_sidebar_fold(&mut self) -> bool {
+        let previous = self.cursor.clone();
+        let previous_session = self.cursor_session_uid();
+        if let Cursor::Session(wi, si) = self.cursor {
+            let target = if self.tree_view() {
+                let tree = self.task_tree_unfolded();
+                let row = tree.rows.get(&VisualItem::Session(wi, si))
+                    .or_else(|| tree.rows.get(&VisualItem::ContinuousTeamSession(wi, si)));
+                let workspace = tree.foldable.contains(&wi).then_some(Cursor::Workspace(wi));
+                let enclosing = row.into_iter().flat_map(|r| r.cells.iter().rev()).find_map(|node| match node {
+                    Node::Workspace(parent) if tree.foldable.contains(parent) => Some(Cursor::Workspace(*parent)),
+                    Node::Division(key) => Some(Cursor::Division(key.clone())),
+                    Node::Group(key) => Some(Cursor::Org(key.clone())),
+                    _ => None,
+                });
+                workspace.or(enclosing).or_else(|| {
+                    tree.row_sections.get(&VisualItem::Session(wi, si))
+                        .or_else(|| tree.row_sections.get(&VisualItem::ContinuousTeamSession(wi, si)))
+                        .filter(|id| self.section_by_id(id).is_some())
+                        .map(|id| Cursor::Section(id.clone()))
+                })
+            } else if self.team_view_shown() {
+                let rows = self.visual_items_team_unfolded();
+                rows.iter().position(|r| *r == VisualItem::Session(wi, si)).and_then(|at| {
+                    rows[..at].iter().rev().find_map(|r| match r {
+                        VisualItem::OrgHeader { key, .. } => Some(Cursor::Org(key.clone())),
+                        _ => None,
+                    })
+                })
+            } else {
+                None
+            };
+            let Some(target) = target else { return false; };
+            self.cursor = target;
+        }
+        let mut changed = self.toggle_backtest_fold() || self.toggle_tree_fold() || self.toggle_section_fold();
+        // A singleton backtest has no fleet; its container is the whole group.
+        if !changed && matches!(self.cursor, Cursor::Backtest(BacktestCursor::Run(_))) {
+            self.cursor = Cursor::Backtest(BacktestCursor::Group);
+            changed = self.toggle_backtest_fold();
+        }
+        if changed {
+            // A filtered-out header cannot hold the selection after collapse.
+            if self.sidebar_filter.is_some() && self.sidebar_cursor_index(&self.visual_items()).is_none() {
+                self.sidebar_filter = None;
+            }
+            self.note_session_focus_change(previous_session);
+        } else {
+            self.cursor = previous;
+        }
+        changed
+    }
+
     /// Space/Enter on a workspace (Task sub-view), division or Team header:
     /// fold or unfold it. A workspace without nested blocks has nothing to
     /// fold.
