@@ -141,7 +141,7 @@ def test_start_seals_script_clips_runtime_and_records_no_environment(context):
                  'UnsetEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS',
                  'InaccessiblePaths=-/run/user -/var/lib/lxd/unix.socket -/var/snap/lxd/common/lxd/unix.socket',
                  'PrivateUsers=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=',
-                 'ProtectSystem=strict', 'ProtectHome=yes', 'JobTimeoutSec=20s',
+                 'ProtectSystem=strict', 'ProtectHome=yes',
                  'TimeoutStartSec=20s', 'TimeoutStopSec=10s'):
         assert '--property=' + prop in argv
     assert any(arg.startswith('--property=StandardOutput=append:' + str(node.UNIT_STATE)) for arg in argv)
@@ -628,11 +628,13 @@ def test_sanitized_systemd_diagnostics_are_bounded_and_never_include_values():
     exc = subprocess.CalledProcessError(1, ['secret-command'], stderr=(
         'Unknown assignment: Environment=SUPER_SECRET=hidden\n'
         'Failed to parse EnvironmentFile=/root/credential=secret\n'
+        'Failed to start transient service unit: Cannot set property JobTimeoutUSec, or unknown property.\n'
         'Failed to start transient service unit: secret data follows\n' + 'hidden' * 2000))
     result = node.sanitized_systemd_failure(exc)
     assert result['exit_status'] == 1
     assert 'Unknown assignment: Environment=<redacted>' in result['stderr']
     assert 'Failed to parse EnvironmentFile=<redacted>' in result['stderr']
+    assert 'Cannot set property JobTimeoutUSec' in result['stderr']
     assert 'Failed to start transient service unit' in result['stderr']
     assert all(value not in result['stderr'] for value in ('SUPER_SECRET', 'hidden', '/root/credential', 'secret data'))
     assert len(result['stderr']) <= 2048
@@ -945,6 +947,7 @@ def test_uncertain_start_cancels_and_retains_reservation(context, monkeypatch, v
     def systemd(*args, **kwargs):
         calls.append(args)
         if args[0] == '/usr/bin/systemd-run':
+            assert kwargs['timeout'] <= 20
             raise subprocess.TimeoutExpired(args, 30)
         if args[:2] == ('/usr/bin/systemctl', 'stop'):
             return ''

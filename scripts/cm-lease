@@ -51,6 +51,7 @@ UNIT_MAX_LEASE_STAGE_BYTES = 256 * 1024 ** 2
 UNIT_MAX_TAR_ENTRIES = 10000
 UNIT_MAX_TAR_DEPTH = 32
 UNIT_START_TIMEOUT = 120
+UNIT_SERVICE_START_TIMEOUT = 20
 UNIT_HELPER_MEMORY = 512 * 1024 ** 2
 UNIT_HELPER_TASKS = 32
 # Deliberate fail-closed guard until the root integration gate passes.
@@ -824,7 +825,18 @@ def sanitized_systemd_failure(exc):
         return {'exit_status': None, 'stderr': 'systemd-run could not be executed'}
     raw = exc.stderr if isinstance(exc.stderr, str) else ''
     lines = []
+    transient_properties = {'JobTimeoutUSec', 'TimeoutStartUSec', 'TimeoutStopUSec', 'RuntimeMaxUSec',
+                            'PrivateUsers', 'BindPaths', 'BindReadOnlyPaths', 'TemporaryFileSystem',
+                            'ReadWritePaths', 'InaccessiblePaths', 'NoNewPrivileges', 'RestrictSUIDSGID',
+                            'ProtectSystem', 'ProtectHome', 'ProtectKernelTunables', 'ProtectKernelModules',
+                            'ProtectClock', 'PrivateDevices', 'CapabilityBoundingSet', 'AmbientCapabilities',
+                            'Environment', 'EnvironmentFiles', 'UnsetEnvironment', 'AllowedCPUs',
+                            'MemoryMax', 'MemorySwapMax', 'Nice', 'DelegateControllers', 'KillMode'}
     for line in raw.splitlines()[:32]:
+        match = re.search(r'Cannot set property\s+([A-Za-z][A-Za-z0-9]+)', line)
+        if match and match.group(1) in transient_properties:
+            lines.append('Cannot set property ' + match.group(1))
+            continue
         match = re.search(r'Unknown assignment:\s*([A-Za-z][A-Za-z0-9]+)\s*=', line)
         if match:
             lines.append('Unknown assignment: ' + match.group(1) + '=<redacted>')
@@ -998,14 +1010,14 @@ def unit_start(args, cfg):
         runtime = min(spec['runtime_max_seconds'], row['expires'] - int(time.time()) - 60)
         if runtime <= 0:
             raise Refused('lease expires too soon to start a unit')
-        if deadline - time.monotonic() <= UNIT_IO_TIMEOUT + UNIT_STOP_TIMEOUT:
+        if deadline - time.monotonic() <= UNIT_SERVICE_START_TIMEOUT + UNIT_STOP_TIMEOUT:
             raise Refused('unit start exceeded its preparation budget')
         props = [f'RuntimeMaxSec={runtime}', 'Type=exec', 'KillMode=control-group', 'MemorySwapMax=0',
                  'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes',
                  'PrivateUsers=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=',
                  'ProtectSystem=strict', 'ProtectHome=yes', 'PrivateDevices=yes',
                  'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectClock=yes',
-                 'JobTimeoutSec=20s', 'TimeoutStartSec=20s', 'TimeoutStopSec=10s',
+                 'TimeoutStartSec=20s', 'TimeoutStopSec=10s',
                  'UnsetEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS',
                  'InaccessiblePaths=-/run/user -/var/lib/lxd/unix.socket -/var/snap/lxd/common/lxd/unix.socket',
                  'WorkingDirectory=' + spec['working_directory'],
@@ -1039,7 +1051,8 @@ def unit_start(args, cfg):
             run('/usr/bin/systemd-run', '--quiet', '--unit=' + name, '--slice=' + row['slice'],
                 '--uid=' + enabled['user'], '--gid=' + str(account.pw_gid),
                 *['--property=' + prop for prop in props], '--', str(copy_path),
-                *[arg.replace('$', '$$') for arg in spec.get('args', [])], timeout=min(UNIT_IO_TIMEOUT, deadline - time.monotonic()))
+                *[arg.replace('$', '$$') for arg in spec.get('args', [])],
+                timeout=min(UNIT_SERVICE_START_TIMEOUT, deadline - time.monotonic()))
         except (OSError, subprocess.SubprocessError) as exc:
             failure = sanitized_systemd_failure(exc)
             # Cancel an accepted but uncertain start, including a queued job.

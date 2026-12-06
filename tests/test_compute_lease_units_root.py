@@ -199,6 +199,7 @@ other = %r
 peer = %r
 runtime = %r
 lxd = %r
+lxd_identity = %r
 outside_unit = %r
 result = {}
 status = Path('/proc/self/status').read_text()
@@ -230,7 +231,10 @@ for link in ('root', 'cwd', 'fd/1'):
 try:
     s = socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect(lxd); s.close(); result['lxd_denied'] = False
 except OSError: result['lxd_denied'] = True
-result['lxd_hidden'] = not Path(lxd).exists()
+try:
+    info = os.stat(lxd, follow_symlinks=False)
+    result['lxd_masked'] = [info.st_dev, info.st_ino] != lxd_identity
+except OSError: result['lxd_masked'] = True
 def blocked(path):
     try:
         with open(path, 'a') as f: f.write('BAD')
@@ -246,7 +250,8 @@ result['child_pid'] = subprocess.Popen(['/bin/sleep', '600']).pid
 print(json.dumps(result), flush=True)
 while True: time.sleep(1)
 ''' % (str(self.trap), self.admin.pid, self.unit_peer.pid,
-       '/run/user/' + str(self.account.pw_uid), str(self.lxd_path), outside_unit))
+       '/run/user/' + str(self.account.pw_uid), str(self.lxd_path),
+       [self.lxd_path.stat().st_dev, self.lxd_path.stat().st_ino], outside_unit))
         os.chown(source, self.lease_user.pw_uid, self.lease_user.pw_gid)
         import hashlib
         cwd = rundir / 'cwd' if race else rundir
@@ -318,7 +323,7 @@ while True: time.sleep(1)
     def test_denials_limits_and_release(self):
         ident, _row, cpus, stdout, result = self.start(600, 'profile')
         probes = self.wait_output(ident, stdout)
-        for key in ('sudo_denied', 'env_unset', 'runtime_absent', 'user_manager_denied', 'proc_denied', 'lxd_denied', 'lxd_hidden',
+        for key in ('sudo_denied', 'env_unset', 'runtime_absent', 'user_manager_denied', 'proc_denied', 'lxd_denied', 'lxd_masked',
                     'peer_root_denied', 'peer_cwd_denied', 'peer_fd_1_denied',
                     'absolute_write_denied', 'relative_write_denied', 'output_root_write_denied'):
             self.assertTrue(probes[key], key)
@@ -329,12 +334,11 @@ while True: time.sleep(1)
         self.assertEqual(probes['memory_delegate'], 'ok')
         self.assertEqual(self.trap.read_text(), 'outside must stay unchanged\n')
         props = cmd('/usr/bin/systemctl', 'show', result['unit'], '--property=Slice',
-                    '--property=MemoryMax', '--property=ControlGroup', '--property=JobTimeoutUSec',
+                    '--property=MemoryMax', '--property=ControlGroup',
                     '--property=TimeoutStartUSec', '--property=TimeoutStopUSec').stdout
         self.assertIn('Slice=' + node.unit(ident), props)
         self.assertIn('MemoryMax=536870912', props)
         self.assertIn(node.unit(ident), props)
-        self.assertIn('JobTimeoutUSec=20s', props)
         self.assertIn('TimeoutStartUSec=20s', props)
         self.assertIn('TimeoutStopUSec=10s', props)
         # The response pipe is deliberately left undrained; the node lock must
