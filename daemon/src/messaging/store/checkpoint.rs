@@ -405,6 +405,7 @@ impl Store {
                 self.member_channels = continuity.member_channels;
                 self.member_channel_sources = continuity.member_channel_sources;
                 self.events = events;
+                self.attestations = AttestationIndex::rebuild(&self.events, &self.event_index);
                 self.checkpoint_prefix = Some(position);
                 self.open_report = format!(
                     "checkpoint=hit prefix={position} bytes={bytes} load={:.3}s",
