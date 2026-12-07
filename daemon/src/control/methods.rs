@@ -674,10 +674,12 @@ enum OccupancySpawn<'a> {
 thread_local! {
     static OCCUPANCY_SPAWN_HOOKS: std::cell::RefCell<std::collections::HashMap<&'static str, Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    static OCCUPANCY_EXIT_DELAY: std::cell::RefCell<Option<Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) };
+    static OCCUPANCY_REGISTER_OBSERVER: std::cell::RefCell<Option<Box<dyn Fn(&str,libc::pid_t)>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-fn occupancy_spawn_hook(stage: &'static str) {
+pub(crate) fn occupancy_spawn_hook(stage: &'static str) {
     let hook = OCCUPANCY_SPAWN_HOOKS.with(|hooks| hooks.borrow_mut().remove(stage));
     if let Some(hook) = hook { hook(); }
 }
@@ -1411,8 +1413,12 @@ fn start_session_with_origin(
     // mitigation in the 10e plan).
     let state_for_cleanup = Arc::clone(state_arc);
     let uid_for_cleanup = session_uid.clone();
+    #[cfg(test)]
+    let exit_delay=OCCUPANCY_EXIT_DELAY.with(|delay|delay.borrow_mut().take());
     let on_exit: Box<dyn FnOnce(&DaemonExitStatus) + Send + 'static> =
         Box::new(move |_status: &DaemonExitStatus| {
+            #[cfg(test)]
+            if let Some(delay)=exit_delay {delay.wait();}
             let mut s = state_for_cleanup
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1567,7 +1573,13 @@ fn start_session_with_origin(
         "continuous_task_id": p.continuous_task_id,
         "task_id": p.task_id,
     });
+    #[cfg(test)]
+    let registered_pid=state.sessions[&session_uid].pid;
     drop(state);
+    #[cfg(test)]
+    OCCUPANCY_REGISTER_OBSERVER.with(|observer| {
+        if let Some(observer)=observer.borrow().as_ref() {observer(&session_uid,registered_pid);}
+    });
     // Holder-split (S4/C9): authorize reaping + this generation's
     // event delivery — AFTER the insert above is visible (the
     // ordering invariant: an exit event can only fire post-arm, and
@@ -14750,6 +14762,8 @@ pub fn trigger(
 
             // The process now exists, so the guard can safely disarm.  A
             // stage or spawn failure above leaves it armed and compensates.
+            #[cfg(test)]
+            occupancy_spawn_hook("continuous_before_commit");
             if let Some(mut guard)=claim_guard.take() {
                 let _ = guard.commit(json!({"session_uid":session_uid}))?;
             }

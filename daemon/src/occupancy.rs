@@ -205,6 +205,8 @@ fn stop_spawned(state: &Arc<Mutex<DaemonState>>, uid: &str) -> Result<()> {
     loop {
         if !state.lock().unwrap_or_else(|p|p.into_inner()).sessions.contains_key(uid) { return Ok(()); }
         if std::time::Instant::now() >= until {
+            #[cfg(test)]
+            crate::control::methods::occupancy_spawn_hook("stop_timeout");
             return Err((ErrorCode::Internal, "admitted process exit was not confirmed; central claim retained".into()));
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -250,6 +252,20 @@ pub(crate) fn attach_claim(state: &Arc<Mutex<DaemonState>>, uid: &str, claim: &V
     persist(state)
 }
 
+fn acknowledge_release(state: &Arc<Mutex<DaemonState>>, uid: &str, claim: &Value) -> Result<()> {
+    {
+        let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
+        s.occupancy_launches.retain(|_,r| {
+            if r.uid==uid && r.claim.as_ref()==Some(claim) {
+                if r.kind=="release" {return false;}
+                r.release_pending=false;
+            }
+            true
+        });
+    }
+    persist(state)
+}
+
 /// Armed immediately after insertion, declared before the state guard so an
 /// unwind drops state first. It never releases a claim before confirmed exit.
 pub(crate) struct ProcessCleanup {
@@ -270,6 +286,8 @@ impl ProcessCleanup {
 impl Drop for ProcessCleanup {
     fn drop(&mut self) {
         if !self.armed {return;}
+        #[cfg(test)]
+        crate::control::methods::occupancy_spawn_hook("cleanup_retry");
         if let Err((_,message))=stop_spawned(&self.state,&self.uid) {
             eprintln!("cm occupancy {}: {message}",self.uid);
             let _=record_cleanup(&self.state,&self.uid,&self.request_id,self.claim.as_ref(),&message,false);
@@ -475,21 +493,7 @@ impl ClaimGuard {
         for _ in 0..3 {
             match self.release_claim() {
                 Ok(true) => {
-                    if let Some(admission) = &self.admission {
-                        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(record) = state.occupancy_launches.get_mut(&admission.record.uid)
-                            .filter(|r|r.claim.as_ref()==Some(&self.claim)) {
-                            record.release_pending = false;
-                        }
-                        drop(state);
-                        let _ = persist(&self.state);
-                    } else {
-                        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        let key = release_key(&self.request_id, &self.claim);
-                        state.occupancy_launches.remove(&key);
-                        drop(state);
-                        let _ = persist(&self.state);
-                    }
+                    let _=acknowledge_release(&self.state,&self.uid,&self.claim);
                     break;
                 }
                 Ok(false) | Err(_) => std::thread::yield_now(),
@@ -575,17 +579,7 @@ impl Admission {
         let reply=api.post("/org/occupancy/release",&body)?;
         let released=reply["released"].as_bool().unwrap_or(false);
         if released || reply.is_object() {
-            {
-                let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
-                if self.record.kind == "release" {
-                    // Include old C1 queue keys while never deleting a newer
-                    // compensation record for a re-admitted incarnation.
-                    s.occupancy_launches.retain(|_, r| !(r.kind == "release"
-                        && r.request_id == self.record.request_id && r.claim == self.record.claim));
-                } else if let Some(r)=s.occupancy_launches.get_mut(&self.record.uid)
-                    .filter(|r|r.claim==self.record.claim){r.release_pending=false;}
-            }
-            persist(state)?;
+            acknowledge_release(state,&self.record.uid,&claim)?;
         }
         Ok(released)
     }
