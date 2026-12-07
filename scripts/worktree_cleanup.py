@@ -6,8 +6,6 @@ import dataclasses
 import json
 import os
 from pathlib import Path
-import select
-import signal
 import subprocess
 import sys
 import time
@@ -36,144 +34,6 @@ def read_job(ident: str) -> dict:
 def write_job(job: dict) -> None:
     job['updated_at'] = time.time()
     lineage.atomic_json(job_path(job['id']), job)
-
-
-def process_start_ticks(pid: int) -> int:
-    # Field 2 is parenthesized and may contain spaces or parentheses.
-    stat = Path(f'/proc/{pid}/stat').read_text()
-    return int(stat.rsplit(')', 1)[1].split()[19])
-
-
-def legacy_worker_identity(pid: int, helper: Path, jobs: set[str] | None) -> tuple[str, int] | None:
-    """An exact helper argv + job receipt, never a process-name match."""
-    try:
-        proc = Path(f'/proc/{pid}')
-        argv = (proc / 'cmdline').read_bytes().split(b'\0')
-        if argv and argv[-1] == b'':
-            argv.pop()
-        if len(argv) != 4 or argv[2] != b'worker':
-            return None
-        if not Path(os.fsdecode(argv[1])).is_absolute() or Path(os.fsdecode(argv[1])).resolve() != helper:
-            return None
-        ident = os.fsdecode(argv[3])
-        try:
-            if str(uuid.UUID(ident)) != ident:
-                return None
-        except ValueError:
-            return None
-        if (jobs is not None and ident not in jobs) or not (proc / 'exe').resolve().name.startswith('python'):
-            return None
-        # spawn() always uses start_new_session=True. Reject PTY/session
-        # processes and ordinary shell descendants even with matching argv.
-        stat = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
-        if int(stat[3]) != pid or int(stat[4]) != 0:
-            return None
-        return ident, process_start_ticks(pid)
-    except (FileNotFoundError, ProcessLookupError):
-        return None
-
-
-def worker_lock_pids(path: Path) -> set[int]:
-    """Kernel owners and waiters of this exact job's flock inode."""
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return set()
-    wanted = (os.major(stat.st_dev), os.minor(stat.st_dev), stat.st_ino)
-    pids = set()
-    for line in Path('/proc/locks').read_text().splitlines():
-        fields = line.split()
-        if 'FLOCK' not in fields:
-            continue
-        i = fields.index('FLOCK')
-        try:
-            major, minor, inode = fields[i + 4].split(':')
-            if (int(major, 16), int(minor, 16), int(inode)) == wanted:
-                pids.add(int(fields[i + 3]))
-        except (ValueError, IndexError):
-            raise RuntimeError('cannot parse /proc/locks')
-    return pids
-
-
-def fence_legacy_workers() -> None:
-    """Stop old helpers before new jobs run, including workers blocked on flock.
-
-    Historic receipts have no pid. Recover their exact job-specific argv from
-    proc, record its pid/start time, then verify both again through a pidfd.
-    Current workers carry an extra argv marker and are never signalled here.
-    """
-    directory = home() / 'worktree-cleanup'
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with lineage.locked(directory / '.upgrade-fence.lock'):
-        jobs = {}
-        for path in directory.glob('*.json'):
-            try:
-                job = json.loads(path.read_text())
-                ident = str(uuid.UUID(path.stem))
-                if job.get('id') != ident:
-                    raise ValueError('receipt ID mismatch')
-                jobs[ident] = job
-            except (OSError, ValueError, KeyError) as exc:
-                raise RuntimeError(f'cannot verify cleanup receipt {path}: {exc}') from exc
-        helper = (home() / 'worktree-tools' / 'worktree_cleanup.py').resolve()
-        found = []
-        for entry in Path('/proc').iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                identity = legacy_worker_identity(int(entry.name), helper, None)
-            except PermissionError as exc:
-                try:
-                    owner = entry.stat().st_uid
-                except FileNotFoundError:
-                    continue
-                if owner == os.geteuid():
-                    raise RuntimeError(f'cannot inspect own process {entry.name}') from exc
-                continue
-            if identity:
-                if identity[0] not in jobs:
-                    raise RuntimeError(f'legacy cleanup worker {entry.name} has no job receipt; refusing cleanup')
-                found.append((int(entry.name), *identity))
-        superseded = set()
-        for pid, ident, start in found:
-            job = jobs[ident]
-            recorded_pid = job.get('worker_pid')
-            recorded_start = job.get('worker_start_ticks')
-            if recorded_pid == pid and recorded_start is not None and recorded_start != start:
-                raise RuntimeError(f'cleanup worker {pid} start time changed; refusing to signal')
-            if not (recorded_pid == pid and recorded_start == start):
-                if pid not in worker_lock_pids(job_path(ident).with_suffix('.worker-lock')):
-                    raise RuntimeError(f'cannot verify cleanup worker {pid} job lock; retry fence')
-            # Existing deployments did not persist either field. Store the
-            # recovered identity in the receipt before attempting termination.
-            with lineage.locked(job_path(ident).with_suffix('.request-lock')):
-                current = read_job(ident)
-                current['worker_pid'], current['worker_start_ticks'] = pid, start
-                write_job(current)
-            try:
-                fd = os.pidfd_open(pid)
-            except ProcessLookupError:
-                superseded.add(ident)
-                continue
-            try:
-                if legacy_worker_identity(pid, helper, {ident}) != (ident, start):
-                    raise RuntimeError(f'cleanup worker {pid} identity changed; refusing to signal')
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
-                poller = select.poll()
-                poller.register(fd, select.POLLIN)
-                if not poller.poll(5000):
-                    raise RuntimeError(f'cleanup worker {pid} did not terminate')
-            except ProcessLookupError:
-                pass
-            finally:
-                os.close(fd)
-            superseded.add(ident)
-        for ident, job in jobs.items():
-            if ident in superseded or (job.get('worker_protocol') != 2 and job.get('phase') in ('scanning', 'preview', 'queued', 'running')):
-                with lineage.locked(job_path(ident).with_suffix('.request-lock')):
-                    current = read_job(ident)
-                    current.update(phase='error', message='superseded by upgrade; re-run cleanup')
-                    write_job(current)
 
 
 def task_family(tasks: dict[str, reaper.TaskFacts], root: str | None) -> set[str]:
@@ -403,6 +263,7 @@ SETTLES_AFTER_CLOSING = {'live_session'}
 #: Preview verdicts that mean the checkout was never this job's to remove.
 #: A live process in one of these is somebody else's, so waiting is wrong.
 NOT_OURS = {'shared_with_another_task', 'primary_checkout', 'unknown_ownership'}
+KNOWN_TASK_STATUSES = {'draft', 'backlog', 'running', 'blocked', 'done', 'archived'}
 
 
 def daemon_rpc(method: str, params: dict, timeout: float = 15) -> dict:
@@ -423,15 +284,14 @@ def daemon_rpc(method: str, params: dict, timeout: float = 15) -> dict:
         return json.loads(reaper.recv_exact(sock, length))
 
 
-def family_sessions(family: set[str], workspace_path: Path | None = None) -> list[dict]:
+def family_sessions(family: set[str], workspace_id: str | None = None) -> list[dict]:
     response = daemon_rpc('list_sessions', {'include_shells': True})
     if not response.get('ok') or not isinstance(response.get('result'), list):
         raise RuntimeError('could not list sessions')
     return [row for row in response['result'] if isinstance(row, dict)
-            and (row.get('task_id') in family or (row.get('task_id') is None and workspace_path is not None
-                 and isinstance(row.get('workspace_id'), str) and bool(row['workspace_id'])
-                 and isinstance(row.get('worktree_path'), str)
-                 and Path(row['worktree_path']).resolve() == workspace_path.resolve()))
+            and ((workspace_id is None and row.get('task_id') in family)
+                 or (workspace_id is not None and row.get('workspace_id') == workspace_id
+                     and (row.get('task_id') is None or row.get('task_id') in family)))
             and row.get('state') != 'exited'
             and row.get('kind') != 'shell' and row.get('type') not in ('bash', 'shell')
             and not row.get('continuous_task_id') and not row.get('workflow_run_id')
@@ -445,13 +305,13 @@ def close_job_sessions(job: dict) -> list[str]:
     preview row is rechecked; an unfinished preview row needs explicit opt-in.
     """
     family = set(job.get('family') or ()) | job_roots(job)
-    workspace_path = Path(job['worktree_path']) if not job.get('mark_done') and job.get('worktree_path') else None
-    if not family and workspace_path is None:
+    workspace_id = job.get('workspace_id') if not job.get('mark_done') else None
+    if not family and not workspace_id:
         return []
     closed: list[str] = []
     try:
         ctx = base_context()
-        rows = family_sessions(family, workspace_path)
+        rows = family_sessions(family, workspace_id)
     except Exception as exc:  # noqa: BLE001 - never let this fail the job
         job.setdefault('warnings', []).append(f'could not list sessions to close: {exc}')
         return []
@@ -460,9 +320,12 @@ def close_job_sessions(job: dict) -> list[str]:
     approved = set(job.get('approved_unfinished_sessions', []))
     for row in rows:
         uid = row.get('session_uid')
+        if uid in job.get('protected_session_ids', []):
+            continue
         if row.get('task_id') is None:
             preview = next((item for item in job.get('closing_sessions', []) if item.get('session_uid') == uid), None)
-            if preview is None or preview.get('task_id') is not None or preview.get('workspace_id') != row.get('workspace_id'):
+            if (preview is None or preview.get('task_id') is not None or not workspace_id
+                    or row.get('workspace_id') != workspace_id or preview.get('workspace_id') != workspace_id):
                 continue
             try:
                 daemon_rpc('kill_session', {'session_uid': uid})
@@ -471,7 +334,7 @@ def close_job_sessions(job: dict) -> list[str]:
                 job.setdefault('warnings', []).append(f'could not close {uid}: {exc}')
             continue
         task = ctx.tasks.get(row['task_id'])
-        if not task:
+        if not task or task.status not in KNOWN_TASK_STATUSES:
             continue
         if not ((closing.get(uid) == row['task_id'] and task.status in reaper.TERMINAL_TASK_STATUSES)
                 or (uid in approved and unfinished.get(uid) == row['task_id'])):
@@ -482,6 +345,36 @@ def close_job_sessions(job: dict) -> list[str]:
         except Exception as exc:  # noqa: BLE001
             job.setdefault('warnings', []).append(f'could not close {uid}: {exc}')
     return closed
+
+
+def validate_local_sessions(job: dict, approved: list[str]) -> list[str]:
+    """Fresh host session and planning state immediately before TUI teardown."""
+    ctx = base_context()  # unavailable task or session state must fail closed
+    family = set(job.get('family') or ()) | job_roots(job)
+    workspace_id = job.get('workspace_id')
+    rows = family_sessions(family, workspace_id if not job.get('mark_done') else None)
+    closing = {row['session_uid']: row for row in job.get('closing_sessions', [])}
+    unfinished = {row['session_uid']: row for row in job.get('unfinished_sessions', [])}
+    allowed = []
+    for row in rows:
+        uid, task_id = row['session_uid'], row.get('task_id')
+        if row.get('workspace_id') != workspace_id:
+            continue
+        previous = closing.get(uid) or (unfinished.get(uid) if uid in approved else None)
+        if previous is None or previous.get('task_id') != task_id or previous.get('workspace_id') != workspace_id:
+            continue
+        if task_id is None:
+            if not job.get('mark_done') and uid in closing:
+                allowed.append(uid)
+            continue
+        task = ctx.tasks.get(task_id)
+        if task is None or task.status not in KNOWN_TASK_STATUSES:
+            continue
+        if (uid in approved and uid in unfinished) or (uid in closing and (
+                task.status in reaper.TERMINAL_TASK_STATUSES
+                or (job.get('mark_done') and task_id in job_roots(job)))):
+            allowed.append(uid)
+    return allowed
 
 
 def settles(reason: str, row: dict, closed_any: bool) -> bool:
@@ -540,7 +433,7 @@ def preview(job: dict) -> None:
     job['root_tasks'] = [dataclasses.asdict(ctx.tasks[tid]) for tid in sorted(roots) if tid in ctx.tasks]
     # The selected task is being completed by Alt+D; all other open family
     # sessions need an explicit, identity-bound approval.
-    sessions = family_sessions(family, root_path if not job.get('mark_done') else None)
+    sessions = family_sessions(family, job.get('workspace_id') if not job.get('mark_done') else None)
     job['unfinished_sessions'] = [
         {'session_uid': row['session_uid'], 'label': row.get('label') or row['session_uid'],
          'task_id': row['task_id'], 'workspace_id': row.get('workspace_id')}
@@ -569,7 +462,7 @@ def preview(job: dict) -> None:
             reason = check.reason
         planned.append({**row, 'owners': sorted(own), 'reason': reason})
     prefix = 'Workspace checkout already absent. ' if missing_root else ''
-    job.update(phase='preview', confirmation_protocol=1, family=sorted(family), candidates=planned, warnings=warnings,
+    job.update(phase='preview', confirmation_protocol=2, family=sorted(family), candidates=planned, warnings=warnings,
                missing_root=missing_root,
                message=prefix + f'{len(planned)} tracked checkout(s). Active/shared work is retained; state is checked again after closing.')
     finish_preview(job)
@@ -647,7 +540,7 @@ def apply(job: dict) -> None:
 def spawn(ident: str) -> None:
     log = job_path(ident).with_suffix('.log')
     with log.open('ab') as stream:
-        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'worker', ident, '--fenced-v2'],
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'worker', ident, '--cleanup-v3'],
                                  stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, start_new_session=True,
                                  cwd=str(home()), env={**os.environ, 'PATH': str(Path.home() / '.local/bin') + ':' + os.environ.get('PATH', '/usr/bin:/bin')})
         # Reaped by a tiny daemon-side waiter when invoked through the RPC;
@@ -655,12 +548,38 @@ def spawn(ident: str) -> None:
         del child
 
 
+def mark_job_error(ident: str, exc: BaseException) -> None:
+    """Never leave a valid job scanning when worker startup or its guard fails."""
+    try:
+        try:
+            job = read_job(ident)
+        except (OSError, ValueError, KeyError):
+            job = {'id': str(uuid.UUID(ident))}
+        job.update(phase='error', message=f'{type(exc).__name__}: {exc}')
+        write_job(job)
+    except Exception as write_exc:  # noqa: BLE001 - report a failed error receipt
+        print(f'cannot record cleanup job {ident} failure: {write_exc}', file=sys.stderr)
+
+
+def spawn_or_error(ident: str) -> None:
+    try:
+        spawn(ident)
+    except BaseException as exc:
+        mark_job_error(ident, exc)
+        raise
+
+
 def request(params: dict) -> dict:
-    fence_legacy_workers()
     action = params.get('action')
     if action == 'preview':
-        if not params.get('task_id') and not params.get('worktree_path'):
-            raise ValueError('a task or worktree is required')
+        if params.get('confirmation_version') != 2:
+            raise ValueError('Upgrade the TUI: cleanup preview requires confirmation version 2')
+        if not params.get('task_id') and not params.get('worktree_path') and not params.get('workspace_id'):
+            raise ValueError('a task, workspace or worktree is required')
+        if params.get('workspace_id') is not None and (not isinstance(params['workspace_id'], str) or not params['workspace_id']):
+            raise ValueError('workspace_id must be a nonempty string')
+        if params.get('mark_done', bool(params.get('task_id'))) is not True and not params.get('workspace_id'):
+            raise ValueError('workspace cleanup requires workspace_id')
         if params.get('worktree_path') and not Path(params['worktree_path']).is_absolute():
             raise ValueError('worktree_path must be absolute')
         ident = str(uuid.UUID(params['id']))
@@ -668,76 +587,96 @@ def request(params: dict) -> dict:
         with lineage.locked(path.with_suffix('.request-lock')):
             if path.exists():
                 old = read_job(ident)
-                if old.get('task_id') != params.get('task_id') or old.get('worktree_path') != params.get('worktree_path'):
+                if (old.get('task_id') != params.get('task_id') or old.get('worktree_path') != params.get('worktree_path')
+                        or old.get('workspace_id') != params.get('workspace_id')
+                        or old.get('mark_done') != (params.get('mark_done', bool(params.get('task_id'))) is True)):
                     raise ValueError('request ID already belongs to a different scope')
                 return old
             job = {'id': ident, 'phase': 'scanning', 'task_id': params.get('task_id'),
-                   'worker_protocol': 2,
+                   'worker_protocol': 3,
+                   'workspace_id': params.get('workspace_id'),
                    'mark_done': params.get('mark_done', bool(params.get('task_id'))) is True,
                    'worktree_path': params.get('worktree_path'), 'created_at': time.time(), 'message': 'Finding associated worktrees…'}
             write_job(job)
-            spawn(ident)
+            spawn_or_error(ident)
             return job
     ident = str(uuid.UUID(params['id']))
     if action == 'status':
         return read_job(ident)
+    if action == 'validate':
+        if params.get('confirmation_version') != 2:
+            raise ValueError('Upgrade the TUI: cleanup validation requires confirmation version 2')
+        job = read_job(ident)
+        if job.get('phase') != 'preview' or job.get('confirmation_protocol') != 2:
+            raise ValueError('preview is not ready')
+        if job.get('workspace_id') != params.get('workspace_id'):
+            raise ValueError('workspace does not match the preview')
+        approved = params.get('approved_unfinished_sessions', [])
+        offered = {row['session_uid'] for row in job.get('unfinished_sessions', [])}
+        if not isinstance(approved, list) or any(not isinstance(uid, str) or uid not in offered for uid in approved):
+            raise ValueError('unfinished session approval must match the preview')
+        return {'allowed_session_ids': validate_local_sessions(job, approved)}
     if action == 'apply':
-        if params.get('confirmation_version') != 1:
-            raise ValueError('Upgrade the TUI: cleanup apply requires confirmation version 1')
+        if params.get('confirmation_version') != 2:
+            raise ValueError('Upgrade the TUI: cleanup apply requires confirmation version 2')
         with lineage.locked(job_path(ident).with_suffix('.request-lock')):
             job = read_job(ident)
+            if job.get('workspace_id') != params.get('workspace_id'):
+                raise ValueError('workspace does not match the preview')
             if job['phase'] in ('queued', 'running', 'complete'):
                 return job
             if job['phase'] == 'scanning':
                 raise ValueError('preview is not ready')
             if job['phase'] != 'preview':
                 raise ValueError('preview is not ready')
-            if job.get('confirmation_protocol') != 1:
+            if job.get('confirmation_protocol') != 2:
                 raise ValueError('Upgrade the TUI and run a fresh cleanup preview')
             approved = params.get('approved_unfinished_sessions', [])
             offered = {row['session_uid'] for row in job.get('unfinished_sessions', [])}
             if not isinstance(approved, list) or any(not isinstance(uid, str) or uid not in offered for uid in approved):
                 raise ValueError('unfinished session approval must match the preview')
             job['approved_unfinished_sessions'] = approved
-            job['confirmation_version'] = 1
+            protected = params.get('protected_session_ids', [])
+            previewed = offered | {row['session_uid'] for row in job.get('closing_sessions', [])}
+            if not isinstance(protected, list) or any(not isinstance(uid, str) or uid not in previewed for uid in protected):
+                raise ValueError('protected session IDs must match the preview')
+            job['protected_session_ids'] = protected
+            job['confirmation_version'] = 2
             job.update(phase='queued', message='Cleanup queued; waiting for task closure.')
             write_job(job)
-            spawn(ident)
+            spawn_or_error(ident)
             return job
     raise ValueError('unknown cleanup action')
 
 
 def worker(ident: str) -> None:
-    fence_legacy_workers()
-    path = job_path(ident)
-    with lineage.locked(path.with_suffix('.worker-lock')):
-        job = read_job(ident)
-        try:
+    try:
+        path = job_path(ident)
+        with lineage.locked(path.with_suffix('.worker-lock')):
+            job = read_job(ident)
             if job['phase'] not in ('scanning', 'queued', 'running'):
                 return
-            if job.get('worker_protocol') != 2:
+            if job.get('worker_protocol') != 3:
                 raise ValueError('superseded by upgrade; re-run cleanup')
-            job.update(worker_pid=os.getpid(), worker_start_ticks=process_start_ticks(os.getpid()))
-            write_job(job)
             if job['phase'] == 'scanning':
                 preview(job)
             # A preview that found an apply request continues straight on.
             if job['phase'] in ('queued', 'running'):
-                if job.get('confirmation_version') != 1:
+                if job.get('confirmation_version') != 2:
                     raise ValueError('Upgrade the TUI: legacy cleanup apply was not confirmed')
                 # Serialize with the daily reaper. UI/RPC returns independently.
                 with lineage.locked(home() / 'worktree-reaper.lock'):
                     job.update(phase='running')
                     write_job(job)
                     apply(job)
-        except Exception as exc:
-            job.update(phase='error', message=f'{type(exc).__name__}: {exc}')
-            write_job(job)
+    except BaseException as exc:
+        mark_job_error(ident, exc)
+        if not isinstance(exc, Exception):
+            raise
 
 
 def bootstrap() -> None:
     """Install hooks/backfill exact ownership; resume jobs after host reboot."""
-    fence_legacy_workers()
     try:
         inventory(base_context())
     except Exception as exc:
@@ -746,8 +685,10 @@ def bootstrap() -> None:
         try:
             job = json.loads(path.read_text())
             if job['phase'] in ('scanning', 'queued', 'running'):
-                spawn(job['id'])
-        except (OSError, ValueError, KeyError):
+                spawn_or_error(job['id'])
+        except Exception as exc:  # noqa: BLE001 - one failed job must not block recovery
+            mark_job_error(path.stem, exc)
+            print(f'cleanup bootstrap {path}: {exc}', file=sys.stderr)
             continue
 
 
@@ -760,11 +701,11 @@ if __name__ == '__main__':
             print(json.dumps({'error': str(exc)}))
             sys.exit(1)
     elif sys.argv[1:2] == ['worker']:
-        if sys.argv[3:] != ['--fenced-v2']:
+        if sys.argv[3:] != ['--cleanup-v3']:
+            if len(sys.argv) > 2:
+                mark_job_error(sys.argv[2], ValueError('superseded by upgrade; re-run cleanup'))
             print('superseded by upgrade; re-run cleanup', file=sys.stderr)
             sys.exit(1)
         worker(sys.argv[2])
-    elif sys.argv[1:2] == ['fence']:
-        fence_legacy_workers()
     elif sys.argv[1:2] == ['bootstrap']:
         bootstrap()

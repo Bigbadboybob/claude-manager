@@ -157,7 +157,7 @@ def on_preview_state(job: Job, state: dict, dry_run: bool) -> None:
             finish(job, note="no tracked checkout")
         elif dry_run:
             finish(job, note="dry run; not applied")
-        elif state.get("confirmation_protocol") != 1:
+        elif state.get("confirmation_protocol") != 2:
             finish(job, error="host cleanup helper needs upgrading before apply")
         else:
             job.stage = "applying"
@@ -211,14 +211,14 @@ def run(host: str | None, task_ids: list[str], dry_run: bool, wait: float, *,
             if job.stage == "pending" and scanning < concurrency:
                 job.stage, job.preview_started = "scanning", now
                 scanning += 1
-                calls.append((job, "preview", {"action": "preview", "id": job.job_id, "task_id": job.task_id}))
+                calls.append((job, "preview", {"action": "preview", "id": job.job_id, "task_id": job.task_id, "confirmation_version": 2}))
             elif job.stage == "scanning" and job.state.get("phase") is not None:
                 calls.append((job, "status", {"action": "status", "id": job.job_id}))
             elif job.stage == "scanning":
                 # Submit (again): preview under the same id is idempotent.
-                calls.append((job, "preview", {"action": "preview", "id": job.job_id, "task_id": job.task_id}))
+                calls.append((job, "preview", {"action": "preview", "id": job.job_id, "task_id": job.task_id, "confirmation_version": 2}))
             elif job.stage == "applying" and not job.apply_submitted:
-                calls.append((job, "apply", {"action": "apply", "id": job.job_id, "confirmation_version": 1}))
+                calls.append((job, "apply", {"action": "apply", "id": job.job_id, "confirmation_version": 2}))
             elif job.stage == "applying":
                 calls.append((job, "status", {"action": "status", "id": job.job_id}))
 

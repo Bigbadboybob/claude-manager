@@ -9,7 +9,9 @@ The dialog names live sessions in the cleanup family. Sessions on unfinished
 descendant tasks stay open by default. Press **i** to include the listed
 unfinished-task sessions in the close. Approval
 covers those session IDs only; sessions appearing later stay open. Enter marks
-the task done and the owning hosts reap in the background with the same safety
+the task done after a fresh host check of session identity and task status;
+missing or unverifiable tasks keep their sessions. A failed check keeps local
+sessions out of the reap too. The owning hosts reap in the background with the same safety
 checks. The status bar shows progress (`⟲ cleanup:
 scanning`, `reaping 2/5`), and you are notified only if a checkout was kept or a
 host failed (a host that never accepts the request within 2 minutes counts as
@@ -193,14 +195,16 @@ directories. The same scan takes about 2 s.
 ## Durable jobs and recovery
 
 The operator-only daemon RPC is `worktree.cleanup` with actions `preview`,
-`apply`, and `status`. Preview uses a caller-generated UUID `id`, optional
-`task_id`, and optional absolute host-local `worktree_path`. Apply and status
+`validate`, `apply`, and `status`. Preview uses a caller-generated UUID `id`, optional
+`task_id`, optional `workspace_id`, and optional absolute host-local `worktree_path`.
+Taskless sessions are scoped to the exact workspace ID, even when workspaces
+share a checkout. Apply and status
 use that same `id`; retries are idempotent. Preview pins `root_task_ids` and
 returns `root_tasks` with their current status, including ownership resolved
 from a workspace path. Agent session callers cannot invoke
 this destructive RPC through MCP. Normal task/session permissions are unchanged.
 
-`apply` requires a completed preview and `confirmation_version: 1`; an
+`preview`, `validate`, and `apply` require `confirmation_version: 2`; an
 unversioned apply is refused with an upgrade-TUI error. The TUI waits for
 previews before submitting Reap. Once queued, a detached host
 worker continues without the viewer and
@@ -215,11 +219,18 @@ TUI. An old TUI's unversioned host apply is refused, but the old TUI can still
 close sessions locally before the refusal; that local behavior remains until
 the laptop TUI is upgraded. Avoid the old cleanup dialog during the gap.
 
-Before deploying on **each owning host**, confirm there are no pending cleanup
-jobs and no cleanup worker processes. Run the following on that host as the CM
-user; exit 0 means the preflight is clear. Do not deploy while it prints a job
-or worker. The worker match uses the exact installed helper path and `worker`
-argument, and includes workers waiting on locks:
+Immediately before **each host's brain restart**, set maintenance, then run
+the read-only preflight on that host as the CM user. Abort the deploy if the
+preflight is not clear. From the CM checkout, set maintenance for the target
+host (replace `<host>` with its SSH alias):
+
+```sh
+scripts/cm-op --ssh <host> daemon.maintenance '{"action":"set","reason":"cleanup helper upgrade"}'
+```
+
+Then run the following on that host; exit 0 means there are no cleanup workers
+or scanning, queued, or running jobs. The worker match uses the exact installed
+helper path and `worker` argument, including workers waiting on locks:
 
 ```sh
 python3 - <<'PY'
@@ -255,6 +266,11 @@ print('\n'.join(found) if found else 'cleanup preflight clear')
 sys.exit(bool(found))
 PY
 ```
+
+Maintenance is a notice, not a cleanup-admission barrier. A job started from
+the old TUI between the preflight and the restart still runs with the old
+behavior. Keep that interval short and abort if a cleanup starts; clear
+maintenance after the restart using the normal deployment procedure.
 
 To inspect an existing job from the CM checkout:
 

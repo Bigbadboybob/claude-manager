@@ -55,11 +55,12 @@ class FakeHost:
             ident, action = params['id'], params['action']
             job = self.jobs.get(ident)
             if action == 'preview':
+                assert params['confirmation_version'] == 2
                 if job is None:
                     job = self.jobs[ident] = {'id': ident, 'task_id': params['task_id'], 'phase': 'scanning', 'reads': 0}
                 answers.append(dict(job))
             elif action == 'apply':
-                assert params['confirmation_version'] == 1
+                assert params['confirmation_version'] == 2
                 if job['task_id'] in self.refuse_apply:
                     answers.append({'error': 'preview is stale; re-run preview', 'transient': False})
                     continue
@@ -69,7 +70,7 @@ class FakeHost:
             else:
                 job['reads'] += 1
                 if job['phase'] == 'scanning' and job['reads'] >= self.scan_rounds:
-                    job.update(phase='preview', confirmation_protocol=1, candidates=[{'path': p, 'reason': 'terminal_and_inactive'}
+                    job.update(phase='preview', confirmation_protocol=2, candidates=[{'path': p, 'reason': 'terminal_and_inactive'}
                                                             for p in self.candidates(job['task_id'])])
                 elif job['phase'] in ('queued', 'running') and self.apply_rounds is not None and job['reads'] >= self.apply_rounds:
                     job.update(phase='complete', results=[{'path': c['path'], 'removed': True, 'message': 'reaped'}

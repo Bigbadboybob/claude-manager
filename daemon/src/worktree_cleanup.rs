@@ -85,23 +85,7 @@ pub fn rpc(params: &Value) -> Result<Value, String> {
 }
 
 pub fn bootstrap() {
-    // Fence detached old-code workers synchronously before starting any new
-    // cleanup. Their in-memory code survives a brain restart and can already
-    // be waiting on worktree-reaper.lock.
-    let fenced = install_runtime().and_then(|dir| {
-        let status = Command::new("python3")
-            .arg(dir.join("worktree_cleanup.py"))
-            .arg("fence")
-            .stdin(Stdio::null())
-            .status()?;
-        anyhow::ensure!(status.success(), "cleanup upgrade fence exited {status}");
-        Ok(())
-    });
-    if let Err(error) = fenced {
-        eprintln!("cm-daemon: cleanup upgrade fence failed; cleanup disabled until retry: {error}");
-        return;
-    }
-    // Git inventory remains off the control-socket / holder-adoption thread.
+    // Never hold up control-socket acceptance or holder adoption to scan Git.
     std::thread::spawn(|| {
         let result = install_runtime().and_then(|dir| {
             let status = Command::new("python3")
