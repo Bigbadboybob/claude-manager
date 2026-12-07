@@ -397,6 +397,7 @@ impl App {
                 ts.host_id.hash(&mut h);
                 ts.session_type.hash(&mut h);
                 ts.managed_by_uid.hash(&mut h);
+                ts.session.exited.hash(&mut h);
             }
         }
         hash_unordered(self.workspace_display_anchors.borrow().iter(), &mut h);

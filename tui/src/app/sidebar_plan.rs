@@ -1578,6 +1578,13 @@ mod tests {
         assert_eq!(plan.anchors["report"].session.as_deref(), Some("report"));
         assert_eq!(plan.workspaces[&2].parent, Some(1));
 
+        // The saved assistant becomes the fallback while the main is down;
+        // when the main returns, the cached plan must be invalidated again.
+        a.workspaces[2].sessions[0].session.exited = true;
+        assert_eq!(a.sidebar_plan().anchors["report"].session.as_deref(), Some("assistant"));
+        a.workspaces[2].sessions[0].session.exited = false;
+        assert_eq!(a.sidebar_plan().anchors["report"].session.as_deref(), Some("report"));
+
         a.workspace_display_anchors
             .get_mut()
             .get_mut("report")
