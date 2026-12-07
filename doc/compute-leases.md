@@ -248,10 +248,17 @@ For another dependency set, send the box operator a hashed requirements
 export (`uv export --frozen --no-dev --no-emit-project --format
 requirements-txt`).
 
+Go is on every pool box without a PATH change: `/usr/local/bin/go` and
+`gofmt` are wrappers for `/opt/cm-toolchains/go1.26.10` (d6, d7 and d8; regen2b
+at its next pool start). They default `GOTOOLCHAIN` to `local`, so a `go.mod`
+`toolchain` line never downloads another Go into the lease. A leg that sets
+`GOTOOLCHAIN` itself or puts another toolchain first on `PATH` still wins.
+
 Each lease may record up to `max_units_per_lease` units (4), including failed
-starts; use a fresh name for every start. `unit-read` returns at most 4 MiB
-(64 MiB with `--tar`), and at most 2 readers per lease and 8 per box run at
-once. Releasing the lease stops its units; `unit-read` works only while the
+starts; use a fresh name for every start. `unit-read --path` returns at most
+4 MiB and cuts a larger file there without saying so; use `--tar` (up to
+64 MiB, refused above that) for anything bigger. At most 2 readers per lease
+and 8 per box run at once. Releasing the lease stops its units; `unit-read` works only while the
 lease is held, so copy results out first. The box sweep deletes a released
 lease's output directory (`/var/lib/cm-lease-outputs/<lease id>/`) six hours
 after release, unless it contains a `KEEP` file.
