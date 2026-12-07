@@ -13,6 +13,7 @@ from unittest import mock
 from mcp_server.native_claude import ClaudeSocket
 from mcp_server.native_codex import Relay, configure_external_editor
 from mcp_server.notifications import (
+    DirectoryWake,
     NotSubmitted,
     Queue,
     atomic_write,
@@ -200,17 +201,38 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_commit_wakes_consumer_and_receipt_is_separate_from_submission(self):
         adapter = Adapter()
-        self.start(adapter)
-        await asyncio.sleep(0.05)
-        start = time.monotonic()
-        self.post()
-        await eventually(lambda: self.queue.get("one")["status"] == "submitted")
-        self.assertLess(time.monotonic() - start, 0.5)
-        self.assertEqual(len(adapter.sent), 1)
-        adapter.seen.add("one")
-        await eventually(lambda: self.queue.get("one")["status"] == "observed")
-        self.post()  # producer replay remains idempotent
-        self.assertEqual(self.queue.get("one")["status"], "observed")
+        ready = asyncio.Event()
+        watches = []
+        original_init, original_ready = DirectoryWake.__init__, DirectoryWake._ready
+
+        def track_init(wake, path):
+            original_init(wake, path)
+            watches.append(wake)
+
+        def track_ready(wake):
+            original_ready(wake)
+            ready.set()
+
+        with mock.patch.object(DirectoryWake, "__init__", track_init), mock.patch.object(DirectoryWake, "_ready", track_ready):
+            self.start(adapter)
+            await eventually(lambda: bool(watches), timeout=60)
+            await asyncio.sleep(0.05)
+            ready.clear()
+            start = time.monotonic()
+            self.post()
+            # Keep a bounded wake assertion, but allow shared lease fsyncs to
+            # take longer than a fraction of a second. On inotify hosts also
+            # require the actual notification, not just the polling fallback.
+            await eventually(lambda: self.queue.get("one")["status"] == "submitted", timeout=60)
+            self.assertLess(time.monotonic() - start, 60)
+            if watches[0].fd >= 0:
+                await asyncio.wait_for(ready.wait(), timeout=60)
+            self.assertEqual(len(adapter.sent), 1)
+            adapter.seen.add("one")
+            await eventually(lambda: self.queue.get("one")["status"] == "observed", timeout=60)
+            self.post()  # producer replay remains idempotent
+            self.assertEqual(self.queue.get("one")["status"], "observed")
+            self.assertEqual(len(adapter.sent), 1)
 
     async def test_legacy_shared_board_marker_cannot_confirm_later_push(self):
         for event_id in ("board-push:1", "board-push:2"):

@@ -225,8 +225,9 @@ class CodexState:
         active = turn.get("status") == "inProgress"
         if active and thread.completed_id == turn["id"]:
             return
-        if completed and thread.completed_id == turn["id"] and thread.turn_id != turn["id"]:
-            return  # A late duplicate cannot rewind a newer active turn.
+        if (completed and thread.turn_id is not None
+                and thread.turn_id != thread.completed_id and thread.turn_id != turn["id"]):
+            return  # A completion for another turn cannot replace an active turn.
         if active and thread.turn_id != turn["id"]:
             thread.turn_id = turn["id"]
             thread.started_at = timestamp(turn.get("startedAt"), now)

@@ -497,8 +497,10 @@ class Relay:
                 self.state.observe(
                     message, time.time(), method=method, params=params, select=select
                 )
-                if message.get("method") == "turn/completed" and completed_uid == self.state.foreground:
-                    thread = self.state.threads.get(completed_uid)
+                thread = self.state.threads.get(completed_uid)
+                if (message.get("method") == "turn/completed" and completed_uid == self.state.foreground
+                        and isinstance(completed_turn, dict) and thread
+                        and thread.turn_id == thread.completed_id == completed_turn.get("id")):
                     queue_path = getattr(self.queue, "path", None)
                     if (queue_path is not None and thread and thread.last_status == "failed"
                             and thread.error_kind in {"usageLimitExceeded", "usage_limit_exceeded", "accounts_unavailable", "owner_account_unavailable"}
