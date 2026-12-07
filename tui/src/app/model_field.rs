@@ -381,6 +381,14 @@ mod tests {
     }
 
     #[test]
+    fn untouched_engine_prefill_is_sent_to_remote_host() {
+        // The remote host may have different [models] defaults than the viewer.
+        let field = ModelField::new("codex");
+        assert_eq!(field.value().unwrap().as_deref(), Some(field.text.as_str()));
+        assert_eq!(field.effort_value().as_deref(), Some(field.effort.as_str()));
+    }
+
+    #[test]
     fn model_field_prefills_cycles_edits_and_validates() {
         let f = ModelField::new("codex");
         assert_eq!(f.text, cm_daemon::models::DEFAULT_CODEX_MODEL);
