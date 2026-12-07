@@ -390,11 +390,13 @@ impl Admission {
         let reply=api.post("/org/occupancy/release",&body)?;
         let released=reply["released"].as_bool().unwrap_or(false);
         if released || reply.is_object() {
-            let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
-            if self.record.kind == "release" {
-                let key = format!("release: {}", self.record.request_id).replace(' ', "");
-                s.occupancy_launches.remove(&key);
-            } else if let Some(r)=s.occupancy_launches.get_mut(&self.record.uid){r.release_pending=false;}
+            {
+                let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
+                if self.record.kind == "release" {
+                    let key = format!("release: {}", self.record.request_id).replace(' ', "");
+                    s.occupancy_launches.remove(&key);
+                } else if let Some(r)=s.occupancy_launches.get_mut(&self.record.uid){r.release_pending=false;}
+            }
             persist(state)?;
         }
         Ok(released)
