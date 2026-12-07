@@ -495,3 +495,22 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(workspace['item_id'], self.iid)
         self.assertEqual(workspace['detail']['dirty_state'], 'dirty')
         self.assertIsNotNone(workspace['detail']['observed_at'])
+
+    async def test_reassignment_lists_the_outgoing_members_item_workspace_without_moving_it(self):
+        from .test_member_consumers import OWNER, actor
+        await self.seed(authorities=False)
+        await self.source_resources()
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO member_workspaces(id,daemon_id,request_id,actor_pid,member_id,
+                board_id,item_number,project,repo_url,branch,path,kind,state)
+                VALUES('stream','d1','workspace-observation','owner','mem_subject',$1,1,'project','repo',
+                    'cm-ws/subject-stream','/tracked/checkout','stream','ready')""", self.bid)
+        moved = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1], 'owner': actor('mgr')})
+        self.assertEqual(moved.status_code, 200, moved.text)
+        workspace = next(e for e in (await self.checklist(actor('mgr'), 'mgr'))[-1]['entries'] if e['kind'] == 'workspace')
+        self.assertEqual(workspace['detail']['dirty_state'], 'dirty')
+        self.assertEqual(workspace['item_id'], self.iid)
+        await self.decide(actor('mgr'), workspace, 'release', member='mgr')
+        async with self.pool.acquire() as conn:
+            saved = await conn.fetchrow("SELECT member_id,path,state FROM member_workspaces WHERE id='stream'")
+            self.assertEqual(dict(saved), {'member_id': 'mem_subject', 'path': '/tracked/checkout', 'state': 'ready'})

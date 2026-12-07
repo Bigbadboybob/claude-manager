@@ -66,7 +66,7 @@ async def begin_locked(conn, actor, member_id, target, *, source_pid, kind, key,
         await _entry(conn, hid, 'push', push['id'], {'push_id': push['id'], 'board_id': push['board_id'],
             'kind': push['kind'], 'text': push['text']}, push['item_id'])
     source_facts = await conn.fetchrow("""SELECT f.resources,f.reported_at FROM member_continuity_facts f JOIN incarnations i ON i.id=f.occupancy_id
-        WHERE i.member_id=$1 AND f.pid=$2 ORDER BY i.occupancy_generation DESC,f.reported_at DESC LIMIT 1""", member_id, source_pid)
+        WHERE f.pid=$1 ORDER BY i.id DESC,f.reported_at DESC LIMIT 1""", source_pid)
     facts = source_facts['resources'] if source_facts else {}
     observed_at = source_facts['reported_at'] if source_facts else None
     if kind == 'replacement':
@@ -78,11 +78,15 @@ async def begin_locked(conn, actor, member_id, target, *, source_pid, kind, key,
             await _entry(conn, hid, 'private_follow', follow['id'], follow)
     workspaces = await conn.fetch("""SELECT w.*,i.id AS bound_item_id FROM member_workspaces w
         LEFT JOIN items i ON i.board_id=w.board_id AND i.number=w.item_number
-        WHERE w.member_id=$1 AND w.kind IN ('stream','ephemeral') AND w.state<>'failed'
+        WHERE (w.member_id=$1 OR ($2::bigint IS NOT NULL AND i.id=$2))
+          AND w.kind IN ('stream','ephemeral') AND w.state<>'failed'
           AND ($2::bigint IS NULL OR i.id=$2) ORDER BY w.daemon_id,w.id""", member_id, item_id)
     for workspace in workspaces:
+        observation = next((w for w in (facts or {}).get('workspaces', [])
+            if w.get('daemon_id') == workspace['daemon_id'] and w.get('id') == workspace['id']), {})
         await _entry(conn, hid, 'workspace', f"{workspace['daemon_id']}:{workspace['id']}",
-                     {**dict(workspace), 'dirty_state': 'not tracked'}, workspace['bound_item_id'])
+                     {**dict(workspace), 'dirty_state': 'not tracked', **observation,
+                      'observed_at': observed_at if observation else None}, workspace['bound_item_id'])
     await _entry(conn, hid, 'untracked', 'external-resources',
                  {'state': 'not tracked', 'detail': 'Ad-hoc locks and external resources: consult item jobs, notes and links.'}, item_id)
     await conn.execute("UPDATE member_handovers SET phase='reconciling' WHERE id=$1", hid)
