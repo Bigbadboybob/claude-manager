@@ -611,6 +611,8 @@ async def consume(queue: Queue, adapter):
                 # waiting behind that operation as an ambiguous submission.
                 if hasattr(adapter, "can_claim") and not adapter.can_claim():
                     continue
+                if hasattr(adapter, "can_claim_event") and not adapter.can_claim_event(event):
+                    continue
                 recovery = event.get("source") == "claude-limit-recovery"
                 if recovery:
                     check = await adapter.recovery_check(event) if hasattr(adapter, "recovery_check") else "unknown"

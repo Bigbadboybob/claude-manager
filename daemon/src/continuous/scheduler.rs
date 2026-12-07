@@ -1395,7 +1395,23 @@ impl ContinuousScheduler {
     /// cutoff moves past the error record and the next pass judges the new
     /// turn, not the old failure. A delivery error counts as a spent
     /// re-drive (the session is unreachable; the hold is the right answer).
+    fn codex_parked(&self, uid: &str) -> bool {
+        let (root, parked) = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let parked = state.sessions.get(uid).is_some_and(|s| s.session_type == "codex"
+                && crate::agent_state::current(s).detail.parked_reason.is_some());
+            (state.messaging_root.clone(), parked)
+        };
+        parked || crate::notifications::directory(&root, uid).join("codex-park").exists()
+    }
+
+    fn codex_reconcile_in_progress(&self, uid: &str) -> bool {
+        let base = self.state.lock().unwrap_or_else(|p| p.into_inner()).daemon_sessions_path.clone();
+        base.as_deref().is_some_and(|base| crate::codex_recovery::extra_recovery_active(base, uid))
+    }
+
     fn redrive_transient_pool_error(&self, tk: &ContinuousTask, seq: u64, uid: &str, now: u64) -> bool {
+        if self.codex_parked(uid) || self.codex_reconcile_in_progress(uid) { return true; }
         let (first_seen, last_action, retries) = {
             let mut ledger = self.transient_pool.lock().unwrap_or_else(|p| p.into_inner());
             let entry = ledger.entry(tk.task_id.clone()).or_insert((seq, now, now, 0));
@@ -1516,7 +1532,7 @@ impl ContinuousScheduler {
                     && r.status == status
             })
         };
-        if !hold.auto_releasable()
+        if self.codex_parked(&hold.session_uid) || !hold.auto_releasable()
             || !quiescent(tk)
             || !identifies(tk, RunStatus::Failed)
             || now.saturating_sub(hold.detected_at) < capacity_hold_backoff(tk.capacity_hold_releases)

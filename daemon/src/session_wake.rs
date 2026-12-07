@@ -500,6 +500,7 @@ struct TargetSnapshot {
     turn_started_at: Option<f64>,
     completed_turn_at: Option<f64>,
     busy: bool,
+    parked: bool,
 }
 
 type PublishFn<'a> = dyn FnMut(&str, &str, &str, &str) -> std::result::Result<f64, String> + 'a;
@@ -534,6 +535,15 @@ fn tick_store(
             .get(&schedule.session_uid)
             .cloned()
             .unwrap_or_default();
+        // A wake is a new model turn. Advancing the schedule without
+        // publishing prevents every scheduled tick from re-driving quota.
+        if target.parked {
+            if schedule.next_run_at <= now {
+                schedule.next_run_at = next_at(schedule, now);
+                changed = true;
+            }
+            continue;
+        }
         // Busy state never suppresses the first delivery: the native queue
         // retains it until the session can consume it.
         let _busy = target.busy;
@@ -737,6 +747,7 @@ impl WakeScheduler {
                         turn_started_at: agent.engine_turn_started_at.or(agent.latest_start_at),
                         completed_turn_at: agent.last_turn.ended_at,
                         busy: !pty_idle,
+                        parked: agent.detail.parked_reason.is_some(),
                     },
                 );
             }
@@ -808,6 +819,22 @@ mod tests {
                 minute: 0
             }
         );
+    }
+    #[test]
+    fn quota_park_suppresses_repeated_scheduled_turns() {
+        let mut s = Store {
+            version: 1,
+            schedules: vec![schedule(WakeKind::Interval { every_secs: 60 }, 1.0)],
+        };
+        let mut calls: Vec<String> = Vec::new();
+        for at in [1.0, 61.0, 121.0, 181.0] {
+            run(&mut s, at, TargetSnapshot {
+                alive: true, parked: true, ..Default::default()
+            }, &mut calls);
+        }
+        assert!(calls.is_empty());
+        assert!(s.schedules[0].runs.is_empty());
+        assert!(s.schedules[0].next_run_at > 181.0);
     }
     #[test]
     fn normal_delivery_and_busy_target_publish() {

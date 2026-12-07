@@ -20,7 +20,7 @@ agent_state = {
   state: working | working-background | waiting-on-human | errored |
          idle | starting | exited | unknown,
   since: unix_s,
-  detail: {waiting_for?, error_kind?, resumes_at?, retrying?, open_tool?,
+  detail: {waiting_for?, error_kind?, parked_reason?, resumes_at?, retrying?, open_tool?,
            input_pending?, no_turn_at?, confirmed_turn_open?, dialog_visible?,
            limit_menu?: escape_sent | cleared | needs_human, limit_menu_at?},
   source: presence | hooks | relay | transcript | pty | screen,
@@ -444,6 +444,23 @@ workflow behavior immediately. Prompt-delivery quietness remains independent.
 These consumers require the updated brain on every session host, with no A-R.
 
 ## Codex relay (S4/S5)
+
+`detail.parked_reason` identifies a Codex quota or account-pool hold, including
+one retained across relay restarts. Automatic notification and scheduled wakes
+stay held during the park. A fresh matching pool probe that names the CM session
+and Codex thread can authorize one marked reconciliation turn immediately. In
+its absence, one bounded reconciliation probes at reset plus 1–5 minutes, or
+after 15 minutes if no reset is known. Further unknown-reset probes wait 30
+minutes plus jitter; quota failures share a four-attempt cap. A known reset
+also sets an alert deadline at reset plus 15 minutes unless a marked turn has
+succeeded. The unscoped pool probe alone cannot establish thread readiness.
+`resumes_at`, when the provider supplies a parseable reset, is the local-time
+reset converted to Unix seconds. An uncertain input receipt or write stops
+recovery. Agent `send_input` and `send_key`
+receive a retryable conflict while the session is parked; the operator may still
+inspect and act. During a claimed reconciliation, API input and keys wait for
+its receipt so they cannot race the native submission. Successful recovery
+requires the marked turn to be observed.
 
 The native app-server relay owns a pure thread-tree model and one ordered
 snapshot publisher. It sends the latest value on changes and every 30 seconds;

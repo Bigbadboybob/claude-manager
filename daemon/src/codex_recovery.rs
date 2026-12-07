@@ -113,6 +113,9 @@ enum Reason {
     #[default]
     LostContinuation,
     Capacity,
+    Quota,
+    Transport,
+    Attention,
 }
 
 pub(crate) fn failed_boundary(agent: &AgentState) -> bool {
@@ -151,6 +154,16 @@ pub(crate) fn busy_message(state: &DaemonState, uid: &str) -> Option<String> {
     let deadline = deadlines().lock().unwrap_or_else(|p| p.into_inner()).get(uid).copied().or(persisted);
     let seconds = deadline.map(|at| (at - now).max(1.0).ceil() as u64).unwrap_or(1);
     Some(format!("recovery fork in progress, retry in {seconds}s"))
+}
+
+pub(crate) fn reconcile_input_busy(base: &Path, uid: &str) -> bool {
+    let Some(path) = extra_receipt_path(base, uid) else { return true; };
+    match load(&path) {
+        Ok(Some(r)) => matches!(r.reason, Reason::Quota | Reason::Transport)
+            && matches!(r.phase.as_str(), "claimed" | "resume_queued" | "write_failed_or_uncertain"),
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 pub(crate) fn in_progress(uid: &str) -> bool {
@@ -210,6 +223,8 @@ struct Receipt {
     alert_reason: Option<String>,
     #[serde(default)]
     alert_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_alert_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     persistent_alert_id: Option<String>,
     /// The stop itself can follow the attempted turn (budget exhausted on the
@@ -282,12 +297,27 @@ fn receipt_path(base: &Path, uid: &str) -> Option<PathBuf> {
     Some(base.with_file_name(format!("daemon-codex-recovery-{uid}.json")))
 }
 
+fn extra_receipt_path(base: &Path, uid: &str) -> Option<PathBuf> {
+    receipt_path(base, uid)?;
+    Some(base.with_file_name(format!("daemon-codex-extra-recovery-{uid}.json")))
+}
+
+pub(crate) fn extra_recovery_active(base: &Path, uid: &str) -> bool {
+    let Some(path) = extra_receipt_path(base, uid) else { return true; };
+    match load(&path) {
+        Ok(Some(r)) => r.reason == Reason::Transport
+            && matches!(r.phase.as_str(), "waiting" | "claimed" | "resume_queued" | "write_failed_or_uncertain"),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
     match std::fs::read(path) {
         Ok(bytes) => {
             let mut receipt: Receipt = serde_json::from_slice(&bytes)?;
             if !matches!(receipt.version, 1..=7) || !receipt.claimed_at.is_finite()
-                || (receipt.attempts > 3 && (receipt.version < 7 || receipt.reason != Reason::Capacity))
+                || (receipt.attempts > 3 && (receipt.version < 7 || !matches!(receipt.reason, Reason::Capacity | Reason::Quota)))
                 || receipt.persistent_attempts.is_some_and(|n| receipt.version != 6
                     || receipt.reason != Reason::Capacity || receipt.attempts != 3 || n <= 3)
                 || (receipt.attempts == 0 && receipt.version < 6)
@@ -329,7 +359,9 @@ fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
 
 fn save(path: &Path, receipt: &Receipt) -> std::io::Result<()> {
     let mut wire = receipt.clone();
-    if wire.version >= 6 {
+    if wire.reason == Reason::Quota && wire.attempts > 3 {
+        wire.version = 7;
+    } else if wire.version >= 6 {
         wire.version = 6;
         wire.persistent_attempts = (wire.reason == Reason::Capacity && wire.attempts > 3)
             .then_some(wire.attempts);
@@ -340,7 +372,13 @@ fn save(path: &Path, receipt: &Receipt) -> std::io::Result<()> {
 
 /// Small durable receipt summary for authorized transcript reads.
 pub(crate) fn status(base: &Path, uid: &str) -> Option<serde_json::Value> {
-    let receipt = load(&receipt_path(base, uid)?).ok()??;
+    let legacy = load(&receipt_path(base, uid)?).ok()?;
+    let receipt = if legacy.as_ref().is_some_and(|r| r.phase != "rearmed") {
+        legacy
+    } else {
+        let extra = load(&extra_receipt_path(base, uid)?).ok()?;
+        if extra.as_ref().is_some_and(|r| r.phase != "rearmed") { extra } else { legacy.or(extra) }
+    }?;
     Some(serde_json::json!({"phase": receipt.phase, "attempts": receipt.attempts,
         "stopped_at":receipt.stopped_at, "stopped_turn":receipt.stopped_turn,
         "cancel_count":receipt.cancel_count, "cancel_cause":receipt.cancel_cause,
@@ -487,7 +525,6 @@ pub(crate) fn tick(state: &Arc<Mutex<DaemonState>>) {
         let Some(base) = &st.daemon_sessions_path else { return; };
         st.sessions.iter().filter_map(|(uid, s)| {
             if s.session_type != "codex" || s.last_exit.kernel_set()
-                || s.workflow_run_id.is_some() || s.continuous_task_id.is_some()
                 || crate::rotation::in_progress(uid) || crate::handoff::pending(uid)
                 || crate::claude_recovery::admission_blocked(uid)
                 || in_progress(uid)
@@ -682,9 +719,364 @@ fn model_notice(receipt: &Receipt) -> String {
         receipt.capacity_window_counted_failures.len(),CAPACITY_FAILURE_WINDOW_SECS,CAPACITY_FAILURES_FOR_DOWNGRADE)
 }
 
+fn extra_reason(target: &Target) -> Option<Reason> {
+    if !failed_boundary(&target.agent) { return None; }
+    match target.agent.detail.error_kind.as_deref() {
+        Some("usageLimitExceeded" | "usage_limit_exceeded" | "accounts_unavailable" | "owner_account_unavailable") => Some(Reason::Quota),
+        Some("transient_transport") => Some(Reason::Transport),
+        Some("serverOverloaded" | "previous_response_not_found") => None,
+        Some("other") => {
+            let snapshot = target.fanout.snapshot_since(None);
+            if snapshot.closed { return None; }
+            let mut screen = PtyModeTracker::with_size(target.cols.max(1) as usize, target.rows.max(1) as usize);
+            screen.feed(&snapshot.bytes, Instant::now());
+            if !screen.codex_recovery_composer_ready() { return None; }
+            if reason(&target.agent, &screen.visible_text()).is_some() { None } else { Some(Reason::Attention) }
+        }
+        _ => Some(Reason::Attention),
+    }
+}
+
+fn extra_alert(target: &Target, receipt: &mut Receipt, why: &str) -> std::io::Result<()> {
+    let extra_path = extra_receipt_path(&target.receipt, &target.uid).ok_or_else(|| std::io::Error::other("invalid session uid"))?;
+    if receipt.alert_id.is_some() { return Ok(()); }
+    if receipt.alert_reason.is_none() {
+        receipt.alert_reason = Some(why.into());
+        save(&extra_path, receipt)?;
+    }
+    let why = receipt.alert_reason.as_deref().unwrap_or(why);
+    let Some(state) = target.state.upgrade() else { return Ok(()); };
+    let st = state.lock().unwrap_or_else(|p| p.into_inner());
+    if st.restarting { return Ok(()); }
+    // Provider text can contain credentials; show only a bounded safe kind.
+    let kind = match receipt.error_kind.as_deref() {
+        Some("cyber_policy") => "cyber_policy",
+        Some("unauthorized" | "auth" | "authentication") => "auth",
+        Some("usageLimitExceeded" | "usage_limit_exceeded") => "usage_limit_exceeded",
+        Some("accounts_unavailable") => "accounts_unavailable",
+        Some("owner_account_unavailable") => "owner_account_unavailable",
+        Some("transient_transport") => "transient_transport",
+        Some("invalid_request") => "invalid_request",
+        Some("other") => "other",
+        _ => "unknown",
+    };
+    let detail = match kind {
+        "cyber_policy" => "provider flagged the request for possible cybersecurity risk",
+        "auth" => "provider authentication was rejected",
+        "invalid_request" => "provider rejected an incompatible parallel_tool_calls request",
+        "usage_limit_exceeded" => "provider reported that the usage limit was reached",
+        "accounts_unavailable" => "the provider account pool is unavailable",
+        "owner_account_unavailable" => "the previous response's owner account is unavailable",
+        "transient_transport" => "provider transport failed",
+        _ => "provider error text withheld because it is not safely classified",
+    };
+    let message = format!("Codex session {} (uid {}) needs attention: {} ({kind}); {}.", target.label, target.uid, why, detail);
+    let pending = crate::owner_attention::snapshot(&st).map_err(std::io::Error::other)?;
+    let id = if let Some(alert) = pending.get(&target.uid).filter(|a| a.message == message) {
+        Some(alert.id.clone())
+    } else {
+        crate::owner_attention::raise_system(&st, &target.uid, &message).map_err(std::io::Error::other)?
+    };
+    if let Some(id) = id { receipt.alert_id = Some(id); save(&extra_path, receipt)?; }
+    Ok(())
+}
+
+fn clear_extra_alert(target: &Target, receipt: &mut Receipt) -> std::io::Result<()> {
+    let Some(id) = receipt.alert_id.as_deref() else { return Ok(()); };
+    let Some(state) = target.state.upgrade() else { return Ok(()); };
+    let st = state.lock().unwrap_or_else(|p| p.into_inner());
+    crate::owner_attention::clear_system(&st, &target.uid, id).map_err(std::io::Error::other)?;
+    receipt.alert_id = None;
+    Ok(())
+}
+
+fn quota_retry_due(uid: &str, failure_at: f64, reset_at: Option<f64>, attempts: u32) -> f64 {
+    let hash = uid.bytes().fold(attempts as u64, |h,b| h.wrapping_mul(31).wrapping_add(b as u64));
+    let jitter = (hash % 241) as f64;
+    match reset_at.filter(|at| at.is_finite()) {
+        Some(reset) => reset.max(failure_at) + 60.0 + jitter,
+        None if attempts == 0 => failure_at + 900.0,
+        None => failure_at + 1800.0 + jitter,
+    }
+}
+
+/// Probe files are local observations, not a network poll. Recheck a newly
+/// written scoped proof immediately; cache a failed hash validation until the
+/// probe changes so a bad proof cannot make the ticker hash a binary each second.
+fn scoped_quota_ready(target: &Target, failure_at: f64, now: f64) -> bool {
+    let Some(root) = target.receipt.parent() else { return false; };
+    let config = root.join("codex-probe-config.json");
+    let state = root.join("codex-probe-state.json");
+    let Some(modified) = std::fs::metadata(&state).ok().and_then(|m| m.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()) else { return false; };
+    let Some(config_modified) = std::fs::metadata(&config).ok().and_then(|m| m.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()) else { return false; };
+    let Some(probe) = std::fs::read(&state).ok().and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok()) else { return false; };
+    let Some(checked) = probe["checked_at"].as_f64() else { return false; };
+    if checked > now || now - checked > 3660.0 { return false; }
+    let thread = crate::session::transcript_id_from_path(&target.transcript);
+    if probe["session_uid"].as_str() != Some(target.uid.as_str())
+        || !thread.as_deref().is_some_and(|id| probe["thread_id"].as_str() == Some(id)) { return false; }
+    let model_matches = target.model.as_ref().is_some_and(|model| std::fs::read(&config).ok()
+        .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+        .is_some_and(|v| v["requested_model"].as_str() == Some(model.as_str())));
+    if !model_matches { return false; }
+    type ProbeCache = HashMap<String, (u128, u128, u64, bool, f64)>;
+    static CACHE: OnceLock<Mutex<ProbeCache>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((stamp, config_stamp, failure, result, checked_at)) = cache.get(&target.uid) {
+        if *stamp == modified && *config_stamp == config_modified && *failure == failure_at.to_bits()
+            && (!*result || now < *checked_at + 10.0) { return *result; }
+    }
+    // Drop the lock before the executable/auth helper hashes.
+    drop(cache);
+    let ready = crate::continuous::codex_account::ok_after(&config, &state, failure_at as u64, now);
+    cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    if cache.len() >= 4096 { cache.clear(); }
+    cache.insert(target.uid.clone(), (modified, config_modified, failure_at.to_bits(), ready, now));
+    ready
+}
+
+/// Handle the non-fork error classes. Return false only for the original fork
+/// handler. Every external submission is fenced by the same failure identity.
+fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
+    let extra_path = extra_receipt_path(&target.receipt, &target.uid).ok_or_else(|| std::io::Error::other("invalid session uid"))?;
+    // Let the original capacity handler settle an attention failure exactly as
+    // before, while recording the new failure's own once-only notification.
+    if let Some(legacy) = load(&target.receipt)? {
+        if matches!(legacy.phase.as_str(), "forked" | "resume_queued")
+            && later_failure(&target.agent, &legacy) && extra_reason(target) == Some(Reason::Attention) {
+            let mut alert = load(&extra_path)?.filter(|r| r.reason == Reason::Attention && same_failure(target, r))
+                .unwrap_or_else(|| Receipt { version: 6, source_transcript: target.transcript.clone(), claimed_at: now,
+                    phase: "stopped".into(), attempts: 0, reason: Reason::Attention,
+                    error_kind: target.agent.detail.error_kind.clone(), failure_at: target.agent.last_turn.ended_at,
+                    turn_seq: target.agent.turn_seq, stopped_at: Some(now), ..Default::default() });
+            save(&extra_path, &alert)?;
+            extra_alert(target, &mut alert, "non-retryable or unknown failure")?;
+            return Ok(false);
+        }
+    }
+    if load(&target.receipt)?.is_some_and(|r| {
+        let new_failure_after_stop = r.phase == "stopped" && failed_boundary(&target.agent)
+            && target.agent.last_turn.ended_at.zip(r.stopped_at).is_some_and(|(end, stop)| end > stop)
+            && (target.transcript != r.source_transcript || target.agent.turn_seq != r.turn_seq);
+        let new_nonfork_failure = matches!(r.phase.as_str(), "forked" | "resume_queued")
+            && later_failure(&target.agent, &r) && extra_reason(target).is_some();
+        r.phase != "rearmed" && !new_failure_after_stop && !new_nonfork_failure
+    }) {
+        return Ok(false); // Never replace or bypass an active legacy fork episode.
+    }
+    let existing = load(&extra_path)?;
+    let special = |r: &Receipt| matches!(r.reason, Reason::Quota | Reason::Transport | Reason::Attention);
+    if existing.as_ref().is_some_and(|r| !special(r) && r.phase != "rearmed") {
+        return Ok(true); // An unexpected sidecar must not authorize a replay.
+    }
+    let current = if existing.as_ref().is_some_and(|r| r.reason == Reason::Attention && same_failure(target, r)) {
+        Some(Reason::Attention)
+    } else { extra_reason(target) };
+    if current.is_none() && !existing.as_ref().is_some_and(special) { return Ok(false); }
+    let inherited_changes = existing.as_ref().map_or_else(Vec::new, |r| r.model_changes.clone());
+    let inherited_capacity = existing.as_ref().map_or_else(Vec::new, |r| r.capacity_failures.clone());
+    let mut old = existing.filter(special);
+    if let Some(r) = old.as_mut() {
+        if r.phase == "resume_queued" && successful_since(&target.agent, r) {
+            let id = format!("codex-reconcile-{}-{}", (r.failure_at.unwrap_or(0.0) * 1e6) as u64, r.attempts);
+            let observed = crate::notifications::get(&target.messaging_root, &target.uid, &id)?
+                .is_some_and(|event| event["status"] == "observed");
+            let still_parked = r.reason == Reason::Quota
+                && crate::notifications::directory(&target.messaging_root, &target.uid).join("codex-park").exists();
+            if !observed || still_parked {
+                if now >= r.claimed_at + 60.0 {
+                    crate::notifications::stop_codex_recovery(&target.messaging_root, &target.uid, &id)?;
+                    r.phase = "stopped".into(); r.stopped_at = Some(now);
+                    r.stopped_turn = Some((target.transcript.clone(), target.agent.turn_seq));
+                    save(&extra_path, r)?;
+                    extra_alert(target, r, "recovery completion could not be attributed safely")?;
+                }
+                return Ok(true);
+            }
+            r.phase = "rearmed".into();
+            clear_extra_alert(target, r)?;
+            save(&extra_path, r)?;
+            return Ok(true);
+        }
+        if r.reason == Reason::Quota && r.quota_alert_at.is_some_and(|at| now >= at) {
+            extra_alert(target, r, "quota or account pool remains unavailable")?;
+        }
+        if matches!(r.phase.as_str(), "claimed" | "submitted" | "write_failed_or_uncertain") {
+            if now >= r.claimed_at + 30.0 {
+                r.phase = "stopped".into(); r.stopped_at = Some(now);
+                r.stopped_turn = Some((r.source_transcript.clone(), r.turn_seq));
+                save(&extra_path, r)?;
+                extra_alert(target, r, "recovery submission was uncertain and was not replayed")?;
+            }
+            return Ok(true);
+        }
+        if r.phase == "stopped" {
+            let newer = failed_boundary(&target.agent) && target.agent.last_turn.ended_at.zip(r.stopped_at)
+                .is_some_and(|(end, stop)| end > stop)
+                && (target.transcript != r.source_transcript || target.agent.turn_seq != r.turn_seq);
+            if !newer { extra_alert(target, r, "automatic recovery stopped")?; return Ok(true); }
+            clear_extra_alert(target, r)?;
+            old = None;
+        }
+    }
+    let Some(cause) = current else {
+        if let Some(r) = old.as_mut() {
+            if r.phase == "rearmed" { return Ok(false); }
+            if r.phase == "parked" && successful_since(&target.agent, r) {
+                r.phase = "stopped".into(); r.stopped_at = Some(now);
+                r.stopped_turn = Some((target.transcript.clone(), target.agent.turn_seq));
+                save(&extra_path, r)?;
+                extra_alert(target, r, "a different turn changed the parked failure boundary")?;
+                return Ok(true);
+            }
+            if r.phase == "resume_queued" && failed_boundary(&target.agent)
+                && target.agent.last_turn.ended_at.is_some_and(|at| at > r.claimed_at)
+                && (target.transcript != r.source_transcript || target.agent.turn_seq != r.turn_seq) {
+                r.phase = "rearmed".into(); save(&extra_path, r)?;
+                return Ok(false);
+            }
+        }
+        return Ok(old.is_some());
+    };
+    let Some(failure_at) = target.agent.last_turn.ended_at else { return Ok(true); };
+    let same = old.as_ref().is_some_and(|r| same_failure(target, r));
+    if old.as_ref().is_some_and(|r| r.phase == "resume_queued" && same) {
+        let r = old.as_mut().unwrap();
+        let id = format!("codex-reconcile-{}-{}", (failure_at * 1e6) as u64, r.attempts);
+        let event = crate::notifications::get(&target.messaging_root, &target.uid, &id)?;
+        let status = event.as_ref().and_then(|e| e["status"].as_str());
+        if matches!(status, Some("uncertain" | "cancelled"))
+            || (now >= r.claimed_at + 60.0 && !matches!(status, Some("observed"))) {
+            crate::notifications::stop_codex_recovery(&target.messaging_root, &target.uid, &id)?;
+            r.phase = "stopped".into(); r.stopped_at = Some(now);
+            r.stopped_turn = Some((target.transcript.clone(), target.agent.turn_seq));
+            save(&extra_path, r)?;
+            extra_alert(target, r, "recovery notification was not safely observed")?;
+        }
+        return Ok(true);
+    }
+    let attempts = old.as_ref().filter(|r| r.reason == cause && matches!(cause, Reason::Transport | Reason::Quota)
+        && matches!(r.phase.as_str(), "resume_queued" | "waiting" | "parked"))
+        .map_or(0, |r| r.attempts);
+    if let Some(r) = old.as_ref() {
+        if !same && r.phase == "resume_queued"
+            && (failure_at <= r.claimed_at
+                || (target.transcript == r.source_transcript && target.agent.turn_seq == r.turn_seq)) {
+            return Ok(true);
+        }
+        if !same && r.phase != "resume_queued" && r.phase != "rearmed" {
+            let newer = matches!(r.phase.as_str(), "waiting" | "parked")
+                && failure_at > r.failure_at.unwrap_or(f64::INFINITY)
+                && (target.transcript != r.source_transcript || target.agent.turn_seq != r.turn_seq);
+            if !newer { return Ok(true); }
+        }
+    }
+    let inherited_alert = old.as_ref().filter(|r| r.reason == cause && attempts > 0)
+        .map(|r| (r.alert_id.clone(), r.alert_reason.clone())).unwrap_or_default();
+    let quota_alert_at = if cause == Reason::Quota {
+        let old_deadline = old.as_ref().filter(|r| r.reason == Reason::Quota && attempts > 0).and_then(|r| r.quota_alert_at);
+        let new_deadline = target.agent.detail.resumes_at.filter(|v| v.is_finite()).map(|v| v + 900.0);
+        match (old_deadline, new_deadline) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
+    } else { None };
+    let mut receipt = if same { old.unwrap() } else { Receipt {
+        version: 6, source_transcript: target.transcript.clone(), claimed_at: now,
+        phase: if cause == Reason::Quota { "parked" } else { "waiting" }.into(),
+        attempts, reason: cause, error_kind: target.agent.detail.error_kind.clone(),
+        failure_at: Some(failure_at), turn_seq: target.agent.turn_seq,
+        relay_turn_seq: target.relay_turn_seq, model_changes: inherited_changes,
+        capacity_failures: inherited_capacity, alert_id: inherited_alert.0, alert_reason: inherited_alert.1, quota_alert_at, ..Default::default()
+    }};
+    if !same { save(&extra_path, &receipt)?; }
+    if cause == Reason::Attention || (cause == Reason::Transport && attempts >= 3) || (cause == Reason::Quota && attempts >= 4) {
+        receipt.phase = "stopped".into(); receipt.stopped_at = Some(now);
+        receipt.stopped_turn = Some((target.transcript.clone(), target.agent.turn_seq));
+        save(&extra_path, &receipt)?;
+        extra_alert(target, &mut receipt, match cause { Reason::Attention => "non-retryable or unknown failure", Reason::Quota => "quota recovery exhausted four attempts", _ => "transport recovery exhausted three attempts" })?;
+        return Ok(true);
+    }
+    if cause == Reason::Quota {
+        if receipt.quota_alert_at.is_some_and(|deadline| now >= deadline) {
+            extra_alert(target, &mut receipt, "quota or account pool remains unavailable")?;
+        }
+        // A scoped proof can resume immediately. Otherwise the reconciliation
+        // itself is the bounded readiness probe, subject to all admission gates.
+        if !scoped_quota_ready(target, failure_at, now)
+            && now < quota_retry_due(&target.uid, failure_at, target.agent.detail.resumes_at, attempts) { return Ok(true); }
+    } else {
+        let jitter = target.uid.bytes().fold(attempts as u64, |h,b| h.wrapping_mul(31).wrapping_add(b as u64)) % 6;
+        let delay = [20.0, 180.0, 600.0][attempts.min(2) as usize] + jitter as f64;
+        if now < failure_at + delay { return Ok(true); }
+    }
+    let (events, _) = crate::notifications::snapshot_strict(&target.messaging_root, &target.uid)?;
+    if events.iter().any(|event| {
+        let status = event["status"].as_str();
+        let at = event["updated_at"].as_f64().or_else(|| event["created_at"].as_f64()).unwrap_or(f64::INFINITY);
+        matches!(status, Some("submitting" | "uncertain")) || (status == Some("submitted") && at >= failure_at)
+    }) {
+        receipt.phase = "stopped".into(); receipt.stopped_at = Some(now);
+        receipt.stopped_turn = Some((target.transcript.clone(), target.agent.turn_seq));
+        save(&extra_path, &receipt)?;
+        extra_alert(target, &mut receipt, "an automatic notification has an uncertain delivery")?;
+        return Ok(true);
+    }
+    if crate::claude_recovery::has_pending_input(&target.uid) { return Ok(true); }
+    let uncertain = crate::control::input_receipt::uncertain(&target.messaging_root, &target.uid);
+    if uncertain.get("error").is_some() || uncertain["truncated"] != false
+        || uncertain["items"].as_array().is_none_or(|items| !items.is_empty()) {
+        receipt.phase = "stopped".into(); receipt.stopped_at = Some(now);
+        receipt.stopped_turn = Some((target.transcript.clone(), target.agent.turn_seq));
+        save(&extra_path, &receipt)?;
+        extra_alert(target, &mut receipt, "an input receipt is uncertain")?;
+        return Ok(true);
+    }
+    let Some(relay_seq) = target.relay_turn_seq else { return Ok(true); };
+    let Some(thread_id) = crate::session::transcript_id_from_path(&target.transcript) else { return Ok(true); };
+    let id = format!("codex-reconcile-{}-{}", (failure_at * 1e6) as u64, attempts + 1);
+    let marker = format!("[cm-codex-recovery {id}]");
+    let text = format!("{marker} CM observed a recoverable Codex failure. Reconcile the retained conversation, board, inbox and in-flight work, and verify prior side effects before continuing the interrupted request.");
+    let scope = serde_json::json!({"thread_id":thread_id, "relay_turn_seq":relay_seq, "failed_at":failure_at});
+    let park = cause == Reason::Quota;
+    let lifecycle = crate::claude_recovery::lifecycle_gate(&target.uid);
+    let Ok(_lifecycle) = lifecycle.try_write() else { return Ok(true); };
+    let eligible = target.state.upgrade().is_some_and(|state| {
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        !st.restarting && st.sessions.get(&target.uid).is_some_and(|s| {
+            s.pid == target.pid && s.holder_incarnation == target.incarnation
+                && s.transcript_path.as_deref() == Some(target.transcript.as_str())
+        })
+    });
+    if !eligible { return Ok(true); }
+    let published = target.input.admit_codex_reconcile_notice(target.captured, target.agent.turn_seq,
+        Some(failure_at), target.agent.detail.error_kind.as_deref(), &target.agent.background, || {
+        if crate::claude_recovery::has_pending_input(&target.uid) { return Ok(false); }
+        let unresolved = crate::control::input_receipt::uncertain(&target.messaging_root, &target.uid);
+        if unresolved.get("error").is_some() || unresolved["truncated"] != false
+            || unresolved["items"].as_array().is_none_or(|items| !items.is_empty()) { return Ok(false); }
+        crate::notifications::publish_codex_recovery_if(&target.messaging_root, &target.uid,
+            &id, &text, &marker, failure_at, &scope, park, || {
+                receipt.phase = "claimed".into(); receipt.claimed_at = now; receipt.attempts = attempts + 1;
+                save(&extra_path, &receipt)?; Ok(true)
+            }, || target.input.codex_reconcile_boundary_matches(target.agent.turn_seq,
+                Some(failure_at), target.agent.detail.error_kind.as_deref(), &target.agent.background))
+            .map(|event| event.is_some())
+    })?;
+    if published { receipt.phase = "resume_queued".into(); save(&extra_path, &receipt)?; }
+    Ok(true)
+}
+
 fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
     target.input.set_codex_recovery_pending(None);
     if !target.config.enabled { return Ok(()); }
+    if extra_step(&target, now)? { return Ok(()); }
+    // Existing native /fork ownership deliberately excludes workflow and
+    // continuous sessions. New non-fork handling can guard them, without
+    // changing that established capacity/lost-continuation behavior.
+    if target.state.upgrade().is_some_and(|state| {
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        st.sessions.get(&target.uid).is_some_and(|s| s.workflow_run_id.is_some() || s.continuous_task_id.is_some())
+    }) { return Ok(()); }
     let mut previous = None;
     let mut model_changes = Vec::new();
     let mut capacity_failures = Vec::new();
@@ -733,6 +1125,7 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
             let cause = match receipt.reason {
                 Reason::LostContinuation => "a lost provider continuation",
                 Reason::Capacity => "a provider capacity refusal; the conversation is retained",
+                Reason::Quota | Reason::Transport | Reason::Attention => unreachable!("non-fork recovery cannot enter fork phase"),
             };
             let model = if receipt.reason == Reason::Capacity {
                 model_notice(&receipt)
@@ -971,7 +1364,7 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         persistent_attempts: None,
         cancel_count:cancelled.map_or(0, |r| r.cancel_count),
         cancel_cause:cancelled.and_then(|r| r.cancel_cause),
-        failure_at: target.agent.last_turn.ended_at, alert_reason: None, alert_id: None,
+        failure_at: target.agent.last_turn.ended_at, alert_reason: None, alert_id: None, quota_alert_at: None,
         persistent_alert_id: previous.as_ref().and_then(|r| r.persistent_alert_id.clone()),
         stopped_at: None, stopped_turn: None,
         model_request_id:requested_model.as_ref().map(|_|format!("capacity-{}-{}",target.uid,(now*1e6) as u64)),
@@ -1084,6 +1477,254 @@ mod tests {
             "detail":{"error_kind":"previous_response_not_found"}, "source":"relay",
             "observed_at":100.0,"turn_seq":2,"last_turn":{"ended_at":100.0,"status":"failed"},
             "background":{"complete":true}})).unwrap()
+    }
+
+    #[test]
+    fn quota_park_persists_without_fabricating_readiness() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, writes) = fixture(d.path());
+        target.agent.detail.error_kind = Some("usageLimitExceeded".into());
+        let failed_at = target.agent.last_turn.ended_at.unwrap();
+        for delay in [1.0, 61.0, 121.0, 181.0] {
+            assert!(extra_step(&target, failed_at + delay).unwrap());
+        }
+        let receipt = load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap();
+        assert_eq!(receipt.reason, Reason::Quota);
+        assert_eq!(receipt.phase, "parked");
+        assert_eq!(receipt.attempts, 0);
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn quota_fallback_schedule_and_episode_cap() {
+        let failure = 1_000.0;
+        assert_eq!(quota_retry_due("quota", failure, None, 0), failure + 900.0);
+        let next = quota_retry_due("quota", failure, None, 1);
+        assert!((failure + 1800.0..=failure + 2040.0).contains(&next));
+        for reset in [failure - 100.0, failure + 1000.0] {
+            let due = quota_retry_due("quota", failure, Some(reset), 2);
+            assert!((reset.max(failure) + 60.0..=reset.max(failure) + 300.0).contains(&due));
+        }
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        target.agent.turn_seq = 1;
+        target.agent.detail.error_kind = Some("usageLimitExceeded".into());
+        let at = target.agent.last_turn.ended_at.unwrap();
+        let path = extra_receipt_path(&target.receipt, &target.uid).unwrap();
+        let prior = Receipt { version: 7, source_transcript: target.transcript.clone(), claimed_at: at - 10.0,
+            phase: "resume_queued".into(), attempts: 4, reason: Reason::Quota,
+            failure_at: Some(at - 20.0), turn_seq: target.agent.turn_seq - 1, ..Default::default() };
+        save(&path, &prior).unwrap();
+        assert!(extra_step(&target, at + 1.0).unwrap());
+        let stopped = load(&path).unwrap().unwrap();
+        assert_eq!(stopped.attempts, 4);
+        assert_eq!(stopped.phase, "stopped");
+        assert_eq!(stopped.version, 7);
+        assert!(stopped.alert_reason.is_some());
+    }
+
+    #[test]
+    fn quota_new_failure_preserves_attempts_and_earliest_reset_alert() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        target.agent.turn_seq = 1;
+        target.agent.detail.error_kind = Some("accounts_unavailable".into());
+        let at = target.agent.last_turn.ended_at.unwrap();
+        target.agent.detail.resumes_at = Some(at + 600.0);
+        let path = extra_receipt_path(&target.receipt, &target.uid).unwrap();
+        let prior = Receipt { version: 6, source_transcript: target.transcript.clone(), claimed_at: at - 10.0,
+            phase: "resume_queued".into(), attempts: 2, reason: Reason::Quota,
+            failure_at: Some(at - 20.0), turn_seq: target.agent.turn_seq - 1,
+            quota_alert_at: Some(at + 100.0), ..Default::default() };
+        save(&path, &prior).unwrap();
+        assert!(extra_step(&target, at + 1.0).unwrap());
+        let parked = load(&path).unwrap().unwrap();
+        assert_eq!(parked.attempts, 2);
+        assert_eq!(parked.phase, "parked");
+        assert_eq!(parked.quota_alert_at, Some(at + 100.0));
+        assert!(extra_step(&target, at + 101.0).unwrap());
+        assert!(load(&path).unwrap().unwrap().alert_reason.is_some());
+    }
+
+    #[test]
+    fn quota_alert_deadline_is_checked_while_reconciliation_is_queued() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        target.agent.detail.error_kind = Some("usageLimitExceeded".into());
+        let at = target.agent.last_turn.ended_at.unwrap();
+        let path = extra_receipt_path(&target.receipt, &target.uid).unwrap();
+        let prior = Receipt { version: 6, source_transcript: target.transcript.clone(), claimed_at: at + 900.0,
+            phase: "resume_queued".into(), attempts: 1, reason: Reason::Quota,
+            failure_at: Some(at), turn_seq: target.agent.turn_seq,
+            quota_alert_at: Some(at + 910.0), ..Default::default() };
+        save(&path, &prior).unwrap();
+        assert!(extra_step(&target, at + 911.0).unwrap());
+        let queued = load(&path).unwrap().unwrap();
+        assert_eq!(queued.phase, "resume_queued");
+        assert!(queued.alert_reason.is_some());
+    }
+
+    #[test]
+    fn quota_does_not_resume_from_an_unscoped_pool_probe() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, writes) = fixture(d.path());
+        target.uid = "quota-unscoped-probe".into();
+        target.agent.detail.error_kind = Some("usageLimitExceeded".into());
+        target.model = Some("model-a".into());
+        let failure = target.agent.last_turn.ended_at.unwrap();
+        std::fs::write(d.path().join("codex-probe-config.json"), json!({"requested_model":"model-a"}).to_string()).unwrap();
+        std::fs::write(d.path().join("codex-probe-state.json"), json!({"status":"OK"}).to_string()).unwrap();
+        assert!(extra_step(&target, failure + 1200.0).unwrap());
+        let receipt = load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap();
+        assert_eq!(receipt.phase, "parked");
+        assert_eq!(receipt.attempts, 0);
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn extra_receipt_does_not_replace_existing_capacity_history() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        let previous = capacity_receipt("rearmed", 2, 100.0);
+        save(&target.receipt, &previous).unwrap();
+        let before = std::fs::read(&target.receipt).unwrap();
+        target.agent.detail.error_kind = Some("usageLimitExceeded".into());
+        let at = target.agent.last_turn.ended_at.unwrap();
+        assert!(extra_step(&target, at + 1.0).unwrap());
+        assert_eq!(std::fs::read(&target.receipt).unwrap(), before);
+        assert_eq!(load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap().reason, Reason::Quota);
+    }
+
+    #[test]
+    fn quota_after_stopped_lost_continuation_uses_a_new_extra_episode() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        let at = target.agent.last_turn.ended_at.unwrap();
+        let legacy = Receipt { version:6, source_transcript:"previous-thread.jsonl".into(),
+            claimed_at:at - 10.0, phase:"stopped".into(), attempts:1,
+            reason:Reason::LostContinuation, failure_at:Some(at - 10.0),
+            stopped_at:Some(at - 1.0), turn_seq:target.agent.turn_seq.saturating_sub(1),
+            ..Default::default() };
+        save(&target.receipt, &legacy).unwrap();
+        let before = std::fs::read(&target.receipt).unwrap();
+        target.agent.detail.error_kind = Some("usageLimitExceeded".into());
+        assert!(extra_step(&target, at + 1.0).unwrap());
+        assert_eq!(std::fs::read(&target.receipt).unwrap(), before);
+        assert_eq!(load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap().reason, Reason::Quota);
+    }
+
+    #[test]
+    fn quota_after_completed_capacity_fork_gets_its_own_park() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        let at = target.agent.last_turn.ended_at.unwrap();
+        let mut legacy = capacity_receipt("resume_queued", 1, at - 20.0);
+        legacy.source_transcript = target.transcript.clone();
+        legacy.turn_seq = target.agent.turn_seq.saturating_sub(1);
+        save(&target.receipt, &legacy).unwrap();
+        let before = std::fs::read(&target.receipt).unwrap();
+        target.agent.detail.error_kind = Some("usageLimitExceeded".into());
+        assert!(extra_step(&target, at + 1.0).unwrap());
+        assert_eq!(std::fs::read(&target.receipt).unwrap(), before);
+        let parked = load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap();
+        assert_eq!(parked.reason, Reason::Quota);
+        assert_eq!(parked.phase, "parked");
+    }
+
+    #[test]
+    fn unknown_and_policy_failures_stop_without_a_retry() {
+        for kind in ["cyber_policy", "unauthorized", "unknown", "parallel_tool_calls"] {
+            let d = tempfile::tempdir().unwrap();
+            let (mut target, writes) = fixture(d.path());
+            target.agent.detail.error_kind = Some(kind.into());
+            let failed_at = target.agent.last_turn.ended_at.unwrap();
+            assert!(extra_step(&target, failed_at + 1.0).unwrap());
+            let receipt = load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap();
+            assert_eq!(receipt.reason, Reason::Attention);
+            assert_eq!(receipt.phase, "stopped");
+            assert_eq!(receipt.attempts, 0);
+            assert!(writes.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn transient_failure_waits_and_three_attempts_stop() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, writes) = fixture(d.path());
+        target.agent.detail.error_kind = Some("transient_transport".into());
+        target.config.backoff_secs = [20, 180, 600];
+        let failed_at = target.agent.last_turn.ended_at.unwrap();
+        assert!(extra_step(&target, failed_at + 1.0).unwrap());
+        let mut r = load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap();
+        assert_eq!(r.phase, "waiting");
+        assert_eq!(r.attempts, 0);
+        r.attempts = 3; r.phase = "resume_queued".into();
+        r.claimed_at = failed_at + 1.0; save(&extra_receipt_path(&target.receipt, &target.uid).unwrap(), &r).unwrap();
+        target.agent.turn_seq += 1;
+        target.agent.last_turn.ended_at = Some(failed_at + 3.0);
+        assert!(extra_step(&target, failed_at + 4.0).unwrap());
+        let stopped = load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap();
+        assert_eq!(stopped.phase, "stopped");
+        assert_eq!(stopped.attempts, 3);
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn uncertain_input_and_uncertain_recovery_are_never_replayed() {
+        use sha2::{Digest, Sha256};
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, writes) = fixture(d.path());
+        target.agent.detail.error_kind = Some("transient_transport".into());
+        let uid_dir = format!("{:x}", Sha256::digest(target.uid.as_bytes()));
+        let path = d.path().join("input-deliveries").join(uid_dir).join("unresolved");
+        std::fs::create_dir_all(&path).unwrap();
+        let id = "0-00000000-0000-4000-8000-000000000001";
+        std::fs::write(path.join(format!("{id}.json")), json!({"id":id,"session_uid":target.uid,"status":"uncertain"}).to_string()).unwrap();
+        let failed_at = target.agent.last_turn.ended_at.unwrap();
+        assert!(extra_step(&target, failed_at + 100.0).unwrap());
+        let mut r = load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap();
+        assert_eq!(r.phase, "stopped");
+        assert_eq!(r.attempts, 0);
+        r.phase = "claimed".into(); r.attempts = 1; r.claimed_at = failed_at + 100.0; r.stopped_at = None;
+        save(&extra_receipt_path(&target.receipt, &target.uid).unwrap(), &r).unwrap();
+        assert!(extra_step(&target, failed_at + 131.0).unwrap());
+        let stopped = load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap();
+        assert_eq!(stopped.phase, "stopped");
+        assert_eq!(stopped.attempts, 1);
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconcile_input_fence_is_durable_and_fails_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().join("sessions.json");
+        let path = extra_receipt_path(&base, "test-fence").unwrap();
+        assert!(!reconcile_input_busy(&base, "test-fence"));
+        let mut r = Receipt { version: 6, source_transcript: "thread".into(), claimed_at: 1.0,
+            phase: "resume_queued".into(), attempts: 1, reason: Reason::Transport, ..Default::default() };
+        save(&path, &r).unwrap();
+        assert!(reconcile_input_busy(&base, "test-fence"));
+        r.reason = Reason::Capacity;
+        save(&path, &r).unwrap();
+        assert!(!reconcile_input_busy(&base, "test-fence"));
+        std::fs::write(&path, "broken").unwrap();
+        assert!(reconcile_input_busy(&base, "test-fence"));
+    }
+
+    #[test]
+    fn stopped_extra_rearms_only_for_a_strictly_newer_failure() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        target.agent.detail.error_kind = Some("cyber_policy".into());
+        let failed_at = target.agent.last_turn.ended_at.unwrap();
+        assert!(extra_step(&target, failed_at + 1.0).unwrap());
+        assert!(extra_step(&target, failed_at + 50.0).unwrap());
+        assert_eq!(load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap().reason, Reason::Attention);
+        target.agent.turn_seq += 1;
+        target.agent.last_turn.ended_at = Some(failed_at + 51.0);
+        target.agent.detail.error_kind = Some("transient_transport".into());
+        assert!(extra_step(&target, failed_at + 52.0).unwrap());
+        assert_eq!(load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap().reason, Reason::Transport);
     }
 
     #[test]

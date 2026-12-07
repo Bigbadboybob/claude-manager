@@ -89,6 +89,14 @@ fn outcome(uid: &str, status: &str, message: impl Into<String>) -> Value {
 }
 
 fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_uid: Option<&str>) -> Value {
+    let recovery_gate = crate::claude_recovery::lifecycle_gate(uid);
+    let Ok(_recovery_read) = recovery_gate.try_write() else {
+        return outcome(uid, "retry", "session lifecycle is reserved for background recovery");
+    };
+    let base = state_arc.lock().unwrap_or_else(|p| p.into_inner()).daemon_sessions_path.clone();
+    if base.as_deref().is_some_and(|base| crate::codex_recovery::reconcile_input_busy(base, uid)) {
+        return outcome(uid, "retry", "Codex reconciliation is in flight; wait for its receipt");
+    }
     let (handle, fanout, is_agent) = {
         let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         let gone = |state: &DaemonState| match already_exited_message(state, uid) {
@@ -108,6 +116,10 @@ fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_ui
         let Some(session) = state.sessions.get_mut(uid) else {
             return gone(&state);
         };
+        if caller_uid.is_some() && session.session_type == "codex"
+            && crate::agent_state::current(session).detail.parked_reason.is_some() {
+            return outcome(uid, "retry", "Codex session is parked on a quota or account failure");
+        }
         if session.try_wait().is_some() {
             return outcome(uid, "exited", format!("session '{uid}' has exited; PTY no longer writable"));
         }

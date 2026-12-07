@@ -155,7 +155,7 @@ pub(super) fn uncertain_page(root: &Path, uid: &str, cursor: i64) -> Value {
         }
     }
 }
-pub(super) fn uncertain(root: &Path, uid: &str) -> Value { uncertain_page(root, uid, 0) }
+pub(crate) fn uncertain(root: &Path, uid: &str) -> Value { uncertain_page(root, uid, 0) }
 
 #[cfg(test)]
 mod tests {

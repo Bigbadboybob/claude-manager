@@ -6,6 +6,7 @@ Times supplied by the caller make notification sequences deterministic in tests.
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime
 import math
 import re
 
@@ -42,12 +43,64 @@ def error_kind(error):
     message = error.get("message")
     if isinstance(message, str):
         message = message[:16384].lower()
+        if kind in {"other", "httpConnectionFailed", None}:
+            if "flagged for possible cybersecurity risk" in message:
+                return "cyber_policy"
+            if "parallel_tool_calls" in message and "requires" in message:
+                return "invalid_request"
+            if re.search(r"\b(?:unauthorized|invalid_api_key|invalid_authentication|token_invalidated)\b", message):
+                return "auth"
         if (
             re.search(r"\bprevious_response_not_found\b", message)
             or "previous response was not found" in message
         ):
             return "previous_response_not_found"
+        if kind in {"other", "httpConnectionFailed", "serverOverloaded", None}:
+            if "previous response owner account is unavailable" in message:
+                return "owner_account_unavailable"
+            if (message == "stream disconnected before completion: no available accounts. service is operating in degraded mode: all upstream accounts are unavailable"
+                    or message.startswith("unexpected status 503 service unavailable: no available accounts")):
+                return "accounts_unavailable"
+        if kind in {"other", "httpConnectionFailed", None}:
+            if re.match(r"^unexpected status 5\d\d(?:\s|:)", message):
+                return "transient_transport"
+            if message in {
+                "websocket closed by server before response.completed",
+                "stream disconnected before completion: websocket closed by server before response.completed",
+                "websocket_connection_limit_reached",
+                "stream disconnected before completion: websocket_connection_limit_reached",
+                "stream disconnected before completion: connection reset by peer",
+                "stream disconnected before completion: connection reset",
+                "stream disconnected before completion: server disconnected",
+                "stream disconnected before completion: upstream closed",
+                "stream disconnected before completion: connection closed",
+                "stream disconnected before completion: timed out",
+                "connection reset by peer",
+                "connection reset",
+            }:
+                return "transient_transport"
+    if kind in {"websocket_connection_limit_reached", "websocketConnectionLimitReached"}:
+        return "transient_transport"
+    if kind == "httpConnectionFailed" and isinstance(info, dict):
+        detail = info.get("httpConnectionFailed")
+        status = detail.get("httpStatusCode") if isinstance(detail, dict) else None
+        if isinstance(status, int) and 500 <= status <= 599:
+            return "transient_transport"
     return kind
+
+
+def usage_reset_at(error):
+    """Parse only the CLI's explicit usage reset, in its local timezone."""
+    if not isinstance(error, dict) or not isinstance(error.get("message"), str):
+        return None
+    match = re.search(r"Try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th), (\d{4}) (\d{1,2}:\d{2}) (AM|PM)\.", error["message"])
+    if not match:
+        return None
+    try:
+        month, day, year, clock, meridiem = match.groups()
+        return datetime.strptime(f"{month} {day} {year} {clock} {meridiem}", "%b %d %Y %I:%M %p").astimezone().timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def timestamp(value, now):
@@ -84,6 +137,7 @@ class Thread:
     ended_at: float | None = None
     last_status: str | None = None
     error_kind: str | None = None
+    resumes_at: float | None = None
     retrying: bool = False
 
 
@@ -176,6 +230,7 @@ class CodexState:
             thread.started_at = timestamp(turn.get("startedAt"), now)
             thread.retrying = False
             thread.error_kind = None
+            thread.resumes_at = None
             if uid == self.foreground:
                 self.turn_seq += 1
         if completed and turn.get("status") in {"completed", "interrupted", "failed"}:
@@ -187,6 +242,7 @@ class CodexState:
             thread.last_status = turn["status"]
             thread.retrying = False
             thread.error_kind = error_kind(turn.get("error"))
+            thread.resumes_at = usage_reset_at(turn.get("error")) if thread.error_kind in {"usageLimitExceeded", "usage_limit_exceeded"} else None
         if not thread.status_seen:
             if active:
                 thread.status = "active"
@@ -340,6 +396,7 @@ class CodexState:
             ),
             "retrying": thread.retrying,
             "error_kind": thread.error_kind,
+            "resumes_at": thread.resumes_at,
             "background": {
                 "complete": self.background_complete,
                 "observed_at": self.background_at,

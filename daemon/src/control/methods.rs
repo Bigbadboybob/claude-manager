@@ -2514,6 +2514,10 @@ pub fn send_input(
     let _recovery_read = recovery_gate.try_write().map_err(|_| (
         ErrorCode::Conflict, "session lifecycle is reserved for background recovery".into()
     ))?;
+    let recovery_base = state_arc.lock().unwrap_or_else(|p| p.into_inner()).daemon_sessions_path.clone();
+    if recovery_base.as_deref().is_some_and(|base| crate::codex_recovery::reconcile_input_busy(base, &p.session_uid)) {
+        return Err((ErrorCode::Conflict, "Codex reconciliation is in flight; wait for its receipt".into()));
+    }
     let input_gate = crate::continuous::retirement::gate(&p.session_uid);
     let _input_admission = input_gate.try_read().map_err(|_| (
         ErrorCode::Conflict, "session input is reserved for recovery or retirement".into()
@@ -2558,6 +2562,12 @@ pub fn send_input(
                 format!("session '{}' not in daemon registry", p.session_uid),
             )
         })?;
+        if caller_uid.is_some() && session.session_type == "codex"
+            && crate::agent_state::current(session).detail.parked_reason.is_some()
+        {
+            return Err((ErrorCode::Conflict,
+                "Codex session is parked on a quota or account failure; wait for readiness recovery".into()));
+        }
         if p.expected_pid.is_some_and(|pid| session.pid as i64 != pid || session.holder_incarnation != p.expected_incarnation) {
             return Err((ErrorCode::Conflict, "session incarnation changed".into()));
         }
@@ -28017,6 +28027,39 @@ while True:
     /// short-circuit signal — verify the error code AND that
     /// the target's writer Arc strong count is unchanged (no
     /// rogue clone leaked from the method body).
+    #[test]
+    fn send_input_from_agent_is_refused_at_codex_quota_park() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_workspace("ws-si-park", &dir);
+        let uid = spawn_bash(&state, "ws-si-park");
+        {
+            let mut st = state.lock().unwrap();
+            let s = st.sessions.get_mut(&uid).unwrap();
+            s.session_type = "codex".into();
+            s.agent_state.lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
+                "backend_connected": true, "foreground": "idle", "observed_at": now_unix_f64(),
+                "turn_seq": 1, "last_turn": {"ended_at": now_unix_f64()-1.0, "status":"failed"},
+                "error_kind":"usageLimitExceeded", "background":{"complete":true}
+            })).unwrap());
+        }
+        let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid));
+        assert_eq!(result.unwrap_err().0, ErrorCode::Conflict);
+        let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), Some(&uid)).unwrap();
+        assert_eq!(keys["sent"], 0);
+        assert_eq!(keys["results"][0]["status"], "retry");
+        let base = dir.path().join("sessions.json");
+        state.lock().unwrap().daemon_sessions_path = Some(base.clone());
+        std::fs::write(base.with_file_name(format!("daemon-codex-extra-recovery-{uid}.json")), json!({
+            "version":6, "source_transcript":"thread", "claimed_at":now_unix_f64(),
+            "phase":"resume_queued", "attempts":1, "reason":"transport"
+        }).to_string()).unwrap();
+        let result = send_input(&state, &json!({"session_uid": &uid, "text":"operator input"}), None);
+        assert_eq!(result.unwrap_err().0, ErrorCode::Conflict);
+        let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), None).unwrap();
+        assert_eq!(keys["results"][0]["status"], "retry");
+        kill_all_sessions(&state);
+    }
+
     #[test]
     fn send_input_auth_failure_does_not_clone_writer() {
         let state = Arc::new(Mutex::new(DaemonState::new()));

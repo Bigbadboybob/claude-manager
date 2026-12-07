@@ -3417,6 +3417,31 @@ impl InputHandle {
         publish()
     }
 
+    pub(crate) fn codex_reconcile_boundary_matches(&self, turn_seq: u64, ended_at: Option<f64>,
+        kind: Option<&str>, background: &crate::agent_state::Background) -> bool {
+        let state = self.agent_state.lock().unwrap_or_else(|p| p.into_inner()).recompute(crate::agent_state::unix_now());
+        crate::codex_recovery::failed_boundary(&state) && state.turn_seq == turn_seq
+            && state.last_turn.ended_at == ended_at && state.detail.error_kind.as_deref() == kind
+            && crate::claude_account_recovery::same_background(background, &state.background)
+    }
+
+    pub(crate) fn admit_codex_reconcile_notice(
+        &self, captured: Instant, turn_seq: u64, ended_at: Option<f64>, kind: Option<&str>,
+        background: &crate::agent_state::Background, publish: impl FnOnce() -> std::io::Result<bool>,
+    ) -> std::io::Result<bool> {
+        let _unit = crate::writer_gate::unit_permit_for(self.session_uid.as_deref(), "admit_codex_reconcile_notice");
+        let gate = self.session_uid.as_deref().map(crate::continuous::retirement::gate);
+        let _fence = gate.as_ref().map(|g| g.read().unwrap_or_else(|p| p.into_inner()));
+        if let Some(uid) = &self.session_uid { crate::continuous::retirement::ensure_open(uid)?; }
+        let _writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let typed = *self.last_operator_input_at.lock().unwrap_or_else(|p| p.into_inner());
+        let input = *self.last_input_at.lock().unwrap_or_else(|p| p.into_inner());
+        if typed.is_some_and(|t| t >= captured || input.is_none_or(|i| t > i))
+            || input.is_some_and(|t| t >= captured) { return Ok(false); }
+        if !self.codex_reconcile_boundary_matches(turn_seq, ended_at, kind, background) { return Ok(false); }
+        publish()
+    }
+
     /// Bump the activity clock WITHOUT writing to the PTY. The agent
     /// `send_input` path hands the actual PTY write to a detached delivery
     /// thread (settle → bracketed body → gap → kitty-Enter), but the caller
