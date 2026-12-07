@@ -567,7 +567,7 @@ fn start_session_model(
         (Some(_), None) => return Err(invalid(format!("a {session_type} spawn must name its model in argv"))),
         (None, None) => {
             return Err(invalid(format!(
-                "a {session_type} spawn must name its model (`model` or the argv's model flag); \
+                "a {session_type} spawn must name its model in argv; \
                  CM never relies on the engine's default model. A viewer older than the \
                  daemon sends neither: update the TUI."
             )))
@@ -606,7 +606,7 @@ fn start_session_effort(
         (Some(_), None) => return Err(invalid(format!("a {session_type} spawn must name its effort in argv"))),
         (None, None) => {
             return Err(invalid(format!(
-                "a {session_type} spawn must name its effort (`effort` or the argv's effort flag); \
+                "a {session_type} spawn must name its effort in argv; \
                  CM never relies on the engine's default effort. A viewer older than the \
                  daemon sends neither: update the TUI."
             )))
