@@ -820,7 +820,8 @@ impl App {
         }
         let detail = self.org.member_details.get(&x.id);
         let detail_string = |key: &str| detail.and_then(|v| v.get(key)).and_then(projection_text);
-        let mandate = detail_string("mandate").or_else(|| x.mandate.as_ref().and_then(|s| projection_text(&Value::String(s.clone()))));
+        let mandate = detail.and_then(|v| v.get("member")).and_then(|v| v.get("mandate")).and_then(projection_text)
+            .or_else(|| x.mandate.as_ref().and_then(|s| projection_text(&Value::String(s.clone()))));
         if let Some(md) = mandate {
             let stale = detail.and_then(|v| v.get("mandate_stale")).and_then(Value::as_bool).unwrap_or(x.mandate_stale);
             let suffix = if stale { " (stale)" } else { "" };
@@ -1200,7 +1201,7 @@ mod tests {
         // This mirrors org_db._detail + org_profiles.projection/evidence_row:
         // authored strings and lists are wrapped in untrusted_text.
         app.org.member_details.insert("m2".into(), json!({
-            "member": {"id":"m2", "mandate":"orgchart mandate", "focus":{"untrusted_text":["workspace filter"]}},
+            "member": {"id":"m2", "mandate":"new detail mandate", "focus":{"untrusted_text":["workspace filter"]}},
             "worked_on": [{"kind":"item_event", "title": {"untrusted_text":"workspace filter\u{1b}[31m"}}],
             "reviewed": [{"kind":"review", "title": {"untrusted_text":"F6 pane"}}],
             "owns_now": [{"type":"item", "title": {"untrusted_text":"org model TUI"}, "job":{"untrusted_text":"ship it"}}],
@@ -1211,7 +1212,7 @@ mod tests {
         let m = app.org_model(false);
         let text: Vec<String> = app.orgchart_info_lines(&m, app.orgchart_focus(&m), 70).iter().map(|l| l.to_string()).collect();
         let joined = text.join("\n");
-        for want in ["orgchart \u{00b7} orgchart title", "team     Swarm", "manager  ep", "guest in Items", "mandate  orgchart mandate (stale)", "focus    workspace filter", "worked on", "workspace filter", "reviewed", "F6 pane", "owns now", "org model TUI", "ship it", "may decide", "release", "Current items (1)", "swarm #15", "engine"] {
+        for want in ["orgchart \u{00b7} orgchart title", "team     Swarm", "manager  ep", "guest in Items", "mandate  new detail mandate (stale)", "focus    workspace filter", "worked on", "workspace filter", "reviewed", "F6 pane", "owns now", "org model TUI", "ship it", "may decide", "release", "Current items (1)", "swarm #15", "engine"] {
             assert!(joined.contains(want), "missing {want:?}:\n{joined}");
         }
         // The session's own items aren't listed a second time.

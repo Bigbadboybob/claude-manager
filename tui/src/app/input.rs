@@ -3352,6 +3352,7 @@ impl App {
             if key.code == KeyCode::Esc && self.sidebar_filter.is_some() {
                 self.sidebar_filter = None;
                 self.sidebar_filter_dim = false;
+                self.sidebar_filter_tick();
                 self.set_status_msg("Sidebar filter cleared");
                 return true;
             }
@@ -3418,6 +3419,7 @@ impl App {
                         if self.sidebar_filter.is_some() {
                             self.sidebar_filter = None;
                             self.sidebar_filter_dim = false;
+                            self.sidebar_filter_tick();
                             self.set_status_msg("Sidebar filter cleared");
                         } else {
                             self.input_mode = InputMode::SidebarSearch { query: String::new() };
@@ -4890,6 +4892,7 @@ impl App {
                 self.sidebar_filter = (!query.trim().is_empty()).then(|| query.trim().to_string());
                 self.sidebar_filter_dim = self.sidebar_filter.is_some()
                     && matches!(self.sidebar_view, SidebarView::Task | SidebarView::Team);
+                self.sidebar_filter_tick();
                 self.clamp_cursor();
                 self.set_status_msg(match self.sidebar_filter.as_deref() {
                     Some(q) => format!("Sidebar filter: {q}  (A-/ clears)"),

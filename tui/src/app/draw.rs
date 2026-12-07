@@ -1879,7 +1879,7 @@ impl App {
             SidebarView::Task | SidebarView::Team => " Workspaces ",
         };
         let view_label = if let Some(filter) = self.sidebar_filter.as_deref() {
-            format!("{} · /{} ", view_label.trim(), filter)
+            format!("{} · /{}{} ", view_label.trim(), filter, if self.sidebar_filter_stale() { " · stale" } else { "" })
         } else {
             view_label.to_string()
         };
