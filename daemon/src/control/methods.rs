@@ -1135,7 +1135,8 @@ fn start_session_with_origin(
     // the last admission check, process spawn, insertion and completion with
     // cancellation/expiry using a separate lock; never hold state over spawn.
     let launch_lock = (standby_guard.is_some()
-        || matches!(occupancy, OccupancySpawn::Claimed(_) | OccupancySpawn::Queued(_)))
+        || matches!(occupancy, OccupancySpawn::Claimed(_) | OccupancySpawn::Queued(_))
+        || params.get("_occupancy_claim").is_some())
         .then(|| crate::occupancy::launch_lock(state_arc, &session_uid));
     #[cfg(test)]
     if launch_lock.is_some() { occupancy_spawn_hook("before_lock"); }
@@ -1439,6 +1440,13 @@ fn start_session_with_origin(
     // The critical property: arm_reaper must NOT be called
     // before the lock is held. (Calling it before would let the
     // reaper fire before insert.)
+    let (cleanup_claim,cleanup_request)=match &occupancy {
+        OccupancySpawn::Claimed(g)=>(Some(g.claim_value().clone()),g.request_id().to_owned()),
+        OccupancySpawn::Queued(g)=>(g.record.claim.clone(),g.record.request_id.clone()),
+        _=>standby_guard.as_ref().map(|g|(g.record.claim.clone(),g.record.request_id.clone()))
+            .unwrap_or_else(||(params.get("_occupancy_claim").cloned(),
+                params["_occupancy_request_id"].as_str().unwrap_or(&session_uid).to_owned())),
+    };
     let mut process_cleanup: Option<crate::occupancy::ProcessCleanup> = None;
     let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
 
@@ -1523,7 +1531,7 @@ fn start_session_with_origin(
     }
     state.sessions.insert(session_uid.clone(), session);
     if launch_lock.is_some() {
-        process_cleanup=Some(crate::occupancy::ProcessCleanup::new(state_arc,&session_uid));
+        process_cleanup=Some(crate::occupancy::ProcessCleanup::new(state_arc,&session_uid,cleanup_claim,cleanup_request));
     }
     // O5: the spawn succeeded, so an assistant's ephemeral checkout becomes a
     // `stream` of its member's office (a failed spawn leaves it as it was).
@@ -1620,25 +1628,6 @@ fn start_session_with_origin(
     // touches the board. Paths that re-materialize existing sessions
     // (restore/revive), continuous fires, and inherited MCP bindings
     // opt out via `skip_task_status_promotion` — see the field's doc.
-    if !p.skip_task_status_promotion {
-        if let Some(task_id) = p.task_id.clone() {
-            let (api_url_cfg, api_token_cfg) = {
-                let st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
-                (st.config.api_url.clone(), st.config.api_token.clone())
-            };
-            // The spawned session is the actor: on a placed, unheld task's
-            // item it becomes the owner (doc/org-model.md §7.1).
-            let actor = crate::items::rpc::session_actor(state_arc, &session_uid);
-            spawn_task_status_promotion(
-                task_id,
-                session_uid.clone(),
-                api_url_cfg,
-                api_token_cfg,
-                actor,
-            );
-        }
-    }
-
     // Echo VERIFIED cgroup_path back to the TUI (slice
     // 10c-e-3b-fix4a). The path comes from the
     // post-spawn verification arm above — if the scope didn't
@@ -1665,6 +1654,17 @@ fn start_session_with_origin(
         response["occupancy_warning"] = json!("admission expired or was cancelled; spawned process was stopped");
     } else if let Some(cleanup)=process_cleanup.as_mut() {
         cleanup.disarm();
+    }
+    drop(_launch);
+    // session_actor resolves the messaging store slot. Do it only after the
+    // later per-UID launch lock has been released.
+    if completed && !p.skip_task_status_promotion {
+        if let Some(task_id)=p.task_id.clone() {
+            let (api_url_cfg,api_token_cfg)={let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
+                (s.config.api_url.clone(),s.config.api_token.clone())};
+            let actor=crate::items::rpc::session_actor(state_arc,&session_uid);
+            spawn_task_status_promotion(task_id,session_uid.clone(),api_url_cfg,api_token_cfg,actor);
+        }
     }
     Ok(response)
 }
@@ -13825,6 +13825,9 @@ fn continuous_fresh_spawn(state_arc: &Arc<Mutex<DaemonState>>, full: &Value) -> 
     };
 
     let mut result = start_session(state_arc, full)?;
+    if let Some(claim)=full.get("_occupancy_claim") {
+        crate::occupancy::attach_claim(state_arc,&uid,claim)?;
+    }
     if result["launched"] == false {
         // A process-free raw standby is not a successful continuous fire.
         // Cancel it before the trigger's guard compensates the accepted CAS;
@@ -14725,6 +14728,8 @@ pub fn trigger(
                     if let Some(value)=claim.get(key){org.insert(key.to_string(),value.clone());}
                 }
                 full["org"]=Value::Object(org);
+                full["_occupancy_claim"]=claim.clone();
+                full["_occupancy_request_id"]=json!(fire_token);
             }
 
             if let Err(e) = continuous_fresh_spawn(state_arc, &full) {
