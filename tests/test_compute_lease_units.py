@@ -294,7 +294,7 @@ def test_input_symlinks_refused(context, target, ancestor):
                                   'dest': str(c.out / 'dest'), 'mode': '0644'}]
         call = c.start
     else:
-        # Direct spec paths reject a symlinked ancestor before opening it.
+        # Spec paths reject a symlinked ancestor before opening it.
         call = lambda: node.unit_start(SimpleNamespace(lease_id=LEASE, spec=path, spec_sha256='0' * 64), c.cfg)
     with pytest.raises(node.Refused): call()
     assert not c.calls
@@ -309,11 +309,18 @@ def test_spec_final_symlink_and_file_outside_workdir(context):
     linked_dir = c.work / 'linked-dir'
     linked_dir.symlink_to(c.tmp)
     for path in (outside, link, linked_dir / 'outside.json'):
-        with pytest.raises((node.Refused, RuntimeError, OSError)):
-            node.unit_start(SimpleNamespace(lease_id=LEASE, spec=str(path), spec_sha256=digest(outside.read_bytes())), c.cfg)
-    for raw in (str(c.work / 'inputs' / '..' / 'spec.json'), str(c.work)):
         with pytest.raises(node.Refused):
-            node.unit_start(SimpleNamespace(lease_id=LEASE, spec=raw, spec_sha256=digest(outside.read_bytes())), c.cfg)
+            node.unit_start(SimpleNamespace(lease_id=LEASE, spec=str(path), spec_sha256=digest(outside.read_bytes())), c.cfg)
+    # A real, matching spec reached through a parent component is refused for its path alone.
+    (c.work / 'inputs').mkdir()
+    data = json.dumps(c.definition).encode()
+    (c.work / 'spec.json').write_bytes(data)
+    with pytest.raises(node.Refused, match='parent components'):
+        node.unit_start(SimpleNamespace(lease_id=LEASE, spec=str(c.work) + '/inputs/../spec.json',
+                                        spec_sha256=digest(data)), c.cfg)
+    with pytest.raises(node.Refused, match='inside the lease workdir'):
+        node.unit_start(SimpleNamespace(lease_id=LEASE, spec=str(c.work), spec_sha256=digest(data)), c.cfg)
+    assert node.load(LEASE).get('units', []) == []
 
 
 def test_spec_may_live_in_a_workdir_subdirectory(context):
