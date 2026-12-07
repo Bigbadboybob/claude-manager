@@ -1,5 +1,97 @@
 use super::*;
 
+// Frozen pre-C3 model layout, independent of the current snapshot field list.
+// A rollback's v2 decoder must consume exactly these fields and model bytes.
+macro_rules! v2_reference {
+    ($($field:ident: $ty:ty),* $(,)?) => {
+        #[derive(Serialize)]
+        struct V2Borrowed<'a> { $($field: &'a $ty,)* }
+        #[allow(dead_code)]
+        #[derive(Deserialize)]
+        struct V2Reader { $($field: $ty,)* }
+        fn v2_bytes(store: &Store) -> Vec<u8> {
+            let model = V2Borrowed { $($field: &store.$field,)* };
+            let mut payload = rmp_serde::to_vec(&model).unwrap();
+            let mut lengths = vec![payload.len() as u64];
+            let count = store.events.len().clamp(1,8);
+            for i in 0..count {
+                let bytes = rmp_serde::to_vec(&store.events[store.events.len()*i/count..store.events.len()*(i+1)/count]).unwrap();
+                lengths.push(bytes.len() as u64);
+                payload.extend(bytes);
+            }
+            let mut header = vec![0_u8;200];
+            header[..8].copy_from_slice(b"CMCHATCP");
+            header[8..12].copy_from_slice(&2_u32.to_le_bytes());
+            header[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            header[20..28].copy_from_slice(&store.position.to_le_bytes());
+            header[28..60].copy_from_slice(&store.checkpoint_identity().unwrap());
+            header[60..92].copy_from_slice(&store.checkpoint_anchor(store.position).unwrap());
+            header[92..124].copy_from_slice(&Sha256::digest(&payload));
+            header[124..128].copy_from_slice(&(lengths.len() as u32).to_le_bytes());
+            for (i,length) in lengths.iter().enumerate() { header[128+i*8..136+i*8].copy_from_slice(&length.to_le_bytes()); }
+            header.extend(payload);
+            header
+        }
+    }
+}
+v2_reference! {
+    event_index: HashMap<String, usize>, lookups: EventLookups,
+    names: BTreeMap<String, Name>, replication: replication::Replication,
+    channels: BTreeMap<String,String>, channel_paths: HashMap<String,BTreeSet<String>>,
+    memberships: BTreeMap<String,BTreeSet<String>>, membership_revisions: BTreeMap<String,String>,
+    enrolled: BTreeSet<String>, conversations: BTreeMap<String,Vec<String>>,
+    member_dms: HashMap<String,BTreeSet<String>>, requests: BTreeMap<String,(String,String,String)>,
+    position: u64, clock: u64, reads: BTreeMap<String,ReadState>, read_model: ReadModel,
+    norms: Value, owner_availability: Value, channel_norms: BTreeMap<String,Value>,
+    enrollment_revision: String, owner_identity_revision: String,
+}
+
+#[test]
+fn off_checkpoint_is_byte_identical_to_v2_and_accepted_by_a_v2_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    send(&mut store,"v2-compat","keep legacy bytes");
+    store.publish_member_routes(&json!({"revision":1,"enabled":false,"members":[]})).unwrap();
+    store.member_channels.insert("mem_cached".into(),BTreeSet::from(["cached".into()]));
+    store.member_channel_sources.insert("mem_cached".into(),"agent:old:main".into());
+    let expected = v2_bytes(&store);
+    store.save_checkpoint_with_capabilities(&[crate::capabilities::MEMBER_CONTINUITY_V1.into()]).unwrap();
+    let actual = fs::read(store.root.join(FILE)).unwrap();
+    assert_eq!(actual,expected,"OFF writes the entire original v2 frame and payload");
+    assert_eq!(u32::from_le_bytes(actual[8..12].try_into().unwrap()),2);
+    let model_length = u64::from_le_bytes(actual[128..136].try_into().unwrap()) as usize;
+    let _: V2Reader = rmp_serde::from_slice(&actual[200..200+model_length]).unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert!(store.open_report.contains("checkpoint=hit"),"{}",store.open_report);
+}
+
+#[test]
+fn v3_requires_on_and_a_safe_rollback_pin_and_v2_recovers_continuity_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let pid = store.participant_id("main");
+    let route = json!({"revision":1,"enabled":true,"members":[{"id":"mem_main","org_id":"main",
+        "handle":"main","aliases":["main"],"pid":pid,"occupancy_id":1,
+        "main_history":[pid],"participants":[pid]}]});
+    store.publish_member_routes(&route).unwrap();
+    store.save_checkpoint_with_capabilities(&[]).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&2_u32.to_le_bytes());
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.member_routes,route,"v2 rebuilds only C3 metadata from cached events");
+    assert!(store.open_report.contains("checkpoint=hit"),"{}",store.open_report);
+    store.save_checkpoint_with_capabilities(&[crate::capabilities::MEMBER_CONTINUITY_V1.into()]).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&3_u32.to_le_bytes());
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.member_routes,route);
+    assert!(store.open_report.contains("checkpoint=hit"),"{}",store.open_report);
+    store.publish_member_routes(&json!({"revision":2,"enabled":false,"members":[]})).unwrap();
+    store.save_checkpoint_with_capabilities(&[crate::capabilities::MEMBER_CONTINUITY_V1.into()]).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&2_u32.to_le_bytes());
+}
+
 fn send(store: &mut Store, id: &str, body: &str) -> Value {
     store
         .send(
