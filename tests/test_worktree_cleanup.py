@@ -4,6 +4,7 @@ import dataclasses
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -56,7 +57,7 @@ class CleanupTests(unittest.TestCase):
         return path
 
     def job(self, rows=None):
-        return {'id': str(uuid.uuid4()), 'phase': 'queued', 'task_id': 'task-1', 'family': ['task-1'],
+        return {'id': str(uuid.uuid4()), 'phase': 'queued', 'worker_protocol': 2, 'task_id': 'task-1', 'family': ['task-1'],
                 'candidates': rows or [self.parent]}
 
     def run_apply(self, job):
@@ -375,6 +376,142 @@ class CleanupTests(unittest.TestCase):
         result = cleanup.read_job(job['id'])
         self.assertEqual(result['phase'], 'error')
         self.assertIn('Upgrade the TUI', result['message'])
+
+    def _round3_upgrade_case(self, record_pid):
+        ident = str(uuid.uuid4())
+        job = {'id': ident, 'phase': 'queued', 'task_id': 'task-1', 'family': ['task-1']}
+        cleanup.write_job(job)
+        helper = self.cm / 'worktree-tools' / 'worktree_cleanup.py'
+        helper.parent.mkdir(parents=True)
+        ready, killed = self.base / 'ready', self.base / 'killed'
+        helper.write_text('''import fcntl, pathlib, sys\nroot = pathlib.Path(__file__).parent.parent\nwith (root / "worktree-cleanup" / (sys.argv[2] + ".worker-lock")).open("a") as worker:\n fcntl.flock(worker, fcntl.LOCK_EX)\n (root.parent / "ready").write_text("ready")\n with (root / "worktree-reaper.lock").open("a") as reaper:\n  fcntl.flock(reaper, fcntl.LOCK_EX)\n  (root.parent / "killed").write_text("unpreviewed session killed")\n''')
+        # A real detached, old-code process owns the job lock and waits on
+        # the reaper lock. Nothing in this test can signal a real session.
+        proc = None
+        try:
+            with lineage.locked(self.cm / 'worktree-reaper.lock'):
+                proc = subprocess.Popen([sys.executable, str(helper), 'worker', ident], start_new_session=True)
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(ready.exists(), 'old worker did not reach the lock')
+                if record_pid:
+                    job['worker_pid'] = proc.pid
+                    job['worker_start_ticks'] = int(Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()[19])
+                cleanup.write_job(job)
+                with patch.object(cleanup, 'base_context', return_value=self.context), \
+                     patch.object(cleanup, 'inventory', return_value=({}, [])), patch.object(cleanup, 'spawn'):
+                    cleanup.bootstrap()
+            proc.wait(timeout=10)
+            self.assertFalse(killed.exists(), 'legacy worker reached session-kill code')
+            self.assertEqual(cleanup.read_job(ident)['phase'], 'error')
+            self.assertIn('superseded by upgrade; re-run cleanup', cleanup.read_job(ident)['message'])
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_round3_upgrade_stops_old_worker_waiting_for_reaper_lock(self):
+        self._round3_upgrade_case(True)
+
+    def test_round3_upgrade_recovers_unrecorded_legacy_worker(self):
+        self._round3_upgrade_case(False)
+
+    def test_round3_workspace_preview_includes_taskless_agents_not_shells(self):
+        rows = [
+            {'session_uid': 'taskless', 'task_id': None, 'workspace_id': 'ws', 'worktree_path': str(self.worktree), 'type': 'codex'},
+            {'session_uid': 'shell', 'task_id': None, 'workspace_id': 'ws', 'worktree_path': str(self.worktree), 'type': 'bash', 'kind': 'shell'},
+            {'session_uid': 'elsewhere', 'task_id': None, 'workspace_id': 'other', 'worktree_path': str(self.repo), 'type': 'codex'},
+        ]
+        job = {'id': str(uuid.uuid4()), 'phase': 'scanning', 'task_id': None, 'mark_done': False, 'worktree_path': str(self.worktree)}
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}), \
+             patch.object(reaper, 'process_references', return_value={}):
+            cleanup.preview(job)
+        self.assertEqual([row['session_uid'] for row in job['closing_sessions']], ['taskless'])
+
+    def test_round3_host_closes_only_previewed_taskless_in_same_workspace(self):
+        job = self.job()
+        job.update(mark_done=False, worktree_path=str(self.worktree),
+                   closing_sessions=[{'session_uid': 'taskless', 'task_id': None, 'workspace_id': 'ws'}])
+        rows = [
+            {'session_uid': 'taskless', 'task_id': None, 'workspace_id': 'ws', 'worktree_path': str(self.worktree), 'type': 'codex'},
+            {'session_uid': 'late', 'task_id': None, 'workspace_id': 'ws', 'worktree_path': str(self.worktree), 'type': 'codex'},
+            {'session_uid': 'shell', 'task_id': None, 'workspace_id': 'ws', 'worktree_path': str(self.worktree), 'type': 'bash'},
+        ]
+        def rpc(method, params, timeout=15):
+            return {'ok': True, 'result': rows if method == 'list_sessions' else {}}
+        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'daemon_rpc', side_effect=rpc):
+            self.assertEqual(cleanup.close_job_sessions(job), ['taskless'])
+
+    def test_round3_recorded_non_cleanup_pid_is_never_signalled(self):
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        try:
+            ident = str(uuid.uuid4())
+            cleanup.write_job({'id': ident, 'phase': 'queued', 'worker_pid': proc.pid,
+                'worker_start_ticks': int(Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()[19])})
+            with patch.object(cleanup, 'base_context', return_value=self.context), \
+                 patch.object(cleanup, 'inventory', return_value=({}, [])), patch.object(cleanup, 'spawn'):
+                cleanup.bootstrap()
+            self.assertIsNone(proc.poll(), 'unrelated process was signalled')
+            self.assertEqual(cleanup.read_job(ident)['phase'], 'error')
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+    def test_round3_changed_start_time_is_not_signalled(self):
+        ident = str(uuid.uuid4())
+        helper = self.cm / 'worktree-tools' / 'worktree_cleanup.py'
+        helper.parent.mkdir(parents=True)
+        helper.write_text('import time; time.sleep(30)\n')
+        proc = subprocess.Popen([sys.executable, str(helper), 'worker', ident], start_new_session=True)
+        try:
+            deadline = time.monotonic() + 5
+            while b'worktree_cleanup.py' not in Path(f'/proc/{proc.pid}/cmdline').read_bytes() and time.monotonic() < deadline:
+                time.sleep(.01)
+            start = int(Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()[19])
+            cleanup.write_job({'id': ident, 'phase': 'queued', 'worker_pid': proc.pid, 'worker_start_ticks': start + 1})
+            with self.assertRaisesRegex(RuntimeError, 'start time changed'):
+                cleanup.fence_legacy_workers()
+            self.assertIsNone(proc.poll(), 'PID with mismatched start time was signalled')
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+    def test_round3_helper_argv_in_session_child_is_not_signalled(self):
+        ident = str(uuid.uuid4())
+        helper = self.cm / 'worktree-tools' / 'worktree_cleanup.py'
+        helper.parent.mkdir(parents=True)
+        helper.write_text('import time; time.sleep(30)\n')
+        proc = subprocess.Popen([sys.executable, str(helper), 'worker', ident])
+        try:
+            deadline = time.monotonic() + 5
+            while b'worktree_cleanup.py' not in Path(f'/proc/{proc.pid}/cmdline').read_bytes() and time.monotonic() < deadline:
+                time.sleep(.01)
+            start = int(Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()[19])
+            cleanup.write_job({'id': ident, 'phase': 'queued', 'worker_pid': proc.pid, 'worker_start_ticks': start})
+            cleanup.fence_legacy_workers()
+            self.assertIsNone(proc.poll(), 'a session child was signalled')
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+    def test_round3_missing_worker_receipt_fails_closed(self):
+        ident = str(uuid.uuid4())
+        helper = self.cm / 'worktree-tools' / 'worktree_cleanup.py'
+        helper.parent.mkdir(parents=True)
+        helper.write_text('import time; time.sleep(30)\n')
+        proc = subprocess.Popen([sys.executable, str(helper), 'worker', ident], start_new_session=True)
+        try:
+            deadline = time.monotonic() + 5
+            while b'worktree_cleanup.py' not in Path(f'/proc/{proc.pid}/cmdline').read_bytes() and time.monotonic() < deadline:
+                time.sleep(.01)
+            with self.assertRaisesRegex(RuntimeError, 'no job receipt'):
+                cleanup.fence_legacy_workers()
+            self.assertIsNone(proc.poll(), 'unverified process was signalled')
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
 
     def test_review107_previewed_terminal_reopened_or_reassigned_is_kept(self):
         self.context.tasks['task-1'] = dataclasses.replace(self.context.tasks['task-1'], status='running')

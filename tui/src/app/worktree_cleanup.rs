@@ -136,9 +136,10 @@ impl Menu {
         let Some(job) = self.jobs.get(host) else { return HashSet::new(); };
         let roots = self.completion_task_ids();
         let closing = job["closing_sessions"].as_array().into_iter().flatten().filter(|row| {
-            row["task_id"].as_str().is_some_and(|id| {
+            row["task_id"].as_str().is_none_or(|id| {
                 (self.mark_done && roots.iter().any(|r| r == id))
-                    || tasks.iter().any(|t| t.task_id.as_deref() == Some(id) && t.api_status == TaskStatus::Done)
+                    || tasks.iter().find(|t| t.task_id.as_deref() == Some(id))
+                        .is_none_or(|t| t.api_status == TaskStatus::Done)
             })
         });
         let unfinished = job["unfinished_sessions"].as_array().into_iter().flatten()
@@ -380,7 +381,7 @@ impl Menu {
                     if !self.reap && !(in_workspace && (!self.mark_done || selected_task)) { continue; }
                     detail.push(format!("  Task session: {} ({}, task {}) — will close",
                         row["label"].as_str().unwrap_or("?"), row["session_uid"].as_str().unwrap_or("?"),
-                        row["task_id"].as_str().unwrap_or("?")));
+                        row["task_id"].as_str().unwrap_or("taskless")));
                 }
             }
             let results = job.get("results").and_then(Value::as_array);
@@ -704,6 +705,34 @@ mod tests {
         app.complete_with_cleanup(menu);
         let left: Vec<_> = app.workspaces[0].sessions.iter().map(|s| s.uid.as_str()).collect();
         assert_eq!(left, ["unseen", "shell"]);
+    }
+
+    #[test]
+    fn round3_workspace_keep_closes_previewed_terminal_and_taskless_but_not_reopened_or_late() {
+        let (mut menu, tx, _rx) = fixture();
+        menu.mark_done = false;
+        menu.task_id = None;
+        menu.commands.retain(|host, _| host.as_str() == "sessions");
+        tx.send((HostId::new("sessions"), Ok(json!({"phase":"preview", "confirmation_protocol":1, "unfinished_sessions":[],
+            "closing_sessions":[
+                {"session_uid":"done", "task_id":"completed", "workspace_id":"captured-workspace"},
+                {"session_uid":"taskless", "task_id":null, "workspace_id":"captured-workspace"},
+                {"session_uid":"reopened", "task_id":"reopened-task", "workspace_id":"captured-workspace"}
+            ]})))).unwrap();
+        menu.poll();
+        let mut app = review107_app(vec![("done", "codex", Some("completed")),
+            ("taskless", "codex", None), ("reopened", "codex", Some("reopened-task")),
+            ("late", "codex", None), ("shell", "bash", None)]);
+        // The Done entry has been reconciled away. A reopened task is present.
+        app.tasks.push(TaskEntry {
+            task_id: Some("reopened-task".into()), name: "reopened".into(), api_status: TaskStatus::Running,
+            repo_url: None, prompt: None, wip_branch: None, session_id: None, blocked_at: None,
+            is_cloud: false, is_continuous: false, workspace_id: Some("captured-workspace".into()),
+            project: None, parent_task_id: None, worktree_mode: WorktreeMode::Inherit, metadata: None,
+        });
+        app.complete_with_cleanup(menu);
+        let left: Vec<_> = app.workspaces[0].sessions.iter().map(|s| s.uid.as_str()).collect();
+        assert_eq!(left, ["reopened", "late", "shell"]);
     }
 
     #[test]

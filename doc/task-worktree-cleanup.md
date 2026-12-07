@@ -215,6 +215,47 @@ TUI. An old TUI's unversioned host apply is refused, but the old TUI can still
 close sessions locally before the refusal; that local behavior remains until
 the laptop TUI is upgraded. Avoid the old cleanup dialog during the gap.
 
+Before deploying on **each owning host**, confirm there are no pending cleanup
+jobs and no cleanup worker processes. Run the following on that host as the CM
+user; exit 0 means the preflight is clear. Do not deploy while it prints a job
+or worker. The worker match uses the exact installed helper path and `worker`
+argument, and includes workers waiting on locks:
+
+```sh
+python3 - <<'PY'
+import json, os, sys
+from pathlib import Path
+cm = Path.home() / '.cm'
+directory = cm / 'worktree-cleanup'
+helper = (cm / 'worktree-tools' / 'worktree_cleanup.py').resolve()
+found = []
+for path in directory.glob('*.json'):
+    try:
+        job = json.loads(path.read_text())
+        if job.get('phase') in ('scanning', 'queued', 'running'):
+            found.append(f"pending job {path.name}: {job.get('phase')}")
+    except (OSError, ValueError) as exc:
+        found.append(f'cannot inspect {path}: {exc}')
+for proc in Path('/proc').iterdir():
+    if not proc.name.isdigit():
+        continue
+    try:
+        argv = (proc / 'cmdline').read_bytes().split(b'\0')
+        if len(argv) >= 4 and argv[2] == b'worker' and Path(os.fsdecode(argv[1])).resolve() == helper:
+            found.append(f'cleanup worker PID {proc.name}: job {os.fsdecode(argv[3])}')
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    except PermissionError:
+        try:
+            if proc.stat().st_uid == os.geteuid():
+                found.append(f'cannot inspect own process {proc.name}')
+        except FileNotFoundError:
+            pass
+print('\n'.join(found) if found else 'cleanup preflight clear')
+sys.exit(bool(found))
+PY
+```
+
 To inspect an existing job from the CM checkout:
 
 ```bash
