@@ -578,36 +578,68 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fresh['enabled'])
         self.assertGreater(fresh['revision'], disabled['revision'])
 
-    async def test_on_heartbeat_cannot_hide_a_failed_continuity_projection(self):
+    async def test_projection_failure_is_explicitly_unavailable_and_off_keeps_legacy_reply(self):
+        previous = await member_continuity.projection(self.pool)
         with mock.patch.object(member_continuity, 'projection', side_effect=RuntimeError('projection unavailable')):
             failed = await self.http.post('/hosts/d1/heartbeat', json={'capabilities': ['occupancy_v1', 'member_continuity_v1']})
-            self.assertEqual(failed.status_code, 503, failed.text)
-            self.assertEqual(failed.json()['detail']['code'], 'member_continuity_unavailable')
+            self.assertEqual(failed.status_code, 200, failed.text)
+            self.assertEqual(failed.json()['org']['member_continuity'], {'unavailable': True, 'revision': previous['revision']})
             with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
                 legacy = await self.http.post('/hosts/d1/heartbeat', json={'capabilities': ['occupancy_v1']})
             self.assertEqual(legacy.status_code, 200, legacy.text)
 
-    async def test_twelve_failed_extras_beats_leave_pending_push_untouched_then_deliver_once(self):
+    async def test_twelve_unavailable_projection_beats_deliver_push_and_mark_once_then_recover(self):
         from .test_member_consumers import actor
         await self.seed(authorities=False)
-        body = {'capabilities': ['occupancy_v1', 'member_continuity_v1'], 'sessions': [
+        previous = await member_continuity.projection(self.pool)
+        body = {'capabilities': ['occupancy_v1', 'member_continuity_v1', 'org_marks_v1'], 'sessions': [
             actor(uid) | {'state': 'working', 'engine': 'codex'} for uid in ('subject', 'mgr')]}
         async with self.pool.acquire() as conn:
-            before = await conn.fetchrow('SELECT * FROM item_pushes WHERE id=$1', self.push_id)
+            mark_id = await conn.fetchval("""INSERT INTO org_workspace_marks(daemon_id,workspace_id,path,member_id)
+                VALUES('d1','pending-home','/tracked/home','mem_subject') RETURNING id""")
+        pushes, marks = [], []
         with mock.patch.object(member_continuity, 'projection', side_effect=RuntimeError('projection unavailable')):
             for _ in range(12):
                 failed = await self.http.post('/hosts/d1/heartbeat', json=body)
-                self.assertEqual(failed.status_code, 503, failed.text)
-        async with self.pool.acquire() as conn:
-            self.assertEqual(await conn.fetchrow('SELECT * FROM item_pushes WHERE id=$1', self.push_id), before)
+                self.assertEqual(failed.status_code, 200, failed.text)
+                result = failed.json()
+                self.assertEqual(result['org']['member_continuity'], {'unavailable': True, 'revision': previous['revision']})
+                pushes.extend(p['id'] for p in result['pushes'])
+                marks.extend(m['id'] for m in result['org']['workspace_marks'])
+                body['acked_push_ids'] = [self.push_id]
+                body['acked_mark_ids'] = [mark_id]
+        self.assertEqual(pushes, [self.push_id])
+        self.assertEqual(marks, [mark_id])
         recovered = await self.http.post('/hosts/d1/heartbeat', json=body)
         self.assertEqual(recovered.status_code, 200, recovered.text)
-        self.assertEqual([p['id'] for p in recovered.json()['pushes']], [self.push_id])
-        self.assertEqual(recovered.json()['pushes'][0]['attempts'], 1)
-        receipt = await self.http.post('/hosts/d1/heartbeat', json={**body, 'acked_push_ids': [self.push_id]})
-        self.assertEqual(receipt.status_code, 200, receipt.text)
-        self.assertEqual(receipt.json()['pushes'], [])
+        self.assertEqual(recovered.json()['pushes'], [])
+        self.assertEqual(recovered.json()['org']['workspace_marks'], [])
+        self.assertTrue(recovered.json()['org']['member_continuity']['enabled'])
         async with self.pool.acquire() as conn:
             push = await conn.fetchrow('SELECT * FROM item_pushes WHERE id=$1', self.push_id)
             self.assertIsNotNone(push['delivered_at'])
             self.assertEqual(push['attempts'], 1)
+            mark = await conn.fetchrow('SELECT state,attempts FROM org_workspace_marks WHERE id=$1', mark_id)
+            self.assertEqual(dict(mark), {'state': 'confirmed', 'attempts': 1})
+
+    async def test_auto_placement_uses_current_liveness_with_continuity_on_and_off(self):
+        from .test_member_consumers import actor
+        for mode in ('on', 'off'):
+            with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': mode}):
+                old = await self.session(f'{mode}-exiting', 'd1')
+                async with self.pool.acquire() as conn:
+                    await conn.execute("""INSERT INTO org_session_facts(pid,daemon_id,session_uid,workspace_id,auto_place_owner)
+                        VALUES($1,'d1',$2,$3,true)""", old['pid'], old['session_uid'], f'{mode}-old-workspace')
+                newcomer = actor(f'{mode}-newcomer') | {'state': 'working', 'engine': 'codex',
+                    'auto_place_owner': True, 'workspace_id': f'{mode}-new-workspace', 'worktree_path': f'/tracked/{mode}-new'}
+                response = await self.http.post('/hosts/d1/heartbeat', json={
+                    'capabilities': ['occupancy_v1', 'member_continuity_v1', 'org_marks_v1'],
+                    'sessions': [actor(uid) | {'state': 'working', 'engine': 'codex'} for uid in ('subject', 'mgr')] + [newcomer]})
+                self.assertEqual(response.status_code, 200, response.text)
+                placed = response.json()['org']['auto_placed']
+                self.assertIn(newcomer['pid'], [p['pid'] for p in placed])
+                self.assertNotIn(old['pid'], [p['pid'] for p in placed])
+                async with self.pool.acquire() as conn:
+                    self.assertEqual(await conn.fetchval('SELECT state FROM session_states WHERE pid=$1', old['pid']), 'exited')
+                    self.assertEqual(await conn.fetchval('SELECT count(*) FROM incarnations WHERE pid=$1', old['pid']), 0)
+                    self.assertEqual(await conn.fetchval("SELECT count(*) FROM incarnations WHERE pid=$1 AND role='main' AND ended_at IS NULL", newcomer['pid']), 1)

@@ -13,6 +13,7 @@ checks, the handle checks and the org change feed are serialised.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import secrets
@@ -2593,10 +2594,16 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
         "occupancies": occupancy_rows,
     }
     from dispatch import member_continuity
-    continuity = await member_continuity.projection(pool, daemon_id=daemon_id, facts=continuity_facts)
+    try:
+        continuity = await member_continuity.projection(pool, daemon_id=daemon_id, facts=continuity_facts)
+    except Exception:  # noqa: BLE001
+        if not member_continuity.enabled():
+            raise
+        logging.getLogger(__name__).exception('member continuity projection unavailable for %s', daemon_id)
+        continuity = await member_continuity.unavailable(pool)
     if continuity is not None:
         result['member_continuity'] = continuity
-    if member_continuity.enabled():
+    if member_continuity.enabled() and not (continuity or {}).get('unavailable'):
         from dispatch import member_handover
         async with pool.acquire() as conn:
             summaries = await member_handover.pending_summaries(conn, daemon_id)

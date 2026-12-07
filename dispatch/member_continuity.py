@@ -36,6 +36,16 @@ async def incompatibility(conn):
     return None
 
 
+async def unavailable(pool):
+    """Keep delivery replies usable without asserting fleet compatibility."""
+    try:
+        async with pool.acquire(timeout=1) as conn:
+            revision = await conn.fetchval('SELECT revision FROM member_continuity_projection WHERE singleton', timeout=1)
+    except Exception:  # noqa: BLE001
+        revision = None
+    return {'unavailable': True, 'revision': revision or 0}
+
+
 async def projection(pool, *, daemon_id=None, facts=()):
     """One complete API-authored projection, fenced by a durable revision.
 

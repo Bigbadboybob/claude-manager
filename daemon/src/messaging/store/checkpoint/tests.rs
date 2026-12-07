@@ -129,6 +129,32 @@ fn persisted_on_withdrawal_restart_and_stale_fleet_evidence_keep_v2_until_fresh_
     assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&3_u32.to_le_bytes());
 }
 
+#[test]
+fn unavailable_api_projection_keeps_cached_routes_without_renewing_v3_freshness() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let pid = store.participant_id("main");
+    let route = json!({"revision":1,"enabled":true,"members":[{"id":"mem_ep","org_id":"main",
+        "handle":"ep","aliases":["ep"],"pid":pid,"occupancy_id":1,"main_history":[pid],"participants":[pid]}]});
+    let pins = [crate::capabilities::MEMBER_CONTINUITY_V1.into()];
+    store.absorb_api_member_projection(&route).unwrap();
+    let received = store.member_projection_received.unwrap().2;
+    let events = store.events.len();
+    for _ in 0..12 {
+        store.absorb_api_member_projection(&json!({"unavailable":true,"revision":1})).unwrap();
+        assert_eq!(store.member_routes,route);
+        assert_eq!(store.events.len(),events,"an unavailable reply never publishes routing state");
+        assert_eq!(store.member_projection_received.unwrap().2,received,"no freshness renewal");
+        store.save_checkpoint_with_capabilities(&pins).unwrap();
+        assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&2_u32.to_le_bytes());
+        assert!(matches!(store.resolve_member_participant_ref("owner","main/ep",&[]),
+            mentions::ParticipantRef::Found(ref actual) if actual==&pid));
+    }
+    store.absorb_api_member_projection(&route).unwrap();
+    store.save_checkpoint_with_capabilities(&pins).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&3_u32.to_le_bytes());
+}
+
 fn send(store: &mut Store, id: &str, body: &str) -> Value {
     store
         .send(

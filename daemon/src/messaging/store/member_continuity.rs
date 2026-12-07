@@ -11,6 +11,14 @@ impl Store {
     }
 
     pub(crate) fn absorb_api_member_projection(&mut self, projection: &Value) -> Result<()> {
+        if projection["unavailable"] == true {
+            let revision = projection["revision"].as_u64().ok_or_else(||err("invalid_record","Unavailable projection needs its last revision"))?;
+            let (old,_,received) = self.member_projection_received.unwrap_or((0,false,std::time::Instant::now()));
+            // Preserve cached routing and the old receipt time. This marker
+            // supplies no compatible fleet evidence and never publishes routes.
+            self.member_projection_received = Some((old.max(revision),false,received));
+            return Ok(());
+        }
         Self::validate_member_projection(projection)?;
         let revision = projection["revision"].as_u64().unwrap();
         if self.member_routes["revision"].as_u64().is_some_and(|old|old>revision)

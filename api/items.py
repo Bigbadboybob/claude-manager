@@ -255,34 +255,21 @@ async def heartbeat(body: HeartbeatBody, request: Request,
         raise HTTPException(409, detail={'code': 'member_continuity_unsupported' if missing_continuity else 'member_consumers_unsupported',
                             'message': ('CM_MEMBER_CONTINUITY=on requires member_continuity_v1 on this daemon'
                                         if missing_continuity else 'CM_MEMBER_CONSUMERS=on requires occupancy_v1 on this daemon')})
-    async def extras():
-        return await org_db.heartbeat_extras(
-            _pool(request), daemon_id, body.sessions, capabilities=body.capabilities,
-            acked_mark_ids=body.acked_mark_ids, reports=body.org_reports,
-            continuity_facts=body.member_continuity_facts)
-
-    required_org = None
-    if continuity_on:
-        # A failed required projection must not consume a delivery attempt or
-        # receipt. Complete it before the items heartbeat's pickup transaction.
-        try:
-            required_org = await extras()
-        except Exception:  # noqa: BLE001
-            logger.exception("required org heartbeat extras failed for %s", daemon_id)
-            raise HTTPException(503, detail={'code': 'member_continuity_unavailable',
-                'message': 'Could not establish current member continuity compatibility'}) from None
     reply = await _call(items_db.heartbeat(
         _pool(request), daemon_id, host_label=body.host_label,
         sessions=body.sessions, exited=body.exited,
         acked_push_ids=body.acked_push_ids, observed_lease_push_ids=body.observed_lease_push_ids))
-    if continuity_on:
-        reply['org'] = required_org
-        return reply
-    # OFF retains its existing pickup-then-best-effort-extras ordering.
+    # Keep main's ordering: current liveness and push pickup precede extras.
+    # A continuity outage must not hide deliveries that already committed.
     try:
-        reply["org"] = await extras()
+        reply["org"] = await org_db.heartbeat_extras(
+            _pool(request), daemon_id, body.sessions, capabilities=body.capabilities,
+            acked_mark_ids=body.acked_mark_ids, reports=body.org_reports,
+            continuity_facts=body.member_continuity_facts)
     except Exception:  # noqa: BLE001
         logger.exception("org heartbeat extras failed for %s", daemon_id)
+        if continuity_on:
+            reply['org'] = {'member_continuity': await member_continuity.unavailable(_pool(request))}
     return reply
 
 
