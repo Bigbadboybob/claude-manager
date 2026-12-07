@@ -29,7 +29,7 @@ Codex busywork rule to choose Luna, while a Claude override skips that model
 and returns a `staffing_note` explaining the engine mismatch (including when
 a strong preference or explicit type/model selects Claude).
 Effort resolution stays explicit → task → host. `model_source=staffing_rule`
-records a rule selection; a task lookup timeout remains provisional.
+records a rule selection; a choice made after a task lookup timeout remains pinned on respawn.
 
 An explicit choice is respected. A result includes `staffing_version` and, when
 the choice opposes the policy or current preference, a one-line `staffing_note`
