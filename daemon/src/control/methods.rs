@@ -13858,6 +13858,8 @@ fn continuous_fresh_spawn(state_arc: &Arc<Mutex<DaemonState>>, full: &Value) -> 
     };
 
     let mut result = start_session(state_arc, full)?;
+    #[cfg(test)]
+    occupancy_spawn_hook("before_claim_attach");
     if let Some(claim)=full.get("_occupancy_claim") {
         crate::occupancy::attach_claim(state_arc,&uid,claim)?;
     }

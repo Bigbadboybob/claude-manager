@@ -628,6 +628,75 @@ fn c1b_task_promotion_resolves_actor_only_after_releasing_launch_lock() {
     });
 }
 
+#[test]
+fn c1b_claim_attached_after_admission_snapshot_is_retained_on_failed_stops() {
+    with_temp_home(|| {
+        let fixture=c1b_fixture();
+        fixture.central.lock().unwrap().observation_down=true;
+        let wt=fixture.state.lock().unwrap().workspaces["ws-1"].worktree_path.clone().unwrap();
+        let task=continuous_task("ct-c1b-attach-race",crate::continuous::task::Engine::Claude,
+            crate::continuous::task::RunMode::Fresh,&wt);
+        crate::continuous::task::save(&task).unwrap();
+        let state=Arc::clone(&fixture.state);
+        let central=Arc::clone(&fixture.central);
+        c1b_hook("before_claim_attach",move || {
+            central.lock().unwrap().observation_down=false;
+            // The real heartbeat creates Admission from claim=None before
+            // the trigger gets to its normal attach_claim call below.
+            crate::occupancy::tick(&state);
+        });
+        let state=Arc::clone(&fixture.state);
+        let central=Arc::clone(&fixture.central);
+        let attached=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attached_result=Arc::clone(&attached);
+        c1b_hook("before_lock",move || {
+            let uid={let s=state.lock().unwrap();
+                let r=s.occupancy_launches.values().find(|r|r.kind=="raw").unwrap();
+                assert!(r.claim.is_none());
+                assert_eq!(r.state,"admitting");
+                r.uid.clone()};
+            let claim=central.lock().unwrap().live.clone().unwrap();
+            crate::occupancy::attach_claim(&state,&uid,&claim).unwrap();
+            attached_result.store(true,std::sync::atomic::Ordering::SeqCst);
+        });
+        let state=Arc::clone(&fixture.state);
+        c1b_hook("after_spawn",move || {
+            let mut s=state.lock().unwrap();
+            let session=s.sessions.values_mut().find(|s|s.uid!="ts-caller").unwrap();
+            session.holder_incarnation=Some(77); // both real stop attempts fail
+            let uid=session.uid.clone();
+            s.occupancy_launches.get_mut(&uid).unwrap().deadline=crate::agent_state::unix_now()-1.0;
+        });
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(),vec!["60".into()])));
+        let response=trigger(&fixture.state,&Caller::operator("op-token"),&json!({"task_id":"ct-c1b-attach-race"})).unwrap();
+        assert!(attached.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(response["fired"],true);
+        let uid=response["session_uid"].as_str().unwrap().to_owned();
+        {
+            let s=fixture.state.lock().unwrap();
+            let r=&s.occupancy_launches[&uid];
+            assert!(r.launch_generation>0);
+            assert!(r.claim.as_ref().is_some_and(|c|c["occupancy_id"].is_number()));
+            assert!(r.cleanup_pending);
+            assert!(!r.release_pending);
+        }
+        crate::occupancy::tick(&fixture.state);
+        assert!(fixture.central.lock().unwrap().releases.is_empty());
+        assert!(fixture.central.lock().unwrap().live.is_some());
+        let pid=fixture.state.lock().unwrap().sessions[&uid].pid;
+        fixture.state.lock().unwrap().sessions.get_mut(&uid).unwrap().kill().unwrap();
+        c1b_wait_stopped(pid);
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while fixture.state.lock().unwrap().sessions.contains_key(&uid) {
+            assert!(std::time::Instant::now()<until);
+            std::thread::yield_now();
+        }
+        crate::occupancy::tick(&fixture.state);
+        assert!(fixture.central.lock().unwrap().live.is_none());
+        assert!(!fixture.state.lock().unwrap().occupancy_launches[&uid].cleanup_pending);
+    });
+}
+
 fn c1b_restore_entry(fixture: &C1bFixture) -> (PathBuf, crate::manifest::ManifestEntry) {
     let wt = fixture.state.lock().unwrap().workspaces["ws-1"].worktree_path.clone().unwrap();
     let mut entry = me("ts-ffffffffffffffff-7", "codex");
