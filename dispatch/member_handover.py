@@ -15,7 +15,8 @@ from dispatch import member_continuity, org_db
 
 async def _entry(conn, handover_id, kind, key, detail, item_id=None):
     await conn.execute("""INSERT INTO member_handover_entries(handover_id,kind,resource_key,item_id,detail)
-        VALUES($1,$2,$3,$4,$5) ON CONFLICT(handover_id,kind,resource_key) DO NOTHING""",
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT(handover_id,kind,resource_key) DO UPDATE SET
+            item_id=coalesce(member_handover_entries.item_id,EXCLUDED.item_id)""",
         handover_id, kind, str(key), item_id, org_db._json_safe(detail))
 
 
@@ -38,7 +39,7 @@ async def begin_locked(conn, actor, member_id, target, *, source_pid, kind, key,
         for entry in previous:
             if entry['kind'] == 'push':
                 tail = await _pending_push(conn, int(entry['resource_key']))
-                if tail and tail['main_member_id'] == member_id:
+                if tail and tail['main_member_id'] == member_id and not tail['owner_alert']:
                     await _entry(conn, hid, 'push', tail['id'], {**entry['detail'], 'push_id': tail['id']}, tail['item_id'])
             else:
                 await _entry(conn, hid, entry['kind'], entry['resource_key'], entry['detail'], entry['item_id'])
@@ -60,26 +61,28 @@ async def begin_locked(conn, actor, member_id, target, *, source_pid, kind, key,
         if item['job']:
             await _entry(conn, hid, 'job', item['id'], detail, item['id'])
     pushes = await conn.fetch("""SELECT * FROM item_pushes WHERE pid=$1 AND delivered_at IS NULL AND superseded_by IS NULL
-        AND kind<>'compute_lease' AND ($2::bigint IS NULL OR item_id=$2) ORDER BY id FOR UPDATE""", target['pid'], item_id)
+        AND kind<>'compute_lease' AND NOT owner_alert AND ($2::bigint IS NULL OR item_id=$2) ORDER BY id FOR UPDATE""", target['pid'], item_id)
     for push in pushes:
         await _entry(conn, hid, 'push', push['id'], {'push_id': push['id'], 'board_id': push['board_id'],
             'kind': push['kind'], 'text': push['text']}, push['item_id'])
-    facts = await conn.fetchval("""SELECT f.resources FROM member_continuity_facts f JOIN incarnations i ON i.id=f.occupancy_id
+    source_facts = await conn.fetchrow("""SELECT f.resources,f.reported_at FROM member_continuity_facts f JOIN incarnations i ON i.id=f.occupancy_id
         WHERE i.member_id=$1 AND f.pid=$2 ORDER BY i.occupancy_generation DESC,f.reported_at DESC LIMIT 1""", member_id, source_pid)
+    facts = source_facts['resources'] if source_facts else {}
+    observed_at = source_facts['reported_at'] if source_facts else None
     if kind == 'replacement':
         for monitor in (facts or {}).get('monitors', []):
-            await _entry(conn, hid, 'monitor', monitor['id'], monitor)
+            await _entry(conn, hid, 'monitor', monitor['id'], {**monitor, 'observed_at': observed_at})
         for workspace in (facts or {}).get('workspaces', []):
-            await _entry(conn, hid, 'workspace', f"{workspace.get('daemon_id')}:{workspace['id']}", workspace)
+            await _entry(conn, hid, 'workspace', f"{workspace.get('daemon_id')}:{workspace['id']}", {**workspace, 'observed_at': observed_at})
         for follow in (facts or {}).get('private_follows', []):
             await _entry(conn, hid, 'private_follow', follow['id'], follow)
-    workspaces = await conn.fetch("""SELECT * FROM member_workspaces WHERE member_id=$1 AND kind IN ('stream','ephemeral')
-        AND state<>'failed' AND ($2::bigint IS NULL OR EXISTS(SELECT 1 FROM items i WHERE i.id=$2
-            AND i.board_id=member_workspaces.board_id AND i.number=member_workspaces.item_number))
-        ORDER BY daemon_id,id""", member_id, item_id)
+    workspaces = await conn.fetch("""SELECT w.*,i.id AS bound_item_id FROM member_workspaces w
+        LEFT JOIN items i ON i.board_id=w.board_id AND i.number=w.item_number
+        WHERE w.member_id=$1 AND w.kind IN ('stream','ephemeral') AND w.state<>'failed'
+          AND ($2::bigint IS NULL OR i.id=$2) ORDER BY w.daemon_id,w.id""", member_id, item_id)
     for workspace in workspaces:
         await _entry(conn, hid, 'workspace', f"{workspace['daemon_id']}:{workspace['id']}",
-                     {**dict(workspace), 'dirty_state': 'not tracked'}, item_id)
+                     {**dict(workspace), 'dirty_state': 'not tracked'}, workspace['bound_item_id'])
     await _entry(conn, hid, 'untracked', 'external-resources',
                  {'state': 'not tracked', 'detail': 'Ad-hoc locks and external resources: consult item jobs, notes and links.'}, item_id)
     await conn.execute("UPDATE member_handovers SET phase='reconciling' WHERE id=$1", hid)
@@ -109,6 +112,28 @@ async def sync_flags_locked(conn, hid):
             item['board_id'], item['id'], item['number'], {'pending': bool(pending)})
 
 
+async def promoted_target_locked(conn, actor, member_id, pid):
+    """A promoted incoming assistant keeps its pending responsibility entries."""
+    if not member_continuity.enabled():
+        return
+    current = await conn.fetchrow("SELECT * FROM incarnations WHERE member_id=$1 AND pid=$2 AND role='main' AND ended_at IS NULL", member_id, pid)
+    old = await conn.fetch("""SELECT h.id FROM member_handovers h JOIN incarnations i ON i.id=h.occupancy_id
+        WHERE h.target_pid=$1 AND h.occupancy_id<>$2 AND h.phase<>'ready' AND i.ended_at IS NOT NULL
+        ORDER BY h.id FOR UPDATE OF h""", pid, current['id'])
+    if not old:
+        return
+    ids = [row['id'] for row in old]
+    hid = await begin_locked(conn, actor, member_id, current, source_pid=pid,
+                             kind='reassignment', key=f"promoted-target:{current['id']}")
+    for entry in await conn.fetch("SELECT * FROM member_handover_entries WHERE handover_id=ANY($1::bigint[]) AND disposition='pending' ORDER BY id", ids):
+        await _entry(conn, hid, entry['kind'], entry['resource_key'], entry['detail'], entry['item_id'])
+    await conn.execute("""UPDATE member_handover_entries SET disposition='superseded',decided_at=now(),
+        decided_by=$2,reason='incoming holder promoted; continued in handover '||$3::text
+        WHERE handover_id=ANY($1::bigint[]) AND disposition='pending'""", ids, actor['pid'], hid)
+    await conn.execute("UPDATE member_handovers SET phase='ready',ready_at=now() WHERE id=ANY($1::bigint[])", ids)
+    await sync_flags_locked(conn, hid)
+
+
 async def _manager(conn, member_id, fallback=None):
     if (fallback or {}).get('role') == 'assistant':
         row = await conn.fetchrow("SELECT * FROM incarnations WHERE member_id=$1 AND role='main' AND ended_at IS NULL", member_id)
@@ -126,7 +151,9 @@ async def _pending_push(conn, push_id):
         SELECT p.*,ARRAY[p.id] AS path FROM item_pushes p WHERE id=$1
         UNION ALL SELECT p.*,c.path||p.id FROM item_pushes p JOIN chain c ON p.id=c.superseded_by
             WHERE NOT p.id=ANY(c.path))
-        SELECT * FROM chain WHERE superseded_by IS NULL AND delivered_at IS NULL LIMIT 1""", push_id)
+        SELECT p.* FROM item_pushes p JOIN chain c ON c.id=p.id
+        WHERE c.superseded_by IS NULL AND p.superseded_by IS NULL AND p.delivered_at IS NULL
+        LIMIT 1 FOR UPDATE OF p""", push_id)
 
 
 async def assignments_locked(conn, tx, previous):
@@ -160,7 +187,7 @@ async def assignments_locked(conn, tx, previous):
         revision = await conn.fetchval('SELECT max(id) FROM item_events WHERE item_id=$1', it.id)
         key = f"assignment:{it.id}:{revision}"
         for push in await conn.fetch("""SELECT * FROM item_pushes WHERE item_id=$1 AND pid=ANY($2::text[])
-            AND delivered_at IS NULL AND superseded_by IS NULL AND kind<>'compute_lease' ORDER BY id FOR UPDATE""", it.id, list(old_pids-new_pids)):
+            AND delivered_at IS NULL AND superseded_by IS NULL AND kind<>'compute_lease' AND NOT owner_alert ORDER BY id FOR UPDATE""", it.id, list(old_pids-new_pids)):
             await _route_push(conn, push, incoming[0], key)
         for target in incoming:
             await begin_locked(conn, tx.actor, target['member_id'], target,
@@ -235,6 +262,8 @@ async def get_or_decide(pool, actor, ref, *, decision='get', entry_id=None, reas
         member_id = await org_db._resolve_member_id(conn, ref)
         if not member_id:
             raise org_db._err(404, 'not_found', 'member not found')
+        from dispatch import member_consumers
+        await member_consumers.lock_member(conn, member_id)
         exact_target = await conn.fetchval("""SELECT 1 FROM member_handovers h JOIN incarnations i ON i.id=h.occupancy_id
             WHERE h.member_id=$1 AND h.target_pid=$2 AND i.pid=$2 AND i.ended_at IS NULL LIMIT 1""", member_id, actor['pid'])
         target_only = False

@@ -135,11 +135,16 @@ pub fn dispatch(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
                 let mut p = p;
                 let member = take_str(&mut p, "member")?.ok_or_else(|| bad("org.handover needs member"))?;
                 api(ctx.api.post(&format!("/org/members/{}/handover", encode(&member)), &with_actor(&ctx, p)))
+                    .map_err(|(code,message)| if message.eq_ignore_ascii_case("Not Found")
+                        || message.eq_ignore_ascii_case("Method Not Allowed") {
+                        bad("org handover needs a C3 API deploy")
+                    } else { (code,message) })
             }
             other => Err((ErrorCode::UnknownMethod, format!("unknown org method {other}"))),
         }
     });
-    if result.is_ok() && !READ_METHODS.contains(&req.method.as_str()) {
+    let handover_read = req.method=="org.handover" && req.params["decision"].as_str().is_none_or(|s|s=="get");
+    if result.is_ok() && !READ_METHODS.contains(&req.method.as_str()) && !handover_read {
         // A local org write has committed: refresh immediately, while a
         // failed read leaves the last complete snapshot intact.
         super::session_scope::refresh(state);

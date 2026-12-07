@@ -1917,7 +1917,8 @@ def org(
     try:
         return _org_untrusted(control_client.call("org", params, socket_path=route.path))
     except control_client.ControlError as e:
-        if action == "handover" and str(e.code).lower() in ('unknown_method', 'unsupported_feature'):
+        if action == "handover" and (str(e.code).lower() in ('unknown_method', 'unsupported_feature')
+                or e.message.startswith("org: unknown action 'handover'")):
             raise RuntimeError("org handover needs a C3 brain/API deploy") from e
         raise RuntimeError(f"org failed ({e.code}): {e.message}") from e
 

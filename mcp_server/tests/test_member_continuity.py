@@ -27,6 +27,26 @@ class Schema(unittest.TestCase):
             self.assertTrue(member_continuity.enabled())
 
 
+class ToolContract(unittest.TestCase):
+    def test_handover_adds_only_optional_params_and_old_brain_error_is_clear(self):
+        from mcp_server import control_client, server
+        route = control_client.SocketRoute(Path('/tmp/c3-test.sock'), True)
+        with mock.patch.object(control_client, 'resolve_socket_route', return_value=route), \
+                mock.patch.object(control_client, 'call', return_value={'handovers': []}) as call:
+            server.org(action='handover', member='subject', decision='accept', entry_id=7,
+                       reason='taking responsibility', request_id='decision-7')
+            self.assertEqual(call.call_args.args[1], {'action': 'handover', 'member': 'subject',
+                'decision': 'accept', 'entry_id': 7, 'reason': 'taking responsibility', 'request_id': 'decision-7'})
+            call.reset_mock()
+            server.org()
+            self.assertEqual(call.call_args.args[1], {})
+        with mock.patch.object(control_client, 'resolve_socket_route', return_value=route), \
+                mock.patch.object(control_client, 'call', side_effect=control_client.ControlError(
+                    'invalid_params', "org: unknown action 'handover' (expected set_lead)")), \
+                self.assertRaisesRegex(RuntimeError, 'C3 brain/API deploy'):
+            server.org(action='handover', member='subject')
+
+
 @unittest.skipUnless(DSN, 'requires private PostgreSQL')
 class ContinuityDb(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -75,6 +95,19 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
             'occupancy_id': source['occupancy_id'], 'resources': {
                 'monitors': [{'id': 'watch-main', 'scope': {'channel': 'work'}, 'mode': 'continuous'}],
                 'workspaces': [{'id': 'stream', 'daemon_id': 'd1', 'path': '/tracked/checkout', 'dirty_state': 'dirty'}]}}])
+
+    async def incoming_assistant(self):
+        from .test_member_consumers import OWNER
+        helper = await self.session('helper', 'd1')
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO incarnations(member_id,role,occupancy_generation,pid,daemon_id,session_uid)
+                VALUES('mem_subject','assistant',1,$1,'d1','helper')""", helper['pid'])
+            await conn.execute("""INSERT INTO org_session_facts(pid,daemon_id,session_uid,member_id,acting_as,assignment_authoritative)
+                VALUES($1,'d1','helper','mem_subject','assistant',true)""", helper['pid'])
+        added = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1],
+            'add_holders': [{**helper, 'role': 'contributor'}]})
+        self.assertEqual(added.status_code, 200, added.text)
+        return helper
 
     async def test_projection_is_api_owned_stable_across_restart_and_moves_only_on_replacement(self):
         from dispatch import db
@@ -142,6 +175,7 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next(e['detail']['dirty_state'] for e in handover['entries'] if e['kind'] == 'workspace'), 'dirty')
         paused = await self.beat('d2', [who | {'state': 'working', 'engine': 'codex'}])
         self.assertEqual(paused['pushes'], [])
+        self.assertEqual(paused['org']['members']['next']['handover'][0]['handover_id'], handover['id'])
         board = (await self.http.get('/boards/work')).json()
         self.assertIn('handover', [f['kind'] for f in board['flags']])
         for entry in handover['entries']:
@@ -276,3 +310,124 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(accepted.status_code, 200, accepted.text)
         async with self.pool.acquire() as conn:
             self.assertIsNotNone(await conn.fetchval('SELECT delivered_at FROM item_pushes WHERE id=$1', self.push_id))
+
+    async def test_private_preference_delivery_is_host_scoped_and_fixed_scopes_are_disposition_only(self):
+        import json
+
+        from .test_member_consumers import actor
+        await self.seed(authorities=False)
+        before = await member_continuity.projection(self.pool)
+        source = next(m for m in before['members'] if m['id'] == 'mem_subject')
+        dm = {'source_pid': actor()['pid'], 'source_occupancy_id': source['occupancy_id'],
+              'rules': {'peer-rule': {'scope': {'peer': 'private-peer'}, 'reason': 'private-future-preference'}}}
+        response = await self.http.post('/hosts/d1/heartbeat', json={'capabilities': ['occupancy_v1', 'member_continuity_v1'],
+            'sessions': [actor() | {'state': 'working', 'engine': 'codex'}, actor('mgr') | {'state': 'working', 'engine': 'codex'}],
+            'member_continuity_facts': [{'pid': actor()['pid'], 'occupancy_id': source['occupancy_id'],
+                'resources': {'dm_follows': dm, 'private_follows': [{'id': 'fixed-group',
+                    'scope': {'conversation': 'fixed-private-dm'}, 'state': 'tied to outgoing session'}]}}]})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn('private-future-preference', json.dumps(response.json()['org']['member_continuity']))
+        who = await self.session()
+        await self.claim()
+        target = await self.beat('d2', [who | {'state': 'working', 'engine': 'codex'}])
+        prefs = target['org']['member_private_preferences']
+        self.assertEqual(next(p['follows'] for p in prefs if p['member_id'] == 'mem_subject'), dm)
+        other = await self.beat('d1', [actor('mgr') | {'state': 'working', 'engine': 'codex'}])
+        self.assertNotIn('mem_subject', [p['member_id'] for p in other['org']['member_private_preferences']])
+        entry = next(e for e in (await self.checklist(who))[-1]['entries'] if e['kind'] == 'private_follow')
+        self.assertEqual(entry['detail']['state'], 'tied to outgoing session')
+        await self.decide(who, entry, 'release')
+        async with self.pool.acquire() as conn:
+            self.assertEqual((await conn.fetchval('SELECT resources FROM member_continuity_facts WHERE pid=$1', actor()['pid']))['dm_follows'], dm)
+
+    async def test_persistent_and_fresh_continuous_fires_have_distinct_handover_behavior(self):
+        from dispatch import occupancy
+
+        from .test_member_consumers import OWNER
+        await self.seed(authorities=False)
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE members SET kind='continuous' WHERE id='mem_subject'")
+            await conn.execute("INSERT INTO continuous_members(daemon_id,continuous_id,member_id) VALUES('d1','loop','mem_subject')")
+        persistent = await occupancy.claim_continuous(self.pool, OWNER, daemon_id='d1', continuous_id='loop',
+            session_uid='subject', workspace_id='ws', request_id='persistent', reason='Persistent')
+        self.assertNotIn('handover_id', persistent)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM member_handovers'), 0)
+        await self.session('fresh', 'd1')
+        fresh = await occupancy.claim_continuous(self.pool, OWNER, daemon_id='d1', continuous_id='loop',
+            session_uid='fresh', workspace_id='ws', request_id='fresh', reason='Fresh')
+        self.assertIsNotNone(fresh['handover_id'])
+        again = await occupancy.claim_continuous(self.pool, OWNER, daemon_id='d1', continuous_id='loop',
+            session_uid='retry', workspace_id='ws', request_id='fresh', reason='Fresh')
+        self.assertEqual(again, fresh)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM member_handovers'), 1)
+
+    async def test_same_uid_revive_after_vacancy_keeps_identity_without_starting_handover(self):
+        from .test_member_consumers import actor
+        await self.seed(authorities=False)
+        before = await member_continuity.projection(self.pool)
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE session_states SET state='exited',exited_at=now()-interval '25 hours' WHERE pid=$1", actor()['pid'])
+            await conn.execute("UPDATE members SET status='vacant' WHERE id='mem_subject'")
+        await self.session('subject', 'd1')
+        revived = await self.claim('subject', 'd1', key='same-uid-revive')
+        self.assertNotIn('handover_id', revived)
+        after = await member_continuity.projection(self.pool)
+        self.assertEqual(next(m['occupancy_id'] for m in before['members'] if m['id'] == 'mem_subject'),
+                         next(m['occupancy_id'] for m in after['members'] if m['id'] == 'mem_subject'))
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM member_handovers'), 0)
+
+    async def test_incoming_assistant_can_decide_its_own_entries_and_promotion_continues_them(self):
+        from dispatch import org_db
+
+        from .test_member_consumers import OWNER
+        await self.seed(authorities=False)
+        helper = await self.incoming_assistant()
+        moved = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1], 'owner': helper})
+        self.assertEqual(moved.status_code, 200, moved.text)
+        old = (await self.checklist(helper))[-1]
+        self.assertTrue(old['entries'])
+        promoted = await org_db.promote(self.pool, OWNER, pid=helper['pid'], handle='independent',
+                                       reason='incoming holder becomes member', with_subtree=False)
+        self.assertEqual(promoted['member']['handle'], 'independent')
+        continued = (await self.checklist(helper, 'independent'))[-1]
+        self.assertNotEqual(continued['id'], old['id'])
+        self.assertTrue(continued['entries'])
+        for entry in continued['entries']:
+            await self.decide(helper, entry, member='independent')
+        self.assertEqual((await self.checklist(helper, 'independent'))[-1]['phase'], 'ready')
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT phase FROM member_handovers WHERE id=$1', old['id']), 'ready')
+
+    async def test_ack_committing_during_assistant_push_release_does_not_make_a_duplicate_delivery(self):
+        from dispatch import items_db, member_handover
+
+        from .test_member_consumers import OWNER, actor
+        await self.seed(authorities=False)
+        helper = await self.incoming_assistant()
+        fetched = await self.beat('d1', [who | {'state': 'working', 'engine': 'codex'} for who in [actor(), actor('mgr'), helper]])
+        push = next(p for p in fetched['pushes'] if p['pid'] == helper['pid'])
+        moved = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1], 'owner': helper})
+        self.assertEqual(moved.status_code, 200, moved.text)
+        entry = next(e for e in (await self.checklist(helper))[-1]['entries'] if e['kind'] == 'push' and e['resource_key'] == str(push['id']))
+        entered = asyncio.Event()
+        pending = member_handover._pending_push
+
+        async def observe_pending(*args):
+            entered.set()
+            return await pending(*args)
+
+        async with self.pool.acquire() as guard, guard.transaction():
+            await items_db._ack_pushes(guard, 'd1', [push['id']], [], items_db.utcnow())
+            with mock.patch.object(member_handover, '_pending_push', side_effect=observe_pending):
+                releasing = asyncio.create_task(self.decide(helper, entry, 'release'))
+                await asyncio.wait_for(entered.wait(), timeout=3)
+                await asyncio.sleep(.03)
+                self.assertFalse(releasing.done())
+        await asyncio.wait_for(releasing, timeout=3)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe LIKE $1", f"handover:release:{entry['id']}:%"), 0)
+            self.assertIsNotNone(await conn.fetchval('SELECT delivered_at FROM item_pushes WHERE id=$1', push['id']))
+            self.assertIsNone(await conn.fetchval('SELECT superseded_by FROM item_pushes WHERE id=$1', push['id']))

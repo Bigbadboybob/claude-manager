@@ -236,6 +236,11 @@ impl Store {
             if !actor.starts_with(&local) || record["occupancy_id"].as_u64().is_none() { continue; }
             let binding = format!("{}:{}",strv(record,"member_id"),record["occupancy_id"]);
             let mut state = self.personal_state(&actor);
+            let incoming = record["occupancy_id"].as_u64().unwrap();
+            if state.member_private_follow_binding.as_deref().and_then(|b|b.rsplit(':').next())
+                .and_then(|n|n.parse::<u64>().ok()).is_some_and(|old|old>incoming)
+                || self.route_records().any(|r|r["id"]==record["member_id"]
+                    && r["occupancy_id"].as_u64().is_some_and(|id|id>incoming)) { continue; }
             if state.member_private_follow_binding.as_deref()==Some(&binding) { continue; }
             if let Some(rules) = record["follows"].get("rules") {
                 let mut rules: BTreeMap<String,preferences::Follow> = serde_json::from_value(rules.clone())?;
