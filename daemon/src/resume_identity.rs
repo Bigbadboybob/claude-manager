@@ -291,6 +291,11 @@ pub fn lookup_uid(state: &DaemonState, uid: &str) -> std::io::Result<Option<Reco
     h.load(state)?;
     Ok(h.records.get(uid).cloned())
 }
+pub fn records_in_workspace(state: &DaemonState, workspace_id: &str) -> std::io::Result<Vec<Record>> {
+    let mut h = state.resume_history.lock().unwrap_or_else(|p| p.into_inner());
+    h.load(state)?;
+    Ok(h.records.values().filter(|r| r.workspace_id == workspace_id).cloned().collect())
+}
 fn engine(s: &str) -> &str {
     if s == "claude" {
         "claude-code"

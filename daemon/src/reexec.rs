@@ -2880,6 +2880,7 @@ fn rehydrate_transaction(
         let ring = rings_dir.as_deref().and_then(|d| crate::fanout_persist::take_ring(d, &rec.uid));
         let keyboard = rings_dir.as_deref().and_then(|d| crate::fanout_persist::take_keyboard(d, &rec.uid));
         build.seed_adopted(ring.as_deref(), keyboard);
+        if let Some(osc) = rings_dir.as_deref().and_then(|d| crate::fanout_persist::take_agy_osc(d, &rec.uid)) { build.seed_agy_osc(osc); }
         builds.push((i, build, checkpoint));
     }
     if let Some(d) = rings_dir.as_deref() {

@@ -2062,6 +2062,7 @@ pub fn adopt_at_boot(
             seeded += 1;
         }
         build.seed_adopted(ring.as_deref(), keyboard);
+        if let Some(osc) = crate::fanout_persist::take_agy_osc(&rings_dir, &rec.uid) { build.seed_agy_osc(osc); }
         let pending = HolderPending {
             build: Some(build),
             uid: rec.uid.clone(),

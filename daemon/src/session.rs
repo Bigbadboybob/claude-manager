@@ -184,6 +184,7 @@ struct FanoutInner {
     /// every byte; an adopted one restores the mode its previous brain
     /// persisted ([`PtyByteFanout::seed_adopted`]).
     keyboard: crate::keys::KeyboardTracker,
+    agy_osc: crate::antigravity_osc::Tracker,
 }
 
 /// What [`PtyByteFanout::subscribe_output_for`] queued for a viewer.
@@ -241,6 +242,7 @@ impl PtyByteFanout {
                 bytes_written: 0,
                 stream_id: new_stream_id(),
                 keyboard: crate::keys::KeyboardTracker::fresh(),
+                agy_osc: crate::antigravity_osc::Tracker::default(),
             }),
             geometry: std::sync::atomic::AtomicU64::new(0),
             last_activity_at,
@@ -278,6 +280,17 @@ impl PtyByteFanout {
     pub fn keyboard(&self) -> (Option<alacritty_terminal::term::TermMode>, crate::keys::KeyboardSnapshot) {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         (inner.keyboard.mode(), inner.keyboard.snapshot())
+    }
+
+    pub fn take_agy_osc(&self) -> (bool, Vec<crate::antigravity_osc::Event>) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).agy_osc.take()
+    }
+    pub fn agy_osc_snapshot(&self) -> crate::antigravity_osc::Tracker {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).agy_osc.clone()
+    }
+    pub fn seed_agy_osc(&self, mut tracker: crate::antigravity_osc::Tracker) {
+        tracker.reset_restart_overflow();
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).agy_osc = tracker;
     }
 
     /// Seed the ring with a replay tail carried over from a previous
@@ -362,6 +375,7 @@ impl PtyByteFanout {
         // at evicted data.
         inner.bytes_written = inner.bytes_written.saturating_add(bytes.len() as u64);
         inner.keyboard.feed(bytes);
+        inner.agy_osc.feed(bytes);
 
         // Broadcast the *whole* incoming chunk (not the ring) to live
         // subscribers. `retain` drops senders whose receiver has been
@@ -2643,6 +2657,9 @@ impl AdoptedSessionBuild {
     pub fn seed_adopted(&self, ring: Option<&[u8]>, keyboard: Option<crate::keys::KeyboardSnapshot>) {
         self.fanout.seed_adopted(ring, keyboard);
     }
+    pub fn seed_agy_osc(&self, tracker: crate::antigravity_osc::Tracker) {
+        self.fanout.seed_agy_osc(tracker);
+    }
 
     /// The ARM stage: start the two threads and produce the armed
     /// `DaemonSession`. **This is the moment kill-on-drop semantics
@@ -4398,6 +4415,18 @@ mod tests {
         // Channel is open but no item should be queued (no buffer
         // contents means no replay).
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn agy_osc_snapshot_preserves_valid_partial_without_changing_live_parser() {
+        let fanout = PtyByteFanout::new(1024);
+        fanout.push(b"\x1b]7501;state=id");
+        let mut snapshot = fanout.agy_osc_snapshot();
+        snapshot.feed(b"le:app=antigravity\x07");
+        assert_eq!(snapshot.take().1[0].state, "idle");
+        // Snapshotting must not discard a valid live fragment.
+        fanout.push(b"le:app=antigravity\x07");
+        assert_eq!(fanout.take_agy_osc().1[0].state, "idle");
     }
 
     #[test]

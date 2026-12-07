@@ -88,6 +88,18 @@ pub fn save_rings(st: &DaemonState, dir: &Path) -> std::io::Result<usize> {
                 eprintln!("cm-daemon: keyboard mode for session '{uid}' not persisted ({e}) — send_key will assume it");
             }
         }
+        if sess.session_type == "antigravity" {
+            let path = dir.join(format!("{uid}.osc.json"));
+            let tmp = dir.join(format!("{uid}.osc.json.tmp"));
+            let mut tracker = sess.fanout.agy_osc_snapshot();
+            tracker.reset_restart_overflow();
+            if let Ok(json) = serde_json::to_vec(&tracker) {
+                if let Err(e) = write_private(&tmp, &json).and_then(|()| std::fs::rename(&tmp, &path)) {
+                    let _ = std::fs::remove_file(&tmp);
+                    eprintln!("cm-daemon: OSC state for '{uid}' not persisted ({e})");
+                }
+            }
+        }
         let bytes = sess.fanout.snapshot_since(None).bytes;
         if bytes.is_empty() {
             continue;
@@ -150,6 +162,15 @@ pub fn take_keyboard(dir: &Path, uid: &str) -> Option<crate::keys::KeyboardSnaps
     serde_json::from_slice(&bytes).ok()
 }
 
+pub fn take_agy_osc(dir: &Path, uid: &str) -> Option<crate::antigravity_osc::Tracker> {
+    let path = dir.join(format!("{uid}.osc.json"));
+    let bytes = std::fs::read(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let mut tracker: crate::antigravity_osc::Tracker = serde_json::from_slice(&bytes).ok()?;
+    tracker.reset_restart_overflow();
+    Some(tracker)
+}
+
 /// Remove every file in `dir` (missing dir is fine). Used after
 /// adoption so a ring for a session this generation did not adopt
 /// can never be replayed later, and before a save to drop leftovers.
@@ -168,6 +189,20 @@ pub fn sweep(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_osc_old_overflow_snapshot_does_not_restore_latch_or_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = crate::antigravity_osc::Tracker::default();
+        for _ in 0..129 { tracker.feed(b"\x1b]7501;state=working:app=antigravity\x07"); }
+        std::fs::write(dir.path().join("s1.osc.json"), serde_json::to_vec(&tracker).unwrap()).unwrap();
+        let mut restored = take_agy_osc(dir.path(), "s1").unwrap();
+        let (overflow, events) = restored.take();
+        assert!(!overflow);
+        assert!(events.is_empty());
+        restored.feed(b"\x1b]7501;state=idle:app=antigravity\x07");
+        assert_eq!(restored.take().1[0].state, "idle");
+    }
 
     /// The keyboard mode rides beside the ring and is taken once.
     #[test]

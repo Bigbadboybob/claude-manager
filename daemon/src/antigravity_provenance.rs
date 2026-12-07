@@ -444,6 +444,15 @@ fn port(peer: &Peer) -> Result<u16, String> {
     Ok(port)
 }
 impl Peer {
+    /// Launch-local CSRF and listener, returned only to a separately
+    /// authenticated descendant after the caller verifies the conversation.
+    pub fn agentapi_endpoint(&self) -> Result<(u16, &str), String> {
+        let port = port(self)?;
+        if !self.still_current() {
+            return Err("antigravity launch changed during endpoint lookup".into());
+        }
+        Ok((port, &self.csrf))
+    }
     /// Query the actual launched process, never the host's shared schema
     /// cache. READY must include CM's core tools in this process's registry.
     pub fn cm_mcp_ready(&self) -> Result<bool, String> {

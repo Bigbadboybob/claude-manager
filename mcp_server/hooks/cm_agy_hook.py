@@ -20,7 +20,8 @@ def main():
         # this synchronous socket peer against the launched agy incarnation,
         # its owned conversation descriptor and root metadata. No client clock.
         fields = ("conversationId", "transcriptPath", "workspacePaths", "modelName",
-                  "rootConversationId", "agentId", "isSubagent")
+                  "rootConversationId", "agentId", "isSubagent", "fullyIdle",
+                  "terminationReason")
         body = {key: payload[key] for key in fields if key in payload}
         conversation = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
         if conversation and conversation != body.get("conversationId"):

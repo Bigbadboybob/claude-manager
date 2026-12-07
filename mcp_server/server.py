@@ -103,6 +103,9 @@ async def _lifespan(_server):
             from mcp_server.native_claude import run
             started["bridge"] = asyncio.create_task(
                 run(_server.channel), name="cm-native-notifications")
+        elif os.environ.get("CM_AGENT_ENGINE") == "antigravity":
+            from mcp_server.native_antigravity import run
+            started["bridge"] = asyncio.create_task(run(), name="cm-native-notifications")
         if not activation.proxy():
             return
         activation.write_status()
@@ -2535,7 +2538,7 @@ def _list_sessions_raw(task_id: str | None, include_exited: bool, include_shells
             s.get("state", "pending"),
             bool(s.get("idle", False)),
             bool(s.get("reported_done", False)),
-            s.get("agent_state"),
+            engine_state({"engine": s.get("type"), "agent_state": s.get("agent_state")}) or s.get("agent_state"),
         )
         if is_shell(s):
             s["status"] = "exited" if s.get("state") == "exited" else "shell"
@@ -3025,8 +3028,8 @@ async def start_session(
         if item < 1 or task_id is not None or isolated or allow_shared_workspace or type == "bash":
             return {"error": "invalid_params", "message": "item requires a positive item number and cannot be combined with task_id, isolated, allow_shared_workspace or bash"}
         label = label or f"item-{item}"
-    if type == "antigravity" and (wait or schema is not None or hire or poc_of):
-        return {"error": "invalid_params", "message": "antigravity waits, schema and org setup are not supported in slice 1"}
+    if type == "antigravity" and (schema is not None or hire or poc_of):
+        return {"error": "invalid_params", "message": "antigravity schema and org setup are not supported"}
     if type == "bash" and schema is not None:
         return shell_refusal("start_session(schema=...)")
     if not label.strip():
@@ -3217,8 +3220,6 @@ async def start_session(
 
     if not wait:
         spawn_uid = spawn.get("session_uid") if isinstance(spawn, dict) else None
-        if type == "antigravity" and notify_on_done and delivered_a_prompt:
-            spawn["monitor"] = {"error": "unsupported_engine", "message": "antigravity monitoring is not supported in slice 1"}
         if (
             notify_on_done
             and spawn_uid
@@ -3226,7 +3227,7 @@ async def start_session(
             # will run and finish, so it deserves the same wake-me-up
             # monitor a caller-supplied prompt gets.
             and delivered_a_prompt
-            and type not in {"bash", "antigravity"}
+            and type != "bash"
         ):
             try:
                 spawn["monitor"] = async_monitor.register_monitor(
@@ -3888,7 +3889,7 @@ def read_session_output(
             "generation": generation,
             "state": state,
             "idle": idle,
-            "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+            "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
         }
         if transcript_path is None:
             out["note"] = _NO_TRANSCRIPT_NOTE
@@ -3907,7 +3908,7 @@ def read_session_output(
         "generation": generation,
         "state": state,
         "idle": idle,
-        "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+        "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
     }, resolved)
 
 
@@ -3966,7 +3967,7 @@ def read_last_turn(session_uid: str, context_messages: int = 6) -> dict:
     generation = int(resolved.get("generation", 0))
     idle = bool(resolved.get("idle", False))
     status = _session_status(
-        state, idle, bool(resolved.get("reported_done", False)), resolved.get("agent_state")
+        state, idle, bool(resolved.get("reported_done", False)), engine_state(resolved) or resolved.get("agent_state")
     )
 
     if transcript_path is None:
@@ -4325,7 +4326,7 @@ async def wait_for_session_idle(
     errored, or working-background after a foreground turn end can return.
     Working and starting keep waiting even with idle=True. Unknown returns
     only when explicit pty_idle=True, preserving status=unknown and labeling
-    idle_source=pty; reply/edge monitors do not use that exception. Results
+    idle_source=pty; Antigravity and reply/edge monitors do not use that exception. Results
     include agent_state and pty_idle; a human wait or error is not finished work.
     Legacy PTY/transcript fallback retains the quietness behavior below.
 
@@ -4391,22 +4392,23 @@ async def wait_for_session_idle(
         if state == "exited":
             return _with_outcome({
                 "idle": True, "timed_out": False, "state": state,
-                "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
             }, resolved)
         engine_done = engine_turn_complete(resolved)
         if engine_done is not None:
-            if ((engine_state(resolved) or {}).get("state") == "unknown"
+            if (resolved.get("engine") != "antigravity"
+                    and (engine_state(resolved) or {}).get("state") == "unknown"
                     and ((engine_state(resolved) or {}).get("detail") or {}).get("confirmed_turn_open") is not True
                     and resolved.get("pty_idle") is True):
                 return _with_outcome({
                     "idle": True, "timed_out": False, "state": state,
-                    "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                    "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
                     "idle_source": "pty",
                 }, resolved)
             if engine_done or now >= deadline:
                 return _with_outcome({
                     "idle": engine_done, "timed_out": not engine_done, "state": state,
-                    "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                    "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
                 }, resolved)
             await asyncio.sleep(interval)
             continue
@@ -4415,7 +4417,7 @@ async def wait_for_session_idle(
         if state == "ready" and idle:
             return _with_outcome({
                 "idle": True, "timed_out": False, "state": state,
-                "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
             }, resolved)
         # READY but PTY-busy: a background task's spinner keeps the PTY
         # noisy while the agent is at the prompt (false-busy). Consult
@@ -4457,14 +4459,14 @@ async def wait_for_session_idle(
             elif now - pending_idle_since >= grace:
                 return _with_outcome({
                 "idle": True, "timed_out": False, "state": state,
-                "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
             }, resolved)
         else:
             pending_idle_since = None
         if now >= deadline:
             return _with_outcome({
                 "idle": False, "timed_out": True, "state": state,
-                "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
             }, resolved)
         await asyncio.sleep(interval)
 
@@ -4634,7 +4636,7 @@ async def _await_reply(
 
     Returns {completed, timed_out, status, state, idle, last_message}. The
     caller frames it (adds `delivered` / `session_uid` / schema keys)."""
-    if engine not in {"claude", "claude-code", "codex", "bash"}:
+    if engine not in {"claude", "claude-code", "codex", "bash", "antigravity"}:
         return {"error": "unsupported_engine", "message": f"{engine} session waits are not supported in slice 1",
                 "completed": False, "timed_out": False, "last_message": None}
     cursor = anchor_cursor
@@ -4726,7 +4728,7 @@ async def _await_reply(
             if engine_done is None and saw_new_assistant and state == "ready" and idle:
                 return _with_outcome({
                     "completed": True, "timed_out": False,
-                    "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                    "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
                     "state": state, "idle": idle, "last_message": last_message,
                 }, resolved)
             # New assistant reply + PTY still noisy: a background
@@ -4758,7 +4760,7 @@ async def _await_reply(
             if state == "ready" and idle:
                 return _with_outcome({
                     "completed": True, "timed_out": False,
-                    "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                    "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
                     "state": state, "idle": idle, "last_message": None,
                     "note": _NO_TRANSCRIPT_NOTE,
                 }, resolved)
@@ -4768,7 +4770,7 @@ async def _await_reply(
                 elif now - pending_idle_since >= grace:
                     return _with_outcome({
                         "completed": True, "timed_out": False,
-                        "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                        "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
                         "state": state, "idle": idle, "last_message": None,
                         "note": _NO_TRANSCRIPT_NOTE,
                     }, resolved)
@@ -4783,7 +4785,7 @@ async def _await_reply(
             if engine_done and edge_ok:
                 out = _with_outcome({
                     "completed": True, "timed_out": False,
-                    "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                    "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
                     "state": state, "idle": idle, "last_message": last_message,
                 }, resolved)
                 if transcript_path is None:
@@ -4792,13 +4794,13 @@ async def _await_reply(
             if now >= deadline:
                 return _with_outcome({
                     "completed": False, "timed_out": True,
-                    "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                    "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
                     "state": state, "idle": idle, "last_message": last_message,
                 }, resolved)
         if now >= deadline:
             return _with_outcome({
                 "completed": False, "timed_out": True,
-                "status": _session_status(state, idle, reported, resolved.get("agent_state")),
+                "status": _session_status(state, idle, reported, engine_state(resolved) or resolved.get("agent_state")),
                 "state": state, "idle": idle, "last_message": last_message,
             }, resolved)
         await asyncio.sleep(interval)
@@ -4852,7 +4854,7 @@ async def _send_and_await(
         deadline=deadline, interval=interval, grace=grace,
         agent_baseline=({"kind": "agent", "value": engine_state(pre).get("turn_seq"),
                          "no_turn_at": no_turn_at(engine_state(pre))}
-                        if engine_state(pre) is not None else None),
+                        if type((engine_state(pre) or {}).get("turn_seq")) is int else None),
     )
     res["delivered"] = True
     return res

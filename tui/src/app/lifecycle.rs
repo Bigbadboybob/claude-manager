@@ -2716,10 +2716,6 @@ impl App {
         };
         let Some(ws) = self.workspaces.get(wi) else { return };
         let Some(ts) = ws.sessions.get(si) else { return };
-        if ts.session_type == "antigravity" {
-            self.set_status_msg(&cm_daemon::antigravity::unsupported("restart/revive"));
-            return;
-        }
         if ts.workflow_run_id.is_some() {
             self.set_status_msg(
                 "Workflow participant — the workflow owns its lifecycle (A-U resumes the run)",
@@ -2752,7 +2748,7 @@ impl App {
             self.pending_remote_reattach.retain(|p| p.entry.uid != uid);
         }
         if was_live || ts.host_id != cm_daemon::host_id::HostId::local()
-            || matches!(ts.session_type.as_str(), "claude" | "claude-code") {
+            || matches!(ts.session_type.as_str(), "claude" | "claude-code" | "antigravity") {
             self.start_restart(wi, si, was_live);
             return;
         }
@@ -8624,19 +8620,18 @@ pub(crate) mod revive_session_tests {
         }
     }
 
-    /// Unsupported restarts must refuse before stopping the running engine.
+    /// Antigravity restarts use the asynchronous daemon preflight path.
     #[test]
-    fn antigravity_restart_refuses_before_stopping_a_live_session() {
+    fn antigravity_restart_uses_daemon_worker() {
         let uid = "ts-aaaaaaaaaaaaaa17-0";
         let mut ts = dummy_ts(uid, false, cm_daemon::host_id::HostId::local());
         ts.session_type = "antigravity".into();
         ts.session.daemon_session_uid = Some(uid.into());
         let mut app = app_with_session(ts);
         app.revive_active_session();
-        assert!(status_text(&app).contains("antigravity restart/revive"));
         assert!(!app.workspaces[0].sessions[0].session.exited);
-        assert!(!app.restart_in_flight(uid));
-        assert!(app.restart_suppressed_exit_uids.is_empty());
+        assert!(app.restart_in_flight(uid));
+        assert!(app.restart_suppressed_exit_uids.contains(uid));
     }
 
     #[test]

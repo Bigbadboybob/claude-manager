@@ -698,8 +698,8 @@ class _Tail:
     """Incremental view of one transcript's last TAIL_WINDOW bytes.
 
     Only lines that could be receipt evidence are parsed and kept: every
-    evidence shape has an `"origin"` key (Claude) or names `cm_notification`
-    (Codex), so other lines are skipped with a substring check. Each refresh
+    evidence shape has an `"origin"` key (Claude), names `cm_notification`
+    (Codex), or has `SYSTEM_MESSAGE` (Antigravity). Each refresh
     reads only bytes appended since the last one, and an unchanged (inode,
     size, mtime) reads nothing; a new inode, a shrink or changed bytes at the
     head or before the offset (a rewrite) rescans the window."""
@@ -753,7 +753,8 @@ class _Tail:
         pos = base
         for line in data.splitlines(keepends=True):
             line_start, pos = pos, pos + len(line)
-            if b'"origin"' not in line and b"cm_notification" not in line:
+            if (b'"origin"' not in line and b"cm_notification" not in line
+                    and b"SYSTEM_MESSAGE" not in line):
                 continue
             try:
                 item = json.loads(line)
@@ -821,6 +822,21 @@ def _dumped(item: dict, field: str, key: str) -> str:
 
 def _evidence(item: dict, engine: str, marker: str, binding: dict | None) -> bool:
     """Whether one transcript record is positive receipt evidence for marker."""
+    if engine == "antigravity":
+        # agentapi send-message records an inbound SYSTEM_MESSAGE, including
+        # its sender and priority. A user or model quoting the same marker is
+        # not evidence that the native notification reached this conversation.
+        content = item.get("content")
+        return bool(
+            item.get("source") == "SYSTEM"
+            and item.get("type") == "SYSTEM_MESSAGE"
+            and item.get("status") == "DONE"
+            and isinstance(content, str)
+            and "sender=system priority=MESSAGE_PRIORITY_HIGH content=" in content
+            and marker in content.partition(
+                "sender=system priority=MESSAGE_PRIORITY_HIGH content="
+            )[2]
+        )
     if engine == "claude-code":
         content = item.get("message", {})
         origin = item.get("origin", {})
