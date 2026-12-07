@@ -10,13 +10,14 @@ pub(super) struct Menu {
     pub mark_done: bool,
     title: String,
     reap: bool,
+    include_unfinished: bool,
     submitted: bool,
     closed: bool,
     scroll: usize,
     scroll_page: std::cell::Cell<usize>,
     scroll_max: std::cell::Cell<usize>,
     updates: mpsc::Receiver<(HostId, Result<Value, String>)>,
-    commands: HashMap<HostId, mpsc::Sender<()>>,
+    commands: HashMap<HostId, mpsc::Sender<Vec<String>>>,
     jobs: HashMap<HostId, Value>,
     errors: HashMap<HostId, String>,
     /// When Reap was submitted; the dialog is gone by then and the job is
@@ -61,7 +62,7 @@ impl Menu {
             std::thread::spawn(move || {
                 let id = uuid::Uuid::new_v4().to_string();
                 let mut params =
-                    json!({"action":"preview", "id":id, "task_id":task, "worktree_path":root});
+                    json!({"action":"preview", "id":id, "task_id":task, "worktree_path":root, "mark_done":mark_done});
                 loop {
                     let response = rpc(&pool, &host, params.clone());
                     // Preview and apply are idempotent. Keep retrying the same
@@ -73,7 +74,7 @@ impl Menu {
                         break;
                     }
                     match command_rx.recv_timeout(Duration::from_secs(1)) {
-                        Ok(()) => params = json!({"action":"apply", "id":id}),
+                        Ok(approved) => params = json!({"action":"apply", "id":id, "approved_unfinished_sessions":approved}),
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
@@ -86,6 +87,7 @@ impl Menu {
             mark_done,
             title,
             reap: false,
+            include_unfinished: false,
             submitted: false,
             closed: false,
             scroll: 0,
@@ -120,7 +122,13 @@ impl Menu {
         self.errors.is_empty()
             && !self.commands.is_empty()
             && self.commands.len() == self.jobs.len()
-            && self.jobs.values().all(|job| job["phase"] == "preview")
+            && self.jobs.values().all(|job| job["phase"] == "preview" && job["unfinished_sessions"].is_array() && job["closing_sessions"].is_array())
+    }
+
+    fn approved_sessions(&self, host: &HostId) -> Vec<String> {
+        if !self.include_unfinished { return Vec::new(); }
+        self.jobs.get(host).and_then(|j| j["unfinished_sessions"].as_array())
+            .into_iter().flatten().filter_map(|s| s["session_uid"].as_str().map(str::to_owned)).collect()
     }
 
     fn completion_task_ids(&self) -> Vec<String> {
@@ -154,12 +162,9 @@ impl Menu {
             }
             KeyCode::Char('j') | KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Char('i') if !self.submitted && self.ready() => self.include_unfinished = !self.include_unfinished,
             KeyCode::Enter if !self.submitted => {
-                // Reap no longer waits for the preview: the host resolves it
-                // and reaps in the background with the same safety checks.
-                // Only "mark done" without a selected task needs the preview,
-                // which names the task that owns the workspace.
-                if self.mark_done && self.task_id.is_none() && !self.ready() {
+                if !self.ready() {
                     return InputOutcome::Status(
                         "Wait for the host to resolve task ownership and the cleanup preview."
                             .into(),
@@ -183,7 +188,7 @@ impl Menu {
         self.submitted = true;
         self.submitted_at = Some(Instant::now());
         for (host, tx) in &self.commands {
-            if tx.send(()).is_err() {
+            if tx.send(self.approved_sessions(host)).is_err() {
                 self.errors.insert(
                     host.clone(),
                     "Cleanup connection closed; request not sent.".into(),
@@ -305,6 +310,7 @@ impl Menu {
             }));
         }
         if !self.submitted {
+            lines.push(Line::from(format!("[{}] Include listed unfinished-task sessions (i)", if self.include_unfinished { "x" } else { " " })));
             lines.push(Line::from(if self.mark_done {
                 "Marks the selected task done, then closes its sessions."
             } else {
@@ -332,6 +338,26 @@ impl Menu {
                 host.as_str(),
                 job["message"].as_str().unwrap_or("Working…")
             ));
+            if let Some(rows) = job["unfinished_sessions"].as_array() {
+                for row in rows {
+                    let will_close = self.include_unfinished && (self.reap || (!self.mark_done
+                        && row["workspace_id"].as_str() == Some(self.workspace_id.as_str())));
+                    detail.push(format!("  Unfinished task session: {} ({}, task {}) — {}",
+                        row["label"].as_str().unwrap_or("?"), row["session_uid"].as_str().unwrap_or("?"),
+                        row["task_id"].as_str().unwrap_or("?"),
+                        if will_close { "will close" } else { "kept" }));
+                }
+            }
+            if let Some(rows) = job["closing_sessions"].as_array() {
+                for row in rows {
+                    let in_workspace = row["workspace_id"].as_str() == Some(self.workspace_id.as_str());
+                    let selected_task = row["task_id"].as_str().is_some_and(|id| self.completion_task_ids().iter().any(|tid| tid == id));
+                    if !self.reap && !(in_workspace && (!self.mark_done || selected_task)) { continue; }
+                    detail.push(format!("  Task session: {} ({}, task {}) — will close",
+                        row["label"].as_str().unwrap_or("?"), row["session_uid"].as_str().unwrap_or("?"),
+                        row["task_id"].as_str().unwrap_or("?")));
+                }
+            }
             let results = job.get("results").and_then(Value::as_array);
             if let Some(rows) = results {
                 for row in rows {
@@ -502,7 +528,8 @@ impl App {
         if menu.mark_done {
             self.mark_done_in_workspace(menu.task_id.clone());
         } else {
-            self.close_active_workspace();
+            let approved: HashSet<String> = menu.commands.keys().flat_map(|h| menu.approved_sessions(h)).collect();
+            self.close_cleanup_workspace(&approved);
         }
         if reaping {
             menu.closed = true;
@@ -562,7 +589,7 @@ mod tests {
     fn fixture() -> (
         Menu,
         mpsc::Sender<(HostId, Result<Value, String>)>,
-        Vec<mpsc::Receiver<()>>,
+        Vec<mpsc::Receiver<Vec<String>>>,
     ) {
         let (tx, updates) = mpsc::channel();
         let mut commands = HashMap::new();
@@ -579,6 +606,7 @@ mod tests {
                 mark_done: true,
                 title: "Test task".into(),
                 reap: false,
+                include_unfinished: false,
                 submitted: false,
                 closed: false,
                 scroll: 0,
@@ -600,8 +628,13 @@ mod tests {
     }
 
     #[test]
-    fn worktree_cleanup_keep_default_needs_no_network_and_does_not_queue() {
-        let (mut menu, _, receivers) = fixture();
+    fn worktree_cleanup_keep_default_waits_for_names_and_does_not_queue() {
+        let (mut menu, tx, receivers) = fixture();
+        assert!(matches!(menu.key(key(KeyCode::Enter)), InputOutcome::Status(_)));
+        for host in ["sessions", "manager"] {
+            tx.send((HostId::new(host), Ok(json!({"phase":"preview", "unfinished_sessions":[], "closing_sessions":[]})))).unwrap();
+        }
+        menu.poll();
         assert!(matches!(
             menu.key(key(KeyCode::Enter)),
             InputOutcome::Submit(SubmitAction::CompleteWithCleanup)
@@ -612,17 +645,37 @@ mod tests {
     }
 
     #[test]
-    fn reap_submits_at_once_without_waiting_for_any_preview() {
-        let (mut menu, _tx, receivers) = fixture();
+    fn reap_waits_for_named_sessions_and_requires_opt_in() {
+        let (mut menu, tx, receivers) = fixture();
         menu.key(key(KeyCode::Tab));
+        assert!(matches!(menu.key(key(KeyCode::Enter)), InputOutcome::Status(_)));
+        for host in ["sessions", "manager"] {
+            tx.send((HostId::new(host), Ok(json!({"phase":"preview", "unfinished_sessions":
+                [{"session_uid":format!("{host}-uid"), "label":"Worker One", "task_id":"child"}],
+                "closing_sessions":[{"session_uid":"done-uid", "label":"Finished Worker", "task_id":"done"}]})))).unwrap();
+        }
+        menu.poll();
+        let backend = ratatui::backend::TestBackend::new(120, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| menu.draw(frame, frame.area())).unwrap();
+        let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Worker One") && text.contains("kept") && text.contains("Finished Worker"), "{text}");
         assert!(matches!(
             menu.key(key(KeyCode::Enter)),
             InputOutcome::Submit(SubmitAction::CompleteWithCleanup)
         ));
         assert!(menu.start());
-        assert!(receivers.iter().all(|rx| rx.try_recv().is_ok()), "apply sent to every host");
+        assert!(receivers.iter().all(|rx| rx.try_recv().unwrap().is_empty()), "default approves none");
         assert!(menu.finished().is_none());
-        assert_eq!(menu.progress(), "cleanup: finding worktrees");
+        let (mut menu, tx, receivers) = fixture();
+        for host in ["sessions", "manager"] {
+            tx.send((HostId::new(host), Ok(json!({"phase":"preview", "unfinished_sessions":[{"session_uid":format!("{host}-uid") }], "closing_sessions":[]})))).unwrap();
+        }
+        menu.poll();
+        menu.key(key(KeyCode::Tab));
+        menu.key(key(KeyCode::Char('i')));
+        assert!(menu.start());
+        assert!(receivers.iter().all(|rx| rx.try_recv().unwrap().len() == 1));
     }
 
     #[test]
@@ -689,7 +742,7 @@ mod tests {
         ));
         tx.send((
             HostId::new("manager"),
-            Ok(json!({"phase":"preview", "root_task_ids":["host-task"]})),
+            Ok(json!({"phase":"preview", "root_task_ids":["host-task"], "unfinished_sessions":[], "closing_sessions":[]})),
         ))
         .unwrap();
         menu.poll();
@@ -753,7 +806,7 @@ mod tests {
         menu.commands.retain(|host, _| host.as_str() == "manager");
         tx.send((
             HostId::new("manager"),
-            Ok(json!({"phase":"preview", "root_task_ids":["one","two"]})),
+            Ok(json!({"phase":"preview", "root_task_ids":["one","two"], "unfinished_sessions":[], "closing_sessions":[]})),
         ))
         .unwrap();
         menu.poll();
@@ -777,7 +830,7 @@ mod tests {
         ))
         .unwrap();
         menu.poll();
-        for _ in 0..45 {
+        for _ in 0..100 {
             menu.key(key(KeyCode::Char('j')));
         }
         let backend = ratatui::backend::TestBackend::new(120, 30);

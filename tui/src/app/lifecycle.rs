@@ -1294,6 +1294,25 @@ impl App {
         self.set_status_msg("Workspace closed");
     }
 
+    /// Cleanup may close only the unfinished-task sessions named in its preview.
+    pub(super) fn close_cleanup_workspace(&mut self, approved: &std::collections::HashSet<String>) {
+        let Some(wi) = self.active_workspace_index() else { return; };
+        let done: std::collections::HashSet<String> = self.tasks.iter()
+            .filter(|t| t.api_status == TaskStatus::Done)
+            .filter_map(|t| t.task_id.clone()).collect();
+        self.tombstone_and_remove(wi, |ts| {
+            ts.continuous_task_id.is_none() && ts.workflow_run_id.is_none()
+                && (ts.task_id.as_ref().is_none_or(|id| done.contains(id)) || approved.contains(&ts.uid))
+        });
+        if self.workspaces[wi].sessions.is_empty() {
+            self.workspaces[wi].is_closed = true;
+            self.user_reopened.remove(&self.workspaces[wi].id);
+        }
+        self.save_session_manifest();
+        self.clamp_cursor();
+        self.set_status_msg("Workspace cleanup submitted; unfinished sessions remain open unless included.");
+    }
+
     /// Resurrect tombstoned sessions referenced by a bound task's
     /// `metadata.resume.designer_session_uid`. Generic by design — any
     /// skill that stashes a session uid under that key gets the same

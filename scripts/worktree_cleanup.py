@@ -283,35 +283,37 @@ def daemon_rpc(method: str, params: dict, timeout: float = 15) -> dict:
         return json.loads(reaper.recv_exact(sock, length))
 
 
+def family_sessions(family: set[str]) -> list[dict]:
+    response = daemon_rpc('list_sessions', {'include_shells': True})
+    if not response.get('ok') or not isinstance(response.get('result'), list):
+        raise RuntimeError('could not list sessions')
+    return [row for row in response['result'] if isinstance(row, dict)
+            and row.get('task_id') in family and row.get('state') != 'exited'
+            and not row.get('continuous_task_id') and not row.get('workflow_run_id')
+            and isinstance(row.get('session_uid'), str)]
+
+
 def close_job_sessions(job: dict) -> list[str]:
     """Close the sessions belonging to the tasks this job was approved for.
 
-    Choosing "reap" IS the instruction to close them; before this the job only
-    ever observed sessions, so it depended on something else having closed them
-    first and refused when nothing had. Scoped to the approved family, never to
-    a checkout's co-tenants, and best-effort: a daemon that cannot be reached
-    leaves the sessions alone and the settle loop below reports the honest
-    reason.
+    Terminal tasks and explicitly approved unfinished sessions are eligible.
+    Scope is limited to the approved family, never a checkout's co-tenants;
+    unavailable state leaves sessions alone.
     """
     family = set(job.get('family') or ()) | job_roots(job)
     if not family:
         return []
     closed: list[str] = []
     try:
-        response = daemon_rpc('list_sessions', {})
-        rows = response.get('result') or [] if response.get('ok') else []
+        ctx = base_context()
+        rows = family_sessions(family)
     except Exception as exc:  # noqa: BLE001 - never let this fail the job
         job.setdefault('warnings', []).append(f'could not list sessions to close: {exc}')
         return []
     for row in rows:
-        if not isinstance(row, dict) or row.get('task_id') not in family:
-            continue
-        # The scheduler and the workflow engine own these two lifecycles; a
-        # cleanup job must not reach into them even inside its own family.
-        if row.get('continuous_task_id') or row.get('workflow_run_id'):
-            continue
         uid = row.get('session_uid')
-        if not isinstance(uid, str):
+        task = ctx.tasks.get(row['task_id'])
+        if (not task or task.status not in reaper.TERMINAL_TASK_STATUSES) and uid not in job.get('approved_unfinished_sessions', []):
             continue
         try:
             daemon_rpc('kill_session', {'session_uid': uid})
@@ -375,6 +377,22 @@ def preview(job: dict) -> None:
     family = task_families(ctx.tasks, roots)
     job['root_task_ids'] = sorted(roots)
     job['root_tasks'] = [dataclasses.asdict(ctx.tasks[tid]) for tid in sorted(roots) if tid in ctx.tasks]
+    # The selected task is being completed by Alt+D; all other open family
+    # sessions need an explicit, identity-bound approval.
+    sessions = family_sessions(family)
+    job['unfinished_sessions'] = [
+        {'session_uid': row['session_uid'], 'label': row.get('label') or row['session_uid'],
+         'task_id': row['task_id'], 'workspace_id': row.get('workspace_id')}
+        for row in sessions
+        if not (job.get('mark_done') and row['task_id'] in roots)
+        and (row['task_id'] not in ctx.tasks or ctx.tasks[row['task_id']].status not in reaper.TERMINAL_TASK_STATUSES)
+    ]
+    unfinished_ids = {row['session_uid'] for row in job['unfinished_sessions']}
+    job['closing_sessions'] = [
+        {'session_uid': row['session_uid'], 'label': row.get('label') or row['session_uid'],
+         'task_id': row['task_id'], 'workspace_id': row.get('workspace_id')}
+        for row in sessions if row['session_uid'] not in unfinished_ids
+    ]
     owners = inherited_owners(records)
     rows = selected_records(records, family, root)
     planned = []
@@ -398,13 +416,14 @@ def preview(job: dict) -> None:
 def finish_preview(job: dict) -> None:
     """Save the preview, honouring an apply that arrived while it scanned.
 
-    The viewer submits Reap without waiting for the preview: `request(apply)`
-    then only records `apply_requested` on the scanning job. Merge that flag
+    An API client may apply while scanning: `request(apply)` then only
+    records `apply_requested` on the scanning job. Merge that flag
     under the request lock so this final write cannot drop it."""
     path = job_path(job['id'])
     with lineage.locked(path.with_suffix('.request-lock')):
         try:
-            requested = read_job(job['id']).get('apply_requested')
+            saved = read_job(job['id'])
+            requested = saved.get('apply_requested')
         except FileNotFoundError:
             requested = False
         if requested:
@@ -501,6 +520,7 @@ def request(params: dict) -> dict:
                     raise ValueError('request ID already belongs to a different scope')
                 return old
             job = {'id': ident, 'phase': 'scanning', 'task_id': params.get('task_id'),
+                   'mark_done': params.get('mark_done', bool(params.get('task_id'))) is True,
                    'worktree_path': params.get('worktree_path'), 'created_at': time.time(), 'message': 'Finding associated worktrees…'}
             write_job(job)
             spawn(ident)
@@ -522,6 +542,11 @@ def request(params: dict) -> dict:
                 return job
             if job['phase'] != 'preview':
                 raise ValueError('preview is not ready')
+            approved = params.get('approved_unfinished_sessions', [])
+            offered = {row['session_uid'] for row in job.get('unfinished_sessions', [])}
+            if not isinstance(approved, list) or any(not isinstance(uid, str) or uid not in offered for uid in approved):
+                raise ValueError('unfinished session approval must match the preview')
+            job['approved_unfinished_sessions'] = approved
             job.update(phase='queued', message='Cleanup queued; waiting for task closure.')
             write_job(job)
             spawn(ident)

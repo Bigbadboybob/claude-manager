@@ -4,18 +4,22 @@ In the work view, **Alt+D** opens the completion dialog for the selected task:
 the task of the focused session, or of the focused workspace row (the sidebar
 has no task subheaders since 2026-11-05; a workspace row stands for its task).
 **Keep worktrees** is the default. Use Tab or the arrow keys to select
-**Reap this task + descendants** and press Enter. Reap does not wait for the
-preview: Enter marks the task done (or closes the workspace), closes the
-dialog, and the owning hosts resolve the preview and reap in the background
-with the same safety checks. The status bar shows progress (`⟲ cleanup:
+**Reap this task + descendants** and press Enter after the host previews arrive.
+The dialog names live sessions in the cleanup family. Sessions on unfinished
+descendant tasks stay open by default. Press **i** to include the listed
+unfinished-task sessions in the close. Approval
+covers those session IDs only; sessions appearing later stay open. Enter marks
+the task done and the owning hosts reap in the background with the same safety
+checks. The status bar shows progress (`⟲ cleanup:
 scanning`, `reaping 2/5`), and you are notified only if a checkout was kept or a
 host failed (a host that never accepts the request within 2 minutes counts as
 failed); a clean finish is a status line. Paths and reasons that have arrived
 are shown while the dialog is open; j/k scrolls them. Escape cancels before
-submission. Marking a workspace done without a selected task still waits for
-the preview, which names the task that owns it.
+submission. The Keep choice also waits for the preview so it can name the
+sessions being closed and resolve any task that owns the workspace.
 
-**Alt+Shift+w** opens the same choice for closing a workspace. Closing a
+**Alt+Shift+w** opens the same choice for closing a workspace. Its preview also
+lists unfinished-task sessions, which stay open unless included. Closing a
 workspace does not mark its associated planning tasks done: any nonterminal
 task still protects its checkout. For task completion and cleanup, use Alt+D
 on that task's workspace row or one of its sessions. Plain Alt+w retains its
@@ -54,7 +58,7 @@ The policy applies to newly adopted workspaces after the viewer update. Older em
 
 **Batch reaping.** `scripts/reap_tasks.py --host <host> <task-id>...` runs the preview/apply dance for a list of tasks in one call, which is how `/triage-review` closes out a sweep (reaping is its default per the 2026-09-18 Owner ruling; a checkout deliberately kept is named in its report). `--dry-run` previews only. The whole batch is one pipeline: previews run a few at a time on the host (`--concurrency`, default 2 — 6 timed out the daemon's task-state lookups on cm-manager, 2026-10-05), each apply is queued as soon as its preview lands, and every round of submits and status reads is one `cm-op --batch` round trip with a per-call timeout, so a hung host fails a round with a clear error instead of stalling the batch. Each task prints exactly one outcome (reaped / RETAINED + reason / still settling + status id / ERROR) as soon as it is known, unbuffered. `--wait` is one bound for the whole batch — how long to keep watching applied jobs after the last preview settles — not a per-task wait; anything still settling then is reported with its status id, and the daemon-side job is detached and finishes without the helper. (Pre-2026-10-04 the helper ran one task at a time and waited the full `--wait` on each, so a 33-task close-out needed ~30 min and, block-buffered, printed nothing before the caller's timeout killed it.)
 
-**Choosing reap is a decision made once (2026-09-18).** The apply worker closes the sessions belonging to the approved task family itself, then waits out refusals that are that closing finishing: a `live_process_reference` always, and a `live_session` when this job just closed one. It waits up to `SETTLE_TIMEOUT_SECS` (5 min) shared across the job's checkouts, polling every 5 s, and the job is detached and durable, so the operator walks away rather than re-deciding. Refusals that waiting cannot fix — pinned, continuous, shared with another task, a non-terminal task outside the family, or a live session this job did not close — are reported at once with their real reason. Pre-fix apply took exactly one verdict per checkout, so a checkout whose only blocker was a process seconds from exiting was retained permanently and "reap now" silently became "keep"; closing a session is asynchronous and the agent's stdio MCP child exits a moment later, which under memory pressure took minutes (30 children killed at once were each blocked in a swap-in fault before they noticed stdin had closed).
+**Choosing reap is a decision made once (2026-09-18).** The apply worker closes terminal-task sessions in the approved family and specifically approved unfinished-task sessions, then waits out refusals that are that closing finishing: a `live_process_reference` always, and a `live_session` when this job just closed one. It waits up to `SETTLE_TIMEOUT_SECS` (5 min) shared across the job's checkouts, polling every 5 s, and the job is detached and durable, so the operator walks away rather than re-deciding. Refusals that waiting cannot fix — pinned, continuous, shared with another task, a non-terminal task outside the family, or a live session this job did not close — are reported at once with their real reason. Pre-fix apply took exactly one verdict per checkout, so a checkout whose only blocker was a process seconds from exiting was retained permanently and "reap now" silently became "keep"; closing a session is asynchronous and the agent's stdio MCP child exits a moment later, which under memory pressure took minutes (30 children killed at once were each blocked in a swap-in fault before they noticed stdin had closed).
 
 **A finished task closes its own workers (2026-09-18).** When a task reaches `done` or `archived` by ANY route — the planning API, the TUI, an MCP call, a cloud status flip — the daemon's terminal-task sweep closes the idle worker sessions still bound to it, within five minutes. Before this, only the `mark_subtask_done` MCP tool swept; every other route left workers alive at their prompt, and because the reaper refuses a checkout holding a live session BEFORE it computes age, the retention clock never started and no such checkout was ever reapable (65 live sessions on cm-manager the morning it shipped, 47 of them past `report_done`, some since August). Closing a session deletes nothing: the checkout, branch, files and transcript remain and `A-R` still revives the conversation. It only lets the clock start. The sweep never touches a continuous orchestrator or a workflow participant, and skips a session that is mid-turn, picking it up once it settles. A worker whose task is still open — including one that has called `report_done` and is awaiting review — stays live by design.
 
@@ -71,7 +75,8 @@ so CM children created on a different worker host can be included. A remote
 task does not include the laptop's retained migration copies. A workspace-only
 close stays on its owning host. Unavailable hosts are reported and must return
 a preview of their own; the request to them is retried in the background and
-reported as failed if it is never accepted. Keep remains available.
+reported as failed if it is never accepted. The dialog waits for host previews
+before either choice so it can name affected sessions; Escape remains available.
 
 ## What cleanup includes
 
@@ -92,7 +97,8 @@ unsafe files, conflicts, and uncertain Git state. A retained nested checkout
 also protects the enclosing checkout. Children inherit task ownership and
 pin/continuous protection through their creation ancestry. Cleanup rechecks
 ownership, task status and activity before and after preservation and at the
-final removal boundary. It does not terminate descendant agents to free space.
+final removal boundary. Unfinished descendant agents stay live unless their
+listed sessions are explicitly included in the confirmation.
 
 Branches are retained. Ordinary uncommitted files are saved in a WIP commit;
 meaningful ignored outputs are archived under `~/.cm/worktree-artifacts/`.
@@ -191,11 +197,12 @@ returns `root_tasks` with their current status, including ownership resolved
 from a workspace path. Agent session callers cannot invoke
 this destructive RPC through MCP. Normal task/session permissions are unchanged.
 
-`apply` is accepted at any point after `preview`: during the scan it is
-recorded durably on the job (`apply_requested`), and the scanning worker merges
-it under the request lock when it saves the preview, then continues straight
-into the cleanup. The TUI therefore submits Reap and completes the task at
-once. Once queued, a detached host worker continues without the viewer and
+For API clients, `apply` is accepted at any point after `preview`: during the
+scan it is recorded durably on the job (`apply_requested`), and the scanning
+worker merges it under the request lock when it saves the preview, then
+continues straight into the cleanup with no unfinished sessions approved. The
+TUI waits for previews before submitting Reap. Once queued, a detached host
+worker continues without the viewer and
 waits briefly for closure; a failed status update retains a
 nonterminal task's checkout. Requests and per-path results are saved after every
 step under `~/.cm/worktree-cleanup/<id>.json`, with a sibling `.log`. The daemon
