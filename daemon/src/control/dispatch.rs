@@ -7108,6 +7108,21 @@ mod tests {
         assert_eq!(resp.result.unwrap()["sessions"][0]["color"], "orange");
     }
 
+    #[test]
+    fn list_sessions_omits_color_when_preferences_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("daemon-resume-identities.json"), b"invalid json").unwrap();
+        let state = state_with_session("ts-live");
+        state.lock().unwrap().daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        let resp = dispatch_request(&state, &operator_request("list_sessions", serde_json::json!({
+            "daemon_owned_only": true, "fields": ["color", "viewer_preferences"]
+        }))).into_response();
+        assert!(resp.ok, "{:?}", resp.error);
+        let result = resp.result.unwrap();
+        assert!(result[0].get("color").is_none(), "unknown must not become a clear");
+        assert!(result[0].get("viewer_preferences").is_none());
+    }
+
     /// 5d: TUI-owned rows carry `workspace_id` + `worktree_path` so an
     /// agent can tell that a TUI-launched sibling shares its checkout.
     /// Pre-5d these rows reported `workspace_id: null` and omitted

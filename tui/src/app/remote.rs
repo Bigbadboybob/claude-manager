@@ -1191,7 +1191,7 @@ impl App {
         true
     }
 
-    fn remove_skipped_entry(&mut self, ws_id: &str, uid: &str) {
+    pub(super) fn remove_skipped_entry(&mut self, ws_id: &str, uid: &str) {
         if let Some(v) = self.skipped_manifest_entries.get_mut(ws_id) {
             v.retain(|e| e.uid != uid);
             if v.is_empty() {
@@ -1585,6 +1585,7 @@ mod remote_reconnect_tests {
         let summary = crate::client_session::parse_daemon_session_summary(&serde_json::json!({
             "session_uid": "cached-local", "type": "claude", "label": "cached local",
             "managed_by_uid": "parent", "worktree_path": home.path(),
+            "viewer_preferences": cm_daemon::resume_identity::Preferences { uid: "cached-local".into(), ..Default::default() },
         }))
         .unwrap();
         app.remote_session_lists
@@ -1897,6 +1898,7 @@ mod remote_reconnect_tests {
         let mut saved = ws.sessions.remove(0).to_manifest_entry();
         saved.color = Some("orange".into());
         saved.hidden = true;
+        saved.seeded_from_snapshot = Some("seed-123".into());
         app.skipped_manifest_entries.insert(ws.id.clone(), vec![saved]);
         app.workspaces.push(ws);
         app.sessions_restored = true;
@@ -1919,7 +1921,118 @@ mod remote_reconnect_tests {
         assert_eq!(app.workspaces[0].color.as_deref(), Some("blue"));
         assert_eq!(app.workspaces[0].sessions[0].color.as_deref(), Some("orange"));
         assert!(app.workspaces[0].sessions[0].hidden);
+        assert_eq!(app.workspaces[0].sessions[0].seeded_from_snapshot.as_deref(), Some("seed-123"));
         assert!(!app.skipped_manifest_entries.contains_key("ws-remote"));
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    #[test]
+    fn partial_watch_waits_for_known_color_before_adopting() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, requests, results) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let host = manager_host();
+        let (old, _, _) = session_with_injected_exit("other", host.clone(), false);
+        let mut ws = workspace_with(old);
+        ws.sessions.clear();
+        ws.worktree_path = Some(home.path().to_path_buf());
+        app.workspaces.push(ws);
+        app.sessions_restored = true;
+
+        let event = serde_json::json!({"workspace_id": "ws-remote", "label": "worker",
+            "session_type": "codex", "task_id": "task-1"});
+        for diff in [
+            cm_daemon::manifest::ManifestDiff::Added { uid: "accented".into(), entry: event.clone() },
+            cm_daemon::manifest::ManifestDiff::Updated { uid: "accented".into(), entry: event.clone() },
+        ] { app.apply_manifest_diff_from_host(host.clone(), diff); }
+        assert!(app.pending_remote_reattach.is_empty(), "partial watch data must not create an uncolored row");
+
+        let parse = |color: Option<&str>| {
+            let mut row = serde_json::json!({"session_uid": "accented", "workspace_id": "ws-remote",
+                "label": "worker", "type": "codex", "task_id": "task-1"});
+            if let Some(color) = color {
+                row["color"] = serde_json::json!(color);
+                row["viewer_preferences"] = serde_json::to_value(cm_daemon::resume_identity::Preferences {
+                    uid: "accented".into(), color: Some(color.into()), hidden: true,
+                    seeded_from_snapshot: Some("seed-daemon".into()), ..Default::default()
+                }).unwrap();
+            }
+            crate::client_session::parse_daemon_session_summary(&row).unwrap()
+        };
+        app.remote_session_lists.insert(host.clone(), vec![parse(None)]);
+        app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
+        assert!(app.pending_remote_reattach.is_empty(), "an older daemon's unknown color cannot be pushed as a clear");
+        assert!(app.workspaces[0].sessions.is_empty());
+
+        let partial = serde_json::json!({"session_uid":"accented", "task_id":"task-1", "workspace_id":"ws-remote",
+            "viewer_preferences":{"uid":"accented", "hidden":false, "idle_timeout_secs":0,
+                "burst_threshold":0, "notify_on_idle":false, "color":"orange"}});
+        app.remote_session_lists.insert(host.clone(), vec![crate::client_session::parse_daemon_session_summary(&partial).unwrap()]);
+        app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
+        assert!(app.pending_remote_reattach.is_empty(), "a missing seed remains unknown");
+
+        app.remote_session_lists.insert(host.clone(), vec![parse(Some("orange"))]);
+        app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
+        app.dispatch_deferred_remote_attaches();
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request.entry.color.as_deref(), Some("orange"));
+        let (attached, _, _) = session_with_injected_exit("accented", host, false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: request.request_id, ws_id: request.ws_id, entry: request.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        assert_eq!(app.workspaces[0].sessions[0].to_manifest_entry().color.as_deref(), Some("orange"));
+        assert!(app.workspaces[0].sessions[0].hidden);
+        assert_eq!(app.workspaces[0].sessions[0].seeded_from_snapshot.as_deref(), Some("seed-daemon"));
+
+        // A complete new-daemon Added may attach immediately, with all of its
+        // saved preferences rather than defaults that a later push could save.
+        let preferences = cm_daemon::resume_identity::Preferences {
+            uid: "added".into(), color: Some("green".into()), hidden: true,
+            seeded_from_snapshot: Some("seed-added".into()), ..Default::default()
+        };
+        app.apply_manifest_diff_from_host(manager_host(), cm_daemon::manifest::ManifestDiff::Added {
+            uid: "added".into(), entry: serde_json::json!({"workspace_id":"ws-remote",
+                "session_type":"codex", "color":"green", "viewer_preferences":preferences}),
+        });
+        app.dispatch_deferred_remote_attaches();
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request.entry.color.as_deref(), Some("green"));
+        assert!(request.entry.hidden);
+        assert_eq!(request.entry.seeded_from_snapshot.as_deref(), Some("seed-added"));
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    #[test]
+    fn watch_adoption_waits_for_manifest_restore() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, _, _) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let (old, _, _) = session_with_injected_exit("other", manager_host(), false);
+        let mut ws = workspace_with(old);
+        ws.sessions.clear();
+        app.workspaces.push(ws);
+        app.sessions_restored = false;
+        app.apply_manifest_diff_from_host(manager_host(), cm_daemon::manifest::ManifestDiff::Added {
+            uid: "early".into(), entry: serde_json::json!({"workspace_id":"ws-remote", "session_type":"codex",
+                "viewer_preferences":cm_daemon::resume_identity::Preferences { uid:"early".into(), ..Default::default() }}),
+        });
+        assert!(app.pending_remote_reattach.is_empty(), "restore the local manifest before adopting watch events");
         match old_home {
             Some(h) => std::env::set_var("HOME", h),
             None => std::env::remove_var("HOME"),
@@ -2318,6 +2431,9 @@ mod remote_reconnect_tests {
         assert!(rendered.contains("unfinished scraper"), "sessionless workspace must render in the main sidebar");
         let summary = crate::client_session::DaemonSessionSummary {
             color: None,
+            viewer_preferences: Some(cm_daemon::resume_identity::Preferences {
+                uid: "orch-new".into(), ..Default::default()
+            }),
             transcript_bytes: None,
             org: None,
             model: None,
@@ -4436,8 +4552,6 @@ mod remote_reconnect_tests {
             cm_daemon::host_id::HostId::local(),
             session,
         ));
-        ws.color = Some("blue".into());
-        ws.sessions[0].color = Some("orange".into());
         ws.worktree_path = Some(wt.clone());
         app.workspaces.push(ws);
         app.sessions_restored = false;
@@ -4563,10 +4677,8 @@ mod remote_reconnect_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(app.pending_remote_reattach.is_empty());
-        assert_eq!(app.workspaces[0].color.as_deref(), Some("blue"));
         {
             let slot = &app.workspaces[0].sessions[0];
-            assert_eq!(slot.color.as_deref(), Some("orange"));
             assert_eq!(slot.uid, uid, "same slot, same uid — rebind, not re-add");
             assert!(!slot.session.exited);
             assert_eq!(slot.status, SessionStatus::Running);

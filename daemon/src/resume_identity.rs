@@ -165,15 +165,19 @@ fn live_entry(state: &DaemonState, sess: &DaemonSession) -> ManifestEntry {
     e
 }
 pub fn entry(state: &DaemonState, sess: &DaemonSession) -> ManifestEntry {
+    try_entry(state, sess).unwrap_or_else(|_| live_entry(state, sess))
+}
+/// Unlike `entry`, signal unreadable preference storage so callers never
+/// mistake an unknown color for a known empty preference.
+pub fn try_entry(state: &DaemonState, sess: &DaemonSession) -> std::io::Result<ManifestEntry> {
     let mut e = live_entry(state, sess);
     let mut history = state
         .resume_history
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if history.load(state).is_ok() {
-        history.overlay(&mut e);
-    }
-    e
+    history.load(state)?;
+    history.overlay(&mut e);
+    Ok(e)
 }
 pub fn persist(state: &DaemonState) -> std::io::Result<()> {
     let mut h = state

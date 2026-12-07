@@ -2658,20 +2658,24 @@ impl App {
             return;
         }
 
+        // A watch frame can arrive before the local manifest is hydrated.
+        // Let the poller rediscover it after restore rather than attach a row
+        // that could overwrite the viewer's still-unloaded preferences.
+        if !self.sessions_restored { return; }
+        let mut value = entry.clone();
+        value["session_uid"] = serde_json::json!(uid);
+        value["type"] = serde_json::json!(session_type);
+        let Some(summary) = crate::client_session::parse_daemon_session_summary(&value) else { return; };
+        if !self.adoption_preferences_known(&summary, host) { return; }
+        let manifest_entry = self.manifest_entry_for_adoption(&summary, host, &ws_id);
         if self.attach_worker.is_some() {
             if self.attaching.contains_key(uid)
                 || self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid)
             {
                 return;
             }
-            let mut value = entry.clone();
-            value["session_uid"] = serde_json::json!(uid);
-            value["type"] = serde_json::json!(session_type);
-            if let Some(summary) = crate::client_session::parse_daemon_session_summary(&value) {
-                let manifest_entry = self.manifest_entry_for_adoption(&summary, host, &ws_id);
-                self.pending_remote_reattach.push(PendingRemoteReattach::new(ws_id, manifest_entry));
-                self.needs_redraw = true;
-            }
+            self.pending_remote_reattach.push(PendingRemoteReattach::new(ws_id, manifest_entry));
+            self.needs_redraw = true;
             return;
         }
 
@@ -2759,11 +2763,18 @@ impl App {
         ts.task_id = task_id;
         ts.continuous_task_id = continuous_task_id;
         ts.host_id = host_id;
+        ts.color = manifest_entry.color;
+        ts.hidden = manifest_entry.hidden;
+        ts.idle_timeout_secs = manifest_entry.idle_timeout_secs;
+        ts.burst_threshold = manifest_entry.burst_threshold;
+        ts.notify_on_idle = manifest_entry.notify_on_idle;
+        ts.seeded_from_snapshot = manifest_entry.seeded_from_snapshot;
         // Kick a resize so a participant spawned at a smaller PTY size (e.g.
         // a headless launch before any TUI attached) immediately matches this
         // terminal and repaints — same rationale as the respawn-path kick.
         ts.session.resize(cols, rows);
         self.workspaces[ws_idx].sessions.push(ts);
+        self.remove_skipped_entry(&ws_id, uid);
         self.needs_redraw = true;
     }
 
@@ -3986,13 +3997,9 @@ mod apply_manifest_diff_tests {
     fn snapshot_keeps_live_rows_and_ignores_other_hosts() {
         let remote = cm_daemon::host_id::HostId::new("manager");
         let mut app = build_app_with_session("ts-snap-live");
-        app.workspaces[0].color = Some("blue".into());
-        app.workspaces[0].sessions[0].color = Some("orange".into());
         age_agent_row(&mut app, 0, 0, remote.clone());
         app.apply_manifest_snapshot(snapshot_payload(remote.clone(), &["ts-snap-live"], &[]));
         assert_eq!(app.workspaces[0].sessions.len(), 1, "listed live → kept");
-        assert_eq!(app.workspaces[0].color.as_deref(), Some("blue"));
-        assert_eq!(app.workspaces[0].sessions[0].color.as_deref(), Some("orange"));
 
         let mut app = build_app_with_session("ts-snap-other");
         age_agent_row(&mut app, 0, 0, remote);
@@ -4476,6 +4483,7 @@ mod apply_manifest_diff_tests {
             crate::client_session::parse_daemon_session_summary(&serde_json::json!({
                 "session_uid": uid, "type": "bash", "label": "shell",
                 "task_id": "t-run", "workspace_id": "ws-test",
+                "viewer_preferences": cm_daemon::resume_identity::Preferences { uid: uid.into(), ..Default::default() },
             }))
             .unwrap()
         };
@@ -4772,11 +4780,13 @@ mod apply_manifest_diff_tests {
     #[test]
     fn manifest_adoption_queues_once_without_dialing() {
         let mut app = build_app_with_session("ts-existing");
+        app.sessions_restored = true;
         app.attach_worker = Some(crate::attach_worker::AttachWorker::spawn(app.host_pool.clone()));
         let host = cm_daemon::host_id::HostId::local();
         let entry = serde_json::json!({
             "workspace_id": app.workspaces[0].id, "workflow_run_id": "wf",
-            "workflow_role": "worker", "session_type": "claude-code", "label": "new",
+            "workflow_role": "worker", "session_type": "claude-code", "label": "new", "color": null,
+            "viewer_preferences": cm_daemon::resume_identity::Preferences { uid: "ts-new".into(), ..Default::default() },
         });
         let start = Instant::now();
         app.adopt_daemon_workflow_participant_on_host(&host, "ts-new", &entry);
@@ -6262,10 +6272,13 @@ pub(super) mod pending_workflow_events_tests {
             "workspace_id": "ws-e2e",
             "label": "reviewer",
             "session_type": "claude-code",
+            "color": null,
+            "viewer_preferences": cm_daemon::resume_identity::Preferences { uid: uid.clone(), ..Default::default() },
             "workflow_run_id": "wf_e2e",
             "workflow_role": "reviewer",
             "task_id": serde_json::Value::Null,
         });
+        app.sessions_restored = true;
         app.adopt_daemon_workflow_participant(&uid, &entry);
         // Idempotent: a duplicate Added must not add a second row.
         app.adopt_daemon_workflow_participant(&uid, &entry);

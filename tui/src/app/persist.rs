@@ -1001,6 +1001,7 @@ impl App {
                 let adoptees = Self::select_daemon_adoptees(summaries, &tracked, &settled);
                 drop(tracked);
                 for s in adoptees {
+                    if !self.adoption_preferences_known(&s, &local) { continue; }
                     let (target_ws_id, worktree) = self
                         .resolve_adopt_workspace(&s, &cm_daemon::host_id::HostId::local());
                     // Attach to the existing daemon session (uid-only; the
@@ -1025,11 +1026,19 @@ impl App {
                         // TOCTOU: the session exited between list and attach.
                         Err(_) => continue,
                     };
-                    let ts = self.build_adopted_terminal_session(&s, session, &local);
+                    let saved = self.manifest_entry_for_adoption(&s, &local, &target_ws_id);
+                    let mut ts = self.build_adopted_terminal_session(&s, session, &local);
+                    ts.color = saved.color;
+                    ts.hidden = saved.hidden;
+                    ts.idle_timeout_secs = saved.idle_timeout_secs;
+                    ts.burst_threshold = saved.burst_threshold;
+                    ts.notify_on_idle = saved.notify_on_idle;
+                    ts.seeded_from_snapshot = saved.seeded_from_snapshot;
                     if let Some(w) =
                         self.workspaces.iter_mut().find(|w| w.id == target_ws_id)
                     {
                         w.sessions.push(ts);
+                        self.remove_skipped_entry(&target_ws_id, &s.session_uid);
                         adopted_any = true;
                     }
                 }
@@ -1052,7 +1061,7 @@ impl App {
     /// `drain_deferred_remote_reattach` attaches off the blocking path (gated
     /// on tunnel warmth, throttled). The workspace slot is created here (cheap,
     /// local) so the drain has somewhere to land the session.
-    fn adopt_cached_via_deferred_reattach(&mut self, local: &cm_daemon::host_id::HostId) {
+    pub(super) fn adopt_cached_via_deferred_reattach(&mut self, local: &cm_daemon::host_id::HostId) {
         // Snapshot the cache (cloned) so the per-adoptee `&mut self` workspace
         // work below doesn't conflict with borrowing `remote_session_lists`.
         let remote: Vec<(
@@ -1102,6 +1111,7 @@ impl App {
                 if !Self::is_remote_adoptee(&s, &tracked, &pending, &attaching, &settled) {
                     continue;
                 }
+                if !self.adoption_preferences_known(&s, &host) { continue; }
                 let (target_ws_id, _worktree) = self.resolve_adopt_workspace(&s, &host);
                 let entry = self.manifest_entry_for_adoption(&s, &host, &target_ws_id);
                 self.pending_remote_reattach
@@ -1280,7 +1290,7 @@ impl App {
         s: &crate::client_session::DaemonSessionSummary,
         host: &cm_daemon::host_id::HostId,
     ) -> cm_daemon::manifest::ManifestEntry {
-        cm_daemon::manifest::ManifestEntry {
+        let mut entry = cm_daemon::manifest::ManifestEntry {
             org: s.org.clone(),
             model: s.model.clone(),
             model_source: s.model_source.clone(),
@@ -1313,7 +1323,11 @@ impl App {
             seeded_from_snapshot: None,
             last_exit: None,
             host_id: host.clone(),
+        };
+        if let Some(preferences) = &s.viewer_preferences {
+            if preferences.uid == s.session_uid { preferences.apply(&mut entry); }
         }
+        entry
     }
 
     /// A previously unreachable restore entry may be rediscovered by a poll
@@ -1334,8 +1348,23 @@ impl App {
             entry.idle_timeout_secs = saved.idle_timeout_secs;
             entry.burst_threshold = saved.burst_threshold;
             entry.notify_on_idle = saved.notify_on_idle;
+            entry.seeded_from_snapshot = saved.seeded_from_snapshot.clone();
         }
         entry
+    }
+
+    /// Unknown is not the same as an explicit clear. Do not adopt a row that
+    /// could push a guessed empty preference back to the daemon. A saved
+    /// viewer entry is authoritative even when its color was cleared.
+    pub(super) fn adoption_preferences_known(
+        &self,
+        s: &crate::client_session::DaemonSessionSummary,
+        host: &cm_daemon::host_id::HostId,
+    ) -> bool {
+        s.viewer_preferences.as_ref().is_some_and(|p| p.uid == s.session_uid)
+            || s.workspace_id.as_deref()
+            .and_then(|ws| self.skipped_manifest_entries.get(ws))
+            .is_some_and(|entries| entries.iter().any(|e| e.uid == s.session_uid && &e.host_id == host))
     }
 
     /// Gate for the REMOTE deferred-adopt path: a summary is adopted iff it's
@@ -1874,6 +1903,9 @@ mod adopt_daemon_session_tests {
     fn summary(uid: &str, managed_by_uid: Option<&str>) -> DaemonSessionSummary {
         DaemonSessionSummary {
             color: None,
+            viewer_preferences: Some(cm_daemon::resume_identity::Preferences {
+                uid: uid.to_string(), ..Default::default()
+            }),
             transcript_bytes: None,
             org: None,
             model: None,
@@ -1949,6 +1981,7 @@ mod adopt_daemon_session_tests {
     fn adopted_summary_keeps_the_org_object() {
         let mut s = summary("agent-org", Some("ts-parent"));
         s.color = Some("orange".into());
+        s.viewer_preferences.as_mut().unwrap().color = s.color.clone();
         s.org = serde_json::json!({"member_id": "m-7", "later": [1]}).as_object().cloned();
         let entry = App::manifest_entry_from_summary(&s, &cm_daemon::host_id::HostId::local());
         assert_eq!(entry.org, s.org);
@@ -1966,6 +1999,7 @@ mod adopt_daemon_session_tests {
         let host = cm_daemon::host_id::HostId::new("remote");
         let mut s = summary("agent", Some("parent"));
         s.color = Some("orange".into());
+        s.viewer_preferences.as_mut().unwrap().color = s.color.clone();
         let mut app = super::super::sections::layout_tests::test_app();
         let mut saved = App::manifest_entry_from_summary(&s, &host);
         saved.color = None;
