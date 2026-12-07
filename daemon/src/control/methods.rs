@@ -13084,7 +13084,7 @@ fn continuous_restorable(task_id: &str) -> bool {
 /// `transcript_path` (resume continues the same file), and the re-applied
 /// memory cap (graceful-degrade to uncapped if the cgroup prefix is gone).
 #[cfg(test)]
-fn compose_restore_params(
+pub(crate) fn compose_restore_params(
     state_arc: &Arc<Mutex<DaemonState>>,
     workspace_id: &str,
     worktree: &std::path::Path,
