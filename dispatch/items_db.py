@@ -1244,10 +1244,12 @@ async def _record_engine_switch(conn, daemon_id: str, pid: str, old: str, new: s
 
 async def _ack_pushes(conn, daemon_id, acked_push_ids, observed_lease_push_ids, now):
     if acked_push_ids:
+        from dispatch import member_consumers
+        bound = await member_consumers.ack_filter(conn, daemon_id, acked_push_ids)
         await conn.execute(
-            """UPDATE item_pushes SET delivered_at = $3
+            f"""UPDATE item_pushes SET delivered_at = $3
                 WHERE daemon_id = $1 AND id = ANY($2::bigint[]) AND delivered_at IS NULL
-                  AND kind <> 'compute_lease'""", daemon_id, list(acked_push_ids), now)
+                  AND kind <> 'compute_lease' AND {bound}""", daemon_id, list(acked_push_ids), now)
     if observed_lease_push_ids:
         await conn.execute(
             """UPDATE item_pushes SET delivered_at = $3

@@ -42,6 +42,7 @@ async def claim_locked(conn, actor, member, target, *, expected_generation, reas
     """
     member_id = member["id"]
     from dispatch import member_consumers
+    await member_consumers.lock_member(conn, member_id)
     await member_consumers.require_compatible(conn)
     old = await current(conn, member_id)
     if old and old["pid"] == target["pid"]:
@@ -191,6 +192,7 @@ async def release(pool, actor, *, daemon_id, session_uid, reason, request_id,
             row = None
         if row:
             from dispatch import member_consumers
+            await member_consumers.lock_member(conn, row['member_id'])
             await member_consumers.require_compatible(conn)
             await conn.execute("UPDATE incarnations SET ended_at=now(),end_reason=$2 WHERE id=$1", row["id"], f"occupancy:{reason[:180]}")
             await conn.execute("UPDATE org_session_facts SET acting_as='closed' WHERE pid=$1", pid)

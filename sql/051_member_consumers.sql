@@ -5,6 +5,7 @@ SELECT pg_advisory_xact_lock(hashtext('cm_task_changes'));
 
 ALTER TABLE item_holders ADD COLUMN IF NOT EXISTS main_member_id TEXT;
 ALTER TABLE item_pushes ADD COLUMN IF NOT EXISTS main_member_id TEXT;
+ALTER TABLE item_pushes ADD COLUMN IF NOT EXISTS main_occupancy_id BIGINT REFERENCES incarnations(id);
 -- Removing an aged, acknowledged successor removes its superseded delivery
 -- chain too; it must never re-enable an obsolete route or block retention.
 ALTER TABLE item_pushes ADD COLUMN IF NOT EXISTS superseded_by BIGINT REFERENCES item_pushes(id) ON DELETE CASCADE;
@@ -32,6 +33,10 @@ BEGIN
     ELSIF TG_TABLE_NAME = 'item_pushes' THEN
         IF NEW.kind <> 'compute_lease' THEN
             NEW.main_member_id := coalesce(NEW.main_member_id, consumer_main_member(NEW.pid));
+            IF NEW.main_member_id IS NOT NULL THEN
+                NEW.main_occupancy_id := coalesce(NEW.main_occupancy_id,
+                    (SELECT id FROM incarnations WHERE pid=NEW.pid AND role='main' AND ended_at IS NULL));
+            END IF;
         END IF;
     ELSE
         NEW.main_member_id := coalesce(NEW.main_member_id, consumer_main_member(NEW.pid));

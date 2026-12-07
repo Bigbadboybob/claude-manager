@@ -18,6 +18,11 @@ def enabled() -> bool:
     return os.environ.get('CM_MEMBER_CONSUMERS', 'off').strip().lower() == 'on'
 
 
+async def lock_member(conn, member_id: str):
+    if enabled():
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('cm_member_consumers'),hashtext($1))", member_id)
+
+
 async def require_compatible(conn):
     """Fail before changing a seat if an enrolled daemon cannot maintain it."""
     if not enabled():
@@ -65,7 +70,7 @@ async def backfill(pool):
                    AND (i.ended_at IS NULL OR i.ended_at>=h.added_at)
                 RETURNING h.item_id),
             pushes AS (
-                UPDATE item_pushes p SET main_member_id=i.member_id FROM incarnations i
+                UPDATE item_pushes p SET main_member_id=i.member_id,main_occupancy_id=i.id FROM incarnations i
                  WHERE EXISTS(SELECT 1 FROM marker) AND p.main_member_id IS NULL
                    AND p.kind<>'compute_lease' AND p.pid=i.pid AND i.role='main'
                    AND i.started_at<=p.created_at AND (i.ended_at IS NULL OR i.ended_at>=p.created_at)
@@ -122,6 +127,7 @@ async def reconcile_member_locked(conn, member_id: str) -> dict:
     """
     if not enabled():
         return {'handed_back': [], 'kept': []}
+    await lock_member(conn, member_id)
     await require_compatible(conn)
     main = await conn.fetchrow("""SELECT i.*,coalesce(s.name,m.handle) AS name
         FROM incarnations i JOIN members m ON m.id=i.member_id
@@ -229,7 +235,9 @@ async def capture_existing_main_locked(conn, member_id: str, pid: str):
             WHERE h.item_id=i.id AND i.board_id=$1 AND h.pid=$2 AND h.main_member_id IS NULL""", board['id'], pid, member_id)
         await conn.execute('UPDATE board_members SET main_member_id=$3 WHERE board_id=$1 AND pid=$2 AND main_member_id IS NULL',
                            board['id'], pid, member_id)
-    await conn.execute("UPDATE item_pushes SET main_member_id=$2 WHERE pid=$1 AND main_member_id IS NULL AND kind<>'compute_lease'", pid, member_id)
+    await conn.execute("""UPDATE item_pushes SET main_member_id=$2,
+        main_occupancy_id=(SELECT id FROM incarnations WHERE pid=$1 AND role='main' AND ended_at IS NULL)
+        WHERE pid=$1 AND main_member_id IS NULL AND kind<>'compute_lease'""", pid, member_id)
     await conn.execute('UPDATE launch_grants SET main_member_id=$2 WHERE pid=$1 AND main_member_id IS NULL', pid, member_id)
     await conn.execute('UPDATE item_grants SET grantor_member_id=$2 WHERE grantor_pid=$1 AND grantor_member_id IS NULL', pid, member_id)
 
@@ -238,16 +246,17 @@ async def _retarget_pushes(conn, member_id, main):
     # A new delivery ID fences late acknowledgements from the old daemon,
     # including replacement on the SAME host. Keep the original outbox row
     # and immutable text/dedupe trail, linked to the successor delivery.
-    rows = await conn.fetch("""SELECT * FROM item_pushes WHERE main_member_id=$1 AND pid<>$2
-        AND delivered_at IS NULL AND superseded_by IS NULL ORDER BY id FOR UPDATE""", member_id, main['pid'])
+    rows = await conn.fetch("""SELECT * FROM item_pushes WHERE main_member_id=$1
+        AND (pid<>$2 OR main_occupancy_id IS DISTINCT FROM $3)
+        AND delivered_at IS NULL AND superseded_by IS NULL ORDER BY id FOR UPDATE""", member_id, main['pid'], main['id'])
     for push in rows:
         routed = await conn.fetchval("""INSERT INTO item_pushes(board_id,daemon_id,session_uid,pid,kind,text,
-            dedupe,owner_alert,created_at,member_id,main_member_id)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+            dedupe,owner_alert,created_at,member_id,main_member_id,main_occupancy_id)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
             ON CONFLICT(dedupe) DO UPDATE SET dedupe=EXCLUDED.dedupe RETURNING id""",
             push['board_id'], main['daemon_id'], main['session_uid'], main['pid'], push['kind'], push['text'],
             f"main-route:{push['id']}:{main['id']}", push['owner_alert'], push['created_at'],
-            push['member_id'], member_id)
+            push['member_id'], member_id, main['id'])
         await conn.execute('UPDATE item_pushes SET superseded_by=$2 WHERE id=$1', push['id'], routed)
 
 
@@ -256,9 +265,20 @@ def delivery_filter(alias: str) -> str:
         return 'TRUE'
     return f"""({alias}.main_member_id IS NULL OR EXISTS(
         SELECT 1 FROM incarnations i WHERE i.member_id={alias}.main_member_id
-          AND i.role='main' AND i.ended_at IS NULL AND i.pid={alias}.pid
+          AND i.role='main' AND i.ended_at IS NULL AND i.pid={alias}.pid AND i.id={alias}.main_occupancy_id
           AND EXISTS(SELECT 1 FROM session_states s WHERE s.pid=i.pid
                      AND s.exited_at IS NULL AND s.state<>'exited')))"""
+
+
+async def ack_filter(conn, daemon_id: str, ids) -> str:
+    if not enabled():
+        return 'TRUE'
+    members = await conn.fetch("""SELECT DISTINCT main_member_id FROM item_pushes
+        WHERE daemon_id=$1 AND id=ANY($2::bigint[]) AND main_member_id IS NOT NULL
+        AND kind<>'compute_lease' ORDER BY main_member_id""", daemon_id, list(ids))
+    for member in members:
+        await lock_member(conn, member['main_member_id'])
+    return f"(item_pushes.superseded_by IS NULL AND {delivery_filter('item_pushes')})"
 
 
 async def reconcile(pool):
