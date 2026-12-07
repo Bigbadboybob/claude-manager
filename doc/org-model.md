@@ -1108,13 +1108,19 @@ allowlists. The metadata backfill runs once behind
 An assistant's delegated hold continues to belong to that assistant.
 
 With the setting on, occupancy claims and `rebind_main` apply a replacement
-in one transaction under task → board locks. Existing holder checks, live
+in one transaction under task → member → board locks. Inferred orchestration
+from a root/coordinator task follows its member even when the successor is
+taskless and the outgoing session is still alive. Existing holder checks, live
 state/flags, capacity, placement authority snapshots and gate allowlists all
-see the committed new PID. Existing launch grants follow their owner without
+see the committed new PID. Reopening a closed/archived hold resolves it to the
+current main in that write transaction. Existing launch grants follow their owner without
 creating new scope. A vacant seat keeps its holds with a `member:<id>` token;
 pending main pushes wait for a fill. Push retargeting creates a linked delivery
-ID, preserving text and fencing delayed acknowledgements from the old UID,
-including replacements on the same daemon. Grant message authors, content,
+ID bound to the admitted incarnation, preserving text and fencing delayed
+acknowledgements from an outgoing main, including replacements on the same
+daemon or at the same UID. During vacancy those acknowledgements leave the
+row pending. Delivery waits for the main to appear in a heartbeat. Board joins
+share the member lock with replacement. Grant message authors, content,
 SHA and scope stay fixed; the current main may issue/revoke for its member.
 
 Roll out the API and SQL first, verify every enrolled daemon advertises
