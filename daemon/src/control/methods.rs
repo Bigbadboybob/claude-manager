@@ -27972,6 +27972,27 @@ while True:
         Arc::new(Mutex::new(DaemonState::new()))
     }
 
+    struct OccupancyTestHost;
+
+    impl Drop for OccupancyTestHost {
+        fn drop(&mut self) {
+            crate::items::org::reset_cache_for_test();
+        }
+    }
+
+    /// Remove cache/capability short circuits: only the admission switch may
+    /// keep these tests on their legacy spawn paths. Call under env_lock.
+    fn seed_occupancy_test_host(state: &Arc<Mutex<DaemonState>>) -> OccupancyTestHost {
+        crate::capabilities::record_boot(crate::capabilities::current_epoch(&state.lock().unwrap()));
+        crate::messaging::startup::open_for_test(state).expect("messaging identity");
+        crate::items::org::absorb_reply(&json!({"org":{"members":{
+            "ts-occupancy-main":{"id":"mem-existing","handle":"existing","kind":"agent","acting_as":"main"}
+        }}}), crate::agent_state::unix_now());
+        assert!(crate::items::org::cache_loaded());
+        assert!(crate::capabilities::advertised().iter().any(|c| c == crate::capabilities::OCCUPANCY_V1));
+        OccupancyTestHost
+    }
+
     /// H2 (restart hardening): `daemon.reload_config` hot-applies
     /// changed non-identity keys, leaves `auth`/`tls` untouched but
     /// names them in `requires_restart`, and re-runs the MCP preflight
@@ -29249,8 +29270,7 @@ while True:
                 });
                 set_api_env(stub.port);
                 let state = make_state_arc();
-                crate::capabilities::record_boot(crate::capabilities::current_epoch(&state.lock().unwrap()));
-                crate::messaging::startup::open_for_test(&state).expect("messaging identity");
+                let _host = seed_occupancy_test_host(&state);
                 let uid = "ts-cccccccccccccccc-7";
                 let mut entry = me(uid, "codex");
                 let mut org = cm_holder_proto::org::OrgObject::new();
@@ -29280,6 +29300,118 @@ while True:
                 state.lock().unwrap().sessions.clear();
                 clear_api_env();
             }
+        });
+    }
+
+    #[test]
+    fn occupancy_admission_off_real_claim_and_member_boundaries() {
+        with_temp_home(|| {
+            let stub = spawn_routed_stub(|_, _, _| (500, r#"{"detail":"unexpected admission"}"#.into()));
+            set_api_env(stub.port);
+            let state = make_state_arc();
+            let _host = seed_occupancy_test_host(&state);
+            assert!(!crate::occupancy::admission_enabled(&state));
+            assert!(crate::occupancy::claim_continuous(&state, "ct-off", "ts-off", "ws-off", "fire-off", "off").unwrap().is_none());
+            match crate::occupancy::member_plan(&state, &json!({"member":"subject"}), "ts-caller") {
+                Err((ErrorCode::Conflict, message)) => assert!(message.contains("member main admission requires")),
+                _ => panic!("member_plan must refuse before preparing or claiming a launch"),
+            }
+            assert!(state.lock().unwrap().occupancy_launches.is_empty());
+            assert!(stub.requests.lock().unwrap().is_empty());
+            clear_api_env();
+        });
+    }
+
+    #[test]
+    fn start_session_with_admission_off_bypasses_real_observation_and_standby() {
+        with_temp_home(|| {
+            let stub = spawn_routed_stub(|_, _, _| (500, r#"{"detail":"unexpected observation"}"#.into()));
+            set_api_env(stub.port);
+            let state = make_state_arc();
+            let _host = seed_occupancy_test_host(&state);
+            let wt = PathBuf::from(std::env::var_os("HOME").unwrap()).join("raw-off");
+            std::fs::create_dir_all(&wt).unwrap();
+            let uid = "ts-dddddddddddddddd-7";
+            let response = start_session(&state, &json!({
+                "uid":uid,"workspace_id":"ws-raw-off","worktree_path":wt,"working_dir":wt,
+                "label":"raw off","session_type":"codex","model":"gpt-6.1-sol","argv":["/bin/sleep","60"],
+                "org":{"member_id":"mem-existing","acting_as":"main"}
+            })).expect("legacy raw spawn");
+            assert_eq!(response["session_uid"], uid);
+            assert!(state.lock().unwrap().sessions.contains_key(uid));
+            assert!(state.lock().unwrap().occupancy_launches.is_empty());
+            assert!(stub.requests.lock().unwrap().is_empty());
+            kill_all_sessions(&state);
+            clear_api_env();
+        });
+    }
+
+    #[test]
+    fn restore_unrecorded_with_admission_off_bypasses_real_observation_and_standby() {
+        with_temp_home(|| {
+            let stub = spawn_routed_stub(|_, _, _| (500, r#"{"detail":"unexpected observation"}"#.into()));
+            set_api_env(stub.port);
+            let state = make_state_arc();
+            let _host = seed_occupancy_test_host(&state);
+            let wt = PathBuf::from(std::env::var_os("HOME").unwrap()).join("restore-unrecorded-off");
+            std::fs::create_dir_all(&wt).unwrap();
+            let mut entry = me("ts-eeeeeeeeeeeeeeee-7", "codex");
+            entry.org = Some(serde_json::from_value(json!({"member_id":"mem-existing","acting_as":"main"})).unwrap());
+            let mut ws = crate::manifest::ManifestWorkspace::default();
+            ws.id = "ws-unrecorded-off".into();
+            ws.worktree_path = Some(wt.clone());
+            state.lock().unwrap().workspaces.insert(ws.id.clone(), ws);
+            recovery_test_restore_program(true);
+            let response = restore_one_session_launch(&state, "ws-unrecorded-off", &wt, &entry, None, false)
+                .expect("legacy unrecorded restore");
+            recovery_test_restore_program(false);
+            assert_eq!(response["session_uid"], entry.uid);
+            assert!(state.lock().unwrap().sessions.contains_key(&entry.uid));
+            assert!(state.lock().unwrap().occupancy_launches.is_empty());
+            assert!(stub.requests.lock().unwrap().is_empty());
+            kill_all_sessions(&state);
+            clear_api_env();
+        });
+    }
+
+    #[test]
+    fn occupancy_tick_with_admission_off_releases_pending_record_without_locking_state() {
+        with_temp_home(|| {
+            let state = make_state_arc();
+            let api_state = Arc::clone(&state);
+            let stub = spawn_routed_stub(move |method, path, _| {
+                assert!(api_state.try_lock().is_ok(), "state must be free during API I/O");
+                assert_eq!((method, path), ("POST", "/org/occupancy/release"));
+                (200, r#"{"released":false}"#.into())
+            });
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "test-token".into();
+                s.occupancy_loaded = true;
+                s.occupancy_launches.insert("release:pending-off".into(), crate::occupancy::Launch {
+                    uid: "ts-release-off".into(), request_id: "pending-off".into(), caller_uid: None,
+                    kind: "release".into(), params: json!({}), created_at: 0.0, deadline: 0.0,
+                    state: "failed".into(), reason: "spawn_failed".into(),
+                    claim: Some(json!({"occupancy_id":7,"occupancy_generation":2})),
+                    result: None, worktree_path: None, release_pending: true,
+                });
+            }
+            let _host = seed_occupancy_test_host(&state);
+            assert!(!crate::occupancy::admission_enabled(&state));
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let tick_state = Arc::clone(&state);
+            let worker = std::thread::spawn(move || {
+                crate::occupancy::tick(&tick_state);
+                done_tx.send(()).unwrap();
+            });
+            done_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("tick must finish without a state/persist deadlock");
+            worker.join().unwrap();
+            let s = state.try_lock().expect("state lock must be free after tick");
+            assert!(s.occupancy_launches.is_empty());
+            let disk: Value = serde_json::from_slice(&std::fs::read(s.messaging_root.join("occupancy-launches.json")).unwrap()).unwrap();
+            assert_eq!(disk, json!({}));
+            assert_eq!(stub.requests.lock().unwrap().len(), 1);
         });
     }
 
@@ -32959,6 +33091,7 @@ while True:
                 (404, r#"{"detail":"unexpected occupancy call"}"#.into())
             });
             set_api_env(stub.port);
+            let _host = seed_occupancy_test_host(&state);
             for extra in [json!({}), json!({"task_id":"task-x"}), json!({"item":1}), json!({"allow_shared_workspace":true})] {
                 let mut params = json!({"type":"codex","label":"member","member":"subject"});
                 params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -36848,6 +36981,7 @@ while True:
             set_api_env(stub.port);
             arm_continuous_spawn_spy_for_test();
             let state = Arc::new(Mutex::new(DaemonState::new()));
+            let _host = seed_occupancy_test_host(&state);
             assert_eq!(state.lock().unwrap().config.occupancy_admission,
                 crate::config::OccupancyAdmission::Off);
             let response = trigger(&state, &Caller::operator("op-token"),

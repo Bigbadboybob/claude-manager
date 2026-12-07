@@ -160,6 +160,9 @@ fn io_lock() -> &'static Mutex<()> { static LOCK: OnceLock<Mutex<()>>=OnceLock::
 fn persist(state: &Arc<Mutex<DaemonState>>) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    // Lock order is io_lock -> state, never the reverse. Callers must end
+    // state mutation scopes (including error/cleanup paths) before entering.
+    // Snapshot after serializing writers so an older snapshot cannot win.
     let _serial = io_lock().lock().unwrap_or_else(|p|p.into_inner());
     let (file, records, watcher) = {
         let s = state.lock().unwrap_or_else(|p|p.into_inner());
