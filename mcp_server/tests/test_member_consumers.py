@@ -480,6 +480,12 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         r = await self.http.post('/boards/work/items', json={'actor': OWNER, 'items': [
             {'title': 'Helper work', 'status': 'active', 'holders': [{**helper, 'role': 'owner'}]}]})
         self.assertEqual(r.status_code, 200, r.text)
+        # C1 recorded assistants too, but the legacy promote preflight treats
+        # any open incarnation as a main. Keep that OFF behavior unchanged;
+        # C2 ON must recognize the assistant and preserve its retained work.
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}), self.assertRaises(org_db.OrgError):
+            await org_db.promote(self.pool, OWNER, pid=helper['pid'], handle='new-member',
+                                 reason='independent work', with_subtree=False)
         await org_db.promote(self.pool, OWNER, pid=helper['pid'], handle='new-member',
                              reason='independent work', with_subtree=False)
         who = await self.session('promoted-next', 'd2')
