@@ -86,6 +86,10 @@ function launch(program,args,env,log){
     GEMINI_API_KEY:'fake-offline-key',GOOGLE_GEMINI_BASE_URL:'http://127.0.0.1:'+port,
     AGY_CLI_DISABLE_AUTO_UPDATE:'true',CM_OPERATOR_TOKEN:operator.token_id,
     CM_DAEMON_SOCKET:socketPath,CM_TUI_SOCKET:socketPath,CM_DAEMON_CONFIG:config};
+  if(process.env.CM_AGY_GATE_SO){
+    daemonEnv.LD_PRELOAD=process.env.CM_AGY_GATE_SO;
+    daemonEnv.CM_AGY_TEST_PTY_GATE=evidence;
+  }
   const split=Boolean(process.env.CM_AGY_HOLDER_BINARY);
   let daemon=split
     ? launch(process.env.CM_AGY_HOLDER_BINARY,['--brain',process.env.CM_AGY_CM_BINARY],daemonEnv,'daemon.log')
@@ -275,23 +279,86 @@ asyncio.run(main())`;
       const registration=await until(()=>{if(child.exitCode!==null)throw Error('split monitor failed: '+err);try{return JSON.parse(out.trim());}catch{return false;}},'split monitor registered',20);
       watchers.push(registration.monitor_id);
     }
+    const deliveryCase=process.env.CM_AGY_DELIVERY_CASE||'baseline';
+    const boundary={mode:deliveryCase,holder_pid:holderPid,old_brain_pid:oldBrain,old_epoch:epoch,
+      monitor_ids:watchers,before:before.map(({row,identity,start,state})=>({uid:row.session_uid,conversation:row.transcript_id,pid:identity.pid,incarnation:identity.incarnation,start_ticks:start,agent_state:state})),
+      after:[],events:[],timestamps:{}};
+    const writeBoundary=()=>fs.writeFileSync(path.join(evidence,'delivery-boundary.json'),JSON.stringify(boundary,null,2));
+    let note=null, queueHold=null, queuedPath=null, uncertainPath=null, queuedMarker=null, uncertainMarker=null;
+    if(deliveryCase==='queued'||deliveryCase==='mid'){
+      const row=rows[0], dir=path.join(home,'.cm/notifications',hash(row.session_uid));
+      queueHold=path.join(dir,'hold'); fs.writeFileSync(queueHold,JSON.stringify({until:Date.now()/1000+180}));
+      const qid='split-held-'+deliveryCase, uid='split-uncertain-'+deliveryCase;
+      queuedMarker='[cm-split-held '+deliveryCase+']'; uncertainMarker='[cm-split-uncertain '+deliveryCase+']';
+      const priorPath=path.join(dir,hash('offline-wake-'+row.session_uid)+'.json');
+      const inject=`import json,sys
+from mcp_server.notifications import Queue
+q=Queue(sys.argv[1]); prior=json.load(open(sys.argv[2]))
+q.publish(sys.argv[3],"test",sys.argv[4]+" wake",sys.argv[4])
+q.publish(sys.argv[5],"test",sys.argv[6]+" wake",sys.argv[6])
+q.change(sys.argv[5],{"pending"},status="uncertain",binding=prior["binding"],error="SyntheticLostReceipt")`;
+      execFileSync('python3',['-c',inject,row.session_uid,priorPath,qid,queuedMarker,uid,uncertainMarker],{env:base,cwd:repo});
+      queuedPath=path.join(dir,hash(qid)+'.json');uncertainPath=path.join(dir,hash(uid)+'.json');
+      const held=JSON.parse(fs.readFileSync(queuedPath)), uncertain=JSON.parse(fs.readFileSync(uncertainPath));
+      check('held wake is pending and ambiguous wake is uncertain before deploy',()=>{assert.equal(held.status,'pending');assert.equal(uncertain.status,'uncertain');});
+      boundary.events.push({phase:'before-deploy',held,uncertain});
+      note=deliveryCase==='mid'?'SPLIT-MID-SUBMISSION-NOTE':'SPLIT-QUEUED-NOTE';
+      if(deliveryCase==='queued'){
+        const key=await ok('send_key',{session_uids:row.session_uid,key:'left'});
+        assert.equal(key.sent,1);
+      }
+      boundary.timestamps.input_accepted=Date.now();
+      boundary.input_receipt=await ok('send_input',{session_uid:row.session_uid,text:note});
+      assert.equal(boundary.input_receipt.ok,true);
+      if(deliveryCase==='mid'){
+        await until(()=>fs.existsSync(path.join(evidence,'body-written')),'PTY body written before Enter',30);
+        check('mid-submission gate holds body before Enter',()=>assert.equal(fs.readFileSync(row.transcript_path,'utf8').includes(note),false));
+        boundary.timestamps.body_written=Date.now();
+      } else {
+        check('queued note is not yet in transcript',()=>assert.equal(fs.readFileSync(row.transcript_path,'utf8').includes(note),false));
+      }
+      writeBoundary();
+    }
     const restart=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY});
+    boundary.timestamps.restart_accepted=Date.now();
+    if(deliveryCase==='mid')fs.writeFileSync(path.join(evidence,'release'),'continue');
+    writeBoundary();
     check('split brain restart accepted',()=>assert.equal(restart.accepted,true));
     const next=await until(async()=>{try{const h=await ok('daemon.health',{});return h.split&&h.holder_epoch===epoch+1&&h;}catch{return false;}},'split new brain generation',90);
     check('holder survives while brain process changes',()=>{
       assert.equal(daemon.pid,holderPid);assert.ok(fs.existsSync('/proc/'+holderPid));
       assert.notEqual(next.brain_pid,oldBrain);
     });
+    if(note){
+      boundary.timestamps.new_brain=Date.now();boundary.new_brain_pid=next.brain_pid;boundary.new_epoch=next.holder_epoch;
+      boundary.events.push({phase:'after-deploy',held:JSON.parse(fs.readFileSync(queuedPath)),uncertain:JSON.parse(fs.readFileSync(uncertainPath))});
+      writeBoundary();
+      try{fs.unlinkSync(queueHold);}catch(error){if(error.code!=='ENOENT')throw error;}
+      const held=await until(()=>{try{const e=JSON.parse(fs.readFileSync(queuedPath));return e.status==='observed'&&e;}catch{return false;}},'held wake after deploy',80);
+      await until(()=>{try{return fs.readFileSync(rows[0].transcript_path,'utf8').includes(note);}catch{return false;}},'boundary note delivered',80);
+      await wait(3000);
+      const text=fs.readFileSync(rows[0].transcript_path,'utf8');
+      const uncertain=JSON.parse(fs.readFileSync(uncertainPath));
+      check('queued note and held wake delivered once; uncertain wake not replayed',()=>{
+        assert.equal(text.split(note).length-1,1);assert.equal(text.split(queuedMarker).length-1,1);
+        assert.equal(text.includes(uncertainMarker),false);assert.equal(uncertain.status,'uncertain');
+      });
+      boundary.events.push({phase:'settled',held,uncertain,note_occurrences:text.split(note).length-1,
+        held_occurrences:text.split(queuedMarker).length-1,uncertain_occurrences:text.split(uncertainMarker).length-1});
+      writeBoundary();
+    }
     for(let i=0;i<before.length;i++){
       const {row,identity,start,state}=before[i];
-      const found=(await ok('list_sessions',{})).find(s=>s.session_uid===row.session_uid);
+      const found=await until(async()=>{const s=(await ok('list_sessions',{})).find(s=>s.session_uid===row.session_uid);return s?.agent_state?.state==='idle'&&!s.agent_state.detail?.input_pending&&s;},'post-deploy stable session '+row.session_uid,60);
       const current=await ok('session.antigravity_restart_preflight',{uid:row.session_uid});
       const stat=fs.readFileSync('/proc/'+current.pid+'/stat','utf8').split(') ').slice(1).join(') ').split(' ');
+      if(note){boundary.after.push({uid:row.session_uid,conversation:found.transcript_id,pid:current.pid,incarnation:current.incarnation,start_ticks:stat[19],agent_state:found.agent_state});writeBoundary();}
       check('split adoption preserves process, binding and workspace '+row.session_uid,()=>{
         assert.equal(current.pid,identity.pid);assert.equal(current.incarnation,identity.incarnation);assert.equal(stat[19],start);
         assert.equal(found.transcript_id,row.transcript_id);assert.equal(found.workspace_id,row.workspace_id);assert.equal(found.worktree_path,work);
         assert.equal(found.agent_state.state,'idle');assert.equal(found.agent_state.source,state.source);
-        assert.equal(found.agent_state.turn_seq,state.turn_seq);
+        if(note)assert.ok(found.agent_state.turn_seq>=state.turn_seq);
+        else assert.equal(found.agent_state.turn_seq,state.turn_seq);
       });
       const id='after-split-'+row.session_uid, marker='[cm-after-split '+row.session_uid+']';
       execFileSync('python3',['-c','import sys; from mcp_server.notifications import Queue; Queue(sys.argv[1]).publish(sys.argv[2], "test", sys.argv[3], sys.argv[4])',row.session_uid,id,marker+' wake',marker],{env:base,cwd:repo});
