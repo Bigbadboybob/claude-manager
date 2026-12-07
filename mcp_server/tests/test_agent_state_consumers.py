@@ -88,6 +88,12 @@ class StateReadTests(unittest.TestCase):
                 self.assertEqual(result["agent_state"], value["agent_state"])
                 self.assertTrue(result["pty_idle"])
 
+    def test_screen_limit_state_projects_to_needs_human(self):
+        value = observed("waiting-on-human", source="screen")
+        value["agent_state"]["detail"] = {"waiting_for": "rate_limit_after_account_switch"}
+        with patch.object(control_client, "call", return_value=[dict(value, session_uid="ts-test")]):
+            self.assertEqual(server.list_sessions()[0]["status"], "needs_human")
+
     def test_baseline_uses_engine_turns_and_keeps_rollback_edge(self):
         with patch.object(
             monitor,

@@ -23,7 +23,7 @@ agent_state = {
   detail: {waiting_for?, error_kind?, resumes_at?, retrying?, open_tool?,
            input_pending?, no_turn_at?, confirmed_turn_open?, dialog_visible?,
            limit_menu?: escape_sent | cleared | needs_human, limit_menu_at?},
-  source: presence | hooks | relay | transcript | pty,
+  source: presence | hooks | relay | transcript | pty | screen,
   observed_at: unix_s,
   engine_version?: string,
   turn_seq: u64,
