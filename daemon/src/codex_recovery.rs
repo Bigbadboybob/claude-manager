@@ -881,10 +881,19 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
     if let Some(r) = old.as_mut() {
         if r.phase == "resume_queued" && successful_since(&target.agent, r) {
             let id = format!("codex-reconcile-{}-{}", (r.failure_at.unwrap_or(0.0) * 1e6) as u64, r.attempts);
-            let observed = crate::notifications::get(&target.messaging_root, &target.uid, &id)?
-                .is_some_and(|event| event["status"] == "observed");
+            let event = crate::notifications::get(&target.messaging_root, &target.uid, &id)?;
+            let observed = event.as_ref().is_some_and(|event| event["status"] == "observed");
             let still_parked = r.reason == Reason::Quota
-                && crate::notifications::directory(&target.messaging_root, &target.uid).join("codex-park").exists();
+                && crate::notifications::directory(&target.messaging_root, &target.uid).join("codex-park").try_exists()?;
+            if r.reason == Reason::Quota && !still_parked
+                && target.transcript == r.source_transcript && target.agent.turn_seq > r.turn_seq
+                && event.as_ref().is_some_and(|event| event["status"] == "pending") {
+                crate::notifications::stop_codex_recovery(&target.messaging_root, &target.uid, &id)?;
+                r.phase = "rearmed".into();
+                clear_extra_alert(target, r)?;
+                save(&extra_path, r)?;
+                return Ok(true);
+            }
             if !observed || still_parked {
                 if now >= r.claimed_at + 60.0 {
                     crate::notifications::stop_codex_recovery(&target.messaging_root, &target.uid, &id)?;
@@ -925,6 +934,14 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
         if let Some(r) = old.as_mut() {
             if r.phase == "rearmed" { return Ok(false); }
             if r.phase == "parked" && successful_since(&target.agent, r) {
+                let park = crate::notifications::directory(&target.messaging_root, &target.uid).join("codex-park");
+                if r.reason == Reason::Quota && target.transcript == r.source_transcript
+                    && target.agent.turn_seq > r.turn_seq && !park.try_exists()? {
+                    r.phase = "rearmed".into();
+                    clear_extra_alert(target, r)?;
+                    save(&extra_path, r)?;
+                    return Ok(true);
+                }
                 r.phase = "stopped".into(); r.stopped_at = Some(now);
                 r.stopped_turn = Some((target.transcript.clone(), target.agent.turn_seq));
                 save(&extra_path, r)?;
@@ -947,6 +964,12 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
         let id = format!("codex-reconcile-{}-{}", (failure_at * 1e6) as u64, r.attempts);
         let event = crate::notifications::get(&target.messaging_root, &target.uid, &id)?;
         let status = event.as_ref().and_then(|e| e["status"].as_str());
+        // A pending notice is provably unwritten. The relay may be advancing
+        // a bounded receipt scan; alert on delay without cancelling that scan.
+        if status == Some("pending") && now >= r.claimed_at + 60.0 {
+            extra_alert(target, r, "recovery notification is still awaiting safe admission")?;
+            return Ok(true);
+        }
         if matches!(status, Some("uncertain" | "cancelled"))
             || (now >= r.claimed_at + 60.0 && !matches!(status, Some("observed"))) {
             crate::notifications::stop_codex_recovery(&target.messaging_root, &target.uid, &id)?;
@@ -1496,6 +1519,22 @@ mod tests {
     }
 
     #[test]
+    fn successful_operator_turn_rearms_a_cleared_quota_park() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        target.agent.detail.error_kind = Some("usageLimitExceeded".into());
+        let failed_at = target.agent.last_turn.ended_at.unwrap();
+        assert!(extra_step(&target, failed_at + 1.0).unwrap());
+        target.agent.state = State::Idle;
+        target.agent.turn_seq += 1;
+        target.agent.last_turn.status = Some(TurnStatus::Completed);
+        target.agent.last_turn.ended_at = Some(failed_at + 2.0);
+        assert!(extra_step(&target, failed_at + 3.0).unwrap());
+        let receipt = load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap();
+        assert_eq!(receipt.phase, "rearmed");
+    }
+
+    #[test]
     fn quota_fallback_schedule_and_episode_cap() {
         let failure = 1_000.0;
         assert_eq!(quota_retry_due("quota", failure, None, 0), failure + 900.0);
@@ -1562,6 +1601,27 @@ mod tests {
         let queued = load(&path).unwrap().unwrap();
         assert_eq!(queued.phase, "resume_queued");
         assert!(queued.alert_reason.is_some());
+    }
+
+    #[test]
+    fn pending_reconciliation_remains_admissible_while_receipts_are_scanned() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        target.agent.detail.error_kind = Some("usageLimitExceeded".into());
+        let at = target.agent.last_turn.ended_at.unwrap();
+        let path = extra_receipt_path(&target.receipt, &target.uid).unwrap();
+        let r = Receipt { version: 6, source_transcript: target.transcript.clone(), claimed_at: at + 1.0,
+            phase: "resume_queued".into(), attempts: 1, reason: Reason::Quota,
+            failure_at: Some(at), turn_seq: target.agent.turn_seq, relay_turn_seq: target.relay_turn_seq, ..Default::default() };
+        save(&path, &r).unwrap();
+        let id = format!("codex-reconcile-{}-1", (at * 1e6) as u64);
+        crate::notifications::publish(&target.messaging_root, &target.uid, &id,
+            "codex-reconcile", "[m] continue", "[m]").unwrap();
+        assert!(extra_step(&target, at + 62.0).unwrap());
+        let pending = load(&path).unwrap().unwrap();
+        assert_eq!(pending.phase, "resume_queued");
+        assert!(pending.alert_reason.is_some());
+        assert_eq!(crate::notifications::get(&target.messaging_root, &target.uid, &id).unwrap().unwrap()["status"], "pending");
     }
 
     #[test]

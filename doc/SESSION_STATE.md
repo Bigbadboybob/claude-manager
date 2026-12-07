@@ -459,8 +459,12 @@ reset converted to Unix seconds. An uncertain input receipt or write stops
 recovery. Agent `send_input` and `send_key`
 receive a retryable conflict while the session is parked; the operator may still
 inspect and act. During a claimed reconciliation, API input and keys wait for
-its receipt so they cannot race the native submission. Successful recovery
-requires the marked turn to be observed.
+its receipt so they cannot race the native submission. A marked recovery must
+be observed; a later correlated successful operator turn on the parked thread
+also clears the park and releases held wakes. Receipt history is checked in
+bounded pages, restarting on changes; a durable input watermark continues to
+fence later input after completed receipt buckets are pruned. A still-pending
+reconciliation is alerted after a minute but remains eligible for admission.
 
 The native app-server relay owns a pure thread-tree model and one ordered
 snapshot publisher. It sends the latest value on changes and every 30 seconds;

@@ -70,20 +70,43 @@ fn prune_completed(root: &Path, uid: &str, today: u64) -> io::Result<()> {
     Ok(())
 }
 pub(crate) fn allocate_id() -> String { format!("{}-{}", day(), uuid::Uuid::new_v4()) }
+// Called under session_lock, before acceptance and before removing unresolved
+// evidence of a write. The latter also covers a write that started on an
+// earlier day but finished after the Codex failure.
+fn mark_input(root: &Path, uid: &str) -> io::Result<()> {
+    let watermark = dir(root, uid).join("last-input.json");
+    let previous = match std::fs::read(&watermark) {
+        Ok(bytes) => {
+            let value: Value = serde_json::from_slice(&bytes)?;
+            if value["version"] != 1 || value["session_uid"] != uid { return Err(io::Error::other("invalid input watermark")); }
+            value["at"].as_f64().filter(|at| at.is_finite() && *at > 0.0)
+                .ok_or_else(|| io::Error::other("invalid input watermark timestamp"))?
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0.0,
+        Err(e) => return Err(e),
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs_f64();
+    crate::messaging::atomic_replace(&watermark, &json!({"version":1,"session_uid":uid,"at":now.max(previous)}))
+}
 pub(crate) fn create(root: &Path, uid: &str, id: &str, sender: Option<&str>, pid: i64, incarnation: Option<u64>) -> io::Result<Value> {
     let lock = session_lock(root, uid);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let (unresolved, _) = paths(root, uid, id)?;
+    // Keep a durable high-water mark even after old completed buckets expire.
+    // A crash can conservatively fence a turn, but cannot hide accepted input.
+    mark_input(root, uid)?;
     let today = day();
     // Retention is opportunistic; failure must not discard or refuse input.
     if let Err(e) = prune_completed(root, uid, today) { eprintln!("cm-daemon: input receipt retention failed for {uid}: {e}"); }
     let receipt = json!({"id":id,"session_uid":uid,"sender":sender,"pid":pid,
         "incarnation":incarnation,"brain_instance":instance(),"status":"queued"});
-    crate::messaging::atomic_replace(&paths(root, uid, id)?.0, &receipt)?;
+    crate::messaging::atomic_replace(&unresolved, &receipt)?;
     Ok(receipt)
 }
 pub(crate) fn update(root: &Path, uid: &str, receipt: &mut Value, status: &str) -> io::Result<()> {
     let lock = session_lock(root, uid);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if status == "written" { mark_input(root, uid)?; }
     receipt["status"] = json!(status);
     let (unresolved, completed) = paths(root, uid, receipt["id"].as_str().unwrap())?;
     if matches!(status, "written" | "not_sent" | "resolved") {
@@ -160,6 +183,19 @@ pub(crate) fn uncertain(root: &Path, uid: &str) -> Value { uncertain_page(root, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn input_watermark_survives_completed_receipt_retention() {
+        let root = tempfile::tempdir().unwrap(); let uid = "ts-watermark";
+        let mut receipt = create(root.path(), uid, &allocate_id(), None, 1, Some(1)).unwrap();
+        let path = dir(root.path(), uid).join("last-input.json");
+        crate::messaging::atomic_replace(&path, &json!({"version":1,"session_uid":uid,"at":1.0})).unwrap();
+        update(root.path(), uid, &mut receipt, "written").unwrap();
+        let mark: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(mark["session_uid"], uid);
+        assert!(mark["at"].as_f64().unwrap() > 1.0);
+        std::fs::remove_dir_all(dir(root.path(), uid).join("completed")).unwrap();
+        assert!(dir(root.path(), uid).join("last-input.json").exists());
+    }
     #[test]
     fn receipt_distinguishes_written_from_abandoned_and_checks_identity() {
         let root = tempfile::tempdir().unwrap();

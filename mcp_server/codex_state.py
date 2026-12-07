@@ -43,7 +43,7 @@ def error_kind(error):
     message = error.get("message")
     if isinstance(message, str):
         message = message[:16384].lower()
-        if kind in {"other", "httpConnectionFailed", None}:
+        if kind in {"other", "httpConnectionFailed", "serverOverloaded", None}:
             if "flagged for possible cybersecurity risk" in message:
                 return "cyber_policy"
             if "parallel_tool_calls" in message and "requires" in message:
@@ -225,6 +225,8 @@ class CodexState:
         active = turn.get("status") == "inProgress"
         if active and thread.completed_id == turn["id"]:
             return
+        if completed and thread.completed_id == turn["id"] and thread.turn_id != turn["id"]:
+            return  # A late duplicate cannot rewind a newer active turn.
         if active and thread.turn_id != turn["id"]:
             thread.turn_id = turn["id"]
             thread.started_at = timestamp(turn.get("startedAt"), now)

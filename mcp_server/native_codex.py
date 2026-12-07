@@ -86,6 +86,83 @@ FRONTEND_DETACH_GRACE_SECS = 45.0
 FRONTEND_RESPAWN_LIMIT = 6
 
 
+class _CompletedInputScan:
+    """Bound work per poll without treating an unscanned receipt as safe.
+
+    Input receipts are atomically renamed into day buckets. Directory identity
+    and timestamps fence concurrent creation, replacement, and retention; any
+    mutation restarts the cursor. Completed scans remain cached only while all
+    those directory signatures still match.
+    """
+
+    BUDGET = 512
+    MAX_BUCKETS = 512
+
+    def __init__(self, path, failed_at):
+        self.path = path
+        self.failed_at = failed_at
+        self.signatures = {path: self.signature(path)}
+        self.dirs = os.scandir(path)
+        self.files = None
+        self.done = False
+        self.blocked = False
+
+    @staticmethod
+    def signature(path):
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def unchanged(self):
+        return all(self.signature(path) == sig for path, sig in self.signatures.items())
+
+    def close(self):
+        if self.files is not None:
+            self.files.close()
+            self.files = None
+        if self.dirs is not None:
+            self.dirs.close()
+            self.dirs = None
+
+    def poll(self):
+        if not self.unchanged():
+            raise OSError("input receipt directory changed")
+        if self.blocked:
+            return False
+        if self.done:
+            return True
+        for _ in range(self.BUDGET):
+            if self.files is not None:
+                entry = next(self.files, None)
+                if entry is None:
+                    self.files.close()
+                    self.files = None
+                    continue
+                if entry.name.endswith(".json") and entry.stat(follow_symlinks=False).st_mtime >= self.failed_at:
+                    self.close()
+                    self.blocked = True
+                    return False
+                continue
+            entry = next(self.dirs, None)
+            if entry is None:
+                if not self.unchanged():
+                    raise OSError("input receipt directory changed")
+                self.close()
+                self.done = True
+                return True
+            # A delivery allocated before the failure can complete later in
+            # its original day bucket, so inspect every retained bucket.
+            if not entry.name.isdecimal() or len(entry.name) > 20:
+                continue
+            if not entry.is_dir(follow_symlinks=False):
+                raise OSError("invalid input receipt bucket")
+            bucket = Path(entry.path)
+            if len(self.signatures) >= self.MAX_BUCKETS:
+                raise OSError("too many input receipt buckets")
+            self.signatures[bucket] = self.signature(bucket)
+            self.files = os.scandir(bucket)
+        return False
+
+
 class FrontendAttachment:
     """Relay-side bookkeeping of whether a terminal frontend is attached."""
 
@@ -271,30 +348,48 @@ class Relay:
             return False
         base = path.parent.parent / "input-deliveries" / path.name
         try:
+            try:
+                watermark = json.loads((base / "last-input.json").read_text())
+            except FileNotFoundError:
+                watermark = {}  # Older receipts are checked below.
+            else:
+                at = watermark.get("at") if isinstance(watermark, dict) else None
+                if (not isinstance(watermark, dict) or watermark.get("version") != 1
+                        or watermark.get("session_uid") != self.queue.uid
+                        or not isinstance(at, (int, float)) or isinstance(at, bool)
+                        or not math.isfinite(at) or at <= 0 or at >= failed_at):
+                    return False
             unresolved = base / "unresolved"
-            if unresolved.exists():
-                for index, item in enumerate(unresolved.iterdir()):
-                    if index >= 256 or item.suffix == ".json":
-                        return False
+            try:
+                with os.scandir(unresolved) as entries:
+                    for index, item in enumerate(entries):
+                        if index >= 256 or item.name.endswith(".json"):
+                            return False
+            except FileNotFoundError:
+                pass
             completed = base / "completed"
-            if not completed.exists():
+            try:
+                completed.stat()
+            except FileNotFoundError:
+                scan = getattr(self, "_completed_input_scan", None)
+                if scan is not None:
+                    scan.close()
+                    self._completed_input_scan = None
                 return True
-            first_day, last_day = int(failed_at // 86400), int(time.time() // 86400)
-            if last_day < first_day or last_day - first_day > 8:
+            if failed_at > time.time():
                 return False
-            inspected = 0
-            for day in range(first_day, last_day + 1):
-                bucket = completed / str(day)
-                if not bucket.exists():
-                    continue
-                for item in bucket.iterdir():
-                    inspected += 1
-                    if inspected > 256:
-                        return False
-                    if item.suffix == ".json" and item.stat().st_mtime >= failed_at:
-                        return False
-            return True
-        except OSError:
+            scan = getattr(self, "_completed_input_scan", None)
+            if scan is None or scan.path != completed or scan.failed_at != failed_at:
+                if scan is not None:
+                    scan.close()
+                scan = _CompletedInputScan(completed, failed_at)
+                self._completed_input_scan = scan
+            return scan.poll()
+        except (OSError, ValueError, TypeError, OverflowError):
+            scan = getattr(self, "_completed_input_scan", None)
+            if scan is not None:
+                scan.close()
+                self._completed_input_scan = None
             return False
 
     def can_claim_event(self, event):
@@ -391,11 +486,19 @@ class Relay:
                 or method in {"thread/start", "thread/resume", "thread/fork"},
             )
             if self.state_enabled:
+                completed_uid = (event.get("threadId") or event.get("conversationId")) if isinstance(event, dict) else None
+                completed_turn = event.get("turn") if isinstance(event, dict) else None
+                before = self.state.threads.get(completed_uid)
+                # A start observed on this exact thread and turn is evidence
+                # of an operator turn, even when it was not our notification.
+                started_at = (before.started_at if before and isinstance(completed_turn, dict)
+                              and before.turn_id == completed_turn.get("id")
+                              and before.completed_id != before.turn_id else None)
                 self.state.observe(
                     message, time.time(), method=method, params=params, select=select
                 )
-                if message.get("method") == "turn/completed":
-                    thread = self.state.threads.get(self.state.foreground)
+                if message.get("method") == "turn/completed" and completed_uid == self.state.foreground:
+                    thread = self.state.threads.get(completed_uid)
                     queue_path = getattr(self.queue, "path", None)
                     if (queue_path is not None and thread and thread.last_status == "failed"
                             and thread.error_kind in {"usageLimitExceeded", "usage_limit_exceeded", "accounts_unavailable", "owner_account_unavailable"}
@@ -403,11 +506,19 @@ class Relay:
                         # Persist before the next notification can start a turn.
                         # No prompt or provider error text is stored here.
                         with self.queue.locked():
-                            atomic_write(queue_path / "codex-park", {
-                                "version": 1, "thread_id": self.state.foreground,
-                                "turn_id": thread.turn_id, "reason": thread.error_kind,
-                                "failed_at": thread.ended_at, "resumes_at": thread.resumes_at,
-                            })
+                            park = queue_path / "codex-park"
+                            try:
+                                previous = json.loads(park.read_text())
+                            except FileNotFoundError:
+                                previous = None
+                            if previous is None or (isinstance(previous, dict)
+                                    and previous.get("thread_id") == completed_uid
+                                    and previous.get("turn_id") != thread.turn_id):
+                                atomic_write(park, {
+                                    "version": 1, "thread_id": completed_uid,
+                                    "turn_id": thread.turn_id, "reason": thread.error_kind,
+                                    "failed_at": thread.ended_at, "resumes_at": thread.resumes_at,
+                                })
                     elif queue_path is not None and thread and thread.last_status == "completed":
                         # A later independently completed turn is positive
                         # evidence that an operator-driven resume succeeded.
@@ -415,10 +526,13 @@ class Relay:
                         with self.queue.locked():
                             try:
                                 previous = json.loads(park.read_text())
-                                if (previous.get("thread_id") == self.state.foreground
-                                        and previous.get("recovery_turn_id") == thread.turn_id
+                                if (previous.get("thread_id") == completed_uid
+                                        and thread.turn_id != previous.get("turn_id")
                                         and isinstance(previous.get("failed_at"), (int, float))
-                                        and thread.ended_at > previous["failed_at"]):
+                                        and thread.ended_at > previous["failed_at"]
+                                        and (previous.get("recovery_turn_id") == thread.turn_id
+                                             or (isinstance(started_at, (int, float))
+                                                 and started_at > previous["failed_at"]))):
                                     park.unlink()
                             except (OSError, ValueError, AttributeError, TypeError):
                                 pass
