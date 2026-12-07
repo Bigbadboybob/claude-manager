@@ -55,6 +55,8 @@ fn off_checkpoint_is_byte_identical_to_v2_and_accepted_by_a_v2_reader() {
     store.member_channels.insert("mem_cached".into(),BTreeSet::from(["cached".into()]));
     store.member_channel_sources.insert("mem_cached".into(),"agent:old:main".into());
     let expected = v2_bytes(&store);
+    store.save_startup_checkpoint().unwrap();
+    assert_eq!(fs::read(store.root.join(FILE)).unwrap(),expected,"the public OFF writer preserves v2 too");
     store.save_checkpoint_with_capabilities(&[crate::capabilities::MEMBER_CONTINUITY_V1.into()]).unwrap();
     let actual = fs::read(store.root.join(FILE)).unwrap();
     assert_eq!(actual,expected,"OFF writes the entire original v2 frame and payload");
