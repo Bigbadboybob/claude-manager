@@ -1935,6 +1935,7 @@ _ORG_ENUMS = {
     "outcome": {"done", "cancelled"},
     "field": {"title", "mandate", "focus_pinned", "focus_note", "ask_me_about"},
     "changed": {"title", "mandate", "focus_pinned", "focus_note", "ask_me_about"},
+    "verification": {"budget_exceeded"},
 }
 
 

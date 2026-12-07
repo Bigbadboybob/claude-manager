@@ -11,6 +11,7 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 
 COMMIT_REF_CAP = 10.0  # Provisional: five matching authored commits per repo/ref.
+TAG_VERIFICATION_ROW_LIMIT = 500
 
 
 def untrusted(value):
@@ -597,7 +598,11 @@ async def evidence_for(conn, member_ids, *, reports_for=(), limit=200, public=Fa
 
 async def history_summary(conn, member, reports_for, now):
     """Preserve all-history derived fields without returning historical refs."""
-    return await conn.fetchrow(f"""WITH history AS MATERIALIZED ({_EVIDENCE_SELECT}),
+    return await conn.fetchrow(f"""WITH history AS MATERIALIZED (
+            SELECT source_key,item_id,kind,occurred_at,title,weight,item_status,corrected,
+                CASE WHEN kind='commit' THEN ref->>'repo' END AS repo,
+                CASE WHEN kind='commit' THEN ref->>'branch' END AS branch
+            FROM ({_EVIDENCE_SELECT}) projected),
         effective AS MATERIALIZED (SELECT * FROM history
             WHERE NOT corrected AND item_status IS DISTINCT FROM 'dropped'),
         weights AS (
@@ -606,7 +611,7 @@ async def history_summary(conn, member, reports_for, now):
                 CASE WHEN kind IN ('review','receipt') THEN 'review' ELSE kind END
             UNION ALL
             SELECT least($4::float8,sum(weight)) FROM effective WHERE kind='commit'
-            GROUP BY ref->>'repo',ref->>'branch'
+            GROUP BY repo,branch
         )
         SELECT coalesce((SELECT sum(weight) FROM weights),0)::float8 AS expertise_score,
             ARRAY(SELECT title FROM history WHERE kind='report_done' AND occurred_at>$3
@@ -614,24 +619,27 @@ async def history_summary(conn, member, reports_for, now):
         [member], list(reports_for), now-timedelta(days=7), COMMIT_REF_CAP)
 
 
-async def verified_tags(conn, member, reports_for, tags):
+async def tag_verifications(conn, member, reports_for, tags):
     """SQL prefilters a superset; Python owns lowercasing and word semantics.
 
     Valid tag tokens are ASCII. Their substrings must occur in an accepted
     ASCII title/path body. Any non-ASCII body is retained because Python
     lowercasing can expand or change its characters differently from SQL.
-    Stream candidates in small batches: a false-positive prefix must never
-    hide an older matching row, and full historical refs need not be loaded.
+    Inspect at most TAG_VERIFICATION_ROW_LIMIT newest candidates per tag.
+    This is deliberately conservative: an older match may remain unverified,
+    but exhausting the budget can never produce a false verification.
     """
     import re
-    verified = set()
+    results = {}
     for tag in tags:
-        tokens = sorted(set(re.findall(r"\w+", tag.lower())))
-        if not tokens or tag in verified:
+        if tag in results:
             continue
-        query = f"""SELECT h.title,jsonb_build_object('paths',h.ref->'paths') AS ref,
-                h.weight,h.corrected,h.item_status
-            FROM ({_EVIDENCE_SELECT}) h
+        results[tag] = "unverified"
+        tokens = sorted(set(re.findall(r"\w+", tag.lower())))
+        if not tokens:
+            continue
+        query = f"""SELECT h.title,h.ref->'paths' AS paths
+            FROM ({_EVIDENCE_SELECT} AND e.member_id=$5::text) h
             CROSS JOIN LATERAL (SELECT h.title||' '||coalesce(
                 (SELECT string_agg(path,' ') FROM jsonb_array_elements_text(
                     CASE WHEN jsonb_typeof(h.ref->'paths')='array' THEN h.ref->'paths' ELSE '[]'::jsonb END
@@ -640,12 +648,20 @@ async def verified_tags(conn, member, reports_for, tags):
               AND (octet_length(candidate.body)<>char_length(candidate.body) OR NOT EXISTS (
                   SELECT 1 FROM unnest($3::text[]) AS terms(token)
                   WHERE candidate.body COLLATE "C" NOT ILIKE '%'||token||'%'))
-            ORDER BY h.occurred_at DESC,h.source_key DESC"""
-        async for row in conn.cursor(query, [member], list(reports_for), tokens, prefetch=32):
-            if tag_verified(tag, [row]):
-                verified.add(tag)
+            ORDER BY h.occurred_at DESC,h.source_key DESC LIMIT $4"""
+        seen = 0
+        async for row in conn.cursor(query, [member], list(reports_for), tokens,
+                                     TAG_VERIFICATION_ROW_LIMIT, member, prefetch=32):
+            seen += 1
+            # Eligibility was checked in SQL; only title and paths cross the
+            # wire. Keep the original Python lower/word decision unchanged.
+            candidate = {"title": row["title"], "ref": {"paths": row["paths"]}, "weight": 1}
+            if tag_verified(tag, [candidate]):
+                results[tag] = "verified"
                 break
-    return verified
+        if seen == TAG_VERIFICATION_ROW_LIMIT and results[tag] != "verified":
+            results[tag] = "budget_exceeded"
+    return results
 
 
 async def projection(conn, member, *, viewer_pid=None):
@@ -711,7 +727,7 @@ async def projection(conn, member, *, viewer_pid=None):
     tags = value("ask_me_about") or []
     reports_for = [mid] if can_read_reports else []
     summary = await history_summary(conn, mid, reports_for, now)
-    verified = await verified_tags(conn, mid, reports_for, tags)
+    verifications = await tag_verifications(conn, mid, reports_for, tags)
     focus = value("focus_pinned") or [h["title"]["untrusted_text"] for h in owns[:3]]
     if not focus:
         focus = list(summary["report_focus"])
@@ -731,7 +747,10 @@ async def projection(conn, member, *, viewer_pid=None):
             "profile_history": [{"field": h["field"], "previous": authored_field(h["previous"]),
                                  "authored": authored_field(h["authored"]), "revision": h["revision"],
                                  "at": h["created_at"].isoformat()} for h in history],
-            "mandate_stale": stale, "ask_me_about": [{"tag": untrusted(t), "verified": t in verified} for t in tags],
+            "mandate_stale": stale, "ask_me_about": [
+                {"tag": untrusted(t), "verified": verifications[t] == "verified",
+                 **({"verification": "budget_exceeded"} if verifications[t] == "budget_exceeded" else {})}
+                for t in tags],
             "owns_now": owns, "doing_now": current,
             "worked_on": [r for r in evidence if r["kind"] not in ("review", "receipt")],
             "reviewed": [r for r in evidence if r["kind"] in ("review", "receipt")],
