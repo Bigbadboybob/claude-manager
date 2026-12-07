@@ -2537,6 +2537,7 @@ pub fn send_input(
             .spawn(move || {
                 let _pending = pending;
                 let mut receipt = receipt;
+                let _writer_receipt = crate::writer_gate::receipt_scope(receipt["id"].as_str().unwrap());
                 if let Err(e) = super::input_receipt::update(&input_root, &uid, &mut receipt, "submitting") {
                     eprintln!("cm-daemon: cannot persist input submission for {uid}: {e}; not writing");
                     return;
@@ -2594,6 +2595,26 @@ pub fn input_receipt(state_arc: &Arc<Mutex<DaemonState>>, params: &Value, caller
     Ok(receipt)
 }
 
+pub fn input_uncertain(state_arc: &Arc<Mutex<DaemonState>>, params: &Value, caller_uid: Option<&str>) -> MethodResult {
+    let uid = params["session_uid"].as_str().filter(|s| !s.is_empty()).ok_or((ErrorCode::InvalidParams, "session_uid is required".into()))?;
+    let cursor = match params.get("cursor") { None | Some(Value::Null) => 0, Some(v) => v.as_i64().filter(|n| *n >= 0).ok_or((ErrorCode::InvalidParams, "cursor must be nonnegative".into()))? };
+    let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(caller) = caller_uid {
+        let decision = crate::control::auth::check_session_caller(&state, caller, uid);
+        return_auth_error_if_denied_with_state(decision, caller, uid, Some(&state))?;
+    }
+    let identity = state.sessions.get(uid).map(|s| (s.pid, s.holder_incarnation));
+    let root = state.messaging_root.clone(); drop(state);
+    let page = super::input_receipt::uncertain_page(&root, uid, cursor);
+    let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+    if identity != state.sessions.get(uid).map(|s| (s.pid, s.holder_incarnation)) { return Err((ErrorCode::Conflict, "session incarnation changed; retry".into())); }
+    if let Some(caller) = caller_uid {
+        let decision = crate::control::auth::check_session_caller(&state, caller, uid);
+        return_auth_error_if_denied_with_state(decision, caller, uid, Some(&state))?;
+    }
+    Ok(page)
+}
+
 /// An operator explicitly records having inspected an ambiguous delivery.
 /// No PTY input or replay is performed by this acknowledgement.
 pub fn resolve_input_receipt(state: &Arc<Mutex<DaemonState>>, params: &Value) -> MethodResult {
@@ -2602,7 +2623,9 @@ pub fn resolve_input_receipt(state: &Arc<Mutex<DaemonState>>, params: &Value) ->
     let pid = params["expected_pid"].as_i64().ok_or((ErrorCode::InvalidParams, "expected_pid is required".into()))?;
     if params.get("expected_incarnation").is_none() { return Err((ErrorCode::InvalidParams, "expected_incarnation is required (null for monolith)".into())); }
     if params["inspected"] != true { return Err((ErrorCode::InvalidParams, "inspected=true is required".into())); }
-    if crate::claude_recovery::has_pending_delivery(id) { return Err((ErrorCode::Conflict, "delivery worker is still active".into())); }
+    if crate::claude_recovery::has_pending_delivery(id) || crate::pty_input::receipt_has_active_job(id) {
+        return Err((ErrorCode::Conflict, "delivery or PTY writer is still active; inspect after it stops".into()));
+    }
     let root = state.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
     let mut receipt = super::input_receipt::read(&root, uid, id).map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
     if receipt["status"] != "uncertain" || receipt["pid"] != pid || receipt["incarnation"] != params["expected_incarnation"] {
@@ -5105,6 +5128,7 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         // operator-settable on its own via `daemon.drain`.
         "restarting": state.restarting,
         "restart_input": crate::claude_recovery::restart_input_health(),
+        "restart_writer": crate::writer_gate::health(),
         "sessions_mid_turn": mid_turn,
         // DESIGN_SEAMLESS_RESTART phase 2e (R14): is the fail-closed
         // strong-operator gate satisfiable on this daemon? False when
@@ -9260,6 +9284,7 @@ fn spawn_initial_prompt_delivery(
         .name(format!("cm-launch-confirm-{uid}"))
         .spawn(move || {
             let _pending = pending;
+            let _writer_receipt = crate::writer_gate::receipt_scope(durable["id"].as_str().unwrap());
             if let Err(e) = super::input_receipt::update(&input_root, &uid, &mut durable, "submitting") {
                 eprintln!("cm-daemon: initial input receipt for {uid}: {e}; not writing");
                 delivery::finish(&ticket, Err("receipt_unavailable"));
@@ -9755,6 +9780,19 @@ fn deliver_agent_body_inner_with(
             what, session_uid, e
         );
         return false;
+    }
+    // Isolated lease fixture only: hold an actual receipted writer unit after
+    // the body write. This code is absent from ordinary production builds.
+    #[cfg(feature = "restart-test-hooks")]
+    if body.contains("SPLIT-MID-SUBMISSION-NOTE") {
+        if let Some(dir) = std::env::var_os("CM_TEST_INPUT_GATE") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::write(dir.join("body-written"), b"held-inside-writer");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            while !dir.join("release").exists() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
     #[cfg(test)]
     TEST_AFTER_AGENT_BODY.with(|hook| { if let Some(hook) = hook.borrow_mut().as_mut() { hook(); } });

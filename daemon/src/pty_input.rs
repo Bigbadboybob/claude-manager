@@ -17,7 +17,7 @@
 
 use std::io::{self, Write};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(not(test))]
@@ -25,7 +25,19 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-type Job = (Vec<u8>, mpsc::SyncSender<io::Result<()>>);
+type Job = (Vec<u8>, mpsc::SyncSender<io::Result<()>>, Option<String>);
+fn jobs_in_flight() -> &'static Mutex<std::collections::HashMap<String, usize>> {
+    static JOBS: OnceLock<Mutex<std::collections::HashMap<String, usize>>> = OnceLock::new();
+    JOBS.get_or_init(Default::default)
+}
+fn register_job(id: &str) { *jobs_in_flight().lock().unwrap_or_else(|p| p.into_inner()).entry(id.to_owned()).or_default() += 1; }
+fn finish_job(id: &str) {
+    let mut jobs = jobs_in_flight().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(n) = jobs.get_mut(id) { *n -= 1; if *n == 0 { jobs.remove(id); } }
+}
+pub(crate) fn receipt_has_active_job(id: &str) -> bool {
+    jobs_in_flight().lock().unwrap_or_else(|p| p.into_inner()).contains_key(id)
+}
 
 pub struct BoundedWriter {
     uid: String,
@@ -47,10 +59,11 @@ impl BoundedWriter {
         std::thread::Builder::new()
             .name("cm-pty-input".into())
             .spawn(move || {
-                for (bytes, done) in rx {
+                for (bytes, done, receipt) in rx {
                     *busy.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
                     let result = inner.write_all(&bytes).and_then(|()| inner.flush());
                     *busy.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    if let Some(id) = receipt.as_deref() { finish_job(id); }
                     let _ = done.send(result);
                 }
             })?;
@@ -80,9 +93,14 @@ impl Write for BoundedWriter {
             return Err(self.stalled(since));
         }
         let (done, result) = mpsc::sync_channel(1);
+        let receipt = crate::writer_gate::current_receipt();
+        if let Some(id) = receipt.as_deref() { register_job(id); }
         self.jobs
-            .send((buf.to_vec(), done))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "PTY input worker is gone"))?;
+            .send((buf.to_vec(), done, receipt.clone()))
+            .map_err(|_| {
+                if let Some(id) = receipt.as_deref() { finish_job(id); }
+                io::Error::new(io::ErrorKind::BrokenPipe, "PTY input worker is gone")
+            })?;
         match result.recv_timeout(self.timeout) {
             Ok(r) => r.map(|()| buf.len()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -125,6 +143,23 @@ mod tests {
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn timed_out_receipted_job_stays_active_until_the_actual_writer_exits() {
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let mut writer = BoundedWriter::with_timeout("late-job", Box::new(Gate(gate.clone(), sink)), Duration::from_millis(40)).unwrap();
+        let scope = crate::writer_gate::receipt_scope("late-job-receipt");
+        assert_eq!(writer.write(b"body").unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(scope);
+        assert!(receipt_has_active_job("late-job-receipt"));
+        *gate.0.lock().unwrap() = true; gate.1.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while receipt_has_active_job("late-job-receipt") {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

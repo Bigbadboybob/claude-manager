@@ -114,6 +114,7 @@ DAEMON_METHODS: frozenset[str] = frozenset({
     # tool calls `send_key` (TUI-routed, like send_input).
     "session.send_key",
     "session.input_receipt",
+    "session.input_uncertain",
     "session.send_bound_escape",
     "session.interrupt",
     "session.interrupt_authority",

@@ -278,6 +278,10 @@ def register_monitor(
         for m in _active_monitors():
             if set(m["watching"]) != set(uids):
                 continue
+            # A launch confirmation is its own delivery obligation. A later
+            # input cannot replace the watch that reports its uncertainty.
+            if m["source"] == "auto" and m.get("launch_receipt"):
+                continue
             # Each accepted input owns an independent receipt; a later send
             # must not cancel the only watch for an earlier uncertainty.
             if m["source"] == "auto" and m.get("input_delivery_id") and input_delivery_id != m["input_delivery_id"]:

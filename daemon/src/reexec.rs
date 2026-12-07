@@ -385,8 +385,13 @@ pub fn perform_reexec(
     let writer_pause = crate::writer_gate::request_pause();
     let writer_freeze =
         match crate::writer_gate::freeze(&writer_pause, WRITER_FREEZE_TIMEOUT) {
-            Ok(f) => f,
+            Ok(f) => { crate::writer_gate::clear_timeout(); Some(f) },
+            Err(timeout) if force && crate::writer_gate::force_has_only_receipted_writers() => {
+                eprintln!("cm-daemon: forcing restart past receipted PTY writers ({timeout}); unfinished deliveries remain uncertain");
+                None
+            }
             Err(timeout) => {
+                crate::writer_gate::note_timeout();
                 let err = anyhow::anyhow!("{}", timeout);
                 drop(writer_pause);
                 guard.abort();

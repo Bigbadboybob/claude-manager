@@ -130,7 +130,8 @@
 //!   pinned by `finalize::tests::restart_at_body_sent_resumes_without_duplicate_body`
 //!   and `activation_cut_before_first_byte_redrives_body_from_persisted_phase`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
@@ -144,7 +145,8 @@ static GATE: RwLock<()> = RwLock::new(());
 /// freeze's `try_write` poll cannot be starved by fresh permits.
 /// `usize` because tests (and, defensively, overlapping restart
 /// attempts) may nest pause requests.
-static DOOR: Mutex<usize> = Mutex::new(0);
+struct DoorState { pauses: usize, next: u64, active: HashMap<u64, Option<String>>, last_timeout: Option<(usize, usize)> }
+static DOOR: std::sync::LazyLock<Mutex<DoorState>> = std::sync::LazyLock::new(|| Mutex::new(DoorState { pauses: 0, next: 0, active: HashMap::new(), last_timeout: None }));
 static DOOR_CV: Condvar = Condvar::new();
 
 thread_local! {
@@ -154,21 +156,56 @@ thread_local! {
     /// `GATE.read()` on the same thread could deadlock against a
     /// queued writer on a write-preferring rwlock.
     static UNIT_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static RECEIPT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Attribute every PTY write on this thread to a receipt already persisted
+/// before its delivery worker was spawned.
+pub(crate) struct ReceiptScope(Option<String>);
+pub(crate) fn receipt_scope(id: &str) -> ReceiptScope {
+    ReceiptScope(RECEIPT.with(|slot| slot.replace(Some(id.to_owned()))))
+}
+pub(crate) fn current_receipt() -> Option<String> { RECEIPT.with(|slot| slot.borrow().clone()) }
+impl Drop for ReceiptScope {
+    fn drop(&mut self) { RECEIPT.with(|slot| { slot.replace(self.0.take()); }); }
 }
 
 fn door_paused() -> bool {
-    *DOOR.lock().unwrap_or_else(|p| p.into_inner()) > 0
+    DOOR.lock().unwrap_or_else(|p| p.into_inner()).pauses > 0
 }
 
 /// Block while a pause is in effect. Leaf lock: released before any
 /// other acquisition. A thread parked here has written NOTHING of its
 /// unit — on abort it proceeds and delivers; at exec it dies with the
 /// old image (never-started, the caller's retry contract applies).
-fn await_door() {
+fn await_door() -> u64 {
     let mut n = DOOR.lock().unwrap_or_else(|p| p.into_inner());
-    while *n > 0 {
+    while n.pauses > 0 {
         n = DOOR_CV.wait(n).unwrap_or_else(|p| p.into_inner());
     }
+    n.next = n.next.wrapping_add(1);
+    let id = n.next;
+    n.active.insert(id, RECEIPT.with(|slot| slot.borrow().clone()));
+    id
+}
+fn leave_door(id: Option<u64>) {
+    if let Some(id) = id { DOOR.lock().unwrap_or_else(|p| p.into_inner()).active.remove(&id); }
+}
+/// Called only while a pause guard closes the door. An untracked attach or
+/// workflow writer cannot be torn safely and therefore prevents force.
+pub(crate) fn force_has_only_receipted_writers() -> bool {
+    let state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    state.pauses > 0 && !state.active.is_empty() && state.active.values().all(Option::is_some)
+}
+pub(crate) fn note_timeout() {
+    let mut state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    state.last_timeout = Some((state.active.len(), state.active.values().filter(|v| v.is_none()).count()));
+}
+pub(crate) fn clear_timeout() { DOOR.lock().unwrap_or_else(|p| p.into_inner()).last_timeout = None; }
+pub(crate) fn health() -> serde_json::Value {
+    let state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    serde_json::json!({"active":state.active.len(), "unreceipted":state.active.values().filter(|v|v.is_none()).count(),
+        "last_timeout":state.last_timeout.map(|(active,unreceipted)|serde_json::json!({"active":active,"unreceipted":unreceipted}))})
 }
 
 fn read_gate() -> RwLockReadGuard<'static, ()> {
@@ -202,15 +239,15 @@ pub struct PauseGuard {
 /// and the exec attempt.
 pub fn request_pause() -> PauseGuard {
     let mut n = DOOR.lock().unwrap_or_else(|p| p.into_inner());
-    *n += 1;
+    n.pauses += 1;
     PauseGuard { _private: () }
 }
 
 impl Drop for PauseGuard {
     fn drop(&mut self) {
         let mut n = DOOR.lock().unwrap_or_else(|p| p.into_inner());
-        *n = n.saturating_sub(1);
-        if *n == 0 {
+        n.pauses = n.pauses.saturating_sub(1);
+        if n.pauses == 0 {
             DOOR_CV.notify_all();
         }
     }
@@ -221,6 +258,7 @@ impl Drop for PauseGuard {
 /// calling thread already holds a [`unit_permit`] (see `UNIT_DEPTH`).
 pub struct WritePermit {
     _guard: Option<RwLockReadGuard<'static, ()>>,
+    registration: Option<u64>,
 }
 
 /// Acquire a single-write permit. Parks at the door while a pause is
@@ -229,12 +267,16 @@ pub struct WritePermit {
 /// proceeds post-abort or dies with the old image at exec).
 pub fn write_permit() -> WritePermit {
     if UNIT_DEPTH.with(|d| d.get()) > 0 {
-        return WritePermit { _guard: None };
+        return WritePermit { _guard: None, registration: None };
     }
-    await_door();
+    let registration = await_door();
     WritePermit {
         _guard: Some(read_gate()),
+        registration: Some(registration),
     }
+}
+impl Drop for WritePermit {
+    fn drop(&mut self) { drop(self._guard.take()); leave_door(self.registration.take()); }
 }
 
 /// Shared permit for one MULTI-WRITE delivery unit (body → gap →
@@ -242,6 +284,7 @@ pub fn write_permit() -> WritePermit {
 /// [`write_permit`] acquisitions on the same thread become no-ops.
 pub struct WriterUnitPermit {
     _guard: Option<RwLockReadGuard<'static, ()>>,
+    registration: Option<u64>,
 }
 
 /// Acquire a delivery-unit permit. Same door/freeze semantics as
@@ -254,19 +297,22 @@ pub struct WriterUnitPermit {
 pub fn unit_permit() -> WriterUnitPermit {
     if UNIT_DEPTH.with(|d| d.get()) > 0 {
         UNIT_DEPTH.with(|d| d.set(d.get() + 1));
-        return WriterUnitPermit { _guard: None };
+        return WriterUnitPermit { _guard: None, registration: None };
     }
-    await_door();
+    let registration = await_door();
     let guard = read_gate();
     UNIT_DEPTH.with(|d| d.set(d.get() + 1));
     WriterUnitPermit {
         _guard: Some(guard),
+        registration: Some(registration),
     }
 }
 
 impl Drop for WriterUnitPermit {
     fn drop(&mut self) {
         UNIT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        drop(self._guard.take());
+        leave_door(self.registration.take());
     }
 }
 
@@ -356,6 +402,27 @@ mod tests {
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn forced_bypass_requires_every_active_writer_to_have_a_receipt() {
+        let _serial = serial();
+        for tracked in [false, true] {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _scope = tracked.then(|| receipt_scope("durable-fixture"));
+                let _unit = unit_permit();
+                ready_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            ready_rx.recv().unwrap();
+            let pause = request_pause();
+            assert_eq!(force_has_only_receipted_writers(), tracked);
+            release_tx.send(()).unwrap();
+            worker.join().unwrap();
+            drop(pause);
+        }
     }
 
     /// Permits are shared: concurrent units/writes never serialize

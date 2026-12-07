@@ -714,6 +714,13 @@ pub fn dispatch_request_with_peer_pid(
                 Err((code, message)) => DispatchOutcome::Done(Response::err(req.id.clone(), code, message)),
             }
         },
+        "session.input_uncertain" => {
+            let caller = match &req.caller { Caller::Session(s) => Some(s.session_uid.as_str()), Caller::Operator(_) => None };
+            match methods::input_uncertain(state, &req.params, caller) {
+                Ok(value) => DispatchOutcome::Done(Response::ok(req.id.clone(), value)),
+                Err((code, message)) => DispatchOutcome::Done(Response::err(req.id.clone(), code, message)),
+            }
+        },
         "session.resolve_input_receipt" => {
             if let Err((code, message)) = operator::require_strong_operator(&req.caller) {
                 DispatchOutcome::Done(Response::err(req.id.clone(), code, message))

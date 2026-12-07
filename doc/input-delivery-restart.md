@@ -16,10 +16,13 @@ sender's automatic monitor when it is enabled.
 After inspecting the composer and transcript, a strong operator may call
 `session.resolve_input_receipt` with `session_uid`, `delivery_id`, the receipt's
 `expected_pid` and `expected_incarnation`, and `inspected: true`. This records
-the acknowledgement and sends no input. An active worker cannot be resolved.
+the acknowledgement and sends no input. An active delivery or PTY write job
+cannot be resolved, including a write that outlived its caller's timeout.
 Unresolved receipts are retained until explicitly resolved;
 the session listing returns at most 100 inspected unresolved records and a
-`truncated` flag. Completed PTY-write receipts expire after at least seven
+`next_cursor`. `input_uncertain(session_uid, cursor)` continues the bounded
+scan; concurrent directory changes can repeat or skip entries, so restart a
+scan if a stable inventory is needed. Completed PTY-write receipts expire after at least seven
 days, pruned opportunistically on later input for that session. Direct lookup
 of a completed delivery can therefore stop working after that retention period.
 
@@ -33,6 +36,8 @@ receipt as uncertain. This does not establish whether an engine processed the
 input, and does not repair a partial composer. Shell input remains synchronous.
 After an input-drain timeout, `daemon.health.restart_input` lists the blocked
 session UIDs. An authenticated operator can use `cm-redeploy --force` (or
-`force: true` on the restart RPC) to skip the input drain; ordinary PTY writer
-and reader safety gates still apply. Any unfinished accepted delivery can
-become uncertain, and no body is automatically replayed.
+`force: true` on the restart RPC) to skip the input drain. If a PTY writer
+still cannot quiesce, force may cross it only when every active writer is
+bound to a previously persisted delivery receipt. An untracked writer still
+blocks the restart. The reader safety gate remains in effect. Unfinished
+accepted deliveries can become uncertain; no body is automatically replayed.

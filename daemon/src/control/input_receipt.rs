@@ -1,11 +1,32 @@
 //! Crash-safe observations of asynchronous PTY input. Prompt bytes are never
 //! stored or replayed. Written means a PTY write, not engine confirmation.
+//!
+//! Invariants: an ID is bound to exactly one pending delivery before its
+//! queued receipt is persisted and before acceptance. That worker owns the
+//! queued/submitting transitions; a missing worker or changed brain makes the
+//! receipt uncertain. Only completed PTY writes become written, and only an
+//! explicit inspected operator action resolves uncertainty. A pending token
+//! AND the separate BoundedWriter job registry fence resolution: the latter
+//! outlives a timed-out caller until the actual write thread stops. A per-root,
+//! per-session lock serializes creation, completion, resolution and pruning;
+//! completion is fsynced before the unresolved file is removed. Pruning never
+//! touches unresolved evidence. Readers prefer completion if both files exist;
+//! paged unresolved scans are bounded and weakly consistent under mutations.
+//! DaemonState is not held while filesystem reads, scans or pruning run.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{io, path::{Path, PathBuf}, sync::OnceLock, time::{SystemTime, UNIX_EPOCH}};
+use std::{io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, Weak}, time::{SystemTime, UNIX_EPOCH}};
 
 const RETAIN_DAYS: u64 = 7;
 const LIST_LIMIT: usize = 100;
+fn session_lock(root: &Path, uid: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let mut all = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    let key = dir(root, uid);
+    if let Some(lock) = all.get(&key).and_then(Weak::upgrade) { return lock; }
+    all.retain(|_, value| value.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(())); all.insert(key, Arc::downgrade(&lock)); lock
+}
 fn instance() -> &'static str {
     static INSTANCE: OnceLock<String> = OnceLock::new();
     INSTANCE.get_or_init(|| uuid::Uuid::new_v4().to_string())
@@ -47,6 +68,8 @@ fn prune_completed(root: &Path, uid: &str, today: u64) -> io::Result<()> {
 }
 pub(super) fn allocate_id() -> String { format!("{}-{}", day(), uuid::Uuid::new_v4()) }
 pub(super) fn create(root: &Path, uid: &str, id: &str, sender: Option<&str>, pid: i64, incarnation: Option<u64>) -> io::Result<Value> {
+    let lock = session_lock(root, uid);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let today = day();
     // Retention is opportunistic; failure must not discard or refuse input.
     if let Err(e) = prune_completed(root, uid, today) { eprintln!("cm-daemon: input receipt retention failed for {uid}: {e}"); }
@@ -56,6 +79,8 @@ pub(super) fn create(root: &Path, uid: &str, id: &str, sender: Option<&str>, pid
     Ok(receipt)
 }
 pub(super) fn update(root: &Path, uid: &str, receipt: &mut Value, status: &str) -> io::Result<()> {
+    let lock = session_lock(root, uid);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     receipt["status"] = json!(status);
     let (unresolved, completed) = paths(root, uid, receipt["id"].as_str().unwrap())?;
     if matches!(status, "written" | "not_sent" | "resolved") {
@@ -86,27 +111,48 @@ pub(super) fn read(root: &Path, uid: &str, id: &str) -> io::Result<Value> {
     }
     Ok(receipt)
 }
-pub(super) fn uncertain(root: &Path, uid: &str) -> Value {
-    let entries = match std::fs::read_dir(dir(root, uid).join("unresolved")) {
-        Ok(v) => v,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return json!({"items":[],"truncated":false}),
-        Err(e) => return json!({"error": e.to_string()}),
+/// Bounded, weakly consistent pages using the directory's opaque seek cookie.
+/// Concurrent changes can repeat/skip entries; callers can restart from zero.
+pub(super) fn uncertain_page(root: &Path, uid: &str, cursor: i64) -> Value {
+    use std::os::unix::ffi::OsStrExt;
+    if cursor < 0 { return json!({"error":"invalid cursor"}); }
+    let path = dir(root, uid).join("unresolved");
+    let cpath = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        Ok(v) => v, Err(_) => return json!({"error":"invalid receipt path"}),
     };
+    let dirp = unsafe { libc::opendir(cpath.as_ptr()) };
+    if dirp.is_null() {
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::NotFound { json!({"items":[],"truncated":false,"next_cursor":null}) }
+            else { json!({"error":e.to_string()}) };
+    }
+    struct Close(*mut libc::DIR);
+    impl Drop for Close { fn drop(&mut self) { unsafe { libc::closedir(self.0); } } }
+    let _close = Close(dirp);
+    unsafe { libc::seekdir(dirp, cursor as libc::c_long); }
     let mut records = Vec::new(); let mut inspected = 0;
-    for entry in entries {
-        if inspected == LIST_LIMIT { return json!({"items":records,"truncated":true}); }
+    loop {
+        if inspected == LIST_LIMIT {
+            let next = unsafe { libc::telldir(dirp) };
+            if next < 0 { return json!({"error":"could not save receipt page cursor"}); }
+            return json!({"items":records,"truncated":true,"next_cursor":next});
+        }
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() { return json!({"items":records,"truncated":false,"next_cursor":null}); }
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let Ok(name) = name.to_str() else { inspected += 1; continue; };
+        if name == "." || name == ".." { continue; }
         inspected += 1;
-        let Ok(entry) = entry else { return json!({"error":"receipt directory unreadable"}); };
-        let name = entry.file_name(); let Some(name) = name.to_str() else { continue; };
         let Some(id) = name.strip_suffix(".json") else { continue; };
         match read(root, uid, id) {
             Ok(value) if value["status"] == "uncertain" => records.push(value),
             Ok(_) => {},
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
             Err(e) => return json!({"error":e.to_string()}),
         }
     }
-    json!({"items":records,"truncated":false})
 }
+pub(super) fn uncertain(root: &Path, uid: &str) -> Value { uncertain_page(root, uid, 0) }
 
 #[cfg(test)]
 mod tests {
@@ -172,5 +218,37 @@ mod tests {
         update(root.path(), "ts-resolve", &mut value, "resolved").unwrap();
         assert!(uncertain(root.path(), "ts-resolve")["items"].as_array().unwrap().is_empty());
         assert_eq!(read(root.path(), "ts-resolve", &id).unwrap()["status"], "resolved");
+    }
+    #[test]
+    fn uncertainty_pages_cover_more_than_the_per_call_limit() {
+        let root = tempfile::tempdir().unwrap(); let uid = "ts-pages";
+        for _ in 0..205 {
+            let mut value = create(root.path(), uid, &allocate_id(), None, 10, Some(1)).unwrap();
+            update(root.path(), uid, &mut value, "uncertain").unwrap();
+        }
+        let mut cursor = 0; let mut ids = std::collections::HashSet::new(); let mut pages = 0;
+        loop {
+            let page = uncertain_page(root.path(), uid, cursor); pages += 1;
+            for row in page["items"].as_array().unwrap() { ids.insert(row["id"].as_str().unwrap().to_owned()); }
+            match page["next_cursor"].as_i64() { Some(next) => cursor = next, None => break }
+            assert!(pages < 10);
+        }
+        assert_eq!(ids.len(), 205); assert_eq!(pages, 3);
+    }
+    #[test]
+    fn pruning_and_old_delivery_completion_are_serialized() {
+        let root = tempfile::tempdir().unwrap(); let uid = "ts-prune-race";
+        let old = day().saturating_sub(RETAIN_DAYS + 2);
+        let id = format!("{old}-{}", uuid::Uuid::new_v4());
+        let mut receipt = create(root.path(), uid, &id, None, 10, Some(1)).unwrap();
+        let bucket = dir(root.path(), uid).join("completed").join(old.to_string());
+        std::fs::create_dir_all(&bucket).unwrap();
+        let stale = SystemTime::now() - std::time::Duration::from_secs((RETAIN_DAYS + 1) * 86400);
+        std::fs::File::open(&bucket).unwrap().set_times(std::fs::FileTimes::new().set_modified(stale)).unwrap();
+        let root2 = root.path().to_path_buf();
+        let worker = std::thread::spawn(move || update(&root2, uid, &mut receipt, "written").unwrap());
+        let _ = create(root.path(), uid, &allocate_id(), None, 10, Some(1)).unwrap();
+        worker.join().unwrap();
+        assert_eq!(read(root.path(), uid, &id).unwrap()["status"], "written");
     }
 }

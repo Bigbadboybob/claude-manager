@@ -76,3 +76,23 @@ def test_distinct_input_receipts_keep_both_auto_monitors():
             await asyncio.gather(*tasks, return_exceptions=True)
             async_monitor._MONITORS.clear()
     asyncio.run(scenario())
+
+
+def test_followup_does_not_replace_launch_monitor():
+    async def scenario():
+        async_monitor._MONITORS.clear()
+        async def never(*args, **kwargs): await asyncio.Event().wait()
+        with mock.patch.dict('os.environ', {'CM_TUI_SESSION_ID': 'ts-sender'}), \
+             mock.patch.object(async_monitor, 'monitor_admission'), \
+             mock.patch.object(async_monitor, '_capture_baseline', return_value=(None, False, None)), \
+             mock.patch.object(async_monitor, 'persist_state'), \
+             mock.patch.object(async_monitor, '_run_monitor', side_effect=never):
+            launch = async_monitor.register_monitor(['ts-target'], source='auto', launch_receipt={'id':'launch'})
+            followup = async_monitor.register_monitor(['ts-target'], source='auto', input_delivery_id='followup')
+            assert async_monitor._MONITORS[launch['monitor_id']]['state'] == 'watching'
+            assert async_monitor._MONITORS[followup['monitor_id']]['state'] == 'watching'
+            tasks = [v['task'] for v in async_monitor._MONITORS.values()]
+            for task in tasks: task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            async_monitor._MONITORS.clear()
+    asyncio.run(scenario())
