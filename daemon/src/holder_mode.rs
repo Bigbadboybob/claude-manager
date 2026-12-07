@@ -1302,9 +1302,11 @@ pub fn restart_brain_flow(
     Ok(serde_json::json!({
         "accepted": true,
         "mode": "split",
+        "force": force,
+        "writers_at_acceptance": crate::writer_gate::active_writers(),
         "message": "brain deploy accepted: quiescing, persisting, then the \
                     holder execs the pinned binary. Verify via daemon.health \
-                    (holder_epoch increments; soak per the O8 recipe).",
+                    (holder_epoch increments; final forced writers are in restart_writer.last_forced).",
     }))
 }
 
@@ -1339,6 +1341,8 @@ pub fn rollback_brain_flow(
     Ok(serde_json::json!({
         "accepted": true,
         "mode": "split",
+        "force": force,
+        "writers_at_acceptance": crate::writer_gate::active_writers(),
         "message": "rollback accepted: the holder will exec the previous \
                     pinned brain. Verify via daemon.health.",
     }))
@@ -1475,10 +1479,10 @@ fn spawn_deploy_thread(
                 Duration::from_secs(10),
             ) {
                 Ok(f) => { crate::writer_gate::clear_timeout(); Some(f) },
-                Err(e) if force && crate::writer_gate::force_has_only_receipted_writers() => {
-                    eprintln!("cm-daemon: forcing restart past receipted PTY writers ({e}); unfinished deliveries remain uncertain");
-                    None
-                }
+                Err(e) if force => match crate::writer_gate::persist_force_report(&state) {
+                    Ok(_) => { eprintln!("cm-daemon: forcing restart past active PTY writers ({e}); receipted inputs remain uncertain; unreceipted bytes may be lost"); None }
+                    Err(error) => { eprintln!("cm-daemon: brain deploy ABORTED: cannot persist force writer report: {error}"); guard.abort(); return; }
+                },
                 Err(e) => {
                     crate::writer_gate::note_timeout();
                     eprintln!("cm-daemon: brain deploy ABORTED (writer gate): {e}");

@@ -386,10 +386,10 @@ pub fn perform_reexec(
     let writer_freeze =
         match crate::writer_gate::freeze(&writer_pause, WRITER_FREEZE_TIMEOUT) {
             Ok(f) => { crate::writer_gate::clear_timeout(); Some(f) },
-            Err(timeout) if force && crate::writer_gate::force_has_only_receipted_writers() => {
-                eprintln!("cm-daemon: forcing restart past receipted PTY writers ({timeout}); unfinished deliveries remain uncertain");
-                None
-            }
+            Err(timeout) if force => match crate::writer_gate::persist_force_report(state) {
+                Ok(_) => { eprintln!("cm-daemon: forcing restart past active PTY writers ({timeout}); unreceipted bytes may be lost"); None }
+                Err(error) => { drop(writer_pause); guard.abort(); return anyhow::anyhow!("cannot persist force writer report: {error}"); }
+            },
             Err(timeout) => {
                 crate::writer_gate::note_timeout();
                 let err = anyhow::anyhow!("{}", timeout);

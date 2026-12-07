@@ -2537,7 +2537,7 @@ pub fn send_input(
             .spawn(move || {
                 let _pending = pending;
                 let mut receipt = receipt;
-                let _writer_receipt = crate::writer_gate::receipt_scope(receipt["id"].as_str().unwrap());
+                let _writer_receipt = crate::writer_gate::receipt_scope(&uid, receipt["id"].as_str().unwrap(), "send_input");
                 if let Err(e) = super::input_receipt::update(&input_root, &uid, &mut receipt, "submitting") {
                     eprintln!("cm-daemon: cannot persist input submission for {uid}: {e}; not writing");
                     return;
@@ -4975,6 +4975,8 @@ pub fn register_agent_subtask(
 
 pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
     let occupancy_error=crate::occupancy::load(state_arc).err().map(|e|e.1);
+    let input_root = state_arc.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+    let last_forced_writers = crate::writer_gate::last_force_report(&input_root);
     // Read the already-open store without projecting names or touching disk.
     // Drop this lock before taking state again: delivery can hold the store
     // while it needs state, and health must not wait on that path.
@@ -5128,7 +5130,7 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         // operator-settable on its own via `daemon.drain`.
         "restarting": state.restarting,
         "restart_input": crate::claude_recovery::restart_input_health(),
-        "restart_writer": crate::writer_gate::health(),
+        "restart_writer": {"state":crate::writer_gate::health(),"last_forced":last_forced_writers},
         "sessions_mid_turn": mid_turn,
         // DESIGN_SEAMLESS_RESTART phase 2e (R14): is the fail-closed
         // strong-operator gate satisfiable on this daemon? False when
@@ -9284,7 +9286,7 @@ fn spawn_initial_prompt_delivery(
         .name(format!("cm-launch-confirm-{uid}"))
         .spawn(move || {
             let _pending = pending;
-            let _writer_receipt = crate::writer_gate::receipt_scope(durable["id"].as_str().unwrap());
+            let _writer_receipt = crate::writer_gate::receipt_scope(&uid, durable["id"].as_str().unwrap(), "initial_prompt");
             if let Err(e) = super::input_receipt::update(&input_root, &uid, &mut durable, "submitting") {
                 eprintln!("cm-daemon: initial input receipt for {uid}: {e}; not writing");
                 delivery::finish(&ticket, Err("receipt_unavailable"));
@@ -9766,7 +9768,7 @@ fn deliver_agent_body_inner_with(
     // UID read gate while parked at the global restart door.
     #[cfg(test)]
     TEST_BEFORE_INPUT_UNIT.with(|hook| { if let Some(hook) = hook.borrow_mut().as_mut() { hook(); } });
-    let _unit = crate::writer_gate::unit_permit();
+    let _unit = crate::writer_gate::unit_permit_for(Some(session_uid), what);
     let input_gate = crate::continuous::retirement::gate(session_uid);
     let _input_permit = input_gate.read().unwrap_or_else(|p| p.into_inner());
     if crate::continuous::retirement::ensure_open(session_uid).is_err() { return false; }

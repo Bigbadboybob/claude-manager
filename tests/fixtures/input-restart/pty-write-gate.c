@@ -68,6 +68,6 @@ ssize_t write(int fd, const void *buf, size_t len) {
     syscall(SYS_write, out, "body-written", 12);
     syscall(SYS_close, out);
     struct timespec pause = {.tv_sec=0, .tv_nsec=10000000};
-    for (int i=0; i<3000 && access(release, F_OK)!=0; ++i) nanosleep(&pause, NULL);
+    for (int i=0; i<12000 && access(release, F_OK)!=0; ++i) nanosleep(&pause, NULL);
     return n;
 }

@@ -8,6 +8,7 @@ const forceTest=process.env.CM_PLAIN_FORCE_TEST==='1';
 const forceInside=process.env.CM_PLAIN_FORCE_INSIDE==='1';
 const quietTest=process.env.CM_PLAIN_QUIET==='1';
 const stallJob=process.env.CM_PLAIN_STALL_JOB==='1';
+const unreceipted=process.env.CM_PLAIN_UNRECEIPTED==='1';
 const model=engine==='codex'?'gpt-6.1-sol':'claude-opus-4-6';
 const root=process.cwd(), ev=process.env.CM_AGY_EVIDENCE, tmp=fs.mkdtempSync(path.join(process.env.XDG_RUNTIME_DIR,'plain-'));
 const home=path.join(tmp,'home'), work=path.join(tmp,'work');fs.mkdirSync(path.join(home,'.cm'),{recursive:true});fs.mkdirSync(work);
@@ -27,11 +28,24 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
 (async()=>{
  await until(async()=>(await rpc('daemon.health')).ok,'brain ready');
  const before=await ok('daemon.health');assert.equal(before.split,true);
- const start=await ok('start_session',{uid:'ts-fade-1',label:'fake '+engine,session_type:engine,model,effort:'high',argv:[process.env.CM_AGY_PYTHON,path.join(root,'tests/fixtures/input-restart/fake-pty-agent.py'),records],working_dir:work,worktree_path:work,workspace_id:'ws-fake'});
+ const start=await ok('start_session',{uid:'ts-fade-1',label:'fake '+engine,session_type:unreceipted?'bash':engine,...(unreceipted?{}:{model,effort:'high'}),argv:[process.env.CM_AGY_PYTHON,path.join(root,'tests/fixtures/input-restart/fake-pty-agent.py'),records],working_dir:work,worktree_path:work,workspace_id:'ws-fake'});
  await until(()=>fs.existsSync(records+'.pid'),'fake PTY ready');
  const pid=Number(fs.readFileSync(records+'.pid','utf8'));
  if(mode==='queued'){const key=await ok('send_key',{session_uids:'ts-fade-1',key:'left'});assert.equal(key.sent,1);}
  const note=mode==='mid'?'SPLIT-MID-SUBMISSION-NOTE':'PLAIN-QUEUED-NOTE', t0=Date.now();
+ if(unreceipted){
+   const input=await rpc('send_input',{session_uid:'ts-fade-1',text:note});assert.equal(input.ok,false,JSON.stringify(input));
+   await until(()=>fs.existsSync(path.join(ev,'body-written')),'unreceipted write held',10);
+   const live=await ok('daemon.health');assert.ok(live.restart_writer.state.active.some(w=>w.uid==='ts-fade-1'&&w.kind==='pty_job'&&w.delivery_id===null),JSON.stringify(live.restart_writer));
+   const first=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY});assert.equal(first.accepted,true);
+   const timeout=await until(async()=>{const h=await ok('daemon.health');return !h.restarting&&h.restart_writer.state.last_timeout.some(w=>w.uid==='ts-fade-1'&&w.kind==='pty_job')&&h;},'unreceipted writer freeze refused',35);
+   const forced=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY,force:true});assert.equal(forced.accepted,true);
+   const next=await until(async()=>{const r=await rpc('daemon.health');return r.ok&&r.result.holder_epoch===before.holder_epoch+1&&r.result;},'forced new brain',60);
+   const report=next.restart_writer.last_forced;assert.ok(report.writers.some(w=>w.uid==='ts-fade-1'&&w.kind==='pty_job'&&w.delivery_id===null&&w.path),JSON.stringify(report));
+   assert.ok(forced.writers_at_acceptance.some(w=>w.uid==='ts-fade-1'&&w.kind==='pty_job'));
+   fs.writeFileSync(path.join(ev,'unreceipted-force.json'),JSON.stringify({input,first,timeout,forced,next,holder:holder.pid,fake_pid:pid},null,2));
+   console.log('PASS unreceipted late PTY job blocks normal freeze; force reports and crosses it');return;
+ }
  let accepted;
  if(crash){
    const out=fs.openSync(path.join(ev,'sender.log'),'w');
@@ -78,9 +92,13 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
  if(mode==='mid'&&!forceTest&&!forceInside)fs.writeFileSync(path.join(ev,'release'),'continue');
  const h=control?before:await until(async()=>{const r=await rpc('daemon.health');return r.ok&&r.result.holder_epoch===before.holder_epoch+1&&r.result;},'new brain',90);
  if(!control){assert.notEqual(h.brain_pid,before.brain_pid);process.kill(holder.pid,0);process.kill(pid,0);}
- const initial={old_brain:before.brain_pid,new_brain:h.brain_pid,holder:holder.pid,fake_pid:pid,start,accepted,restart,duringRestart,timeoutHealth,forceRestart,times:{send_started:t0,send_accepted:t1,restart_accepted:t2,body_written:mode==='mid'?bodyAt:null},uid:'ts-fade-1',note,engine,mode};
+ const initial={writerForceReport:h.restart_writer?.last_forced,old_brain:before.brain_pid,new_brain:h.brain_pid,holder:holder.pid,fake_pid:pid,start,accepted,restart,duringRestart,timeoutHealth,forceRestart,times:{send_started:t0,send_accepted:t1,restart_accepted:t2,body_written:mode==='mid'?bodyAt:null},uid:'ts-fade-1',note,engine,mode};
  fs.writeFileSync(path.join(ev,'plain-receipt.json'),JSON.stringify(initial,null,2));
  if(forceTest||forceInside){
+   if(forceInside) {
+     assert.ok(h.restart_writer.last_forced?.writers.some(w=>w.uid==='ts-fade-1' && w.delivery_id===accepted.delivery_id && w.path && w.kind && Number.isFinite(w.age_ms)),JSON.stringify(h.restart_writer));
+     assert.ok(forceRestart.writers_at_acceptance.some(w=>w.uid==='ts-fade-1' && w.delivery_id===accepted.delivery_id),JSON.stringify(forceRestart));
+   }
    const receipt=await ok('session.input_receipt',{session_uid:'ts-fade-1',delivery_id:accepted.delivery_id});
    assert.equal(receipt.status,'uncertain');
    assert.equal(fs.existsSync(records),false,'forced restart must not submit or replay body');

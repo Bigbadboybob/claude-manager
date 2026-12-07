@@ -8,8 +8,11 @@
 //! explicit inspected operator action resolves uncertainty. A pending token
 //! AND the separate BoundedWriter job registry fence resolution: the latter
 //! outlives a timed-out caller until the actual write thread stops. A per-root,
-//! per-session lock serializes creation, completion, resolution and pruning;
-//! completion is fsynced before the unresolved file is removed. Pruning never
+//! per-session lock serializes creation, completion, resolution and pruning.
+//! Completion is fsynced before the unresolved file is removed. The writer
+//! gate independently registers every PTY job until actual worker exit. Forced
+//! restart snapshots active units and jobs under the gate mutex; unreceipted
+//! writes crossed by force may be lost. Pruning never
 //! touches unresolved evidence. Readers prefer completion if both files exist;
 //! paged unresolved scans are bounded and weakly consistent under mutations.
 //! DaemonState is not held while filesystem reads, scans or pruning run.

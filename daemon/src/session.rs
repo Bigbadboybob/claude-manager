@@ -3147,7 +3147,7 @@ impl InputHandle {
     /// deadlock the exec sequence's post-freeze state-lock holds),
     /// not just for RPC latency.
     pub fn write_and_stamp(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let _permit = crate::writer_gate::write_permit();
+        let _permit = crate::writer_gate::write_permit_for(self.session_uid.as_deref(), "write_and_stamp");
         let gate = self.session_uid.as_deref().filter(|uid| !crate::continuous::retirement::input_unit_active(uid))
             .map(crate::continuous::retirement::gate);
         let _fence = gate.as_ref().map(|g| g.read().unwrap_or_else(|p| p.into_inner()));
@@ -3166,7 +3166,7 @@ impl InputHandle {
     /// but it records operator activity for fresh-recovery proof because it
     /// can affect the terminal or submit a command.
     pub fn write_key(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let _permit = crate::writer_gate::write_permit();
+        let _permit = crate::writer_gate::write_permit_for(self.session_uid.as_deref(), "write_key");
         let gate = self.session_uid.as_deref().map(crate::continuous::retirement::gate);
         let _fence = gate.as_ref().map(|g| g.read().unwrap_or_else(|p| p.into_inner()));
         if let Some(uid) = &self.session_uid { crate::continuous::retirement::ensure_open(uid)?; }
@@ -3189,7 +3189,7 @@ impl InputHandle {
     /// new output since the caller matched the menu.
     pub(crate) fn write_limit_menu_escape(&self, bytes: &[u8], quiet: std::time::Duration,
         screen_unchanged: impl FnOnce() -> bool) -> std::io::Result<bool> {
-        let _permit = crate::writer_gate::write_permit();
+        let _permit = crate::writer_gate::write_permit_for(self.session_uid.as_deref(), "write_limit_menu_escape");
         let gate = self.session_uid.as_deref().map(crate::continuous::retirement::gate);
         let _fence = match gate.as_ref().map(|g| g.try_read()) {
             Some(Ok(guard)) => Some(guard),
@@ -3212,7 +3212,7 @@ impl InputHandle {
     /// Check under the same writer lock used to stamp human input, closing
     /// the race between checking operator activity and writing the retry.
     pub(crate) fn write_recovery_enter(&self, bytes: &[u8], since: Instant) -> std::io::Result<bool> {
-        let _permit = crate::writer_gate::write_permit();
+        let _permit = crate::writer_gate::write_permit_for(self.session_uid.as_deref(), "write_recovery_enter");
         let gate = self.session_uid.as_deref().map(crate::continuous::retirement::gate);
         let _fence = gate.as_ref().map(|g| g.read().unwrap_or_else(|p| p.into_inner()));
         if let Some(uid) = &self.session_uid { crate::continuous::retirement::ensure_open(uid)?; }
@@ -3231,7 +3231,7 @@ impl InputHandle {
     /// CM's own channel onboarding only. Any operator input since process
     /// creation cancels automation, including input racing the screen check.
     pub(crate) fn write_startup_confirmation(&self, bytes: &[u8]) -> std::io::Result<bool> {
-        let _permit = crate::writer_gate::write_permit();
+        let _permit = crate::writer_gate::write_permit_for(self.session_uid.as_deref(), "write_startup_confirmation");
         let gate = self.session_uid.as_deref().map(crate::continuous::retirement::gate);
         let _fence = gate.as_ref().map(|g| g.read().unwrap_or_else(|p| p.into_inner()));
         if let Some(uid) = &self.session_uid { crate::continuous::retirement::ensure_open(uid)?; }
@@ -3265,7 +3265,7 @@ impl InputHandle {
         before_write: impl FnOnce() -> std::io::Result<bool>,
     ) -> std::io::Result<crate::codex_recovery::ForkWriteOutcome> {
         use crate::codex_recovery::{CancelCause, ForkWriteOutcome::{Cancelled, Submitted}};
-        let _unit = crate::writer_gate::unit_permit();
+        let _unit = crate::writer_gate::unit_permit_for(self.session_uid.as_deref(), "write_codex_recovery_fork");
         let gate = self.session_uid.as_deref().map(crate::continuous::retirement::gate);
         let _fence = gate.as_ref().map(|g| g.read().unwrap_or_else(|p| p.into_inner()));
         if let Some(uid) = &self.session_uid { crate::continuous::retirement::ensure_open(uid)?; }
@@ -3329,7 +3329,7 @@ impl InputHandle {
         screen_unchanged: impl FnOnce() -> bool,
         gap_safe: impl FnOnce() -> std::io::Result<bool>,
     ) -> std::io::Result<bool> {
-        let _unit = crate::writer_gate::unit_permit();
+        let _unit = crate::writer_gate::unit_permit_for(self.session_uid.as_deref(), "write_claude_limit_resume");
         let gate = self.session_uid.as_deref().map(crate::continuous::retirement::gate);
         let _fence = gate.as_ref().map(|g| g.read().unwrap_or_else(|p| p.into_inner()));
         if let Some(uid) = &self.session_uid { crate::continuous::retirement::ensure_open(uid)?; }
@@ -3387,7 +3387,7 @@ impl InputHandle {
         background: &crate::agent_state::Background,
         publish: impl FnOnce() -> std::io::Result<bool>,
     ) -> std::io::Result<bool> {
-        let _unit = crate::writer_gate::unit_permit();
+        let _unit = crate::writer_gate::unit_permit_for(self.session_uid.as_deref(), "admit_claude_limit_notice");
         let gate = self.session_uid.as_deref().map(crate::continuous::retirement::gate);
         let _fence = gate.as_ref().map(|g| g.read().unwrap_or_else(|p| p.into_inner()));
         if let Some(uid) = &self.session_uid { crate::continuous::retirement::ensure_open(uid)?; }
@@ -3466,7 +3466,7 @@ impl InputHandle {
     /// a submit key stamps `last_input_at`: drafts and navigation must
     /// preserve semantic idle and the agent's done report.
     pub fn write_and_stamp_operator(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let _permit = crate::writer_gate::write_permit();
+        let _permit = crate::writer_gate::write_permit_for(self.session_uid.as_deref(), "write_and_stamp_operator");
         // Terminal protocol replies/navigation must still flow while recovery
         // is fenced. Bytes that can alter the composer take the same UID gate
         // as agent delivery and are refused during/after an ambiguous effect.

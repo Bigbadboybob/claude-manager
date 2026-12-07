@@ -28,8 +28,9 @@
 //! and a delivery that wrote its prompt body but not its deferred
 //! Enter leaves the prompt frozen unsubmitted in the composer —
 //! corrupted terminal input no rehydrate can repair (R10). The
-//! design's decision was quiescence over journaling: PTY writes are
-//! not idempotent, so they must be *fenced*, not replayed.
+//! PTY writes are not idempotent. Normal restarts fence them; accepted
+//! agent input has a durable receipt so an interrupted delivery is exposed
+//! as uncertain and is never automatically replayed.
 //!
 //! ## The unit model
 //!
@@ -58,9 +59,8 @@
 //! units check [`pause_requested`] at each step boundary and finish
 //! PROMPTLY — after the body, prefer completing the Enter on a short
 //! floor over parking mid-prompt; after the Enter, skip the
-//! best-effort verify windows. The documented trade: **a quiesce may
-//! wait up to one in-progress delivery step (~3s worst case), never
-//! tear a unit.**
+//! best-effort verify windows. A timed-out underlying PTY worker remains
+//! registered even after its caller returns, until the worker exits.
 //!
 //! ## The freeze protocol (what [`perform_reexec`] does)
 //!
@@ -73,23 +73,24 @@
 //!    released, bounded by a caller timeout — a wedged `write_all`
 //!    (a child that stopped draining its stdin fills the ~64KiB
 //!    kernel input buffer and blocks the writer indefinitely) must
-//!    ABORT the restart with `restart_busy`, never hang it. The
+//!    ABORT an ordinary restart with `restart_busy`, never hang it. An
+//!    explicit forced restart may cross any active writer after the timeout;
+//!    receipted input stays uncertain and unreceipted bytes may be lost.
+//!    The force snapshot is persisted and exposed by daemon health. The
 //!    freeze takes `&PauseGuard` by parameter: polling `try_write`
 //!    does not queue as a writer, so WITHOUT the door a steady stream
 //!    of fresh permits could starve the poll forever.
 //!
-//! While the freeze lives, **no thread is between the first and last
-//! byte of any delivery unit**: every unit either fully landed or
-//! never started. [`write_permit`]/[`unit_permit`] callers arriving
+//! While an ordinary freeze lives, no registered job or delivery unit is
+//! active. A timed-out caller does not imply its worker has stopped.
+//! [`write_permit`]/[`unit_permit`] callers arriving
 //! under the freeze park (door or read-acquisition) and either
 //! proceed after an abort or die with the old image at exec —
 //! never-started, never torn. Whether a never-started delivery is
 //! retried is its caller's contract: workflow activations re-drive
 //! from the durable `PendingActivation.phase` record (the poller
 //! re-drives them post-swap), while plain `send_input` auto-prompts
-//! and continuous fires lean on their existing monitor/notify
-//! timeout handling — the gate deliberately does NOT invent a
-//! redelivery journal (PTY writes are not idempotent).
+//! and continuous fires use their own receipt and monitor handling; the gate never replays prompt bytes.
 //!
 //! ## Lock ordering / deadlock-freedom
 //!
@@ -124,11 +125,8 @@
 //! - manifest.watch / attach-stream *outbound* frames — daemon→client
 //!   socket writes, not PTY input; connections drop at exec by
 //!   contract.
-//! - The workflow drainer's *between*-write windows (body persisted
-//!   as `BodySent`, Enter deadline pending): covered by the durable
-//!   phase record, not by holding a permit across poller ticks —
-//!   pinned by `finalize::tests::restart_at_body_sent_resumes_without_duplicate_body`
-//!   and `activation_cut_before_first_byte_redrives_body_from_persisted_phase`.
+//! - Workflow activation replay across a crash between a PTY write and
+//!   phase persistence is a separate known issue, outside this gate change.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -145,67 +143,100 @@ static GATE: RwLock<()> = RwLock::new(());
 /// freeze's `try_write` poll cannot be starved by fresh permits.
 /// `usize` because tests (and, defensively, overlapping restart
 /// attempts) may nest pause requests.
-struct DoorState { pauses: usize, next: u64, active: HashMap<u64, Option<String>>, last_timeout: Option<(usize, usize)> }
-static DOOR: std::sync::LazyLock<Mutex<DoorState>> = std::sync::LazyLock::new(|| Mutex::new(DoorState { pauses: 0, next: 0, active: HashMap::new(), last_timeout: None }));
+#[derive(Clone)]
+struct WriterInfo { uid: Option<String>, path: String, kind: String, receipt: Option<String>, started: Instant }
+impl WriterInfo {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({"uid":self.uid,"path":self.path,"kind":self.kind,"delivery_id":self.receipt,"age_ms":self.started.elapsed().as_millis() as u64})
+    }
+}
+struct DoorState { pauses: usize, force_sealed: bool, next: u64, active: HashMap<u64, WriterInfo>, last_timeout: Vec<WriterInfo> }
+static DOOR: std::sync::LazyLock<Mutex<DoorState>> = std::sync::LazyLock::new(|| Mutex::new(DoorState { pauses: 0, force_sealed: false, next: 0, active: HashMap::new(), last_timeout: Vec::new() }));
 static DOOR_CV: Condvar = Condvar::new();
 
 thread_local! {
-    /// Depth of unit permits held by THIS thread. Nested
-    /// [`write_permit`] calls inside a held unit are no-ops — the
-    /// unit's own read guard already covers them, and a second
-    /// `GATE.read()` on the same thread could deadlock against a
-    /// queued writer on a write-preferring rwlock.
     static UNIT_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static RECEIPT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static WRITE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static RECEIPT: RefCell<Option<(String, Option<String>, String)>> = const { RefCell::new(None) };
+    static ACTIVE_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
 }
-
-/// Attribute every PTY write on this thread to a receipt already persisted
-/// before its delivery worker was spawned.
-pub(crate) struct ReceiptScope(Option<String>);
-pub(crate) fn receipt_scope(id: &str) -> ReceiptScope {
-    ReceiptScope(RECEIPT.with(|slot| slot.replace(Some(id.to_owned()))))
+/// A delivery worker sets this only after its receipt is durably created.
+pub(crate) struct ReceiptScope(Option<(String, Option<String>, String)>);
+pub(crate) fn receipt_scope(uid: &str, id: &str, path: &str) -> ReceiptScope {
+    ReceiptScope(RECEIPT.with(|slot| slot.replace(Some((uid.to_owned(), Some(id.to_owned()), path.to_owned())))))
 }
-pub(crate) fn current_receipt() -> Option<String> { RECEIPT.with(|slot| slot.borrow().clone()) }
+pub(crate) fn writer_scope(uid: &str, path: &str) -> ReceiptScope {
+    ReceiptScope(RECEIPT.with(|slot| slot.replace(Some((uid.to_owned(), None, path.to_owned())))))
+}
+pub(crate) fn current_receipt() -> Option<String> { RECEIPT.with(|slot| slot.borrow().as_ref().and_then(|x| x.1.clone())) }
 impl Drop for ReceiptScope {
     fn drop(&mut self) { RECEIPT.with(|slot| { slot.replace(self.0.take()); }); }
 }
-
-fn door_paused() -> bool {
-    DOOR.lock().unwrap_or_else(|p| p.into_inner()).pauses > 0
+fn info(uid: Option<&str>, path: &str, kind: &str) -> WriterInfo {
+    let context = RECEIPT.with(|slot| slot.borrow().clone());
+    WriterInfo { uid: uid.map(str::to_owned).or_else(|| context.as_ref().map(|x|x.0.clone())),
+        path: context.as_ref().map(|x| x.2.clone()).unwrap_or_else(|| path.to_owned()),
+        kind: kind.to_owned(), receipt: context.and_then(|x|x.1), started: Instant::now() }
 }
-
-/// Block while a pause is in effect. Leaf lock: released before any
-/// other acquisition. A thread parked here has written NOTHING of its
-/// unit — on abort it proceeds and delivers; at exec it dies with the
-/// old image (never-started, the caller's retry contract applies).
-fn await_door() -> u64 {
-    let mut n = DOOR.lock().unwrap_or_else(|p| p.into_inner());
-    while n.pauses > 0 {
-        n = DOOR_CV.wait(n).unwrap_or_else(|p| p.into_inner());
-    }
-    n.next = n.next.wrapping_add(1);
-    let id = n.next;
-    n.active.insert(id, RECEIPT.with(|slot| slot.borrow().clone()));
-    id
+fn insert(state: &mut DoorState, writer: WriterInfo) -> u64 {
+    state.next = state.next.wrapping_add(1); let id = state.next; state.active.insert(id, writer); id
+}
+fn door_paused() -> bool { DOOR.lock().unwrap_or_else(|p| p.into_inner()).pauses > 0 }
+fn await_door(uid: Option<&str>, path: &str, kind: &str) -> u64 {
+    let mut state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    while state.pauses > 0 { state = DOOR_CV.wait(state).unwrap_or_else(|p| p.into_inner()); }
+    insert(&mut state, info(uid, path, kind))
 }
 fn leave_door(id: Option<u64>) {
     if let Some(id) = id { DOOR.lock().unwrap_or_else(|p| p.into_inner()).active.remove(&id); }
 }
-/// Called only while a pause guard closes the door. An untracked attach or
-/// workflow writer cannot be torn safely and therefore prevents force.
-pub(crate) fn force_has_only_receipted_writers() -> bool {
+/// Registered before a job is queued and removed only after the actual
+/// BoundedWriter thread exits write_all, even when its caller times out.
+pub(crate) fn begin_job(uid: &str) -> u64 {
+    let path = ACTIVE_PATH.with(|slot| slot.borrow().clone()).unwrap_or_else(|| std::thread::current().name().unwrap_or("unknown-input-path").to_owned());
+    let mut state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    let has_permit = UNIT_DEPTH.with(|d| d.get()) > 0 || WRITE_DEPTH.with(|d| d.get()) > 0;
+    while state.force_sealed || (state.pauses > 0 && !has_permit) {
+        state = DOOR_CV.wait(state).unwrap_or_else(|p| p.into_inner());
+    }
+    insert(&mut state, info(Some(uid), &path, "pty_job"))
+}
+pub(crate) fn finish_job(id: u64) { leave_door(Some(id)); }
+pub(crate) fn active_writers() -> Vec<serde_json::Value> {
     let state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
-    state.pauses > 0 && !state.active.is_empty() && state.active.values().all(Option::is_some)
+    state.active.values().map(WriterInfo::json).collect()
+}
+/// The pause is held: atomically stop even existing units from starting a new
+/// job and snapshot every writer crossed by force. Drop of the pause reopens
+/// the door if persistence or a later restart stage aborts.
+pub(crate) fn seal_for_force() -> Vec<serde_json::Value> {
+    let mut state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    state.force_sealed = true;
+    state.active.values().map(WriterInfo::json).collect()
+}
+pub(crate) fn persist_force_report(state: &std::sync::Arc<Mutex<crate::state::DaemonState>>) -> std::io::Result<Vec<serde_json::Value>> {
+    let writers = seal_for_force();
+    let root = state.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+    let report = serde_json::json!({"writers":writers,"forced_at":crate::messaging::now()});
+    crate::messaging::atomic_replace(&root.join("restart-writer-report.json"), &report)?;
+    for writer in &writers { eprintln!("cm-daemon: force crossing writer uid={} path={} kind={} age_ms={}", writer["uid"], writer["path"], writer["kind"], writer["age_ms"]); }
+    Ok(writers)
+}
+pub(crate) fn last_force_report(root: &std::path::Path) -> Option<serde_json::Value> {
+    let path = root.join("restart-writer-report.json");
+    let data = std::fs::read(path).ok()?;
+    if data.len() > 1024 * 1024 { return None; }
+    serde_json::from_slice(&data).ok()
 }
 pub(crate) fn note_timeout() {
     let mut state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
-    state.last_timeout = Some((state.active.len(), state.active.values().filter(|v| v.is_none()).count()));
+    state.last_timeout = state.active.values().cloned().collect();
 }
-pub(crate) fn clear_timeout() { DOOR.lock().unwrap_or_else(|p| p.into_inner()).last_timeout = None; }
+pub(crate) fn clear_timeout() { DOOR.lock().unwrap_or_else(|p| p.into_inner()).last_timeout.clear(); }
 pub(crate) fn health() -> serde_json::Value {
     let state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
-    serde_json::json!({"active":state.active.len(), "unreceipted":state.active.values().filter(|v|v.is_none()).count(),
-        "last_timeout":state.last_timeout.map(|(active,unreceipted)|serde_json::json!({"active":active,"unreceipted":unreceipted}))})
+    serde_json::json!({"active":state.active.values().map(WriterInfo::json).collect::<Vec<_>>(),
+        "last_timeout":state.last_timeout.iter().map(WriterInfo::json).collect::<Vec<_>>()})
 }
 
 fn read_gate() -> RwLockReadGuard<'static, ()> {
@@ -248,6 +279,7 @@ impl Drop for PauseGuard {
         let mut n = DOOR.lock().unwrap_or_else(|p| p.into_inner());
         n.pauses = n.pauses.saturating_sub(1);
         if n.pauses == 0 {
+            n.force_sealed = false;
             DOOR_CV.notify_all();
         }
     }
@@ -259,6 +291,7 @@ impl Drop for PauseGuard {
 pub struct WritePermit {
     _guard: Option<RwLockReadGuard<'static, ()>>,
     registration: Option<u64>,
+    previous_path: Option<String>,
 }
 
 /// Acquire a single-write permit. Parks at the door while a pause is
@@ -266,17 +299,30 @@ pub struct WritePermit {
 /// the point — the write waits out the handoff window, then either
 /// proceeds post-abort or dies with the old image at exec).
 pub fn write_permit() -> WritePermit {
+    write_permit_for(None, "single_write")
+}
+pub(crate) fn write_permit_for(uid: Option<&str>, path: &str) -> WritePermit {
     if UNIT_DEPTH.with(|d| d.get()) > 0 {
-        return WritePermit { _guard: None, registration: None };
+        return WritePermit { _guard: None, registration: None, previous_path: None };
     }
-    let registration = await_door();
+    let registration = await_door(uid, path, "permit");
+    let guard = read_gate();
+    WRITE_DEPTH.with(|d| d.set(d.get() + 1));
+    let previous_path = ACTIVE_PATH.with(|slot| slot.replace(Some(path.to_owned())));
     WritePermit {
-        _guard: Some(read_gate()),
+        _guard: Some(guard),
         registration: Some(registration),
+        previous_path,
     }
 }
 impl Drop for WritePermit {
-    fn drop(&mut self) { drop(self._guard.take()); leave_door(self.registration.take()); }
+    fn drop(&mut self) {
+        if self.registration.is_some() {
+            WRITE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            ACTIVE_PATH.with(|slot| { slot.replace(self.previous_path.take()); });
+        }
+        drop(self._guard.take()); leave_door(self.registration.take());
+    }
 }
 
 /// Shared permit for one MULTI-WRITE delivery unit (body → gap →
@@ -285,6 +331,7 @@ impl Drop for WritePermit {
 pub struct WriterUnitPermit {
     _guard: Option<RwLockReadGuard<'static, ()>>,
     registration: Option<u64>,
+    previous_path: Option<String>,
 }
 
 /// Acquire a delivery-unit permit. Same door/freeze semantics as
@@ -295,22 +342,28 @@ pub struct WriterUnitPermit {
 /// boundary and finish the unit promptly under a pause — never park
 /// between the first and last byte (see `deliver_agent_body`).
 pub fn unit_permit() -> WriterUnitPermit {
+    unit_permit_for(None, "delivery_unit")
+}
+pub(crate) fn unit_permit_for(uid: Option<&str>, path: &str) -> WriterUnitPermit {
     if UNIT_DEPTH.with(|d| d.get()) > 0 {
         UNIT_DEPTH.with(|d| d.set(d.get() + 1));
-        return WriterUnitPermit { _guard: None, registration: None };
+        return WriterUnitPermit { _guard: None, registration: None, previous_path: None };
     }
-    let registration = await_door();
+    let registration = await_door(uid, path, "unit");
     let guard = read_gate();
     UNIT_DEPTH.with(|d| d.set(d.get() + 1));
+    let previous_path = ACTIVE_PATH.with(|slot| slot.replace(Some(path.to_owned())));
     WriterUnitPermit {
         _guard: Some(guard),
         registration: Some(registration),
+        previous_path,
     }
 }
 
 impl Drop for WriterUnitPermit {
     fn drop(&mut self) {
         UNIT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if self.registration.is_some() { ACTIVE_PATH.with(|slot| { slot.replace(self.previous_path.take()); }); }
         drop(self._guard.take());
         leave_door(self.registration.take());
     }
@@ -378,11 +431,18 @@ pub fn freeze(
     let start = Instant::now();
     loop {
         match GATE.try_write() {
-            Ok(g) => return Ok(WriterFreeze { _guard: g }),
+            Ok(g) => {
+                if DOOR.lock().unwrap_or_else(|p| p.into_inner()).active.is_empty() {
+                    return Ok(WriterFreeze { _guard: g });
+                }
+                drop(g);
+            },
             Err(TryLockError::Poisoned(p)) => {
-                return Ok(WriterFreeze {
-                    _guard: p.into_inner(),
-                })
+                let g = p.into_inner();
+                if DOOR.lock().unwrap_or_else(|p| p.into_inner()).active.is_empty() {
+                    return Ok(WriterFreeze { _guard: g });
+                }
+                drop(g);
             }
             Err(TryLockError::WouldBlock) => {}
         }
@@ -405,20 +465,23 @@ mod tests {
     }
 
     #[test]
-    fn forced_bypass_requires_every_active_writer_to_have_a_receipt() {
+    fn forced_snapshot_reports_receipted_and_unreceipted_units() {
         let _serial = serial();
         for tracked in [false, true] {
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
-                let _scope = tracked.then(|| receipt_scope("durable-fixture"));
-                let _unit = unit_permit();
+                let _scope = tracked.then(|| receipt_scope("ts-fixture", "durable-fixture", "send_input"));
+                let _unit = unit_permit_for(Some("ts-fixture"), "attach_input");
                 ready_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
             });
             ready_rx.recv().unwrap();
             let pause = request_pause();
-            assert_eq!(force_has_only_receipted_writers(), tracked);
+            let writers = seal_for_force();
+            let entry = writers.iter().find(|w| w["uid"] == "ts-fixture").unwrap();
+            assert_eq!(entry["kind"], "unit");
+            assert_eq!(entry["delivery_id"].is_string(), tracked);
             release_tx.send(()).unwrap();
             worker.join().unwrap();
             drop(pause);
