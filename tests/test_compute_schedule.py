@@ -104,9 +104,9 @@ def _backoffs(deliver_side_effect, rounds=4):
                 raise asyncio.CancelledError
         with patch.object(api.asyncpg, 'connect', return_value=conn), \
                 patch.object(api.asyncio, 'sleep', side_effect=sleep), \
-                patch.object(api, 'deliver_pending', new_callable=AsyncMock, side_effect=deliver_side_effect):
-            with pytest.raises(asyncio.CancelledError):
-                await api.publish_schedule('test-dsn')
+                patch.object(api, 'deliver_pending', new_callable=AsyncMock, side_effect=deliver_side_effect), \
+                pytest.raises(asyncio.CancelledError):
+            await api.publish_schedule('test-dsn')
         return sleeps
     return asyncio.run(run())
 
