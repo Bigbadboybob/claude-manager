@@ -1,4 +1,4 @@
-//! Bounded same-pane recovery for lost Codex continuations and capacity refusals.
+//! Same-pane recovery for lost Codex continuations and capacity refusals.
 //! The daemon is the sole owner (no viewer is required). Persist the attempt
 //! BEFORE typing native /fork; an uncertain write is never replayed on restart.
 use crate::agent_state::{AgentState, Source, State, TurnStatus};
@@ -31,13 +31,14 @@ impl Default for Config {
 }
 
 impl Config {
-    // Owner's three-attempt ceiling cannot be raised by configuration.
+    // The configured threshold selects the last downgrade opportunity.
     fn limit(&self) -> u32 { self.max_attempts.clamp(1, 3) }
 }
 
 const FORK_BIND_SECS: f64 = 30.0;
 const CAPACITY_FAILURE_WINDOW_SECS: f64 = 1800.0;
 const CAPACITY_FAILURES_FOR_DOWNGRADE: usize = 2;
+const PERSISTENT_RETRY_SECS: u64 = 600;
 const MAX_CANCELS_PER_FAILURE: u32 = 3;
 
 /// Every cancellation is proof that no PTY bytes were written. I/O errors
@@ -80,7 +81,6 @@ pub(crate) enum ForkWriteOutcome {
 pub(crate) struct PendingRecovery {
     until: f64,
     attempt: u32,
-    limit: u32,
     turn_seq: u64,
     failure_at: Option<f64>,
     transcript: String,
@@ -98,7 +98,7 @@ impl PendingRecovery {
         {
             agent.detail.recovery_pending_until = Some(self.until);
             agent.detail.recovery_attempt = Some(self.attempt);
-            agent.detail.recovery_max_attempts = Some(self.limit);
+            agent.detail.recovery_max_attempts = None;
         }
     }
 }
@@ -278,8 +278,9 @@ fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
     match std::fs::read(path) {
         Ok(bytes) => {
             let mut receipt: Receipt = serde_json::from_slice(&bytes)?;
-            if !matches!(receipt.version, 1..=6) || !receipt.claimed_at.is_finite()
-                || receipt.attempts > 3 || (receipt.attempts == 0 && receipt.version < 6)
+            if !matches!(receipt.version, 1..=7) || !receipt.claimed_at.is_finite()
+                || (receipt.attempts > 3 && (receipt.version < 7 || receipt.reason != Reason::Capacity))
+                || (receipt.attempts == 0 && receipt.version < 6)
                 || receipt.failure_at.is_some_and(|at| !at.is_finite())
                 || receipt.stopped_at.is_some_and(|at| !at.is_finite())
                 || receipt.capacity_failures.iter().any(|f| !f.failure_at.is_finite())
@@ -394,9 +395,14 @@ fn later_failure(agent: &AgentState, receipt: &Receipt) -> bool {
 }
 
 fn attempt_due(agent: &AgentState, config: &Config, attempts: u32, now: f64) -> bool {
-    attempts < config.limit() && agent.last_turn.ended_at
+    agent.last_turn.ended_at
         .filter(|at| at.is_finite())
-        .is_some_and(|at| now >= at + config.backoff_secs[attempts.min(2) as usize] as f64)
+        .is_some_and(|at| now >= at + retry_delay(config, attempts))
+}
+
+fn retry_delay(config: &Config, attempts: u32) -> f64 {
+    if attempts >= 3 { PERSISTENT_RETRY_SECS as f64 }
+    else { config.backoff_secs[attempts as usize] as f64 }
 }
 
 fn same_failure(target: &Target, receipt: &Receipt) -> bool {
@@ -415,7 +421,7 @@ fn cancel_retry_at(receipt: &Receipt, config: &Config) -> Option<f64> {
 
 fn pending_until(target: &Target, until: f64, attempt: u32) {
     target.input.set_codex_recovery_pending(Some(PendingRecovery {
-        until, attempt, limit:target.config.limit(), turn_seq:target.agent.turn_seq,
+        until, attempt, turn_seq:target.agent.turn_seq,
         failure_at:target.agent.last_turn.ended_at,
         transcript:target.transcript.clone(),
     }));
@@ -600,7 +606,7 @@ fn mark_same_model_fork_verified(receipt: &mut Receipt, transcript: &str) -> boo
     false
 }
 
-fn model_notice(receipt: &Receipt, limit: u32) -> String {
+fn model_notice(receipt: &Receipt, _limit: u32) -> String {
     let current = receipt.current_model.as_deref().unwrap_or("unknown");
     let starting = receipt.starting_model.as_deref().unwrap_or("unknown");
     let change = receipt.model_changes.last().filter(|c|
@@ -625,9 +631,9 @@ fn model_notice(receipt: &Receipt, limit: u32) -> String {
     let times = if times.is_empty() { "none" } else { times.as_str() };
     let reset = if receipt.capacity_window_reset { " Window cleared after the confirmed downgrade." } else { "" };
     let final_attempt = if receipt.capacity_final_attempt_downgrade {
-        " Final attempt requested an eligible downgrade because an earlier verified same-model fork in this episode failed."
+        " Initial downgrade threshold requested an eligible downgrade because an earlier verified same-model fork in this episode failed."
     } else { "" };
-    format!(" Capacity recovery attempt {}/{}: {outcome} (started on {starting}). Window: {} earlier verified same-model capacity forks in the {:.0}s before this failure; rolling threshold {} (failure times: {times}).{reset}{final_attempt} Confirmed model changes persist; no automatic restoration.",receipt.attempts,limit,
+    format!(" Capacity recovery attempt {} (persistent): {outcome} (started on {starting}). Window: {} earlier verified same-model capacity forks in the {:.0}s before this failure; rolling threshold {} (failure times: {times}).{reset}{final_attempt} Confirmed model changes persist; no automatic restoration.",receipt.attempts,
         receipt.capacity_window_counted_failures.len(),CAPACITY_FAILURE_WINDOW_SECS,CAPACITY_FAILURES_FOR_DOWNGRADE)
 }
 
@@ -728,7 +734,7 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
                     return Ok(());
                 };
                 if now < until {
-                    if receipt.reason == Reason::Capacity { pending_until(&target, until, receipt.attempts + 1); }
+                    if receipt.reason == Reason::Capacity { pending_until(&target, until, receipt.attempts.saturating_add(1)); }
                     return Ok(());
                 }
                 // The model override can be armed before a later screen/state
@@ -763,7 +769,8 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
                     || !later_failure(&target.agent, &receipt) { return Ok(()); }
                 // The third fork itself isn't failure: wait for a later failed
                 // turn (of any error kind), or the unbound timeout above.
-                if receipt.reason == Reason::Capacity && receipt.attempts >= target.config.limit() {
+                if receipt.reason == Reason::Capacity && receipt.attempts >= target.config.limit()
+                    && !matches!(target.agent.detail.error_kind.as_deref(), Some("serverOverloaded" | "other")) {
                     receipt.error_kind = target.agent.detail.error_kind.clone();
                     stop_and_alert(&target, &mut receipt, "attempt budget exhausted; the session errored again")?;
                     return Ok(());
@@ -789,11 +796,10 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         let scanned = SCANNED.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
         if let Some((_, capacity)) = scanned.get(&target.uid).filter(|(cached, _)| cached == &key
             && previous.as_ref().is_none_or(|r| r.phase != "cancelled_input_or_state_changed")) {
-            if !capacity || (attempts < target.config.limit()
-                && !attempt_due(&target.agent, &target.config, attempts, now)) {
+            if !capacity || !attempt_due(&target.agent, &target.config, attempts, now) {
                 if *capacity {
                     if let Some(at) = target.agent.last_turn.ended_at {
-                        pending_until(&target, at + target.config.backoff_secs[attempts.min(2) as usize] as f64, attempts + 1);
+                        pending_until(&target, at + retry_delay(&target.config, attempts), attempts.saturating_add(1));
                     }
                 }
                 return Ok(());
@@ -810,6 +816,14 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
     screen.feed(&snapshot.bytes, Instant::now());
     let mode = keyboard.or_else(|| screen.composer_ready().then(|| screen.term_mode()));
     let cause = reason(&target.agent, &screen.visible_text());
+    if previous.as_ref().is_some_and(|r| r.reason == Reason::Capacity && attempts >= target.config.limit())
+        && cause != Some(Reason::Capacity)
+    {
+        let mut receipt = previous.unwrap();
+        receipt.error_kind = target.agent.detail.error_kind.clone();
+        stop_and_alert(&target, &mut receipt, "attempt budget exhausted; the session errored again")?;
+        return Ok(());
+    }
     if mode.is_none() || !screen.codex_recovery_composer_ready() || cause.is_none()
     {
         // A due cancelled retry must not become permanently hidden behind the
@@ -836,17 +850,9 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         Reason::Capacity
     } else { current_cause };
     if cause == Reason::Capacity {
-        if attempts >= target.config.limit() {
-            if let Some(mut receipt) = previous {
-                receipt.reason = Reason::Capacity;
-                receipt.error_kind = target.agent.detail.error_kind.clone();
-                stop_and_alert(&target, &mut receipt, "attempt budget exhausted; the session errored again")?;
-            }
-            return Ok(());
-        }
         if !attempt_due(&target.agent, &target.config, attempts, now) {
             if let Some(at) = target.agent.last_turn.ended_at {
-                pending_until(&target, at + target.config.backoff_secs[attempts.min(2) as usize] as f64, attempts + 1);
+                pending_until(&target, at + retry_delay(&target.config, attempts), attempts.saturating_add(1));
             }
             let mut scanned = SCANNED.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
             if scanned.len() >= 512 { scanned.clear(); }
@@ -891,7 +897,7 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
                     && failure.target_transcript.as_deref() == Some(target.transcript.as_str()))
                 || (same_failure(&target, r) && r.capacity_final_attempt_downgrade)));
     let capacity_final_attempt_downgrade = candidate.is_some()
-        && attempts > 0 && attempts + 1 == target.config.limit() && earlier_episode_fork_failed;
+        && attempts > 0 && attempts.saturating_add(1) == target.config.limit() && earlier_episode_fork_failed;
     let requested_model = candidate.clone().filter(|_| capacity_final_attempt_downgrade
         || capacity_window_counted_failures.len() >= CAPACITY_FAILURES_FOR_DOWNGRADE);
     let model_phase = if cause != Reason::Capacity { "not_capacity" } else if requested_model.is_some() { "claimed" } else if target.owner_locked { "owner_locked" }
@@ -901,9 +907,9 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         else if candidate.is_some() { "same_model_window" }
         else { "unchanged_floor" };
     let cancelled = previous.as_ref().filter(|r| same_failure(&target, r));
-    let mut receipt = Receipt { version: 6, source_transcript: target.transcript.clone(),
+    let mut receipt = Receipt { version: 7, source_transcript: target.transcript.clone(),
         claimed_at: now, phase: "claimed".into(), target_transcript: None,
-        attempts: attempts + 1, reason: cause, error_kind: target.agent.detail.error_kind.clone(),
+        attempts: attempts.saturating_add(1), reason: cause, error_kind: target.agent.detail.error_kind.clone(),
         cancel_count:cancelled.map_or(0, |r| r.cancel_count),
         cancel_cause:cancelled.and_then(|r| r.cancel_cause),
         failure_at: target.agent.last_turn.ended_at, alert_reason: None, alert_id: None,
@@ -1147,7 +1153,7 @@ mod tests {
         assert!(confirm_model(&target, &mut r).unwrap()); assert_eq!(r.model_changes.len(), 1);
         r.target_transcript = Some(target.transcript.clone());
         let notice = model_notice(&r, 3);
-        assert!(notice.contains("attempt 1/3"));
+        assert!(notice.contains("attempt 1 (persistent)"));
         assert!(notice.contains("gpt-6-astra → gpt-6.1-sol"));
         server.join().unwrap();
     }
@@ -1563,7 +1569,7 @@ mod tests {
             if index == 2 {
                 assert_eq!(receipt.capacity_window_counted_failures.len(), expected_window);
                 assert!(receipt.capacity_final_attempt_downgrade);
-                assert!(model_notice(&receipt, 3).contains("Final attempt requested an eligible downgrade"));
+                assert!(model_notice(&receipt, 3).contains("Initial downgrade threshold requested an eligible downgrade"));
             }
             assert_eq!(writes.lock().unwrap().len(), 2);
             std::fs::write(&paths[index + 1], json!({"type":"session_meta","payload":{
@@ -1581,14 +1587,15 @@ mod tests {
         }
         server.join().unwrap();
         let (mut fourth, writes) = capacity_fixture(d.path(), &uid);
+        fourth.config = Config::default();
         fourth.transcript = paths[3].to_string_lossy().into_owned();
         fourth.model = Some("gpt-6.1-terra".into()); fourth.starting_model = Some("gpt-6.1-sol".into());
         failure_at(&mut fourth, base + offsets[3]);
         step_at(fourth, base + offsets[3]).unwrap();
-        let stopped = load(&d.path().join("receipt.json")).unwrap().unwrap();
-        assert_eq!(stopped.phase, "stopped");
-        assert_eq!(stopped.attempts, 3);
-        assert_eq!(stopped.current_model.as_deref(), Some("gpt-6.1-terra"),
+        let pending = load(&d.path().join("receipt.json")).unwrap().unwrap();
+        assert_eq!(pending.phase, "forked");
+        assert_eq!(pending.attempts, 3);
+        assert_eq!(pending.current_model.as_deref(), Some("gpt-6.1-terra"),
             "the budget must not be spent entirely on overloaded Sol");
         assert!(writes.lock().unwrap().is_empty());
     }
@@ -1730,7 +1737,9 @@ mod tests {
             assert!(!attempt_due(&agent, &config, attempts, failure+delay-0.01));
             assert!(attempt_due(&agent, &config, attempts, failure+delay));
         }
-        assert!(!attempt_due(&agent, &config, 3, 100000.0));
+        assert!(!attempt_due(&agent, &config, 3, 1099.99));
+        assert!(attempt_due(&agent, &config, 3, 1100.0));
+        assert_eq!(retry_delay(&Config { backoff_secs:[1, 2, 3], ..config.clone() }, 4), 600.0);
         agent.last_turn.ended_at = None;
         assert!(!attempt_due(&agent, &config, 0, 100000.0));
 
@@ -1756,6 +1765,96 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    fn persistent_fixture(dir: &Path, uid: &str, attempts: u32, failure: f64) -> Target {
+        let (mut target, _) = capacity_fixture(dir, uid);
+        target.config = Config::default();
+        target.model = Some("gpt-6.1-terra".into());
+        target.starting_model = Some("gpt-6.1-sol".into());
+        failure_at(&mut target, failure);
+        let mut receipt = capacity_receipt("resume_queued", attempts, failure - 10.0);
+        receipt.version = 7;
+        receipt.current_model = target.model.clone();
+        receipt.starting_model = target.starting_model.clone();
+        receipt.target_transcript = Some(target.transcript.clone());
+        save(&target.receipt, &receipt).unwrap();
+        target
+    }
+
+    #[test]
+    fn capacity_attempt_three_schedules_four_on_terra() {
+        let d = tempfile::tempdir().unwrap();
+        let failure = crate::agent_state::unix_now();
+        let target = persistent_fixture(d.path(), "persistent-four", 3, failure);
+        let cell = target.input.test_agent_state();
+        step_at(target, failure).unwrap();
+        let wire = serde_json::to_value(cell.lock().unwrap().recompute(failure)).unwrap();
+        assert_eq!(wire["detail"]["recovery_pending_until"], json!(failure + 600.0));
+        assert_eq!(wire["detail"]["recovery_attempt"], 4);
+        assert!(wire["detail"].get("recovery_max_attempts").is_none());
+        assert_eq!(load(&d.path().join("receipt.json")).unwrap().unwrap().phase, "resume_queued");
+
+        let (mut retry, writes) = capacity_fixture(d.path(), "persistent-four");
+        retry.config = Config::default();
+        retry.model = Some("gpt-6.1-terra".into());
+        retry.starting_model = Some("gpt-6.1-sol".into());
+        failure_at(&mut retry, failure);
+        step_at(retry, failure + 600.0).unwrap();
+        let receipt = submitted(d.path());
+        assert_eq!(receipt.attempts, 4);
+        assert_eq!(receipt.current_model.as_deref(), Some("gpt-6.1-terra"));
+        assert!(receipt.requested_model.is_none());
+        assert_eq!(writes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn non_capacity_failure_after_three_still_stops() {
+        let d = tempfile::tempdir().unwrap();
+        let failure = crate::agent_state::unix_now();
+        let mut target = persistent_fixture(d.path(), "persistent-noncapacity", 3, failure);
+        target.agent.detail.error_kind = Some("authentication".into());
+        step_at(target, failure).unwrap();
+        let receipt = load(&d.path().join("receipt.json")).unwrap().unwrap();
+        assert_eq!(receipt.phase, "stopped");
+        assert_eq!(receipt.attempts, 3);
+    }
+
+    #[test]
+    fn input_supersedes_persistent_retry() {
+        let d = tempfile::tempdir().unwrap();
+        let failure = crate::agent_state::unix_now();
+        let target = persistent_fixture(d.path(), "persistent-input", 4, failure);
+        let cell = target.input.test_agent_state();
+        let input = target.input.clone();
+        step_at(target, failure).unwrap();
+        assert_eq!(cell.lock().unwrap().recompute(failure).detail.recovery_attempt, Some(5));
+        cell.lock().unwrap().note_input(failure + 1.0);
+        assert!(cell.lock().unwrap().recompute(failure + 1.0).detail.recovery_pending_until.is_none());
+        assert_eq!(input.write_codex_recovery_fork(Instant::now(), 2, Some(failure),
+            Some("serverOverloaded"), b"\r", || true, || Ok(true)).unwrap(),
+            ForkWriteOutcome::Cancelled(CancelCause::AgentStateChanged));
+    }
+
+    #[test]
+    fn restart_restores_persistent_retry_from_receipt() {
+        let d = tempfile::tempdir().unwrap();
+        let failure = crate::agent_state::unix_now();
+        let target = persistent_fixture(d.path(), "persistent-restart", 4, failure);
+        step_at(target, failure).unwrap();
+        // A fresh input/state cell stands in for daemon restart; only the receipt survives.
+        let (mut restored, _) = capacity_fixture(d.path(), "persistent-restart");
+        restored.config = Config::default();
+        restored.model = Some("gpt-6.1-terra".into());
+        // Force a cache miss as well as a fresh state cell, like a new daemon.
+        restored.fanout.push(b"\x1b[?25h");
+        failure_at(&mut restored, failure);
+        let cell = restored.input.test_agent_state();
+        step_at(restored, failure + 30.0).unwrap();
+        let state = cell.lock().unwrap().recompute(failure + 30.0);
+        assert_eq!(state.detail.recovery_pending_until, Some(failure + 600.0));
+        assert_eq!(state.detail.recovery_attempt, Some(5));
+        assert_eq!(state.detail.recovery_max_attempts, None);
     }
 
     fn cancel_after_capture(target: &mut Target) {
@@ -1788,7 +1887,7 @@ mod tests {
             let wire = serde_json::to_value(cell.lock().unwrap().recompute(failure + offset)).unwrap();
             assert_eq!(wire["detail"]["recovery_pending_until"], json!(failure + 20.0));
             assert_eq!(wire["detail"]["recovery_attempt"], 1);
-            assert_eq!(wire["detail"]["recovery_max_attempts"], 3);
+            assert!(wire["detail"].get("recovery_max_attempts").is_none());
         }
         assert!(writes.lock().unwrap().is_empty());
         assert!(!d.path().join("receipt.json").exists());
@@ -1808,7 +1907,7 @@ mod tests {
         let wire = serde_json::to_value(second_cell.lock().unwrap().recompute(failure)).unwrap();
         assert_eq!(wire["detail"]["recovery_pending_until"], json!(failure + 180.0));
         assert_eq!(wire["detail"]["recovery_attempt"], 2);
-        assert_eq!(wire["detail"]["recovery_max_attempts"], 3);
+        assert!(wire["detail"].get("recovery_max_attempts").is_none());
     }
 
     #[test]
@@ -2025,7 +2124,7 @@ mod tests {
         failure_at(&mut retry, failure); retry.config = Config::default();
         step_at(retry, failure + 180.0).unwrap();
         let receipt = submitted(d.path());
-        assert_eq!(receipt.version, 6);
+        assert_eq!(receipt.version, 7);
         assert_eq!(receipt.attempts, 1);
         assert_eq!(receipt.cancel_count, 1);
         assert_eq!(writes.lock().unwrap().len(), 2);
@@ -2147,7 +2246,7 @@ mod tests {
     }
 
     #[test]
-    fn three_verified_forks_then_failure_alerts_once_even_after_ack_and_restart() {
+    fn three_verified_forks_then_capacity_failure_remains_pending_without_alert() {
         let d = tempfile::tempdir().unwrap();
         let uid = "capacity-three";
         let mut transcript = d.path().join("source.jsonl");
@@ -2180,22 +2279,21 @@ mod tests {
         assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
         let (mut failure, writes) = capacity_fixture(d.path(), uid);
         failure.transcript = transcript.to_string_lossy().into_owned();
-        failure.state = Arc::downgrade(&state); failure_at(&mut failure, crate::agent_state::unix_now());
+        failure.state = Arc::downgrade(&state); failure.config = Config::default();
+        let failed_at = crate::agent_state::unix_now();
+        failure_at(&mut failure, failed_at);
+        let cell = failure.input.test_agent_state();
         step(failure).unwrap();
         assert!(writes.lock().unwrap().is_empty());
-        let alerts = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap();
-        assert_eq!(alerts.len(), 1);
-        let alert = &alerts[uid];
-        assert_eq!(alert.session_uid, uid);
-        assert!(alert.message.contains("Capacity test"));
-        assert!(alert.message.contains(uid));
-        assert!(alert.message.contains("provider capacity refusal (serverOverloaded) after 3 native /fork attempts"));
-        assert_eq!(load(&d.path().join("receipt.json")).unwrap().unwrap().alert_id.as_deref(), Some(alert.id.as_str()));
-        crate::owner_attention::clear_system(&state.lock().unwrap(), uid, &alert.id).unwrap();
+        assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
+        assert_eq!(cell.lock().unwrap().recompute(failed_at).detail.recovery_attempt, Some(4));
         // Fresh targets only use disk state: equivalent to another brain/tick.
         for _ in 0..2 {
             let (mut restart, writes) = capacity_fixture(d.path(), uid);
             restart.state = Arc::downgrade(&state);
+            restart.transcript = transcript.to_string_lossy().into_owned();
+            restart.config = Config::default();
+            failure_at(&mut restart, failed_at);
             step(restart).unwrap();
             assert!(writes.lock().unwrap().is_empty());
             assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
@@ -2247,7 +2345,8 @@ mod tests {
         save(&d.path().join("receipt.json"), &capacity_receipt("resume_queued", 3, now - 60.0)).unwrap();
         let (mut target, writes) = capacity_fixture(d.path(), uid);
         failure_at(&mut target, failure);
-        step_at(target, now).unwrap();
+        let mut receipt = load(&d.path().join("receipt.json")).unwrap().unwrap();
+        stop_and_alert(&target, &mut receipt, "uncertain fork write").unwrap();
         assert!(writes.lock().unwrap().is_empty());
         let stopped = load(&d.path().join("receipt.json")).unwrap().unwrap();
         assert_eq!(stopped.phase, "stopped");
@@ -2406,7 +2505,7 @@ mod tests {
         let uid = "capacity-pending";
         let existing = crate::owner_attention::raise_system(&state.lock().unwrap(), uid, "Existing decision").unwrap().unwrap();
         let now = crate::agent_state::unix_now();
-        save(&d.path().join("receipt.json"), &capacity_receipt("resume_queued", 3, now-10.0)).unwrap();
+        save(&d.path().join("receipt.json"), &capacity_receipt("submitted", 3, now-40.0)).unwrap();
         let (mut target, writes) = capacity_fixture(d.path(), uid);
         target.state = Arc::downgrade(&state);
         step(target).unwrap();
