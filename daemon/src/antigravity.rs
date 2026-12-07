@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const VERSION: &str = "1.5.21";
+const SUPPORTED_VERSIONS: &[&str] = &["1.5.21", "1.5.25"];
 pub const MODEL: &str = "gemini-4-neon";
 pub const EFFORT: &str = "xhigh";
 /// Bound for the launched process to load CM tools before initial input.
@@ -136,6 +136,18 @@ fn probe(binary: &Path, arg: &str) -> Result<String, String> {
     }
 }
 
+fn validate_version(output: &str) -> Result<(), String> {
+    let version = output.trim();
+    if SUPPORTED_VERSIONS.contains(&version) {
+        Ok(())
+    } else {
+        Err(format!(
+            "antigravity binary version {version:?} is not supported; allowed versions: {}",
+            SUPPORTED_VERSIONS.join(", ")
+        ))
+    }
+}
+
 /// Probe one immutable descriptor image and return the identity runtime
 /// admission must verify before acknowledging this launch.
 pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<crate::antigravity_provenance::Executable, String> {
@@ -149,9 +161,7 @@ pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<crate::an
     use std::os::fd::AsRawFd;
     let image_path = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), image.as_raw_fd()));
     let version = probe(&image_path, "--version")?;
-    if !version.split_whitespace().any(|v| v == VERSION) {
-        return Err(format!("antigravity binary must be pinned to {VERSION}"));
-    }
+    validate_version(&version)?;
     let onboarding = app_data()
         .ok_or("HOME is unset")?
         .join("cache/onboarding.json");
@@ -295,4 +305,21 @@ pub fn add_env(env: &mut BTreeMap<String, String>) {
     env.insert("CM_AGENT_ENGINE".into(), "antigravity".into());
     env.insert("AGY_CLI_OSC7501".into(), "on".into());
     env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_version;
+
+    #[test]
+    fn only_allow_explicitly_supported_cli_versions() {
+        for version in ["1.5.21\n", "1.5.25\n"] {
+            assert!(validate_version(version).is_ok(), "{version:?}");
+        }
+        for version in ["1.5.24", "1.5.26", "1.5.25-dev", "1.5.26 1.5.25", ""] {
+            let error = validate_version(version).unwrap_err();
+            assert!(error.contains(&format!("{version:?}")), "{error}");
+            assert!(error.contains("1.5.21, 1.5.25"), "{error}");
+        }
+    }
 }
