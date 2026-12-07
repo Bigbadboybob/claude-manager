@@ -424,8 +424,14 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(mode=mode), mock.patch.dict(os.environ, {
                             'CM_MEMBER_CONSUMERS': mode, 'CM_SCHEMA_INIT_TIMEOUT_S': '0.15'}):
                         with self.assertLogs('dispatch.db', level='ERROR') as logs:
+                            task = asyncio.create_task(db.init_db(self.pool))
+                            done, _ = await asyncio.wait([task], timeout=2)
+                            if not done:
+                                task.cancel()
+                                await asyncio.gather(task, return_exceptions=True)
+                            self.assertTrue(done, 'startup did not observe the configured deadline')
                             with self.assertRaisesRegex(RuntimeError, 'cm_schema_init.*startup failed'):
-                                await asyncio.wait_for(db.init_db(self.pool), timeout=3)
+                                await task
                         self.assertIn('CM_SCHEMA_INIT_TIMEOUT_S=0.15s', logs.output[0])
                 # A contender must never release another connection's guard.
                 async with self.pool.acquire() as other:
@@ -433,6 +439,25 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
             finally:
                 await holder.execute("SELECT pg_advisory_unlock(hashtext('cm_schema_init'))")
         await asyncio.wait_for(db.init_db(self.pool), timeout=10)
+
+    async def test_startup_deadline_rolls_back_and_releases_an_acquired_guard(self):
+        import asyncpg
+
+        async def paused_backfill(pool):
+            async with pool.acquire() as conn:
+                await conn.execute('BEGIN')
+                await asyncio.Future()
+
+        with mock.patch.dict(os.environ, {'CM_SCHEMA_INIT_TIMEOUT_S': '0.3'}), \
+                mock.patch.object(occupancy, 'backfill', side_effect=paused_backfill):
+            with self.assertRaisesRegex(RuntimeError, 'startup failed'):
+                await asyncio.wait_for(db.init_db(self.pool), timeout=3)
+        conn = await asyncpg.connect(DSN)
+        try:
+            self.assertTrue(await conn.fetchval("SELECT pg_try_advisory_lock(hashtext('cm_schema_init'))"))
+            await conn.execute("SELECT pg_advisory_unlock(hashtext('cm_schema_init'))")
+        finally:
+            await conn.close()
 
     async def test_startup_failure_rolls_back_before_releasing_the_session_guard(self):
         async def broken_backfill(pool):
@@ -744,8 +769,8 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         who = await self.session()
         await self.claim()
         reopened = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1],
-            'reopen': True, 'reason': 'successor owns resumed work', 'set': {'status': 'active'},
-            'holders': [{**actor(), 'role': 'owner'}]})
+            'reopen': True, 'reason': 'successor owns resumed work',
+            'set': {'status': 'active', 'holders': [{**actor(), 'role': 'owner'}]}})
         self.assertEqual(reopened.status_code, 200, reopened.text)
         async with self.pool.acquire() as conn:
             grants = await conn.fetch('SELECT pid,main_member_id FROM launch_grants WHERE task_id=$1 AND revoked_at IS NULL', task)
