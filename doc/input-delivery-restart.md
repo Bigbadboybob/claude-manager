@@ -26,9 +26,11 @@ scan if a stable inventory is needed. Completed PTY-write receipts expire after 
 days, pruned opportunistically on later input for that session. Direct lookup
 of a completed delivery can therefore stop working after that retention period.
 
-Before a planned brain restart, CM rejects new input, key and interrupt
-requests with a retryable result and waits for already accepted asynchronous
-input workers. If the wait exceeds its bound, the restart is aborted and the
+Before a planned brain restart, CM atomically seals admission of new mutating
+RPCs and captures the already admitted set. New mutations receive the existing
+`conflict` error with retry guidance; read-only and coordinator-exempt calls
+remain available. Admission reopens if the restart aborts. CM also waits for
+already accepted asynchronous input workers. If the wait exceeds its bound, the restart is aborted and the
 old brain continues. A failed PTY write is recorded as uncertain; a planned
 restart may continue and preserves that per-session receipt. If the brain
 crashes before the write completes, its replacement reads the unfinished
@@ -50,6 +52,10 @@ whether the old brain forced past work, while `outcome` is `pending`,
 `aborted`, `committed` or `uncertain`. At startup, the new brain marks
 `committed` only when its epoch and executable SHA match the expected target
 and target and old SHA differ; a same-image restart or mismatch is uncertain.
+`current` means this brain classified the attempt at its own startup; an older
+record is historical. Health serves that one-time classification while a
+bounded background retry persists it, and exposes `outcome_persist_error` if
+all writes fail. An orphaned pending record on a later epoch is uncertain.
 This report does not replace normal post-restart health and soak checks.
 Unfinished accepted deliveries can become uncertain; CM never automatically
 replays their bodies.

@@ -75,12 +75,12 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
    // The deploy thread intentionally waits 300 ms after its RPC response
    // before entering quiescence. Keep the body gate closed past that point.
    await wait(700);
-   const key=await ok('send_key',{session_uids:'ts-fade-1',key:'left'});
+   const key=await rpc('send_key',{session_uids:'ts-fade-1',key:'left'});
    const input=await rpc('send_input',{session_uid:'ts-fade-1',text:'MUST-NOT-BE-ACCEPTED'});
    const interrupt=await rpc('session.interrupt',{session_uid:'ts-fade-1',request_id:'restart-interrupt-fixture',note:'stop'});
-   assert.equal(key.results[0].status,'retry',JSON.stringify(key));
-   assert.equal(input.ok,false,JSON.stringify(input));assert.match(JSON.stringify(input),/retry input/);
-   assert.equal(interrupt.ok,false,JSON.stringify(interrupt));assert.match(JSON.stringify(interrupt),/retry interrupt/);
+   for (const result of [key,input,interrupt]) {
+     assert.equal(result.ok,false,JSON.stringify(result));assert.equal(result.error.code,'conflict');assert.match(result.error.message,/restart in progress; retry/);
+   }
    duringRestart={key,input,interrupt};
  }
  let timeoutHealth=null, forceRestart=null;

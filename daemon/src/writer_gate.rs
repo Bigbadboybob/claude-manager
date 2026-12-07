@@ -251,9 +251,10 @@ impl ForceAttemptReport {
         result.save()?;
         Ok(result)
     }
-    fn save(&self) -> std::io::Result<()> {
-        crate::messaging::atomic_replace(&self.root.join("restart-writer-report.json"), &self.report)
+    fn save_value(&self, report: &serde_json::Value) -> std::io::Result<()> {
+        crate::messaging::atomic_replace(&self.root.join("restart-writer-report.json"), report)
     }
+    fn save(&self) -> std::io::Result<()> { self.save_value(&self.report) }
     fn ensure_current(&self) -> std::io::Result<()> {
         if last_force_report(&self.root).as_ref().and_then(|r| r["attempt_id"].as_str())
             != self.report["attempt_id"].as_str() {
@@ -261,24 +262,39 @@ impl ForceAttemptReport {
         }
         Ok(())
     }
+    pub(crate) fn record_admission(&mut self, snapshot: &[serde_json::Value]) -> std::io::Result<()> {
+        let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.ensure_current()?;
+        let mut next = self.report.clone();
+        next["admission_snapshot"] = serde_json::json!(snapshot);
+        self.save_value(&next)?;
+        self.report = next;
+        Ok(())
+    }
     pub(crate) fn cross_mutations(&mut self, mutations: Vec<serde_json::Value>, subsystems: Vec<String>) -> std::io::Result<()> {
         let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         self.ensure_current()?;
-        self.report["crossed"] = true.into();
-        self.report["mutations"] = mutations.into();
-        self.report["unpaused_subsystems"] = subsystems.into();
-        self.save()
+        let mut next = self.report.clone();
+        next["crossed"] = true.into();
+        next["mutations"] = mutations.into();
+        next["unpaused_subsystems"] = subsystems.into();
+        self.save_value(&next)?;
+        self.report = next;
+        Ok(())
     }
     pub(crate) fn cross_writers(&mut self) -> std::io::Result<()> {
         let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         self.ensure_current()?;
         let writers = seal_for_force();
+        let mut next = self.report.clone();
+        next["crossed"] = true.into();
+        next["writers"] = writers.clone().into();
+        self.save_value(&next)?;
+        self.report = next;
         for writer in &writers {
             eprintln!("cm-daemon: force crossing writer uid={} path={} kind={} age_ms={}", writer["uid"], writer["path"], writer["kind"], writer["age_ms"]);
         }
-        self.report["crossed"] = true.into();
-        self.report["writers"] = writers.into();
-        self.save()
+        Ok(())
     }
 }
 impl Drop for ForceAttemptReport {
@@ -307,8 +323,15 @@ pub(crate) fn executable_sha256(path: &std::path::Path) -> std::io::Result<Strin
     }
     Ok(format!("{:x}", hash.finalize()))
 }
-/// Called by the replacement split brain at startup. A same-image swap,
-/// mismatch, missing SHA or skipped epoch cannot prove the requested deploy.
+struct StartupOutcome {
+    root: std::path::PathBuf,
+    report: serde_json::Value,
+    persist_error: Option<String>,
+}
+static STARTUP_OUTCOME: Mutex<Option<StartupOutcome>> = Mutex::new(None);
+
+/// Classify once at startup; a failed durable write never causes the same
+/// pending report to be reclassified against a later brain or epoch in health.
 pub(crate) fn finalize_force_report(root: &std::path::Path, epoch: Option<u64>) -> std::io::Result<()> {
     let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let Some(mut report) = last_force_report(root) else { return Ok(()); };
@@ -317,7 +340,67 @@ pub(crate) fn finalize_force_report(root: &std::path::Path, epoch: Option<u64>) 
     report["outcome"] = force_outcome(&report, epoch, current.as_deref()).into();
     report["observed_holder_epoch"] = serde_json::json!(epoch);
     report["observed_sha256"] = current.into();
-    crate::messaging::atomic_replace(&root.join("restart-writer-report.json"), &report)
+    let root = root.to_path_buf();
+    *STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()) = Some(StartupOutcome {
+        root: root.clone(), report: report.clone(), persist_error: None,
+    });
+    let spawn = std::thread::Builder::new().name("cm-force-report-save".into()).spawn(move || {
+        #[cfg(feature = "restart-test-hooks")]
+        let mut injected_failures: usize = std::env::var("CM_TEST_OUTCOME_PERSIST_FAILURES").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut last_error = None;
+        for attempt in 0..5 {
+            if attempt > 0 { std::thread::sleep(Duration::from_secs(1 << (attempt - 1))); }
+            let result = {
+                let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                let read_current = std::fs::read(root.join("restart-writer-report.json"))
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other));
+                match read_current {
+                    Err(error) => Err(error),
+                    Ok(current) => {
+                        // A later attempt supersedes this startup record; never overwrite it.
+                        if current["attempt_id"] != report["attempt_id"] { return; }
+                        if current["outcome"] != "pending" && current["outcome"] != report["outcome"] { return; }
+                        #[cfg(feature = "restart-test-hooks")]
+                        if injected_failures > 0 {
+                            injected_failures -= 1;
+                            Err(std::io::Error::other("injected outcome persistence failure"))
+                        } else { crate::messaging::atomic_replace(&root.join("restart-writer-report.json"), &report) }
+                        #[cfg(not(feature = "restart-test-hooks"))]
+                        { crate::messaging::atomic_replace(&root.join("restart-writer-report.json"), &report) }
+                    }
+                }
+            };
+            match result {
+                Ok(()) => return,
+                Err(e) => last_error = Some(e.to_string()),
+            }
+        }
+        let message = last_error.unwrap_or_else(|| "outcome persistence failed".into());
+        eprintln!("cm-daemon: force outcome persistence failed after retries: {message}");
+        let mut slot = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(current) = slot.as_mut().filter(|v| v.root == root && v.report["attempt_id"] == report["attempt_id"]) {
+            current.persist_error = Some(message);
+        }
+    });
+    if let Err(e) = spawn {
+        let message = format!("cannot spawn outcome persistence worker: {e}");
+        eprintln!("cm-daemon: {message}");
+        if let Some(slot) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { slot.persist_error = Some(message); }
+    }
+    Ok(())
+}
+
+/// Health uses the startup classification until it is durable, and labels only
+/// the attempt this brain classified at startup as current.
+pub(crate) fn force_report_health(root: &std::path::Path) -> (Option<serde_json::Value>, Option<String>) {
+    let disk = last_force_report(root);
+    let slot = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner());
+    let startup = slot.as_ref().filter(|v| v.root == root);
+    let matches = startup.is_some_and(|v| disk.as_ref().map_or(true, |r| r["attempt_id"] == v.report["attempt_id"]));
+    let mut report = if matches { startup.map(|v| v.report.clone()) } else { disk };
+    if let Some(value) = report.as_mut() { value["current"] = matches.into(); }
+    let error = if matches { startup.and_then(|v| v.persist_error.clone()) } else { None };
+    (report, error)
 }
 
 fn force_outcome(report: &serde_json::Value, epoch: Option<u64>, current: Option<&str>) -> &'static str {
@@ -561,6 +644,28 @@ mod tests {
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn startup_health_serves_once_classified_outcome_until_persisted() {
+        let root = tempfile::tempdir().unwrap();
+        let pending = serde_json::json!({"attempt_id":"startup-a", "outcome":"pending"});
+        crate::messaging::atomic_replace(&root.path().join("restart-writer-report.json"), &pending).unwrap();
+        let mut classified = pending.clone(); classified["outcome"] = "committed".into();
+        let previous = STARTUP_OUTCOME.lock().unwrap().replace(StartupOutcome {
+            root: root.path().to_owned(), report: classified, persist_error: Some("injected".into()),
+        });
+        let (shown, error) = force_report_health(root.path());
+        assert_eq!(shown.as_ref().unwrap()["outcome"], "committed");
+        assert_eq!(shown.unwrap()["current"], true);
+        assert_eq!(error.as_deref(), Some("injected"));
+        let later = serde_json::json!({"attempt_id":"later", "outcome":"aborted"});
+        crate::messaging::atomic_replace(&root.path().join("restart-writer-report.json"), &later).unwrap();
+        let (shown, error) = force_report_health(root.path());
+        assert_eq!(shown.as_ref().unwrap()["outcome"], "aborted");
+        assert_eq!(shown.unwrap()["current"], false);
+        assert!(error.is_none());
+        *STARTUP_OUTCOME.lock().unwrap() = previous;
     }
 
     #[test]

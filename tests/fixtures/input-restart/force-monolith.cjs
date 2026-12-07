@@ -33,12 +33,17 @@ function attachOpen(){return new Promise((resolve,reject)=>{const s=net.connect(
  const forcedPromise=rpc('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY,force:true}).then(r=>({response:r}),e=>({error:String(e)}));
  const after=await until(async()=>{const h=await ok('daemon.health');const r=h.restart_writer?.last_forced;return r?.outcome==='committed'&&h.reexec_generation>before.reexec_generation&&h;},'reexec committed',120);
  const report=after.restart_writer.last_forced;
- assert.ok(report.attempt_id);assert.equal(report.holder_epoch,null);assert.equal(report.crossed,true);
+ assert.ok(report.attempt_id);assert.equal(report.holder_epoch,null);assert.equal(report.crossed,true);assert.equal(report.current,true);
  assert.ok(report.mutations.some(m=>m.uid==='ts-face-1'&&m.method==='send_key'&&m.kind==='mutation'&&Number.isFinite(m.age_ms)),JSON.stringify(report));
  assert.ok(report.writers.some(w=>w.uid==='ts-face-1'&&w.path==='write_and_stamp_operator'),JSON.stringify(report));
- process.kill(holder.pid,0);process.kill(pid,0);void forcedPromise;
+ await until(()=>JSON.parse(fs.readFileSync(path.join(home,'.cm','restart-writer-report.json'),'utf8')).outcome==='committed','outcome persisted');
+ const nextPromise=rpc('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY}).then(r=>({response:r}),e=>({error:String(e)}));
+ const historical=await until(async()=>{const h=await ok('daemon.health');return h.reexec_generation>after.reexec_generation&&h;},'second monolith reexec',120);
+ assert.equal(historical.restart_writer.last_forced.attempt_id,report.attempt_id);
+ assert.equal(historical.restart_writer.last_forced.outcome,'committed');assert.equal(historical.restart_writer.last_forced.current,false);
+ process.kill(holder.pid,0);process.kill(pid,0);void forcedPromise;void nextPromise;
  const forced={fired:true};
- fs.writeFileSync(path.join(ev,'force-barrier-receipt.json'),JSON.stringify({scenario,before,normal,forced,after,report,holder_pid:holder.pid,pty_pid:pid},null,2));
+ fs.writeFileSync(path.join(ev,'force-barrier-receipt.json'),JSON.stringify({scenario,before,normal,forced,after,report,historical,holder_pid:holder.pid,pty_pid:pid},null,2));
 
  if(attach)attach.destroy();void key;
  console.log('PASS monolith reexec: forced barrier records blocked send_key and attach writer; outcome committed');

@@ -1500,6 +1500,11 @@ fn spawn_deploy_thread(
                     return;
                 }
             };
+            if let Some(report) = force_report.as_mut() {
+                if let Err(e) = report.record_admission(guard.admission_snapshot()) {
+                    eprintln!("cm-daemon: brain deploy ABORTED: cannot persist admission snapshot: {e}"); guard.abort(); return;
+                }
+            }
             let _deploy_notice = match crate::maintenance::begin_deploy(&state) {
                 Ok(n) => n,
                 Err(e) => {

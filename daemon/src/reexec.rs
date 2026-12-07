@@ -351,6 +351,11 @@ pub fn perform_reexec(
             Err(e) => { guard.abort(); return anyhow::anyhow!("cannot persist force attempt: {e}"); }
         }
     } else { None };
+    if let Some(report) = force_report.as_mut() {
+        if let Err(e) = report.record_admission(guard.admission_snapshot()) {
+            guard.abort(); return anyhow::anyhow!("cannot persist admission snapshot: {e}");
+        }
+    }
     let _deploy_notice = match crate::maintenance::begin_deploy(state) {
         Ok(n) => n,
         Err(e) => return anyhow::anyhow!("deploy notice persist: {e}"),

@@ -374,30 +374,17 @@ pub(crate) const RESTART_BARRIER_READ_ONLY_METHODS: &[&str] = &[
 ];
 
 /// Coordinator-adjacent methods that must NOT count as mutations even
-/// though some of them mutate (drain flips a flag, reload swaps the
-/// config struct): the restart coordinator itself calls or waits behind
-/// these — `daemon.drain` is the front door it composes with,
-/// `daemon.health` is how the caller polls the attempt (and how
-/// cm-redeploy verifies it), `daemon.reload_config` is drain-window
-/// operator tooling, and `daemon.restart` (phase 6 — landed) is the
-/// RPC that RUNS the coordinator. Counting any of them would deadlock
+/// though some mutate: `daemon.health` lets callers poll the attempt,
+/// and restart-driving RPCs RUN the coordinator. Counting those RPCs
+/// would make the barrier wait for its own caller. Counting any of them would deadlock
 /// the barrier against its own operator: a `daemon.health` poll
 /// arriving mid-quiesce would hold the counter above zero, and a
 /// `daemon.restart` call would wait on a counter it is itself
 /// inflating.
 pub(crate) const RESTART_BARRIER_EXEMPT_METHODS: &[&str] = &[
-    // Allocator-only maintenance does not alter session/persisted state; an
-    // uncancellable allocator call must not pin restart quiescence.
-    "daemon.memory_trim",
-    // Leaf feed recovery may quarantine a corrupt checkpoint. No registry,
-    // child or session state is touched; a 25s wait must not pin quiescence.
-    "owner.notifications.next",
     "daemon.health",
-    "daemon.drain",
-    "daemon.reload_config",
     "daemon.restart",
-    // Announces the restart the coordinator runs; it must work mid-drain.
-    "daemon.maintenance",
+    "daemon.rollback_brain",
     // DESIGN_SEAMLESS_RESTART phase 3b: the dev-gated re-exec
     // skeleton trigger RUNS the coordinator (begin → wait_quiesced →
     // gate freezes → exec) — counting it as a mutation would deadlock
@@ -407,11 +394,9 @@ pub(crate) const RESTART_BARRIER_EXEMPT_METHODS: &[&str] = &[
     // Holder-split phase 7: migrate_split RUNS the coordinator inline
     // (the daemon.restart rationale); split_rollback runs it on the
     // same detached deploy thread daemon.restart's split path uses;
-    // upgrade_holder never quiesces but is classified with its
-    // siblings (a holder pause must not be barrier-visible).
+    // upgrade_holder itself is not exempt: it must not race a restart.
     "daemon.migrate_split",
     "daemon.split_rollback",
-    "daemon.upgrade_holder",
 ];
 
 /// Does dispatching `method` hold the restart barrier's in-flight
@@ -477,18 +462,13 @@ pub fn dispatch_request_with_peer_pid(
     // gate after `wait_quiesced`); see `crate::writer_gate` and the
     // scope note in `crate::restart_coordinator`.
     //
-    // The increment happens under a brief state-lock hold (released
-    // before the method body) so it is ordered against the
-    // coordinator's drain flip, which happens under the same lock:
-    // after `begin()` sets `draining` and a quiesce waiter then
-    // observes the counter at zero, every mutating dispatch that
-    // entered before the flip has fully returned, and every one that
-    // entered after will see `draining == true` when its body takes the
-    // lock — so a spawn-shaped RPC has either completed or will be
-    // refused, never left half-spawned across a handoff.
+    // Admission and begin() both take state then coordinator counts. The
+    // restart sets `restarting`, seals admission and captures the active set
+    // under those same locks. Every later mutation is refused before its body;
+    // abort reopens admission under the same ordering.
     let _restart_mutation_guard = if method_counts_as_restart_mutation(&req.method) {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
-        Some(crate::restart_coordinator::RestartCoordinator::enter_mutation_named(
+        match crate::restart_coordinator::RestartCoordinator::enter_mutation_named(
             &st.restart_coordinator,
             &req.method,
             req.params.get("session_uid").or_else(|| req.params.get("session_uids"))
@@ -499,10 +479,26 @@ pub fn dispatch_request_with_peer_pid(
                         .filter_map(|uid| uid.as_str().map(str::to_owned)).collect(),
                     _ => Vec::new(),
                 }).unwrap_or_default(),
-        ))
+        ) {
+            Ok(guard) => Some(guard),
+            Err(_) => return DispatchOutcome::Done(Response::err(req.id.clone(), ErrorCode::Conflict,
+                "daemon restart in progress; retry the request")),
+        }
     } else {
         None
     };
+    // Lease-only race fixture: hold a specifically named start after central
+    // admission, before any child can be spawned.
+    #[cfg(feature = "restart-test-hooks")]
+    if req.method == "start_session" && req.params["uid"] == "ts-babe-2" {
+        if let Some(dir) = std::env::var_os("CM_TEST_START_DISPATCH_GATE") {
+            let dir = std::path::Path::new(&dir);
+            let _ = std::fs::write(dir.join("start-held"), b"admitted");
+            while !dir.join("start-release").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
     match req.method.as_str() {
         "task.object_scope_check" => {
             let messaging = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
@@ -5045,6 +5041,33 @@ mod tests {
         assert_eq!(entered, 2, "an erroring mutating method is still counted");
     }
 
+    #[test]
+    fn restart_barrier_refuses_new_mutations_and_reopens_after_abort() {
+        let state = make_state();
+        let coordinator = Arc::clone(&state.lock().unwrap().restart_coordinator);
+        let old = crate::restart_coordinator::RestartCoordinator::enter_mutation_named(
+            &coordinator, "start_session", vec!["ts-face-1".into()]).unwrap();
+        let quiesce = crate::restart_coordinator::begin(&state).unwrap();
+        assert!(quiesce.admission_snapshot().iter().any(|r| r["method"] == "start_session" && r["uid"] == "ts-face-1"));
+        for method in ["start_session", "kill_session", "daemon.drain", "daemon.reload_config", "daemon.maintenance", "daemon.upgrade_holder", "some.future.method"] {
+            let response = dispatch_request(&state, &operator_request(method, serde_json::json!({"uid":"ts-face-2"}))).into_response();
+            assert!(!response.ok);
+            let error = response.error.unwrap();
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(error.message.contains("restart in progress; retry"));
+            // The old TUI shares this pre-existing wire enum and can decode it.
+            let encoded = serde_json::to_vec(&Response::err("old-client".into(), error.code, error.message)).unwrap();
+            let decoded: Response = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded.error.unwrap().code, ErrorCode::Conflict);
+        }
+        let health = dispatch_request(&state, &operator_request("daemon.health", serde_json::json!({}))).into_response();
+        assert!(health.ok);
+        drop(old);
+        quiesce.abort();
+        let response = dispatch_request(&state, &operator_request("some.future.method", serde_json::json!({}))).into_response();
+        assert_eq!(response.error.unwrap().code, ErrorCode::UnknownMethod);
+    }
+
     /// Deliverable 2d(a), read-only half: allowlisted reads and the
     /// coordinator-exempt daemon.* methods never take the guard — a
     /// health poll or drain toggle arriving mid-quiesce must not hold
@@ -5059,10 +5082,6 @@ mod tests {
         );
         let _ = dispatch_request(&state, &operator_request("list_sessions", serde_json::json!({})));
         let _ = dispatch_request(&state, &operator_request("daemon.health", serde_json::json!({})));
-        let _ = dispatch_request(
-            &state,
-            &operator_request("daemon.drain", serde_json::json!({"enable": false})),
-        );
 
         let (in_flight, entered) = barrier_counts(&state);
         assert_eq!(in_flight, 0);
@@ -5128,6 +5147,12 @@ mod tests {
             "manifest.watch",
             "events.subscribe",
             "some.future.method",
+            "daemon.drain",
+            "daemon.reload_config",
+            "daemon.maintenance",
+            "daemon.upgrade_holder",
+            "daemon.memory_trim",
+            "owner.notifications.next",
         ] {
             assert!(
                 method_counts_as_restart_mutation(m),
@@ -5140,9 +5165,8 @@ mod tests {
             "list_sessions",
             "read_session_output",
             "daemon.health",
-            "daemon.drain",
-            "daemon.reload_config",
             "daemon.restart",
+            "daemon.rollback_brain",
             // Phase 3b: runs the coordinator — counting it would
             // deadlock the barrier against its own caller.
             "daemon.reexec_dev",

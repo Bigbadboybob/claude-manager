@@ -87,20 +87,11 @@
 //! resumed", which is exactly wrong for a seamless restart. Messaging
 //! for the restart path is a later slice's decision.
 //!
-//! The barrier's guarantee, precisely: after `begin` (draining set under
-//! the state lock) and a successful `wait_quiesced` (counter observed
-//! zero), every mutating RPC that entered dispatch before the drain flip
-//! has fully returned, and every one that entered after will observe
-//! `draining == true` when its body takes the state lock — so
-//! spawn-shaped work has either completed or will be refused. Mutations
-//! that drain does NOT gate (`send_input`, workflow transitions, …) can
-//! still start after the counter's zero-crossing; fencing their PTY
-//! writes is the writer gate's job (phase 4h, R10 — `crate::writer_gate`:
-//! a post-crossing `send_input`'s write parks at the paused/frozen gate
-//! and either proceeds after an abort or dies with the old image at
-//! exec, the documented dropped-connection contract). This slice's
-//! counter is the R2 fix (no half-spawned children), not the whole
-//! freeze.
+//! `begin` seals new mutating dispatches and snapshots the existing set
+//! under the state/counts lock order. After a successful `wait_quiesced`,
+//! all previously admitted mutations have returned. Explicit force may
+//! cross a timed-out set, which must be recorded as possibly lost. Existing
+//! attach streams and detached PTY writers use the separate writer gate.
 //!
 //! ## Lock ordering
 //!
@@ -139,6 +130,7 @@ struct MutationCounts {
     in_flight: u64,
     entered_total: u64,
     next_id: u64,
+    sealed: bool,
     active: std::collections::HashMap<u64, MutationInfo>,
 }
 
@@ -157,6 +149,17 @@ struct MutationInfo {
     method: String,
     uids: Vec<String>,
     started: Instant,
+}
+
+fn snapshot_mutations(counts: &MutationCounts) -> Vec<serde_json::Value> {
+    counts.active.values().flat_map(|m| {
+        let targets: Vec<Option<&str>> = if m.uids.is_empty() { vec![None] }
+            else { m.uids.iter().map(|u| Some(u.as_str())).collect() };
+        targets.into_iter().map(|uid| serde_json::json!({
+            "kind": "mutation", "method": m.method, "uid": uid,
+            "age_ms": m.started.elapsed().as_millis() as u64
+        })).collect::<Vec<_>>()
+    }).collect()
 }
 
 /// The coordinator: mutation counter + safe-point registry + the
@@ -197,13 +200,15 @@ impl RestartCoordinator {
     /// body runs. Associated-fn shape (not a method) because the guard
     /// must hold its own `Arc` to the coordinator and `self: &Arc<Self>`
     /// receivers aren't stable.
-    pub fn enter_mutation(this: &Arc<Self>) -> MutationGuard {
+    #[cfg(test)]
+    pub fn enter_mutation(this: &Arc<Self>) -> Result<MutationGuard, RestartBusy> {
         Self::enter_mutation_named(this, "unknown", Vec::new())
     }
 
-    pub fn enter_mutation_named(this: &Arc<Self>, method: &str, uids: Vec<String>) -> MutationGuard {
+    pub fn enter_mutation_named(this: &Arc<Self>, method: &str, uids: Vec<String>) -> Result<MutationGuard, RestartBusy> {
         let id = {
             let mut c = this.counts.lock().unwrap_or_else(|p| p.into_inner());
+            if c.sealed { return Err(RestartBusy); }
             c.in_flight += 1;
             c.entered_total += 1;
             c.next_id = c.next_id.wrapping_add(1);
@@ -211,7 +216,7 @@ impl RestartCoordinator {
             c.active.insert(id, MutationInfo { method: method.to_owned(), uids, started: Instant::now() });
             id
         };
-        MutationGuard { coordinator: Arc::clone(this), id }
+        Ok(MutationGuard { coordinator: Arc::clone(this), id })
     }
 
     /// Current number of mutating dispatches in flight. Diagnostic /
@@ -515,15 +520,18 @@ impl fmt::Display for QuiesceTimedOut {
 /// not to proceed (quiesce timeout, preflight failure in later slices)
 /// just drop it and the daemon is exactly as before `begin`.
 pub fn begin(state: &Arc<Mutex<DaemonState>>) -> Result<QuiesceGuard, RestartBusy> {
-    let (coordinator, prior_draining) = {
+    let (coordinator, prior_draining, admission_snapshot) = {
         let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.restarting {
-            return Err(RestartBusy);
-        }
+        if st.restarting { return Err(RestartBusy); }
+        let coordinator = Arc::clone(&st.restart_coordinator);
+        let mut counts = coordinator.counts.lock().unwrap_or_else(|p| p.into_inner());
         let prior = st.draining;
         st.restarting = true;
         st.draining = true;
-        (Arc::clone(&st.restart_coordinator), prior)
+        counts.sealed = true;
+        let snapshot = snapshot_mutations(&counts);
+        drop(counts);
+        (coordinator, prior, snapshot)
     };
     // Outside the state lock: subsystem flags have their own ordering
     // (see the module doc) and must never nest inside the state mutex
@@ -533,6 +541,7 @@ pub fn begin(state: &Arc<Mutex<DaemonState>>) -> Result<QuiesceGuard, RestartBus
         state: Arc::clone(state),
         coordinator,
         prior_draining,
+        admission_snapshot,
     })
 }
 
@@ -544,21 +553,18 @@ pub struct QuiesceGuard {
     /// abort restores an operator's manual drain rather than silently
     /// cancelling it.
     prior_draining: bool,
+    admission_snapshot: Vec<serde_json::Value>,
 }
 
 impl QuiesceGuard {
     /// Snapshot only method and target identity, never RPC parameters or input.
     pub fn active_mutations(&self) -> Vec<serde_json::Value> {
         let counts = self.coordinator.counts.lock().unwrap_or_else(|p| p.into_inner());
-        counts.active.values().flat_map(|m| {
-            let targets: Vec<Option<&str>> = if m.uids.is_empty() { vec![None] }
-                else { m.uids.iter().map(|u| Some(u.as_str())).collect() };
-            targets.into_iter().map(|uid| serde_json::json!({
-                "kind": "mutation", "method": m.method, "uid": uid,
-                "age_ms": m.started.elapsed().as_millis() as u64
-            })).collect::<Vec<_>>()
-        }).collect()
+        snapshot_mutations(&counts)
     }
+
+    pub fn admission_snapshot(&self) -> &[serde_json::Value] { &self.admission_snapshot }
+
 
     /// Block until the barrier is quiesced: zero in-flight mutating
     /// dispatches AND every registered subsystem paused — or the
@@ -619,8 +625,10 @@ impl Drop for QuiesceGuard {
         // `restarting` clear.
         self.coordinator.resume_all();
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut counts = self.coordinator.counts.lock().unwrap_or_else(|p| p.into_inner());
         st.restarting = false;
         st.draining = self.prior_draining;
+        counts.sealed = false;
     }
 }
 
@@ -643,9 +651,8 @@ mod tests {
         let state = make_state();
         let coordinator =
             Arc::clone(&state.lock().unwrap().restart_coordinator);
+        let mutation = RestartCoordinator::enter_mutation(&coordinator).unwrap();
         let quiesce = begin(&state).expect("begin");
-
-        let mutation = RestartCoordinator::enter_mutation(&coordinator);
         let err = quiesce
             .wait_quiesced(Duration::from_millis(50))
             .expect_err("must time out while a mutation is in flight");
@@ -669,7 +676,7 @@ mod tests {
         let state = make_state();
         let coordinator =
             Arc::clone(&state.lock().unwrap().restart_coordinator);
-        let _mutation = RestartCoordinator::enter_mutation(&coordinator);
+        let _mutation = RestartCoordinator::enter_mutation(&coordinator).unwrap();
 
         let quiesce = begin(&state).expect("begin");
         {
