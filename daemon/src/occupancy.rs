@@ -59,7 +59,7 @@ mod tests {
             kind: "member".into(), params: json!({}), created_at: 0.0,
             deadline: crate::agent_state::unix_now() + 60.0, state: "cancelled".into(),
             reason: "cancelled".into(), claim: Some(json!({"occupancy_id": 9, "occupancy_generation": 2})),
-            result: None, claim_request: None, worktree_path: None, release_pending: true, cleanup_pending: false,
+            result: None, claim_request: None, worktree_path: None, release_pending: true, cleanup_pending: false, launch_generation: 0,
         });
         let admission = Admission { key: "cancel-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone(), api_context: None };
         assert!(!admission.finish(&state, json!({"session_uid": uid})).unwrap());
@@ -75,7 +75,7 @@ mod tests {
             kind: "member".into(), params: json!({}), created_at: 0.0,
             deadline: crate::agent_state::unix_now() - 1.0, state: "admitting".into(),
             reason: "expired".into(), claim: Some(json!({"occupancy_id": 10, "occupancy_generation": 3})),
-            result: None, claim_request: None, worktree_path: None, release_pending: true, cleanup_pending: false,
+            result: None, claim_request: None, worktree_path: None, release_pending: true, cleanup_pending: false, launch_generation: 0,
         });
         let admission = Admission { key: "deadline-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone(), api_context: None };
         assert!(!admission.finish(&state, json!({"session_uid": uid})).unwrap());
@@ -124,6 +124,9 @@ pub struct Launch {
     pub release_pending: bool,
     #[serde(default)]
     pub cleanup_pending: bool,
+    /// Local admission attempt, independent of the accepted API generation.
+    #[serde(default)]
+    pub launch_generation: u64,
 }
 
 impl Launch {
@@ -216,20 +219,23 @@ fn stop_spawned(state: &Arc<Mutex<DaemonState>>, uid: &str) -> Result<()> {
 /// One journal transition for both confirmed exit and a failed/unconfirmed
 /// stop. Every owner supplies its claim, including continuous launches that
 /// have no standby row. This transition never performs an API call.
-fn record_cleanup(state: &Arc<Mutex<DaemonState>>, uid: &str, request_id: &str,
+fn record_cleanup(state: &Arc<Mutex<DaemonState>>, uid: &str, request_id: &str, launch_generation: u64,
                   claim: Option<&Value>, reason: &str, confirmed_gone: bool) -> Result<()> {
     {
         let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
         let claim=claim.filter(|c|c["occupancy_id"].is_number());
-        let key=s.occupancy_launches.iter().find(|(_,r)|r.uid==uid &&
-            (claim.is_some_and(|c|r.claim.as_ref()==Some(c)) || (r.kind!="release" && r.claim.is_none())))
+        // A claim can be attached after Admission was snapshotted. Match the
+        // stable attempt, preserve its live claim when the snapshot has none,
+        // and never mutate a different launch generation of this UID.
+        let key=s.occupancy_launches.iter().find(|(_,r)|r.uid==uid
+            && r.request_id==request_id && r.launch_generation==launch_generation)
             .map(|(key,_)|key.clone()).or_else(||claim.map(|c|release_key(request_id,c)));
         let Some(key)=key else {return Ok(());};
         let r=s.occupancy_launches.entry(key).or_insert_with(||Launch {
             uid:uid.into(),request_id:request_id.into(),caller_uid:None,kind:"release".into(),params:json!({}),
             created_at:crate::agent_state::unix_now(),deadline:crate::agent_state::unix_now()+TIMEOUT_SECS,
             state:"failed".into(),reason:reason.into(),claim:claim.cloned(),claim_request:None,result:None,
-            worktree_path:None,release_pending:false,cleanup_pending:false,
+            worktree_path:None,release_pending:false,cleanup_pending:false,launch_generation,
         });
         if let Some(claim)=claim {r.claim=Some(claim.clone());}
         if r.state!="cancelled" {r.state=if confirmed_gone {"failed"} else {"running"}.into();}
@@ -274,11 +280,12 @@ pub(crate) struct ProcessCleanup {
     armed: bool,
     claim: Option<Value>,
     request_id: String,
+    launch_generation: u64,
 }
 
 impl ProcessCleanup {
-    pub(crate) fn new(state: &Arc<Mutex<DaemonState>>, uid: &str, claim: Option<Value>, request_id: String) -> Self {
-        Self { state: Arc::clone(state), uid: uid.into(), armed: true, claim, request_id }
+    pub(crate) fn new(state: &Arc<Mutex<DaemonState>>, uid: &str, claim: Option<Value>, request_id: String, launch_generation: u64) -> Self {
+        Self { state: Arc::clone(state), uid: uid.into(), armed: true, claim, request_id, launch_generation }
     }
     pub(crate) fn disarm(&mut self) { self.armed=false; }
 }
@@ -290,9 +297,9 @@ impl Drop for ProcessCleanup {
         crate::control::methods::occupancy_spawn_hook("cleanup_retry");
         if let Err((_,message))=stop_spawned(&self.state,&self.uid) {
             eprintln!("cm occupancy {}: {message}",self.uid);
-            let _=record_cleanup(&self.state,&self.uid,&self.request_id,self.claim.as_ref(),&message,false);
+            let _=record_cleanup(&self.state,&self.uid,&self.request_id,self.launch_generation,self.claim.as_ref(),&message,false);
         } else {
-            let _=record_cleanup(&self.state,&self.uid,&self.request_id,self.claim.as_ref(),"process exited before spawn completion",true);
+            let _=record_cleanup(&self.state,&self.uid,&self.request_id,self.launch_generation,self.claim.as_ref(),"process exited before spawn completion",true);
         }
     }
 }
@@ -425,6 +432,16 @@ impl ClaimGuard {
     pub(crate) fn claim_value(&self) -> &Value { &self.claim }
     pub(crate) fn set_reason(&mut self, reason: &str) { self.reason = reason.to_owned(); }
     pub(crate) fn finish_initialization(&mut self) { self.initializing=false; }
+    fn cleanup_identity(&self) -> (String,u64) {
+        if let Some(admission)=&self.admission {
+            return (admission.record.request_id.clone(),admission.record.launch_generation);
+        }
+        let s=self.state.lock().unwrap_or_else(|p|p.into_inner());
+        s.occupancy_launches.values().find(|r|r.uid==self.uid && r.kind!="release"
+            && r.params["_occupancy_request_id"]==self.request_id)
+            .map(|r|(r.request_id.clone(),r.launch_generation))
+            .unwrap_or_else(||(self.request_id.clone(),self.claim["occupancy_generation"].as_u64().unwrap_or(0)))
+    }
     pub(crate) fn deferred(&self) -> Value {
         self.admission.as_ref().and_then(|a| {
             self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -453,7 +470,8 @@ impl ClaimGuard {
                     // Releasing it would leave an executing, seatless main.
                     let retained = self.state.lock().unwrap_or_else(|p|p.into_inner()).sessions.contains_key(&self.uid);
                     if retained {
-                        let _=record_cleanup(&self.state,&self.uid,&self.request_id,Some(&self.claim),&error.1,false);
+                        let (request,generation)=self.cleanup_identity();
+                        let _=record_cleanup(&self.state,&self.uid,&request,generation,Some(&self.claim),&error.1,false);
                         self.committed = true;
                         self.initializing = false;
                     }
@@ -480,14 +498,15 @@ impl ClaimGuard {
         if self.committed && !self.initializing { return; }
         let lock=launch_lock(&self.state,&self.uid);
         let _launch=lock.lock().unwrap_or_else(|p|p.into_inner());
+        let (request,generation)=self.cleanup_identity();
         if let Err((_,message))=stop_spawned(&self.state,&self.uid) {
             eprintln!("cm occupancy {}: {message}",self.uid);
-            let _=record_cleanup(&self.state,&self.uid,&self.request_id,Some(&self.claim),&message,false);
+            let _=record_cleanup(&self.state,&self.uid,&request,generation,Some(&self.claim),&message,false);
             self.committed=true;
             self.initializing=false;
             return;
         }
-        let _=record_cleanup(&self.state,&self.uid,&self.request_id,Some(&self.claim),&self.reason,true);
+        let _=record_cleanup(&self.state,&self.uid,&request,generation,Some(&self.claim),&self.reason,true);
         // A drop cannot return an error.  Try several times synchronously and
         // leave the queued record's release_pending bit for `tick` to retry.
         for _ in 0..3 {
@@ -511,7 +530,7 @@ impl Admission {
         let allowed = {
             let s = state.lock().unwrap_or_else(|p| p.into_inner());
             s.occupancy_launches.get(&self.record.uid).is_some_and(|r|
-                r.state == "admitting" && crate::agent_state::unix_now() < r.deadline)
+                r.launch_generation==self.record.launch_generation && r.state == "admitting" && crate::agent_state::unix_now() < r.deadline)
         };
         if !allowed { self.fail(state, "cancelled before spawn or admission deadline elapsed")?; }
         Ok(allowed)
@@ -528,7 +547,7 @@ impl Admission {
         let finished = self.finish(state, result);
         if !matches!(finished, Ok(true)) {
             stop_spawned(state, &self.record.uid)?;
-            let _=record_cleanup(state,&self.record.uid,&self.record.request_id,self.record.claim.as_ref(),
+            let _=record_cleanup(state,&self.record.uid,&self.record.request_id,self.record.launch_generation,self.record.claim.as_ref(),
                 "spawn completion was cancelled, expired or could not be persisted",true);
             let _=self.release(state);
         }
@@ -540,6 +559,7 @@ impl Admission {
         {
             let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
             let Some(r)=s.occupancy_launches.get_mut(&self.record.uid) else { return Ok(false); };
+            if r.launch_generation!=self.record.launch_generation {return Ok(false);}
             if r.state=="cancelled" { return Ok(false); }
             expired = crate::agent_state::unix_now()>=r.deadline;
             if expired {
@@ -556,6 +576,7 @@ impl Admission {
         {
             let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
             let r=s.occupancy_launches.get_mut(&self.record.uid).unwrap();
+            if r.launch_generation!=self.record.launch_generation {return Ok(());}
             if r.state=="cancelled" { return Ok(()); }
             r.state="failed".into();r.reason=reason.into();
             r.result=None;
@@ -587,6 +608,7 @@ impl Admission {
         {
             let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
             let r=s.occupancy_launches.get_mut(&self.record.uid).unwrap();
+            if r.launch_generation!=self.record.launch_generation {return Ok(false);}
             if r.state=="cancelled" || crate::agent_state::unix_now()>=r.deadline {return Ok(false)};
             r.state="admitting".into();r.reason="main admitted; preparing the process".into();
             if claim.is_some(){r.claim=claim;}
@@ -621,12 +643,14 @@ pub(crate) fn begin(state:&Arc<Mutex<DaemonState>>, uid:&str, request_id:&str,
             }
             if !matches!(prior.state.as_str(),"standby"|"admitting") && !compensated {return Ok(Begin::Existing(prior.public(now)))};
         }
-        let record=prior.unwrap_or_else(||Launch {uid:uid.into(),request_id:request_id.into(),caller_uid:caller.map(str::to_owned),
-            kind:kind.into(),params:params.clone(),created_at:now,deadline:now+TIMEOUT_SECS,state:"standby".into(),reason:REASON.into(),claim:None,claim_request:None,result:None,worktree_path:None,release_pending:false,cleanup_pending:false});
+        let mut record=prior.unwrap_or_else(||Launch {uid:uid.into(),request_id:request_id.into(),caller_uid:caller.map(str::to_owned),
+            kind:kind.into(),params:params.clone(),created_at:now,deadline:now+TIMEOUT_SECS,state:"standby".into(),reason:REASON.into(),claim:None,claim_request:None,result:None,worktree_path:None,release_pending:false,cleanup_pending:false,launch_generation:0});
         let key=format!("{}:{}",s.messaging_root.display(),record.uid);
         if !flights().lock().unwrap_or_else(|p|p.into_inner()).insert(key.clone()) {
             return Ok(Begin::Existing(record.public(now)));
         }
+        record.launch_generation=record.launch_generation.checked_add(1)
+            .ok_or((ErrorCode::Conflict,"occupancy launch generation exhausted".into()))?;
         s.occupancy_launches.insert(record.uid.clone(),record.clone());
         (record,key)
     };
@@ -870,7 +894,7 @@ pub(crate) fn tick(state:&Arc<Mutex<DaemonState>>) {
         let lock=launch_lock(state,&record.uid);
         let Ok(_launch)=lock.try_lock() else {continue};
         if !state.lock().unwrap_or_else(|p|p.into_inner()).sessions.contains_key(&record.uid) {
-            let _=record_cleanup(state,&record.uid,&record.request_id,record.claim.as_ref(),"retained process exit confirmed",true);
+            let _=record_cleanup(state,&record.uid,&record.request_id,record.launch_generation,record.claim.as_ref(),"retained process exit confirmed",true);
         }
     }
     let now=crate::agent_state::unix_now();

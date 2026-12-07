@@ -1446,12 +1446,23 @@ fn start_session_with_origin(
     // The critical property: arm_reaper must NOT be called
     // before the lock is held. (Calling it before would let the
     // reaper fire before insert.)
-    let (cleanup_claim,cleanup_request)=match &occupancy {
+    let (fallback_claim,fallback_request)=match &occupancy {
         OccupancySpawn::Claimed(g)=>(Some(g.claim_value().clone()),g.request_id().to_owned()),
         OccupancySpawn::Queued(g)=>(g.record.claim.clone(),g.record.request_id.clone()),
         _=>standby_guard.as_ref().map(|g|(g.record.claim.clone(),g.record.request_id.clone()))
             .unwrap_or_else(||(params.get("_occupancy_claim").cloned(),
                 params["_occupancy_request_id"].as_str().unwrap_or(&session_uid).to_owned())),
+    };
+    // Claim attachment may race the earlier Admission snapshot. The launch
+    // lock is held now: take cleanup identity from the live attempt, not that
+    // stale snapshot, and carry its local generation through every cleanup.
+    let (cleanup_claim,cleanup_request,cleanup_generation)={
+        let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
+        match s.occupancy_launches.get(&session_uid) {
+            Some(r)=>(r.claim.clone().or(fallback_claim),r.request_id.clone(),r.launch_generation),
+            None=>(fallback_claim.clone(),fallback_request,
+                fallback_claim.as_ref().and_then(|c|c["occupancy_generation"].as_u64()).unwrap_or(0)),
+        }
     };
     let mut process_cleanup: Option<crate::occupancy::ProcessCleanup> = None;
     let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
@@ -1537,7 +1548,7 @@ fn start_session_with_origin(
     }
     state.sessions.insert(session_uid.clone(), session);
     if launch_lock.is_some() {
-        process_cleanup=Some(crate::occupancy::ProcessCleanup::new(state_arc,&session_uid,cleanup_claim,cleanup_request));
+        process_cleanup=Some(crate::occupancy::ProcessCleanup::new(state_arc,&session_uid,cleanup_claim,cleanup_request,cleanup_generation));
     }
     // O5: the spawn succeeded, so an assistant's ephemeral checkout becomes a
     // `stream` of its member's office (a failed spawn leaves it as it was).
@@ -29541,7 +29552,7 @@ while True:
                     kind: "release".into(), params: json!({}), created_at: 0.0, deadline: 0.0,
                     state: "failed".into(), reason: "spawn_failed".into(),
                     claim: Some(json!({"occupancy_id":7,"occupancy_generation":2})),
-                    result: None, claim_request: None, worktree_path: None, release_pending: true, cleanup_pending: false,
+                    result: None, claim_request: None, worktree_path: None, release_pending: true, cleanup_pending: false, launch_generation: 0,
                 });
             }
             let _host = seed_occupancy_test_host(&state);
