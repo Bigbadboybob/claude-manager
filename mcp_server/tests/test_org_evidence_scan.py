@@ -54,7 +54,7 @@ class EvidenceScanDb(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             before = await conn.fetch("SELECT * FROM org_evidence ORDER BY source_key,member_id,attribution_role")
         again = await org_evidence_scan.catch_up(self.pool)
-        self.assertEqual(again["processed"], {"items": 0, "receipts": 0})
+        self.assertEqual(again["processed"], dict.fromkeys(org_profiles.PRODUCERS, 0))
         self.assertEqual(done["cursors"], again["cursors"])
         async with self.pool.acquire() as conn:
             self.assertEqual(before, await conn.fetch("SELECT * FROM org_evidence ORDER BY source_key,member_id,attribution_role"))
@@ -87,7 +87,7 @@ class EvidenceScanDb(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as locked, self.pool.acquire() as reader:
             async with locked.transaction():
                 await locked.execute("SELECT pg_advisory_xact_lock(hashtext('cm_org_evidence'))")
-                async with reader.transaction(readonly=True), asyncio.timeout(5):
+                async with reader.transaction(isolation="repeatable_read", readonly=True), asyncio.timeout(5):
                     pool = db._StartupPool(reader)
                     discovery = await org_discovery.candidates(pool, OWNER, scope="org")
                     member = await org_db.get_member(pool, "org")
@@ -107,6 +107,6 @@ class EvidenceScanDb(unittest.IsolatedAsyncioTestCase):
         stdout, stderr = await asyncio.wait_for(child.communicate(), 15)
         self.assertEqual(child.returncode, 0, stderr.decode())
         result = json.loads(stdout)
-        self.assertEqual(result["batches"], 1)
+        self.assertEqual(result["batches"], 4)
         self.assertEqual(result["processed"]["items"], 1)
         self.assertFalse(result["complete"])

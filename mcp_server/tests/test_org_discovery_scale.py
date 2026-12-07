@@ -126,7 +126,7 @@ class DiscoveryScale(unittest.IsolatedAsyncioTestCase):
         # lock. A read-only transaction also forbids hidden writes.
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval("SELECT count(*) FROM org_evidence_ingested WHERE producer='items'"), 22000)
-            async with conn.transaction(readonly=True):
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
                 from dispatch.db import _StartupPool
                 await org_discovery.candidates(_StartupPool(conn), base.OWNER, scope="org")
             # Model the job having caught up, then measure the no-backlog

@@ -401,26 +401,36 @@ async def ingest_event(conn, event):
                       board=item["board_id"], item=item["id"], corrects=original["source_key"])
 
 
-async def refresh(conn, *, batch_size=2000):
-    """Incremental backfill, serialized per transaction; immutable keys dedupe retries.
+PRODUCERS = ("items", "receipts", "epics", "holds")
 
-    Per-source receipts are atomic with inserts. Numeric sequence ids alone
-    are unsafe: two board transactions can allocate ids and commit out of
-    order. A bounded anti-join also catches a lower id that becomes visible
-    after a higher id has already been processed.
+
+async def refresh(conn, *, batch_size=2000):
+    """One independently committed bounded batch for each producer."""
+    return {p: await refresh_batch(conn, p, batch_size=batch_size) for p in PRODUCERS}
+
+
+async def refresh_batch(conn, producer, *, batch_size=2000):
+    """Evidence and queue acknowledgements commit together for this producer.
+
+    Source triggers enqueue changes transactionally, including late lower IDs.
+    A generation check keeps concurrent auxiliary updates queued for a rerun.
     """
     if not 1 <= batch_size <= 2000:
         raise ValueError("batch_size must be 1..2000")
-    processed = {}
+    if producer not in PRODUCERS:
+        raise ValueError("unknown evidence producer")
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext('cm_org_evidence'))")
-        for producer, table in (("items", "item_events"), ("receipts", "item_receipts")):
+        pending = await conn.fetch("""SELECT source_key,source_id,generation FROM org_evidence_pending
+            WHERE producer=$1 ORDER BY source_id NULLS LAST,source_key LIMIT $2""", producer, batch_size)
+        if not pending:
+            return 0
+        keys = [r["source_key"] for r in pending]
+        if producer in ("items", "receipts"):
+            table = "item_events" if producer == "items" else "item_receipts"
             rows = await conn.fetch(
-                f"""WITH pending AS MATERIALIZED (
-                    SELECT s.id FROM {table} s WHERE NOT EXISTS (
-                        SELECT 1 FROM org_evidence_ingested p WHERE p.producer=$1 AND p.source_id=s.id)
-                    ORDER BY s.id LIMIT $2)
-                    SELECT s.* FROM pending JOIN {table} s USING (id) ORDER BY s.id""", producer, batch_size)
+                f"SELECT * FROM {table} WHERE id=ANY($1::bigint[]) ORDER BY id",
+                [r["source_id"] for r in pending])
             for row in rows:
                 if producer == "items":
                     await ingest_event(conn, row)
@@ -437,45 +447,59 @@ async def refresh(conn, *, batch_size=2000):
                                   kind="receipt", at=row["posted_at"], title=item["title"],
                                   ref={"type": "receipt", "id": row["id"], "board": item["slug"], "n": item["number"]},
                                   weight=2, board=row["board_id"], item=row["item_id"])
-            processed[producer] = len(rows)
             if rows:
                 await conn.executemany("INSERT INTO org_evidence_ingested VALUES ($1,$2) ON CONFLICT DO NOTHING",
                                        [(producer, row["id"]) for row in rows])
                 await conn.execute(
                     """INSERT INTO org_evidence_cursors VALUES ($1,$2)
                        ON CONFLICT (producer) DO UPDATE SET last_id=greatest(org_evidence_cursors.last_id, EXCLUDED.last_id)""", producer, rows[-1]["id"])
-        # Epics are keyed by id and attributed to their PoC, never their closer.
-        epics = await conn.fetch(
+        elif producer == "epics":
+            await ingest_epics(conn, keys)
+        else:
+            await ingest_holds(conn, keys)
+        await conn.execute("""DELETE FROM org_evidence_pending p USING
+            unnest($2::text[],$3::bigint[]) AS done(key,generation)
+            WHERE p.producer=$1 AND p.source_key=done.key AND p.generation=done.generation""",
+            producer, keys, [r["generation"] for r in pending])
+    return len(pending)
+
+
+async def ingest_epics(conn, keys):
+    # Epics are keyed by id and attributed to their PoC, never their closer.
+    epics = await conn.fetch(
             """SELECT g.*, b.slug,
                    coalesce(g.close_record->>'poc_member_id', p.new->>'poc_member_id') AS original_poc
                FROM groups g JOIN boards b ON b.id=g.board_id
                LEFT JOIN LATERAL (SELECT new FROM item_events e WHERE e.board_id=g.board_id
                    AND e.type='poc_set' AND e.new->>'team_id'=g.team_id::text
                    AND e.created_at<=g.closed_at ORDER BY e.id DESC LIMIT 1) p ON TRUE
-               WHERE g.kind='epic' AND g.closed_at IS NOT NULL
+               WHERE g.id=ANY($1::text[]::uuid[]) AND g.kind='epic' AND g.closed_at IS NOT NULL
                  AND coalesce(g.close_record->>'poc_member_id', p.new->>'poc_member_id') IS NOT NULL
-                 AND NOT EXISTS (SELECT 1 FROM org_evidence e WHERE e.source_key='epic:'||g.id::text)""")
-        for g in epics:
-            await put(conn, key=f"epic:{g['id']}", role="poc", member=g["original_poc"],
+                 AND NOT EXISTS (SELECT 1 FROM org_evidence e WHERE e.source_key='epic:'||g.id::text)""", keys)
+    for g in epics:
+        await put(conn, key=f"epic:{g['id']}", role="poc", member=g["original_poc"],
                       kind="epic", at=g["closed_at"], title=g["name"], board=g["board_id"],
                       ref={"type": "epic", "id": str(g["id"]), "board": g["slug"], "outcome": g["epic_status"]})
-        # Pre-S5 current reviewer/approver holds have a durable added_at but
-        # no historical role snapshot. Credit only the recorded hold itself.
-        holds = await conn.fetch(
+
+
+async def ingest_holds(conn, source_keys):
+    # Pre-S5 holds have a durable added_at but no historical role snapshot.
+    holds = await conn.fetch(
             """SELECT h.*, i.title, i.number, i.board_id, b.slug FROM item_holders h
                JOIN items i ON i.id=h.item_id JOIN boards b ON b.id=i.board_id
-               WHERE h.role IN ('reviewer','approver')""")
-        keys = [f"hold:{h['item_id']}:{h['pid']}:{h['added_at'].isoformat()}" for h in holds]
-        existing = {(r["source_key"], r["attribution_role"], r["member_id"]) for r in await conn.fetch(
+               WHERE (h.item_id,h.pid) IN (SELECT (key::jsonb->>0)::bigint,key::jsonb->>1
+                   FROM unnest($1::text[]) AS keys(key))
+                 AND h.role IN ('reviewer','approver')""", source_keys)
+    keys = [f"hold:{h['item_id']}:{h['pid']}:{h['added_at'].isoformat()}" for h in holds]
+    existing = {(r["source_key"], r["attribution_role"], r["member_id"]) for r in await conn.fetch(
             "SELECT source_key,attribution_role,member_id FROM org_evidence WHERE source_key=ANY($1::text[])", keys)} if keys else set()
-        for h, key, member in zip(holds, keys, await hold_members(conn, holds)):
-            if (key, h["role"], member) in existing:
-                continue
-            await put(conn, key=key,
+    for h, key, member in zip(holds, keys, await hold_members(conn, holds)):
+        if (key, h["role"], member) in existing:
+            continue
+        await put(conn, key=key,
                       role=h["role"], member=member, kind="review", at=h["added_at"],
                       title=h["title"], board=h["board_id"], item=h["item_id"], weight=2,
                       ref={"type": "review_hold", "board": h["slug"], "n": h["number"], "pid": h["pid"]})
-    return processed
 
 
 async def ingest_reports(conn, daemon_id, reports):
@@ -677,10 +701,7 @@ async def projection(conn, member, *, viewer_pid=None):
 
 
 async def ingestion_complete(conn):
-    return not await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM item_events s WHERE NOT EXISTS(
-        SELECT 1 FROM org_evidence_ingested p WHERE p.producer='items' AND p.source_id=s.id)) OR
-        EXISTS(SELECT 1 FROM item_receipts s WHERE NOT EXISTS(
-        SELECT 1 FROM org_evidence_ingested p WHERE p.producer='receipts' AND p.source_id=s.id))""")
+    return not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM org_evidence_pending LIMIT 1)")
 
 
 def tag_verified(tag, rows):
