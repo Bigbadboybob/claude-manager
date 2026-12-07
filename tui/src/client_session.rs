@@ -3196,7 +3196,10 @@ time.sleep(60)
         let (socket, working_dir, state, stop, handle) = start_test_daemon("ws-spawner");
         let parent = test_uid();
         let child = test_uid();
-        let argv = vec!["/bin/sleep".to_string(), "60".to_string()];
+        // The shell ignores its trailing arguments, which model the real
+        // Codex argv so the daemon's spawn gate still verifies them.
+        let argv = vec!["/bin/sh", "-c", "sleep 60", "--", "-m", "gpt-6.1-terra", "-c", "model_reasoning_effort=\"xhigh\""]
+            .into_iter().map(str::to_string).collect::<Vec<_>>();
         let mut parent_config = bash_config(&socket, &working_dir, "op", &parent,
             "ws-spawner", "parent", &argv, 80, 24);
         parent_config.session_type = "codex";

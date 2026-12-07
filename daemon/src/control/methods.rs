@@ -13448,7 +13448,12 @@ pub(crate) fn restore_one_session_launch(
     let mut params = params;
     #[cfg(test)]
     if RECOVERY_TEST_RESTORE.with(|value| value.get()) {
-        params["argv"] = json!(["/bin/sleep", "60"]);
+        // Keep the composed settings visible to the spawn gate while a
+        // harmless shell substitutes for the engine in recovery tests.
+        let mut argv = vec!["/bin/sh".to_string(), "-c".into(), "sleep 60".into(), "--".into()];
+        if let Some(model) = params["model"].as_str() { argv.extend(crate::models::model_args(&e.session_type, model)); }
+        if let Some(effort) = params["effort"].as_str() { argv.extend(crate::models::effort_args(&e.session_type, effort)); }
+        params["argv"] = json!(argv);
     }
     {
         let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
