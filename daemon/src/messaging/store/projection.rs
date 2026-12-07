@@ -3,8 +3,12 @@ use super::*;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+// At current store sizes, 16 keys per half-second completes a pass in roughly
+// 5–10 minutes without attempting the entire pass in a single tick.
+const SWEEP_INTERVAL: Duration = Duration::from_millis(500);
+const KEYS_PER_TICK: usize = 16;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Key {
     Protocol,
     Norms,
@@ -26,16 +30,43 @@ impl Key {
 }
 
 impl Store {
-    fn projection_keys(&self) -> Vec<Key> {
-        let mut keys = vec![Key::Protocol, Key::Norms];
-        keys.extend(
-            self.channels
+    fn next_projection_key(&self, after: Option<&Key>) -> Option<Key> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        match after {
+            None => Some(Key::Protocol),
+            Some(Key::Protocol) => Some(Key::Norms),
+            Some(Key::Norms) => self
+                .channels
                 .iter()
-                .map(|(p, id)| Key::Channel(p.clone(), id.clone())),
-        );
-        keys.extend(self.conversations.keys().cloned().map(Key::Direct));
-        keys.extend(self.names.keys().cloned().map(Key::Participant));
-        keys
+                .next()
+                .map(|(path, id)| Key::Channel(path.clone(), id.clone()))
+                .or_else(|| self.next_projection_direct(None)),
+            Some(Key::Channel(path, _)) => self
+                .channels
+                .range::<str, _>((Excluded(path.as_str()), Unbounded))
+                .next()
+                .map(|(path, id)| Key::Channel(path.clone(), id.clone()))
+                .or_else(|| self.next_projection_direct(None)),
+            Some(Key::Direct(id)) => self.next_projection_direct(Some(id)),
+            Some(Key::Participant(id)) => self
+                .names
+                .range::<str, _>((Excluded(id.as_str()), Unbounded))
+                .next()
+                .map(|(id, _)| Key::Participant(id.clone())),
+        }
+    }
+
+    fn next_projection_direct(&self, after: Option<&str>) -> Option<Key> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let next = match after {
+            Some(id) => self
+                .conversations
+                .range::<str, _>((Excluded(id), Unbounded))
+                .next(),
+            None => self.conversations.iter().next(),
+        };
+        next.map(|(id, _)| Key::Direct(id.clone()))
+            .or_else(|| self.names.keys().next().cloned().map(Key::Participant))
     }
 
     fn project_key(&self, key: &Key) -> Result<()> {
@@ -66,10 +97,13 @@ impl Store {
         let error_health = health.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("cm-chat-projection".into())
-            .spawn(move || loop {
-                std::thread::sleep(SWEEP_INTERVAL);
-                if !sweep(&weak, &health) {
-                    break;
+            .spawn(move || {
+                let mut sweep = Sweep::default();
+                loop {
+                    std::thread::sleep(SWEEP_INTERVAL);
+                    if !sweep.tick(&weak, &health) {
+                        break;
+                    }
                 }
             })
         {
@@ -80,46 +114,63 @@ impl Store {
     }
 }
 
-/// Return false once the store has gone away. Each key is projected while
-/// holding the lock, so a stale snapshot cannot overwrite a newer mutation;
-/// the lock is released between files instead of for the entire sweep.
-fn sweep(handle: &Weak<Mutex<Option<Store>>>, health: &super::super::health::Health) -> bool {
-    let keys = {
-        let Some(handle) = handle.upgrade() else {
-            return false;
-        };
-        let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(store) = slot.as_ref() else {
-            return false;
-        };
-        store.projection_keys()
-    };
-    let mut first_error = None;
-    for key in keys {
-        let Some(handle) = handle.upgrade() else {
-            return false;
-        };
-        let result = {
-            let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(store) = slot.as_ref() else {
+#[derive(Default)]
+struct Sweep {
+    after: Option<Key>,
+    first_error: Option<String>,
+}
+
+impl Sweep {
+    /// Return false once the store has gone away. Each file is projected under
+    /// the store lock: releasing it before I/O would let a stale sweep overwrite a
+    /// newer synchronous projection. Reacquire per key, and cap work per tick.
+    fn tick(
+        &mut self,
+        handle: &Weak<Mutex<Option<Store>>>,
+        health: &super::super::health::Health,
+    ) -> bool {
+        self.tick_with(handle, health, || {})
+    }
+
+    fn tick_with(
+        &mut self,
+        handle: &Weak<Mutex<Option<Store>>>,
+        health: &super::super::health::Health,
+        mut after_key: impl FnMut(),
+    ) -> bool {
+        for _ in 0..KEYS_PER_TICK {
+            let Some(handle) = handle.upgrade() else {
                 return false;
             };
-            store.project_key(&key)
-        };
-        if let Err(error) = result {
-            if first_error.is_none() {
-                first_error = Some(format!("{}: {error}", key.label()));
+            let next = {
+                let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(store) = slot.as_ref() else {
+                    return false;
+                };
+                store.next_projection_key(self.after.as_ref()).map(|key| {
+                    let result = store.project_key(&key);
+                    (key, result)
+                })
+            };
+            let Some((key, result)) = next else {
+                health.set_projection_error(self.first_error.take());
+                self.after = None;
+                return true;
+            };
+            if let Err(error) = result {
+                if self.first_error.is_none() {
+                    let error = format!("{}: {error}", key.label());
+                    eprintln!("cm messaging: projection sweep: {error}");
+                    health.set_projection_error(Some(error.clone()));
+                    self.first_error = Some(error);
+                }
             }
+            self.after = Some(key);
+            after_key();
+            std::thread::yield_now();
         }
-        // Give a waiting RPC an opportunity to acquire the store between
-        // individual projection writes.
-        std::thread::yield_now();
+        true
     }
-    if let Some(error) = &first_error {
-        eprintln!("cm messaging: projection sweep: {error}");
-    }
-    health.set_projection_error(first_error);
-    true
 }
 
 #[cfg(test)]

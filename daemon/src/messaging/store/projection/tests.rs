@@ -29,7 +29,7 @@ fn send_repairs_affected_projection_and_sweep_repairs_unrelated_files() {
     );
     let handle = Arc::new(Mutex::new(Some(store)));
     let health = super::super::super::health::Health::default();
-    assert!(sweep(&Arc::downgrade(&handle), &health));
+    assert!(Sweep::default().tick(&Arc::downgrade(&handle), &health));
     assert!(protocol.is_file());
     assert!(health.snapshot(&Default::default())["projection_error"].is_null());
 }
@@ -45,12 +45,13 @@ fn affected_and_background_failures_are_reported_and_clear_on_repair() {
     assert!(result["projection_status"].is_string());
     let handle = Arc::new(Mutex::new(Some(store)));
     let health = super::super::super::health::Health::default();
-    assert!(sweep(&Arc::downgrade(&handle), &health));
+    let mut sweep = Sweep::default();
+    assert!(sweep.tick(&Arc::downgrade(&handle), &health));
     let failed = health.snapshot(&Default::default());
     assert!(failed["projection_error"].is_string());
     assert_eq!(failed["state"], "degraded");
     fs::remove_dir(&channel).unwrap();
-    assert!(sweep(&Arc::downgrade(&handle), &health));
+    assert!(sweep.tick(&Arc::downgrade(&handle), &health));
     let recovered = health.snapshot(&Default::default());
     assert!(recovered["projection_error"].is_null());
     assert_eq!(recovered["state"], "ok");
@@ -74,7 +75,102 @@ fn sweep_ignores_stale_channel_keys_and_stops_after_store_drops() {
     let weak = Arc::downgrade(&handle);
     drop(handle);
     let health = super::super::super::health::Health::default();
-    assert!(!sweep(&weak, &health));
+    assert!(!Sweep::default().tick(&weak, &health));
+}
+
+fn many_participants(store: &mut Store, count: usize) -> Vec<std::path::PathBuf> {
+    (0..count)
+        .map(|i| {
+            let actor = format!("sweep-actor-{i:03}");
+            let name = store
+                .allocate(&actor, &format!("Sweep Person {i}"), &actor)
+                .unwrap();
+            store.names.insert(actor.clone(), name);
+            store
+                .root
+                .join("participants")
+                .join(format!("{}.json", hash(actor.as_bytes())))
+        })
+        .collect()
+}
+
+#[test]
+fn sweep_tick_repairs_at_most_the_key_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let paths = many_participants(&mut store, 40);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    let health = super::super::super::health::Health::default();
+    let mut sweep = Sweep::default();
+    let mut unlocked_between_keys = 0;
+    assert!(sweep.tick_with(&Arc::downgrade(&handle), &health, || {
+        assert!(
+            handle.try_lock().is_ok(),
+            "the store must be unlocked between keys"
+        );
+        unlocked_between_keys += 1;
+    }));
+    assert_eq!(unlocked_between_keys, KEYS_PER_TICK);
+    let repaired = paths.iter().filter(|path| path.exists()).count();
+    assert!(repaired > 0 && repaired < paths.len());
+    assert!(repaired <= KEYS_PER_TICK);
+    assert!(
+        sweep.after.is_some(),
+        "the next tick must continue the pass"
+    );
+}
+
+#[test]
+fn sweep_cursor_covers_all_keys_across_ticks_and_wraps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let paths = many_participants(&mut store, 40);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    let health = super::super::super::health::Health::default();
+    let mut sweep = Sweep::default();
+    for _ in 0..10 {
+        assert!(sweep.tick(&Arc::downgrade(&handle), &health));
+        if sweep.after.is_none() {
+            break;
+        }
+    }
+    assert!(sweep.after.is_none(), "the cursor must complete a pass");
+    assert!(paths.iter().all(|path| path.is_file()));
+    fs::remove_file(&paths[0]).unwrap();
+    for _ in 0..10 {
+        assert!(sweep.tick(&Arc::downgrade(&handle), &health));
+        if paths[0].is_file() {
+            break;
+        }
+    }
+    assert!(paths[0].is_file(), "the next pass must wrap around");
+}
+
+#[test]
+fn sweep_error_persists_until_a_complete_clean_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let paths = many_participants(&mut store, 40);
+    fs::create_dir_all(paths[0].parent().unwrap()).unwrap();
+    fs::create_dir(&paths[0]).unwrap();
+    let handle = Arc::new(Mutex::new(Some(store)));
+    let health = super::super::super::health::Health::default();
+    let mut sweep = Sweep::default();
+    assert!(sweep.tick(&Arc::downgrade(&handle), &health));
+    assert!(health.snapshot(&Default::default())["projection_error"].is_string());
+    fs::remove_dir(&paths[0]).unwrap();
+    while sweep.after.is_some() {
+        assert!(sweep.tick(&Arc::downgrade(&handle), &health));
+        assert!(health.snapshot(&Default::default())["projection_error"].is_string());
+    }
+    loop {
+        assert!(sweep.tick(&Arc::downgrade(&handle), &health));
+        if sweep.after.is_none() {
+            break;
+        }
+        assert!(health.snapshot(&Default::default())["projection_error"].is_string());
+    }
+    assert!(health.snapshot(&Default::default())["projection_error"].is_null());
 }
 
 #[test]
