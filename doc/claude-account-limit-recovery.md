@@ -25,6 +25,16 @@ brain was down across a switch, or the initial account identity was unavailable,
 the switch cannot be proven. Recovery then waits for a valid structured reset;
 without one it stays unarmed.
 
+Independently of recovery, CM observes the account fingerprint and the current
+failed Claude turn. If that same rate-limited turn remains after an observed
+account switch for 30 minutes, `agent_state` becomes `waiting-on-human` with
+`waiting_for=rate_limit_after_account_switch` (`list_sessions` reports
+`needs_human`). A new turn clears that classification. The fingerprint and
+per-turn evidence survive a brain restart; if the switch happened while the
+brain was down, the 30 minutes start when CM first observes it. If the old
+account or the session's profile cannot be established, CM does not infer a
+switch. This observation does not submit input or enable recovery.
+
 An attempt is persisted before publication or terminal input. A crash or an
 uncertain effect is never replayed automatically. A `[cm-recovery]` system
 notice aggregates each manager's results after receipts settle or at ten

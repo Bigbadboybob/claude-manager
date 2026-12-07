@@ -120,6 +120,13 @@ pub struct LimitMenuRecord {
     pub attempts: u32,
     pub turn_seq: u64,
 }
+/// The failed turn that was still present when a different account appeared.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LimitAccountSwitch {
+    pub at: f64,
+    pub turn_seq: u64,
+    pub failed_at: f64,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TurnStatus {
@@ -409,6 +416,8 @@ pub struct Inputs {
     pub previous: Option<AgentState>,
     #[serde(default)]
     pub limit_menu: Option<LimitMenuRecord>,
+    #[serde(default)]
+    pub limit_account_switch: Option<LimitAccountSwitch>,
 }
 fn newer(edge: Option<f64>, than: Option<f64>) -> bool {
     edge.is_some_and(|at| than.is_none_or(|other| at > other))
@@ -677,6 +686,15 @@ pub fn derive(input: &Inputs, now: f64) -> AgentState {
         State::Working
     };
     let mut state = state;
+    if let Some(switch) = input.limit_account_switch.as_ref().filter(|switch|
+        state == State::Errored && detail.error_kind.as_deref() == Some("rate_limit")
+            && input.turn_seq == switch.turn_seq && last_turn.ended_at == Some(switch.failed_at)
+            && !newer(start, Some(switch.failed_at)) && now - switch.at >= 1800.0)
+    {
+        state = State::WaitingOnHuman;
+        entered = switch.at + 1800.0;
+        detail.waiting_for = Some("rate_limit_after_account_switch".into());
+    }
     if let Some(old) = &input.previous {
         if state == State::Idle && old.state == State::Working && now - entered < 1.5 {
             state = State::Working;
@@ -834,6 +852,7 @@ impl StateCell {
                 last_progress_at: None,
                 previous: None,
                 limit_menu: None,
+                limit_account_switch: None,
             },
             epoch: None,
             seq: 0,
@@ -1402,6 +1421,8 @@ struct RestartRecord {
     pending_starts: u64,
     #[serde(default)]
     limit_menu: Option<LimitMenuRecord>,
+    #[serde(default)]
+    limit_account_switch: Option<LimitAccountSwitch>,
 }
 impl RestartRecord {
     fn capture(session: &DaemonSession) -> Self {
@@ -1437,6 +1458,7 @@ impl RestartRecord {
             prompt_ids: c.prompt_ids.clone(),
             pending_starts: c.pending_starts,
             limit_menu: c.inputs.limit_menu.clone(),
+            limit_account_switch: c.inputs.limit_account_switch.clone(),
         }
     }
     fn restore(self, cell: &mut StateCell, legacy: LegacyObs, now: f64) {
@@ -1456,6 +1478,7 @@ impl RestartRecord {
             last_progress_at: Some(self.stalled_since.map_or(now, |at| at - 900.0)),
             previous: None,
             limit_menu: self.limit_menu,
+            limit_account_switch: self.limit_account_switch,
         };
         let mut state = derive(&cell.inputs, now);
         if state.state == self.state && state.source == self.source {

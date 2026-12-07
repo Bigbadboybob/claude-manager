@@ -31,7 +31,9 @@ pub(crate) fn journal_gate() -> &'static Mutex<()> {
 
 pub(crate) fn failed_boundary(agent: &crate::agent_state::AgentState) -> bool {
     use crate::agent_state::{Source, State, TurnStatus};
-    agent.source == Source::Presence && agent.state == State::Errored
+    agent.source == Source::Presence && (agent.state == State::Errored
+        || (agent.state == State::WaitingOnHuman
+            && agent.detail.waiting_for.as_deref() == Some("rate_limit_after_account_switch")))
         && agent.last_turn.status == Some(TurnStatus::Failed)
         && agent.detail.error_kind.as_deref() == Some("rate_limit")
         && agent.detail.input_pending != Some(true)
@@ -400,6 +402,92 @@ fn profile_path() -> Option<PathBuf> {
     } else {
         Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude.json"))
     }
+}
+
+fn note_limit_switch(inputs: &mut crate::agent_state::Inputs, agent: &crate::agent_state::AgentState, now: f64) {
+    let presence_limit = inputs.presence.as_ref().is_some_and(|p| p.valid
+        && p.transcript_error.as_deref() == Some("rate_limit"));
+    if let Some(failed_at) = agent.last_turn.ended_at.filter(|at| *at <= now) {
+        if agent.source == crate::agent_state::Source::Presence
+            && matches!(agent.state, crate::agent_state::State::Errored | crate::agent_state::State::WaitingOnHuman)
+            && agent.last_turn.status == Some(crate::agent_state::TurnStatus::Failed)
+            && (agent.detail.error_kind.as_deref() == Some("rate_limit") || presence_limit)
+            && agent.latest_start_at.is_none_or(|at| at <= failed_at)
+            && inputs.turn_seq == agent.turn_seq
+        {
+            let same = inputs.limit_account_switch.as_ref().is_some_and(|old|
+                old.turn_seq == agent.turn_seq && old.failed_at == failed_at);
+            if !same {
+                inputs.limit_account_switch = Some(crate::agent_state::LimitAccountSwitch {
+                    at: now, turn_seq: agent.turn_seq, failed_at,
+                });
+            }
+        }
+    }
+}
+
+/// Observe account switches separately from recovery admission. The fingerprint
+/// is persisted independently of the recovery journal, including when recovery
+/// is disabled or quarantined. A switch across a brain restart is timed from
+/// its first observation, never guessed to have happened earlier.
+fn observe_limit_switch(state: &Arc<Mutex<crate::state::DaemonState>>,
+    observation: &mut AccountObservation) -> io::Result<()> {
+    let Some(profile) = profile_path() else { return Ok(()); };
+    observe_limit_switch_profile(state, observation, &profile, process_uses_profile)
+}
+
+fn observe_limit_switch_profile(state: &Arc<Mutex<crate::state::DaemonState>>,
+    observation: &mut AccountObservation, profile: &Path,
+    uses_profile: impl Fn(libc::pid_t, &Path) -> io::Result<bool>) -> io::Result<()> {
+    let account = observation.fingerprint(&profile)?;
+    let path = {
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(base) = &st.daemon_sessions_path else { return Ok(()); };
+        base.with_file_name("daemon-claude-limit-account.json")
+    };
+    let previous = match std::fs::read(&path) {
+        Ok(bytes) => Some(serde_json::from_slice::<String>(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if previous.as_deref().is_some_and(|old| old != account) {
+        let candidates = {
+            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            st.sessions.iter().filter(|(_, s)| s.session_type == "claude-code" && !s.last_exit.kernel_set())
+            .filter(|(_, s)| {
+                let agent = crate::agent_state::current(s);
+                let mut inputs = s.agent_state.lock().unwrap_or_else(|p| p.into_inner()).inputs.clone();
+                inputs.limit_account_switch = None;
+                note_limit_switch(&mut inputs, &agent, crate::agent_state::unix_now());
+                inputs.limit_account_switch.is_some()
+            })
+            .map(|(uid, s)| (uid.clone(), s.pid, s.generation, Arc::clone(&s.agent_state)))
+            .collect::<Vec<_>>()
+        };
+        let now = crate::agent_state::unix_now();
+        let mut unchecked = false;
+        for (uid, pid, generation, cell) in candidates {
+            match uses_profile(pid, profile) {
+                Ok(true) => {},
+                Ok(false) => continue,
+                Err(_) => { unchecked = true; continue; },
+            }
+            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = st.sessions.get(&uid).filter(|s| s.pid == pid && s.generation == generation
+                && !s.last_exit.kernel_set() && Arc::ptr_eq(&s.agent_state, &cell)) else { continue; };
+            let agent = crate::agent_state::current(session);
+            let mut cell = cell.lock().unwrap_or_else(|p| p.into_inner());
+            note_limit_switch(&mut cell.inputs, &agent, now);
+        }
+        // Commit the per-turn evidence before advancing the account baseline;
+        // retry unknown process profiles instead of silently missing a session.
+        crate::agent_state::save_checked(state)?;
+        if unchecked { return Ok(()); }
+    }
+    if previous.as_deref() != Some(&account) {
+        crate::state::write_json_atomic(&path, &serde_json::to_string(&account)?, true)?;
+    }
+    Ok(())
 }
 
 /// Journal/config mutation body. Reload calls this while holding the journal
@@ -1078,10 +1166,20 @@ pub(crate) fn start(state: &Arc<Mutex<crate::state::DaemonState>>) -> io::Result
     let weak = Arc::downgrade(state);
     std::thread::Builder::new().name("cm-claude-account-recovery".into()).spawn(move || {
       let mut observation = AccountObservation::default();
+      let mut switch_error = false;
       loop {
         std::thread::sleep(Duration::from_secs(2));
         let Some(state) = weak.upgrade() else { break; };
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pass(&state, &mut observation))) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match observe_limit_switch(&state, &mut observation) {
+                Ok(()) => switch_error = false,
+                Err(e) => {
+                    if !switch_error { eprintln!("cm-daemon: Claude limit account observation unavailable: {e}"); }
+                    switch_error = true;
+                }
+            }
+            pass(&state, &mut observation)
+        })) {
             Ok(Ok(())) => {},
             Ok(Err(e)) => {
                 eprintln!("cm-daemon: Claude account recovery unavailable: {e}");
@@ -1423,6 +1521,102 @@ mod tests {
             assert_eq!(screen.claude_recovery_composer_has_draft(), row == "❯ draft", "{row} {col}");
         }
     }
+    #[test]
+    fn switch_observation_runs_with_recovery_disabled_and_survives_restore() {
+        use crate::agent_state::{LastTurn, PresenceObs, PresenceStatus, State, TurnStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile.json");
+        let transcript = dir.path().join(format!("{SESSION}.jsonl"));
+        let mut params = crate::session::SpawnParams::new("switch-test", "worker", "/bin/sleep");
+        params.args = vec!["60".into()];
+        params.session_type = "claude-code".into();
+        params.transcript_path = Some(transcript.to_string_lossy().into());
+        let session = crate::session::PendingSession::spawn(params).unwrap().arm_reaper(None).unwrap();
+        let now = crate::agent_state::unix_now();
+        {
+            let mut cell = session.agent_state.lock().unwrap();
+            cell.inputs.presence = Some(PresenceObs {
+                valid: true, status: PresenceStatus::Idle, observed_at: now, status_updated_at: Some(now),
+                native_session_id: Some(SESSION.into()), engine_version: None, waiting_for: None,
+                main_turn_open: None, transcript_error: Some("rate_limit".into()),
+                transcript_end: Some(LastTurn { ended_at: Some(now - 10.0), status: Some(TurnStatus::Failed) }),
+                transcript_evidence_path: Some(transcript), wait_resolution: None,
+            });
+            cell.inputs.latest_start = Some(now - 20.0);
+        }
+        let mut daemon = crate::state::DaemonState::new();
+        daemon.config.claude_limit_recovery = false;
+        daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        daemon.sessions.insert("switch-test".into(), session);
+        let state = Arc::new(Mutex::new(daemon));
+        {
+            let st = state.lock().unwrap();
+            let agent = crate::agent_state::current(&st.sessions["switch-test"]);
+            assert_eq!(agent.state, State::Errored, "fixture must be a failed turn: {agent:?}");
+        }
+        let set_profile = |id: &str| {
+            let next = profile.with_extension("next");
+            std::fs::write(&next, json!({"oauthAccount":{"accountUuid":id}}).to_string()).unwrap();
+            std::fs::rename(next, &profile).unwrap();
+        };
+        set_profile("123e4567-e89b-12d3-a456-426614174000");
+        let mut observation = AccountObservation::default();
+        observe_limit_switch_profile(&state, &mut observation, &profile, |_, _| Ok(true)).unwrap();
+        assert!(state.lock().unwrap().sessions["switch-test"].agent_state.lock().unwrap().inputs.limit_account_switch.is_none());
+        set_profile("123e4567-e89b-12d3-a456-426614174001");
+        observe_limit_switch_profile(&state, &mut observation, &profile, |_, _| Ok(true)).unwrap();
+        let st = state.lock().unwrap();
+        let session = &st.sessions["switch-test"];
+        let switch = session.agent_state.lock().unwrap().inputs.limit_account_switch.clone().unwrap();
+        let mut restored = crate::agent_state::StateCell::new(now, None);
+        session.agent_state.lock().unwrap().inputs.limit_account_switch = None;
+        assert_eq!(crate::agent_state::restore(&st).unwrap(), 1);
+        let inputs = session.agent_state.lock().unwrap().inputs.clone();
+        restored.inputs = inputs;
+        assert_eq!(restored.recompute(switch.at + 1800.0).state, State::WaitingOnHuman);
+        drop(st);
+        let _ = state.lock().unwrap().sessions.get_mut("switch-test").unwrap().kill();
+    }
+
+    #[test]
+    fn limit_switch_marks_only_the_same_failed_turn_after_thirty_minutes() {
+        use crate::agent_state::{LastTurn, PresenceObs, PresenceStatus, State, StateCell, TurnStatus};
+        let mut cell = StateCell::new(1.0, None);
+        cell.inputs.presence = Some(PresenceObs {
+            valid: true, status: PresenceStatus::Idle, observed_at: 100.0,
+            status_updated_at: Some(99.0), native_session_id: None, engine_version: None,
+            waiting_for: None, main_turn_open: None, transcript_error: Some("rate_limit".into()),
+            transcript_end: Some(LastTurn { ended_at: Some(90.0), status: Some(TurnStatus::Failed) }),
+            transcript_evidence_path: None, wait_resolution: None,
+        });
+        cell.inputs.latest_start = Some(80.0);
+        cell.inputs.background.complete = true;
+        let before = cell.recompute(100.0);
+        assert_eq!(before.state, State::Errored);
+        let mut working = before.clone();
+        working.state = State::Working;
+        note_limit_switch(&mut cell.inputs, &working, 100.0);
+        assert!(cell.inputs.limit_account_switch.is_none());
+        // This observer has no recovery-setting gate, and repeated observations
+        // cannot move the deadline for the same failed turn.
+        note_limit_switch(&mut cell.inputs, &before, 100.0);
+        note_limit_switch(&mut cell.inputs, &before, 200.0);
+        assert_eq!(cell.recompute(1899.0).state, State::Errored);
+        let due = cell.recompute(1900.0);
+        assert_eq!(due.state, State::WaitingOnHuman);
+        assert_eq!(due.since, 1900.0);
+        assert_eq!(due.detail.waiting_for.as_deref(), Some("rate_limit_after_account_switch"));
+        assert!(failed_boundary(&due), "recovery remains eligible when enabled");
+        cell.note_input(1901.0);
+        assert_ne!(cell.recompute(1901.0).state, State::WaitingOnHuman);
+        let mut other = before.clone();
+        other.detail.error_kind = Some("other".into());
+        cell.inputs.presence.as_mut().unwrap().transcript_error = Some("other".into());
+        cell.inputs.limit_account_switch = None;
+        note_limit_switch(&mut cell.inputs, &other, 2000.0);
+        assert!(cell.inputs.limit_account_switch.is_none());
+    }
+
     #[test]
     fn write_guard_refuses_new_input_and_failed_commit_before_bytes() {
         let (input, writes) = crate::session::InputHandle::test_handle_capturing();
