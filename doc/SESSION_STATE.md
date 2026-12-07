@@ -445,8 +445,12 @@ These consumers require the updated brain on every session host, with no A-R.
 
 ## Codex relay (S4/S5)
 
-`detail.parked_reason` identifies a Codex quota or account-pool hold, including
-one retained across relay restarts. Automatic notification and scheduled wakes
+`detail.parked_reason` identifies a Codex quota or account-pool hold following
+a turn whose start the relay observed, including one retained across relay
+restarts. A failure without an observed start retains the pre-recovery state
+and wake behavior and is not eligible for the new automatic recovery paths.
+The existing capacity and lost-continuation fork behavior remains unchanged.
+Automatic notification and scheduled wakes
 stay held during the park. A fresh matching pool probe that names the CM session
 and Codex thread can authorize one marked reconciliation turn immediately. In
 its absence, one bounded reconciliation probes at reset plus 1–5 minutes, or

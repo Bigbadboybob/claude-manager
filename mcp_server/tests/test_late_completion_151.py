@@ -40,7 +40,9 @@ class LateCompletionRegression(unittest.TestCase):
             r.state.load_thread({'id': 'thread-a', 'status': {'type': 'idle'}}, 100, select=True)
             r.observe({'method': 'turn/completed', 'params': {'threadId': 'thread-a', 'turn': {
                 'id': 'failure', 'status': 'failed', 'error': {'codexErrorInfo': 'usageLimitExceeded'}}}})
-            self.assertTrue(r.quota_parked())
+            self.assertFalse(r.quota_parked())
+            self.assertEqual(r.state.snapshot()['error_kind'], 'usageLimitExceeded')
+            self.assertFalse(r.state.snapshot()['turn_start_observed'])
 
     def test_older_completions_after_success_do_not_restore_park(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -52,6 +54,8 @@ class LateCompletionRegression(unittest.TestCase):
                 if error is not None:
                     turn['error'] = {'codexErrorInfo': error}
                 r.observe({'method': 'turn/completed', 'params': {'threadId': 'thread-a', 'turn': turn}})
+            r.observe({'result': {'turn': {'id': 'failure', 'status': 'inProgress'}}},
+                      method='turn/start', params={'threadId': 'thread-a'})
             complete('failure', 'failed', 'usageLimitExceeded')
             self.assertTrue(r.quota_parked())
             r.observe({'result': {'turn': {'id': 'manual', 'status': 'inProgress'}}},
@@ -63,8 +67,9 @@ class LateCompletionRegression(unittest.TestCase):
                                           ('older-failure', 'failed', 'usageLimitExceeded')):
                 complete(old_id, status, error)
                 self.assertFalse(r.quota_parked())
-                self.assertEqual(r.state.threads['thread-a'].turn_id, 'manual')
-                self.assertEqual(r.state.threads['thread-a'].last_status, 'completed')
+                if old_id == 'failure':
+                    self.assertEqual(r.state.threads['thread-a'].turn_id, 'manual')
+                    self.assertEqual(r.state.threads['thread-a'].last_status, 'completed')
             r.observe({'result': {'turn': {'id': 'next', 'status': 'inProgress'}}},
                       method='turn/start', params={'threadId': 'thread-a'})
             complete('next', 'failed', 'usageLimitExceeded')

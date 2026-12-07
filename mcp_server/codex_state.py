@@ -89,6 +89,20 @@ def error_kind(error):
     return kind
 
 
+def unmatched_error_kind(error):
+    """Preserve the pre-recovery relay's classification without a start."""
+    if not isinstance(error, dict):
+        return None
+    info = error.get("codexErrorInfo")
+    kind = short(next(iter(info), "unknown") if isinstance(info, dict) else info) or None
+    message = error.get("message")
+    if isinstance(message, str):
+        message = message[:16384].lower()
+        if re.search(r"\bprevious_response_not_found\b", message) or "previous response was not found" in message:
+            return "previous_response_not_found"
+    return kind
+
+
 def usage_reset_at(error):
     """Parse only the CLI's explicit usage reset, in its local timezone."""
     if not isinstance(error, dict) or not isinstance(error.get("message"), str):
@@ -133,6 +147,8 @@ class Thread:
     status_seen: bool = False
     turn_id: str | None = None
     completed_id: str | None = None
+    completed_ids: list = field(default_factory=list)
+    turn_start_observed: bool = False
     started_at: float | None = None
     ended_at: float | None = None
     last_status: str | None = None
@@ -218,20 +234,24 @@ class CodexState:
             thread.flags = [short(f) for f in status.get("activeFlags", [])[:16]]
             thread.status_seen |= notification
 
-    def turn(self, uid, turn, now, *, completed=False, newer_from_history=False):
+    def turn(self, uid, turn, now, *, completed=False, newer_from_history=False, start_observed=True):
         thread = self.thread(uid)
         if thread is None or not isinstance(turn, dict) or not turn.get("id"):
             return
         active = turn.get("status") == "inProgress"
         if active and thread.completed_id == turn["id"]:
             return
-        if (completed and thread.turn_id is not None and thread.turn_id != turn["id"]
-                and not (newer_from_history and thread.turn_id == thread.completed_id)):
-            # A different completion cannot replace a known turn. A thread
-            # history can establish a newer completed turn by ordering both IDs.
+        if active and start_observed and thread.turn_id == turn["id"]:
+            thread.turn_start_observed = True
+        if completed and thread.turn_id != turn["id"] and turn["id"] in thread.completed_ids:
+            return  # A previously observed older completion cannot rewind state.
+        if (completed and thread.turn_id is not None and thread.turn_id != thread.completed_id
+                and thread.turn_id != turn["id"]):
+            # Preserve a known in-progress turn when a different completion arrives.
             return
         if active and thread.turn_id != turn["id"]:
             thread.turn_id = turn["id"]
+            thread.turn_start_observed = start_observed
             thread.started_at = timestamp(turn.get("startedAt"), now)
             thread.retrying = False
             thread.error_kind = None
@@ -239,6 +259,8 @@ class CodexState:
             if uid == self.foreground:
                 self.turn_seq += 1
         if completed and turn.get("status") in {"completed", "interrupted", "failed"}:
+            if thread.turn_id != turn["id"]:
+                thread.turn_start_observed = False
             # A duplicate response must not move an ending forward to receipt time.
             if thread.completed_id != turn["id"]:
                 thread.ended_at = timestamp(turn.get("completedAt"), now)
@@ -246,8 +268,12 @@ class CodexState:
             thread.turn_id = turn["id"]
             thread.last_status = turn["status"]
             thread.retrying = False
-            thread.error_kind = error_kind(turn.get("error"))
+            thread.error_kind = (error_kind(turn.get("error")) if thread.turn_start_observed
+                                 else unmatched_error_kind(turn.get("error")))
             thread.resumes_at = usage_reset_at(turn.get("error")) if thread.error_kind in {"usageLimitExceeded", "usage_limit_exceeded"} else None
+            if turn["id"] not in thread.completed_ids:
+                thread.completed_ids.append(turn["id"])
+                del thread.completed_ids[:-LIMIT]
         if not thread.status_seen:
             if active:
                 thread.status = "active"
@@ -271,7 +297,8 @@ class CodexState:
         if turns:
             latest = turns[-1]
             newer = bool(thread.turn_id and any(isinstance(t, dict) and t.get("id") == thread.turn_id for t in turns[:-1]))
-            self.turn(uid, latest, now, completed=latest.get("status") != "inProgress", newer_from_history=newer)
+            self.turn(uid, latest, now, completed=latest.get("status") != "inProgress",
+                      newer_from_history=newer, start_observed=False)
         self.status(thread, value.get("status"))
 
     def observe(self, message, now, *, method=None, params=None, select=False):
@@ -402,6 +429,7 @@ class CodexState:
             ),
             "retrying": thread.retrying,
             "error_kind": thread.error_kind,
+            "turn_start_observed": thread.turn_start_observed,
             "resumes_at": thread.resumes_at,
             "background": {
                 "complete": self.background_complete,

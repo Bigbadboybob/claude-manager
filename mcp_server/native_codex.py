@@ -401,6 +401,7 @@ class Relay:
                     and scope.get("relay_turn_seq") == self.state.turn_seq
                     and self.reconcile_input_safe(scope.get("failed_at"))
                     and thread.last_status == "failed"
+                    and thread.turn_start_observed
                     and thread.turn_id == thread.completed_id
                     and not any(method == "turn/start" and isinstance(params, dict) and params.get("threadId") == self.state.foreground
                                 for method, params in self.requests.values())):
@@ -429,7 +430,7 @@ class Relay:
         queue_path = getattr(self.queue, "path", None)
         return ((queue_path is not None and queue_path.joinpath("codex-park").exists()) or bool(thread and thread.last_status == "failed"
                     and thread.error_kind in {"usageLimitExceeded", "usage_limit_exceeded", "accounts_unavailable", "owner_account_unavailable"}
-                    and thread.turn_id == thread.completed_id))
+                    and thread.turn_start_observed and thread.turn_id == thread.completed_id))
 
     async def connect(self):
         self.upstream = await unix_connect(
@@ -504,7 +505,7 @@ class Relay:
                     queue_path = getattr(self.queue, "path", None)
                     if (queue_path is not None and thread and thread.last_status == "failed"
                             and thread.error_kind in {"usageLimitExceeded", "usage_limit_exceeded", "accounts_unavailable", "owner_account_unavailable"}
-                            and thread.turn_id == thread.completed_id):
+                            and thread.turn_start_observed and thread.turn_id == thread.completed_id):
                         # Persist before the next notification can start a turn.
                         # No prompt or provider error text is stored here.
                         with self.queue.locked():

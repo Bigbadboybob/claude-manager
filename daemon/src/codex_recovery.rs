@@ -720,7 +720,7 @@ fn model_notice(receipt: &Receipt) -> String {
 }
 
 fn extra_reason(target: &Target) -> Option<Reason> {
-    if !failed_boundary(&target.agent) { return None; }
+    if !failed_boundary(&target.agent) || target.agent.detail.turn_start_observed != Some(true) { return None; }
     match target.agent.detail.error_kind.as_deref() {
         Some("usageLimitExceeded" | "usage_limit_exceeded" | "accounts_unavailable" | "owner_account_unavailable") => Some(Reason::Quota),
         Some("transient_transport") => Some(Reason::Transport),
@@ -1519,6 +1519,41 @@ mod tests {
     }
 
     #[test]
+    fn unmatched_failure_never_enters_new_recovery_path() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, writes) = fixture(d.path());
+        for kind in ["usageLimitExceeded", "accounts_unavailable", "transient_transport"] {
+            target.agent.detail.error_kind = Some(kind.into());
+            target.agent.detail.turn_start_observed = Some(false);
+            assert!(failed_boundary(&target.agent));
+            assert_eq!(extra_reason(&target), None);
+            assert!(!extra_step(&target, target.agent.last_turn.ended_at.unwrap() + 1000.0).unwrap());
+            assert!(!extra_receipt_path(&target.receipt, &target.uid).unwrap().exists());
+        }
+        assert!(writes.lock().unwrap().is_empty());
+        target.agent.detail.error_kind = Some("serverOverloaded".into());
+        assert_eq!(reason(&target.agent, ""), Some(Reason::Capacity));
+        target.agent.detail.error_kind = Some("previous_response_not_found".into());
+        assert_eq!(reason(&target.agent, ""), Some(Reason::LostContinuation));
+        target.agent.detail.turn_start_observed = Some(true);
+        target.agent.detail.error_kind = Some("transient_transport".into());
+        assert_eq!(extra_reason(&target), Some(Reason::Transport));
+    }
+
+    #[test]
+    fn reconcile_admission_requires_observed_start_at_the_final_boundary() {
+        let d = tempfile::tempdir().unwrap();
+        let (target, _) = fixture(d.path());
+        let cell = target.input.test_agent_state();
+        cell.lock().unwrap().inputs.relay.as_mut().unwrap().turn_start_observed = Some(true);
+        assert!(target.input.codex_reconcile_boundary_matches(target.agent.turn_seq,
+            target.agent.last_turn.ended_at, target.agent.detail.error_kind.as_deref(), &target.agent.background));
+        cell.lock().unwrap().inputs.relay.as_mut().unwrap().turn_start_observed = Some(false);
+        assert!(!target.input.codex_reconcile_boundary_matches(target.agent.turn_seq,
+            target.agent.last_turn.ended_at, target.agent.detail.error_kind.as_deref(), &target.agent.background));
+    }
+
+    #[test]
     fn successful_operator_turn_rearms_a_cleared_quota_park() {
         let d = tempfile::tempdir().unwrap();
         let (mut target, _) = fixture(d.path());
@@ -1865,7 +1900,8 @@ mod tests {
             })).unwrap());
             c.inputs.background.complete = true;
         }
-        let agent = cell.lock().unwrap().recompute(now);
+        let mut agent = cell.lock().unwrap().recompute(now);
+        agent.detail.turn_start_observed = Some(true);
         assert!(failed_boundary(&agent));
         let fanout = Arc::new(crate::session::PtyByteFanout::new(4096));
         fanout.push("\x1b[>1u\x1b[?25h\x1b[H■ stream disconnected before completion: Previous response was not found; retry without previous_response_id.\r\n› Ask Codex to do anything\x1b[2;3H".as_bytes());

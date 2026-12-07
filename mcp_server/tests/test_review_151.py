@@ -17,6 +17,8 @@ class Review151RegressionTests(unittest.TestCase):
             relay = Relay("unused", queue)
             relay.thread = {"id": "thread-a"}
             relay.state.load_thread({"id": "thread-a", "status": {"type": "idle"}}, 100, select=True)
+            relay.observe({"result": {"turn": {"id": "turn-failed", "status": "inProgress"}}},
+                          method="turn/start", params={"threadId": "thread-a"})
             relay.observe({"method": "turn/completed", "params": {"threadId": "thread-a", "turn": {
                 "id": "turn-failed", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"}}}})
             self.assertTrue(relay.quota_parked())
@@ -35,6 +37,8 @@ class Review151RegressionTests(unittest.TestCase):
             relay = Relay("unused", queue)
             relay.thread = {"id": "thread-a"}
             relay.state.load_thread({"id": "thread-a", "status": {"type": "idle"}}, 100, select=True)
+            relay.observe({"result": {"turn": {"id": "turn-failed", "status": "inProgress"}}},
+                          method="turn/start", params={"threadId": "thread-a"})
             relay.observe({"method": "turn/completed", "params": {"threadId": "thread-a", "turn": {
                 "id": "turn-failed", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"}}}})
             park_path = queue.path / "codex-park"
@@ -121,6 +125,8 @@ class Review151RegressionTests(unittest.TestCase):
             relay = Relay("unused", queue)
             relay.thread = {"id": "thread-a"}
             relay.state.load_thread({"id": "thread-a", "status": {"type": "idle"}}, 100, select=True)
+            relay.observe({"result": {"turn": {"id": "turn-failed", "status": "inProgress"}}},
+                          method="turn/start", params={"threadId": "thread-a"})
             failure = {"method": "turn/completed", "params": {"threadId": "thread-a", "turn": {
                 "id": "turn-failed", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"}}}}
             relay.observe(failure)
@@ -137,6 +143,8 @@ class Review151RegressionTests(unittest.TestCase):
             relay = Relay("unused", queue)
             relay.thread = {"id": "thread-a"}
             relay.state.load_thread({"id": "thread-a", "status": {"type": "idle"}}, 100, select=True)
+            relay.observe({"result": {"turn": {"id": "turn-failed", "status": "inProgress"}}},
+                          method="turn/start", params={"threadId": "thread-a"})
             failure = {"method": "turn/completed", "params": {"threadId": "thread-a", "turn": {
                 "id": "turn-failed", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"}}}}
             relay.observe(failure)

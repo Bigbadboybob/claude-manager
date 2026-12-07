@@ -3420,7 +3420,7 @@ impl InputHandle {
     pub(crate) fn codex_reconcile_boundary_matches(&self, turn_seq: u64, ended_at: Option<f64>,
         kind: Option<&str>, background: &crate::agent_state::Background) -> bool {
         let state = self.agent_state.lock().unwrap_or_else(|p| p.into_inner()).recompute(crate::agent_state::unix_now());
-        crate::codex_recovery::failed_boundary(&state) && state.turn_seq == turn_seq
+        crate::codex_recovery::failed_boundary(&state) && state.detail.turn_start_observed == Some(true) && state.turn_seq == turn_seq
             && state.last_turn.ended_at == ended_at && state.detail.error_kind.as_deref() == kind
             && crate::claude_account_recovery::same_background(background, &state.background)
     }

@@ -64,6 +64,8 @@ pub struct Detail {
     pub waiting_for: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_start_observed: Option<bool>,
     /// Why automatic Codex wake delivery is parked at this failed boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_reason: Option<String>,
@@ -383,6 +385,8 @@ pub struct RelaySnapshot {
     pub retrying: bool,
     pub error_kind: Option<String>,
     #[serde(default)]
+    pub turn_start_observed: Option<bool>,
+    #[serde(default)]
     pub parked_reason: Option<String>,
     #[serde(default)]
     pub resumes_at: Option<f64>,
@@ -647,6 +651,7 @@ pub fn derive(input: &Inputs, now: f64) -> AgentState {
         {
             if let Some(relay) = relay {
                 detail.error_kind = relay.error_kind.clone();
+                detail.turn_start_observed = relay.turn_start_observed;
                 detail.resumes_at = relay.resumes_at;
             } else if hooks.failure_at.is_some() && hooks.failure_at == last_turn.ended_at {
                 detail.error_kind = hooks.error_kind.clone();
@@ -654,7 +659,7 @@ pub fn derive(input: &Inputs, now: f64) -> AgentState {
             } else {
                 detail.error_kind = presence.and_then(|p| p.transcript_error.clone());
             }
-            if matches!(detail.error_kind.as_deref(), Some("usageLimitExceeded" | "usage_limit_exceeded" | "accounts_unavailable" | "owner_account_unavailable")) {
+            if detail.turn_start_observed == Some(true) && matches!(detail.error_kind.as_deref(), Some("usageLimitExceeded" | "usage_limit_exceeded" | "accounts_unavailable" | "owner_account_unavailable")) {
                 detail.parked_reason = detail.error_kind.clone();
             }
             entered = last_turn.ended_at.unwrap_or(observed_at);
@@ -2303,7 +2308,18 @@ mod tests {
             status: Some(TurnStatus::Failed),
         };
         failed.relay.as_mut().unwrap().error_kind = Some("usageLimitExceeded".into());
+        failed.relay.as_mut().unwrap().turn_start_observed = Some(true);
         assert_eq!(derive(&failed, 1000.0).detail.parked_reason.as_deref(), Some("usageLimitExceeded"));
+        let mut unmatched = failed.clone();
+        unmatched.relay.as_mut().unwrap().turn_start_observed = Some(false);
+        let unmatched = derive(&unmatched, 1000.0);
+        assert_eq!(unmatched.state, State::Errored);
+        assert_eq!(unmatched.detail.error_kind.as_deref(), Some("usageLimitExceeded"));
+        assert_eq!(unmatched.detail.parked_reason, None);
+        assert_eq!(unmatched.detail.turn_start_observed, Some(false));
+        let mut old_relay = failed.clone();
+        old_relay.relay.as_mut().unwrap().turn_start_observed = None;
+        assert_eq!(derive(&old_relay, 1000.0).detail.parked_reason, None);
         cases.push(("fatal usage/pool error", failed.clone(), State::Errored));
         let mut retained_park = failed.clone();
         retained_park.relay.as_mut().unwrap().last_turn.status = Some(TurnStatus::Completed);

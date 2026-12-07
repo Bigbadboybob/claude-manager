@@ -58,6 +58,7 @@ class QuotaStormTests(unittest.IsolatedAsyncioTestCase):
             relay.thread = {"id": "thread-a"}
             relay.ready.set()
             relay.state.load_thread({"id": "thread-a", "status": {"type": "idle"}}, 100, select=True)
+            relay.state.turn("thread-a", {"id": "turn-a", "status": "inProgress"}, 100)
             relay.state.turn("thread-a", {"id": "turn-a", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"}}, 101, completed=True)
             relay.call = AsyncMock()
             for source in ("session-schedule", "chat", "session_monitor", "rotation"):
@@ -78,6 +79,7 @@ class QuotaStormTests(unittest.IsolatedAsyncioTestCase):
             relay.thread = {"id": "thread-a"}
             relay.ready.set()
             relay.state.load_thread({"id": "thread-a", "status": {"type": "idle"}}, 100, select=True)
+            relay.state.turn("thread-a", {"id": "turn-a", "status": "inProgress"}, 100)
             relay.state.turn("thread-a", {"id": "turn-a", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"}}, 101, completed=True)
             relay.call = AsyncMock(return_value={"turn": {"id": "new"}})
             for n in range(3):
@@ -92,6 +94,8 @@ class QuotaStormTests(unittest.IsolatedAsyncioTestCase):
             relay.thread = {"id": "thread-a"}
             relay.ready.set()
             relay.state.load_thread({"id": "thread-a", "status": {"type": "idle"}}, 100, select=True)
+            relay.observe({"result": {"turn": {"id": "turn-a", "status": "inProgress"}}},
+                          method="turn/start", params={"threadId": "thread-a"})
             relay.observe({"method": "turn/completed", "params": {"threadId": "thread-a", "turn": {
                 "id": "turn-a", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"}}}})
             restarted = Relay("unused", queue)
@@ -108,6 +112,7 @@ class QuotaStormTests(unittest.IsolatedAsyncioTestCase):
             relay = Relay("unused", queue)
             failed_at = time.time() - 10
             relay.state.load_thread({"id": "thread-a", "status": {"type": "idle"}}, 100, select=True)
+            relay.state.turn("thread-a", {"id": "turn-a", "status": "inProgress"}, failed_at - 1)
             relay.state.turn("thread-a", {"id": "turn-a", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"}}, failed_at, completed=True)
             (queue.path / "codex-park").write_text(json.dumps({
                 "thread_id": "thread-a", "turn_id": "turn-a", "failed_at": failed_at, "allowed_event": "ready-1"}))
@@ -135,6 +140,7 @@ class QuotaStormTests(unittest.IsolatedAsyncioTestCase):
             relay.ready.set()
             failed_at = time.time() - 10
             relay.state.load_thread({"id": "thread-a", "status": {"type": "idle"}}, 100, select=True)
+            relay.state.turn("thread-a", {"id": "turn-a", "status": "inProgress"}, failed_at - 1)
             relay.state.turn("thread-a", {"id": "turn-a", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"}}, failed_at, completed=True)
             park_path = queue.path / "codex-park"
             park_path.write_text(json.dumps({"thread_id": "thread-a", "turn_id": "turn-a", "failed_at": failed_at,
