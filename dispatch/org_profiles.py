@@ -422,7 +422,7 @@ async def refresh_batch(conn, producer, *, batch_size=2000):
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext('cm_org_evidence'))")
         pending = await conn.fetch("""SELECT source_key,source_id,generation FROM org_evidence_pending
-            WHERE producer=$1 ORDER BY source_id NULLS LAST,source_key LIMIT $2""", producer, batch_size)
+            WHERE producer=$1 ORDER BY source_id NULLS LAST,generation,source_key LIMIT $2""", producer, batch_size)
         if not pending:
             return 0
         keys = [r["source_key"] for r in pending]

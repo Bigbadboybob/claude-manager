@@ -60,6 +60,15 @@ class EvidenceScanDb(unittest.IsolatedAsyncioTestCase):
     new_item = profiles.ProfilesDb.new_item
     set_item = profiles.ProfilesDb.set_item
 
+    async def test_connection_initialization_is_inside_the_deadline(self):
+        async def stalled(conn):
+            await asyncio.sleep(10)
+        with patch.object(db, "DB_DSN", DSN), patch.object(db, "_init_connection", side_effect=stalled):
+            result = await org_evidence_scan.run(max_seconds=0.1)
+        self.assertEqual(result["stopped_by"], "deadline")
+        self.assertEqual(result["batches"], 0)
+        self.assertLess(result["elapsed_seconds"], 1)
+
     async def test_each_producer_is_bounded_and_prior_commits_survive_a_later_timeout(self):
         await self.fixture()
         n = await self.new_item("Independent producers")

@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS org_evidence_pending (
     PRIMARY KEY (producer, source_key, generation)
 );
 CREATE INDEX IF NOT EXISTS org_evidence_pending_order
-    ON org_evidence_pending(producer, source_id, source_key);
+    ON org_evidence_pending(producer, source_id, generation, source_key);
 
 CREATE OR REPLACE FUNCTION org_evidence_queue_source() RETURNS trigger
 LANGUAGE plpgsql AS $$

@@ -457,6 +457,33 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["expertise_score"], 399*3)
         self.assertEqual([tag["verified"] for tag in detail["ask_me_about"]], [True, False, True])
 
+    async def test_public_cap_is_applied_after_corrections(self):
+        await self.fixture()
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'cap:'||n,'owner',$1,'item_closed',now()-n*interval '1 second',
+                    'Cap '||n,'{}',3 FROM generate_series(1,400) n""", self.mid)
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight,corrects)
+                SELECT 'cap-correction:'||n,'owner',$1,'correction',now(),'Correction','{}',0,'cap:'||n
+                FROM generate_series(1,350) n""", self.mid)
+            rows = (await org_profiles.evidence_for(conn, [self.mid], limit=11, public=True))[self.mid]
+        self.assertEqual([r["source_key"] for r in rows], [f"cap:{n}" for n in range(351,362)])
+
+    async def test_sql_commit_resolution_matches_the_reference_graph(self):
+        await self.fixture()
+        active = {f"graph:{n}" for n in range(300)}
+        edges = {f"graph:{n}": {f"graph:{n+1}"} for n in range(299)}
+        expected = org_profiles.current_commits(active, edges)
+        async with self.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO org_commit_sources(repo,ref,sha,source_key) VALUES ('graph','main',$1,$2)",
+                [(str(n), f"graph:{n}") for n in range(300)])
+            await conn.executemany("INSERT INTO org_commit_reverts(source_key,target_key) VALUES ($1,$2)",
+                [(child, parent) for parent, children in edges.items() for child in children])
+            for root in ("graph:0", "graph:1", "graph:150", "graph:299", "missing"):
+                self.assertEqual(await conn.fetchval("SELECT org_evidence_commit_current($1)", root), root in expected)
+
     async def test_refresh_does_not_rewrite_existing_reviewer_hold_evidence(self):
         await self.fixture()
         await self.new_item("Stable review evidence", reviewer=True)
