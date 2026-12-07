@@ -950,14 +950,56 @@ def _iteration_grant(context, tmp_path, monkeypatch):
     return cfg, args, owners / 'lease-svc'
 
 
-def test_iteration_human_owner_md_never_blocks_a_grant(context, tmp_path, monkeypatch):
+def _record_release(workdir, owner, ident='00000000-0000-4000-8000-0000000000aa', created=1):
+    node.CLEANUP_STATE.mkdir(parents=True, exist_ok=True)
+    row = {'iteration': True, 'workdir': str(workdir), 'owner': owner, 'created': created}
+    (node.CLEANUP_STATE / (ident + '.json')).write_text(json.dumps({'row': row, 'result': {'released': True}}))
+
+
+def test_iteration_human_owner_md_accepted_for_the_recorded_owner(context, tmp_path, monkeypatch):
     cfg, args, workdir = _iteration_grant(context, tmp_path, monkeypatch)
     workdir.mkdir()
     label = 'session: Some-Agent\npurpose: iteration scratch\nkeep: repo\ndelete-after: review\n'
     (workdir / 'OWNER.md').write_text(label)
+    _record_release(workdir, args.owner)
     node.grant(args, cfg)
     assert (workdir / 'OWNER.md').read_text() == label
     assert (workdir / node.ITERATION_MARKER).read_text().startswith('owner: %s\n' % args.owner)
+
+
+@pytest.mark.parametrize('label', ['session: Some-Agent\nkeep: repo\n', 'owner: owner-A\nkeep: repo\n'])
+def test_iteration_ambiguous_owner_md_refuses_without_a_release_record(context, tmp_path, monkeypatch, label):
+    # Review F1: an overwritten legacy marker must not let a different owner
+    # claim the retained workspace on a slug collision.
+    cfg, args, workdir = _iteration_grant(context, tmp_path, monkeypatch)
+    workdir.mkdir()
+    (workdir / 'repo').mkdir()
+    (workdir / 'OWNER.md').write_text(label)
+    with pytest.raises(node.Refused, match='is ambiguous'):
+        node.grant(args, cfg)
+    assert not (workdir / node.ITERATION_MARKER).exists()
+    assert node.load(args.lease_id) is None
+
+
+def test_iteration_release_record_of_another_owner_refuses(context, tmp_path, monkeypatch):
+    cfg, args, workdir = _iteration_grant(context, tmp_path, monkeypatch)
+    workdir.mkdir()
+    (workdir / node.ITERATION_MARKER).write_text('owner: %s\n' % args.owner)
+    _record_release(workdir, 'owner-A', created=5)
+    _record_release(workdir, args.owner, ident='00000000-0000-4000-8000-0000000000ab', created=2)
+    with pytest.raises(node.Refused, match='last released by another owner'):
+        node.grant(args, cfg)
+
+
+def test_iteration_grant_release_regrant_keeps_working(context, tmp_path, monkeypatch):
+    cfg, args, workdir = _iteration_grant(context, tmp_path, monkeypatch)
+    node.grant(args, cfg)
+    (workdir / 'OWNER.md').write_text('my own label\n')
+    assert node.release(LEASE, cfg)['released']
+    second = SimpleNamespace(**vars(args))
+    second.lease_id = '00000000-0000-4000-8000-000000000001'
+    assert node.grant(second, cfg)['workdir'] == str(workdir)
+    assert second.lease_id in (workdir / node.ITERATION_MARKER).read_text()
 
 
 def test_iteration_legacy_node_marker_in_owner_md_still_guards(context, tmp_path, monkeypatch):

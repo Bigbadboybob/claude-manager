@@ -1402,12 +1402,39 @@ def check_owner_dir_cap(path, cfg):
 ITERATION_MARKER = '.cm-lease-owner'
 
 
-def prepare_iteration_workdir(path, owner, ident, user):
+def recorded_iteration_owner(path):
+    """Owner of the newest released iteration lease on `path`, from the
+    node's root-only release receipts (None when this box has none)."""
+    latest = None
+    for receipt in sorted(CLEANUP_STATE.glob('*.json')):
+        try:
+            row = json.loads(receipt.read_text()).get('row') or {}
+        except (OSError, ValueError):
+            continue
+        if not row.get('iteration') or row.get('workdir') != str(path):
+            continue
+        key = (row.get('created') or 0, receipt.name)
+        if latest is None or key > latest[0]:
+            latest = (key, row.get('owner'))
+    return latest[1] if latest else None
+
+
+def prepare_iteration_workdir(path, owner, ident, user, holder=False):
     # The node's ownership marker is ITERATION_MARKER. OWNER.md belongs to the
     # owner: the house rule asks every agent to label its directories there, so
-    # the node never rewrites it. Workspaces created before the marker moved
-    # carry the node's marker in OWNER.md; it is honoured only while it still
-    # has the node's own format, so a human label never blocks a grant.
+    # the node never rewrites it. The marker sits in a directory the lease user
+    # can write, so the root-only release receipts are the stronger record:
+    # a workspace last released by another owner is refused outright.
+    # Workspaces created before the marker moved carry the node's marker in
+    # OWNER.md; it still counts while it keeps the node's own format. Any other
+    # OWNER.md without a new marker is ambiguous (its ownership line may have
+    # been overwritten) and is accepted only when the requester is known to be
+    # the owner: the active holder at release, or the owner of the newest
+    # release receipt for this path.
+    recorded = recorded_iteration_owner(path)
+    if recorded is not None and recorded != owner and not holder:
+        raise Refused('iteration workspace %s was last released by another owner (%s)' % (path, recorded))
+    trusted = '1' if holder or recorded == owner else ''
     code = r"""import os, pathlib, sys, time
 p = pathlib.Path(sys.argv[1]); p.mkdir(mode=0o700, exist_ok=True)
 marker = p / sys.argv[4]
@@ -1415,24 +1442,28 @@ def read(path):
     try: fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError: return None
     with os.fdopen(fd) as f: return f.read(65536)
-text = read(marker)
+text, source = read(marker), sys.argv[4]
 if text is None:
-    legacy = read(p / 'OWNER.md')
+    legacy, source = read(p / 'OWNER.md'), 'OWNER.md'
     if legacy is not None and legacy.startswith('owner: ') and '\nkeep: iteration workspace\n' in legacy:
         text = legacy
+    elif legacy is not None and sys.argv[5] != '1':
+        raise RuntimeError('iteration workspace %s is ambiguous: its OWNER.md is not the node marker and no '
+                           'release record on this box names this owner; the box operator can restore the '
+                           'node marker for the right owner' % p)
 if text is not None and not text.startswith('owner: ' + sys.argv[2] + '\n'):
     raise RuntimeError('iteration workspace %s belongs to another owner (%s says %r)'
-                       % (p, sys.argv[4], text.split('\n', 1)[0]))
+                       % (p, source, text.split('\n', 1)[0]))
 fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
 with os.fdopen(fd, 'w') as f:
     f.write('owner: %s\nlast lease: %s\nlast used: %s\nkeep: iteration workspace\ndelete-after: owner review\n' % (sys.argv[2], sys.argv[3], int(time.time())))
 """
     try:
         run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-c', code, str(path), owner, ident,
-            ITERATION_MARKER)
+            ITERATION_MARKER, trusted)
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr if isinstance(exc.stderr, str) else ''
-        if 'belongs to another owner' in stderr:
+        if 'belongs to another owner' in stderr or 'is ambiguous' in stderr:
             raise Refused(stderr.strip().splitlines()[-1].removeprefix('RuntimeError: ')) from exc
         raise
 
@@ -1540,7 +1571,7 @@ def release(ident, cfg):
         result.update(last_run_detail(path, row['user'], ident))
         if row.get('iteration'):
             result['workdir_bytes'] = int(run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/du', '-sb', '--', str(path)).split()[0])
-            prepare_iteration_workdir(path, row['owner'], ident, row['user'])
+            prepare_iteration_workdir(path, row['owner'], ident, row['user'], holder=True)
             result.update(checkout_cleanup_state='retained_iteration', checkout_bytes_freed=0)
         else:
             # Re-label every retained workdir, including when the job removed
