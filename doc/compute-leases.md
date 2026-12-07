@@ -257,6 +257,12 @@ none on d7. Any IAM grant to a box's service account is therefore a grant to
 every lease on that box; ask the lease owner before adding one. A unit holding
 `replica_ro` holds that account as well as the replica login.
 
+One standing exception (Owner rule OWNER-PGARCHIVE-READ-ALL-SA-1207): any
+project service account, including lease boxes and rentals, may hold read-only
+`roles/storage.objectViewer` on `gs://prediction-market-scalper-pg-archive`
+without a per-box check. Never public, and never a write, delete or admin role.
+Every other bucket or role still needs the check above.
+
 ## Node installation
 
 The planned installation surface is SQL/API, daemon and MCP, the standalone
