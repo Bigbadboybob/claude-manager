@@ -2,6 +2,7 @@ import asyncio
 import json
 import uuid
 import asyncpg
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from dispatch.config import DB_DSN
 
@@ -70,18 +71,37 @@ async def get_pool() -> asyncpg.Pool:
     )
 
 
+class _StartupPool:
+    """Reuse the guarded startup connection, including with a one-slot pool."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self.conn
+
+
 async def init_db(pool: asyncpg.Pool):
-    """Run all schema migrations."""
+    """Serialize schema and backfill startup across API processes."""
     from pathlib import Path
     sql_dir = Path(__file__).parent.parent / "sql"
     async with pool.acquire() as conn:
-        for sql_file in sorted(sql_dir.glob("*.sql")):
-            await conn.execute(sql_file.read_text())
-    from dispatch import occupancy
-    await occupancy.backfill(pool)
-    from dispatch import member_consumers
-    await member_consumers.backfill(pool)
-    await member_consumers.reconcile(pool)
+        # Concurrent function replacement and trigger DDL can otherwise take
+        # their object/table locks in opposite orders. Keep each migration's
+        # existing transaction/lock order, and guard backfills too so one
+        # initializer cannot replace a function another is executing.
+        await conn.execute("SELECT pg_advisory_lock(hashtext('cm_schema_init'))")
+        try:
+            for sql_file in sorted(sql_dir.glob("*.sql")):
+                await conn.execute(sql_file.read_text())
+            from dispatch import member_consumers, occupancy
+            startup = _StartupPool(conn)
+            await occupancy.backfill(startup)
+            await member_consumers.backfill(startup)
+            await member_consumers.reconcile(startup)
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock(hashtext('cm_schema_init'))")
 
 
 async def add_task(pool: asyncpg.Pool, repo_url: str, repo_branch: str,

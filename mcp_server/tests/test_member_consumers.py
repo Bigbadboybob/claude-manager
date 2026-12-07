@@ -404,6 +404,18 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval('SELECT count(*) FROM item_pushes WHERE board_id=$1', self.bid), 2)
 
+    async def test_startup_with_a_single_pool_slot_completes_and_releases_its_guard(self):
+        import asyncpg
+
+        pool = await asyncpg.create_pool(DSN, min_size=1, max_size=1, init=db._init_connection)
+        try:
+            await asyncio.wait_for(asyncio.gather(db.init_db(pool), db.init_db(pool)), timeout=10)
+            async with pool.acquire() as conn:
+                self.assertTrue(await conn.fetchval("SELECT pg_try_advisory_lock(hashtext('cm_schema_init'))"))
+                await conn.execute("SELECT pg_advisory_unlock(hashtext('cm_schema_init'))")
+        finally:
+            await pool.close()
+
     async def test_old_daemon_is_unchanged_off_and_refused_before_mutation_on(self):
         await self.seed()
         before = (await self.http.get('/boards/work')).content
