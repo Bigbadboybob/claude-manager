@@ -6,8 +6,8 @@ Handover decisions record responsibility separately from immutable attribution.
 """
 from __future__ import annotations
 
-import os
 import json
+import os
 
 CAPABILITY = 'member_continuity_v1'
 

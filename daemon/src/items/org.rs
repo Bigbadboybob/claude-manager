@@ -35,6 +35,7 @@ pub const METHODS: &[&str] = &[
     "org.promote",
     "org.reassign",
     "org.rebind_main",
+    "org.handover",
     "org.hire",
     "org.member_update",
     "org.team_mark_continuous",
@@ -130,6 +131,11 @@ pub fn dispatch(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
             "org.promote" => promote(state, &ctx, p),
             "org.reassign" => reassign(state, &ctx, p),
             "org.rebind_main" => rebind_main(state, &ctx, p),
+            "org.handover" => {
+                let mut p = p;
+                let member = take_str(&mut p, "member")?.ok_or_else(|| bad("org.handover needs member"))?;
+                api(ctx.api.post(&format!("/org/members/{}/handover", encode(&member)), &with_actor(&ctx, p)))
+            }
             other => Err((ErrorCode::UnknownMethod, format!("unknown org method {other}"))),
         }
     });

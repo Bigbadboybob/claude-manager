@@ -1751,6 +1751,8 @@ def org(
     with_subtree: bool = True,
     query: str | None = None,
     project: str | None = None,
+    decision: str | None = None,
+    entry_id: int | None = None,
 ) -> dict:
     """Find your place in the org: your boss, your reports, your division.
 
@@ -1887,7 +1889,8 @@ def org(
             "items": items, "poc_of": poc_of, "hire": hire,
         }.items() if value not in (None, "", [])}
         return _org_untrusted({"session_uid": session_uid, "setup": _setup_session(session_uid, spec)})
-    if action in ("move", "retire", "reinstate", "close_assistant", "promote", "reassign", "rebind_main") and request_id is None:
+    if (action in ("move", "retire", "reinstate", "close_assistant", "promote", "reassign", "rebind_main")
+            or action == "handover" and decision in ("accept", "release")) and request_id is None:
         request_id = f"org-{action}-{uuid.uuid4()}"
     params = {key: value for key, value in {
         "view": view, "action": action, "task_id": task_id,
@@ -1896,6 +1899,8 @@ def org(
         "reason": reason, "request_id": request_id, "session": session,
         "handle": handle, "title": title,
         "with_subtree": with_subtree if action == "promote" else None,
+        "decision": decision if action == "handover" else None,
+        "entry_id": entry_id if action == "handover" else None,
     }.items() if value is not None}
     route = control_client.resolve_socket_route()
     if not route.chose_daemon:

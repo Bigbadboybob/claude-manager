@@ -1113,7 +1113,7 @@ pub fn dispatch_request_with_peer_pid(
         "org.snapshot" | "org.continuous_status" | "org.member" | "org.team" | "org.roster" | "org.roster_apply"
         | "org.adopt" | "org.team_create" | "org.team_update" | "org.move" | "org.retire"
         | "org.reinstate" | "org.close_assistant" | "org.reassign" | "org.promote" | "org.rebind_main" | "org.hire"
-        | "org.member_update" | "org.team_mark_continuous" | "org.who" | "org.directory" | "org.owner_of" => {
+        | "org.member_update" | "org.handover" | "org.team_mark_continuous" | "org.who" | "org.directory" | "org.owner_of" => {
             DispatchOutcome::Done(crate::items::org::dispatch(state, req))
         }
         // Gate receipts (doc/gate-receipts.md §9): same proxy shape as items.
@@ -2077,7 +2077,7 @@ pub(crate) fn dispatch_org(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Re
     // `org(action="promote", session, handle, title?, team?, manager?, reason)`
     // (§4.2) likewise: the API decides who may promote whose assistant.
     // `rebind_main` likewise forwards the member and target to the API.
-    if let Some(verb @ ("close_assistant" | "promote" | "reassign" | "rebind_main")) = req.params["action"].as_str() {
+    if let Some(verb @ ("close_assistant" | "promote" | "reassign" | "rebind_main" | "handover")) = req.params["action"].as_str() {
         let mut fwd = req.clone();
         fwd.method = format!("org.{verb}");
         if let Some(obj) = fwd.params.as_object_mut() {

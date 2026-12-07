@@ -622,13 +622,17 @@ def _dedupe(board_id: str, kind: str, text: str, now: datetime) -> str:
 
 async def _push(conn, board_id: str, target: dict, kind: str, text: str, now: datetime,
                 owner_alert: bool = False) -> None:
-    await conn.execute(
-        """INSERT INTO item_pushes (board_id, daemon_id, session_uid, pid, kind, text, dedupe,
-                                    owner_alert, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (dedupe) DO NOTHING""",
-        uuid.UUID(board_id), target["daemon_id"], target["session_uid"], target["pid"], kind,
-        text, _dedupe(board_id, kind, text, now), owner_alert, now,
-    )
+    from dispatch import member_handover
+    for routed in await member_handover.alert_targets(conn, board_id, target):
+        changed = routed is not target
+        await conn.execute(
+            """INSERT INTO item_pushes (board_id, daemon_id, session_uid, pid, kind, text, dedupe,
+                                        owner_alert, created_at,main_member_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,$10) ON CONFLICT (dedupe) DO NOTHING""",
+            uuid.UUID(board_id), routed["daemon_id"], routed["session_uid"], routed["pid"], kind,
+            text, _dedupe(board_id, kind, text, now)+(':handover:'+routed['pid'] if changed else ''),
+            routed.get('owner_alert', False) if changed else owner_alert, now, routed.get('member_id'),
+        )
 
 
 async def tick_board(pool, board_id: str, now: datetime | None = None) -> dict:

@@ -289,8 +289,11 @@ def _strict(board: dict) -> bool:
 
 
 async def _apply(conn, tx: BoardTx, *, mirror: bool = False) -> None:
-    from dispatch import member_consumers
+    from dispatch import member_consumers, member_handover
+    await member_handover.guard_flag_resolution(conn, tx)
     await member_consumers.resolve_reopened(conn, tx)
+    await member_handover.route_tx_alerts(conn, tx)
+    previous_holders = {}
     holders = sorted({h["pid"] for n in tx.holders_changed for h in tx.items[n].holders})
     if holders:
         shells = await conn.fetch(
@@ -347,6 +350,7 @@ async def _apply(conn, tx: BoardTx, *, mirror: bool = False) -> None:
         # Client holder parsing discards reserved internal metadata.
         prior_bindings = {r['pid']: r['main_member_id'] for r in await conn.fetch(
             'SELECT pid,main_member_id FROM item_holders WHERE item_id=$1', it.id)}
+        previous_holders[n] = [{'pid': pid} for pid in prior_bindings]
         await conn.execute("DELETE FROM item_holders WHERE item_id = $1", it.id)
         for h in it.holders:
             await conn.execute(
@@ -400,14 +404,17 @@ async def _apply(conn, tx: BoardTx, *, mirror: bool = False) -> None:
     for p in tx.pushes:
         await conn.execute(
             """INSERT INTO item_pushes (board_id, daemon_id, session_uid, pid, kind, text,
-                                        dedupe, created_at, main_member_id)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (dedupe) DO NOTHING""",
+                                        dedupe, created_at, main_member_id, item_id, owner_alert)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (dedupe) DO NOTHING""",
             board_id, p["daemon_id"], p["session_uid"], p["pid"], p["kind"], p["text"],
-            p["dedupe"], now, p.get('main_member_id'),
+            p["dedupe"], now, p.get('main_member_id'), tx.items[p['n']].id if p.get('n') in tx.items else None,
+            p.get('owner_alert', False),
         )
     if mirror:
         from dispatch import placement
         await placement.apply_task_side(conn, tx)
+    await member_handover.assignments_locked(conn, tx, previous_holders)
+    await member_handover.close_items_locked(conn, tx)
 
 
 async def _write(pool: asyncpg.Pool, ref: str, actor: dict, extra_ns, run, after=None):

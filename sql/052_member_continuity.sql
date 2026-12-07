@@ -1,4 +1,5 @@
 -- C3 is independently default-off. No data rewrite or behavioral trigger.
+ALTER TABLE item_pushes ADD COLUMN IF NOT EXISTS item_id BIGINT REFERENCES items(id) ON DELETE SET NULL;
 CREATE TABLE IF NOT EXISTS member_continuity_projection (
     singleton BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton),
     revision BIGINT NOT NULL DEFAULT 0,
