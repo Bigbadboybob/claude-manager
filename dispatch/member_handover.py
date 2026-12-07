@@ -128,7 +128,7 @@ async def promoted_target_locked(conn, actor, member_id, pid):
     for entry in await conn.fetch("SELECT * FROM member_handover_entries WHERE handover_id=ANY($1::bigint[]) AND disposition='pending' ORDER BY id", ids):
         await _entry(conn, hid, entry['kind'], entry['resource_key'], entry['detail'], entry['item_id'])
     await conn.execute("""UPDATE member_handover_entries SET disposition='superseded',decided_at=now(),
-        decided_by=$2,reason='incoming holder promoted; continued in handover '||$3::text
+        decided_by=$2,reason='incoming holder promoted; continued in handover '||$3::bigint::text
         WHERE handover_id=ANY($1::bigint[]) AND disposition='pending'""", ids, actor['pid'], hid)
     await conn.execute("UPDATE member_handovers SET phase='ready',ready_at=now() WHERE id=ANY($1::bigint[])", ids)
     await sync_flags_locked(conn, hid)
