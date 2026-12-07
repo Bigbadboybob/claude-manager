@@ -327,6 +327,40 @@ fn alloc56_monitor_prior_owner_commit_and_stale_task_guards_match() {
     assert_eq!(new.personal["owner"].monitors["b-stale"].scanned, 0);
 }
 
+#[test]
+fn monitor_batch_preserves_ordered_prefix_on_middle_owner_failure() {
+    for phase in ["before_rename", "after_rename"] {
+        let (_tmp, mut old, mut new) = pair("changed", 2);
+        for s in [&mut old, &mut new] {
+            // Cross a full batch boundary before the failing owner.
+            for i in 0..18 {
+                let mut state = s.personal_state("owner");
+                state.actor = format!("a-prefix-{i:02}");
+                s.save_personal(state).unwrap();
+            }
+            for actor in ["a-first", "b-middle", "c-last"] {
+                let mut state = s.personal_state("owner");
+                state.actor = actor.into();
+                s.save_personal(state).unwrap();
+            }
+        }
+        let first_revision = new.personal["a-first"].revision;
+        let last_revision = new.personal["c-last"].revision;
+        for (s, legacy) in [(&mut old, true), (&mut new, false)] {
+            let path = s.personal_path("b-middle");
+            let error = with_fault(path, phase, || {
+                if legacy { old_monitor_pass(s, clock()) } else { s.advance_monitors_at(clock()) }
+            }).unwrap_err();
+            assert_eq!(error.code, "outcome_unknown");
+            assert_eq!(s.personal["a-first"].revision, first_revision + 1);
+            assert_eq!(s.personal["c-last"].revision, last_revision);
+            assert!(!fs::read_dir(s.root.join("_state/participants")).unwrap()
+                .any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".tmp-")));
+        }
+        assert_same(&old, &new);
+    }
+}
+
 fn old_recent(marks: &BTreeMap<u64, Value>, pending: Option<&(u64, Value)>) -> Vec<Value> {
     let mut copied = marks.clone();
     if let Some((k, v)) = pending {
