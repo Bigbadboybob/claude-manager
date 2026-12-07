@@ -171,6 +171,14 @@ def launch_model(args):
     return None
 
 
+def require_launch_settings(args):
+    """Reject an unpinned CM launcher before either Codex process starts."""
+    model, effort = launch_model(args), launch_effort(args)
+    if not model or not effort:
+        raise ValueError("CM Codex launch requires explicit model and effort")
+    return model, effort
+
+
 class NativeRPCError(RuntimeError):
     def __init__(self, error):
         super().__init__("Codex rejected native RPC")
@@ -1144,6 +1152,7 @@ async def launch(args):
     ):
         os.environ.pop(key, None)
     queue = Queue.own()
+    model, effort = require_launch_settings(args.codex_args)
     permissions = launch_permissions()
     backend_args, frontend_args = split_args(args.codex_args, permissions)
     binary = os.environ.get("CM_CODEX_BIN", "codex")
@@ -1189,8 +1198,8 @@ async def launch(args):
                 backend_socket,
                 queue,
                 permissions,
-                launch_model(args.codex_args),
-                launch_effort(args.codex_args),
+                model,
+                effort,
             )
             await relay.connect()
             interrupt_server = await asyncio.start_unix_server(relay.serve_interrupt, interrupt_socket)
