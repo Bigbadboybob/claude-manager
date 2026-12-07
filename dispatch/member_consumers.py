@@ -40,3 +40,198 @@ async def actor_is_main(conn, pid: str, member_id: str | None) -> bool:
 def grantor_allowed(board: dict, member_id: str | None) -> bool:
     return bool(enabled() and member_id and member_id in
                 (board.get('consumer_bindings', {}).get('waiver_grantors') or {}).values())
+
+
+async def backfill(pool):
+    """One atomic, marker-gated metadata pass, with no behavioral switch.
+
+    Main history is usable only when the row existed when a hold, push or
+    grant was recorded. It must not convert a later assistant delegation
+    into an inherited hold. Board authority requires a confirmed current main.
+    """
+    from dispatch import org_db
+    async with pool.acquire() as conn:
+        if await conn.fetchval('SELECT 1 FROM migrations_applied WHERE name=$1', BACKFILL):
+            return
+        async with conn.transaction():
+            await org_db._lock(conn)
+            await conn.fetchrow("""WITH marker AS (
+                INSERT INTO migrations_applied(name) VALUES($1)
+                ON CONFLICT DO NOTHING RETURNING name),
+            holds AS (
+                UPDATE item_holders h SET main_member_id=i.member_id FROM incarnations i
+                 WHERE EXISTS(SELECT 1 FROM marker) AND h.main_member_id IS NULL
+                   AND h.pid=i.pid AND i.role='main' AND i.started_at<=h.added_at
+                   AND (i.ended_at IS NULL OR i.ended_at>=h.added_at)
+                RETURNING h.item_id),
+            pushes AS (
+                UPDATE item_pushes p SET main_member_id=i.member_id FROM incarnations i
+                 WHERE EXISTS(SELECT 1 FROM marker) AND p.main_member_id IS NULL
+                   AND p.kind<>'compute_lease' AND p.pid=i.pid AND i.role='main'
+                   AND i.started_at<=p.created_at AND (i.ended_at IS NULL OR i.ended_at>=p.created_at)
+                RETURNING p.id),
+            grants AS (
+                UPDATE item_grants g SET grantor_member_id=i.member_id FROM incarnations i
+                 WHERE EXISTS(SELECT 1 FROM marker) AND g.grantor_member_id IS NULL
+                   AND g.grantor_pid=i.pid AND i.role='main' AND i.started_at<=g.created_at
+                   AND (i.ended_at IS NULL OR i.ended_at>=g.created_at)
+                RETURNING g.id),
+            launches AS (
+                UPDATE launch_grants g SET main_member_id=i.member_id FROM incarnations i
+                 WHERE EXISTS(SELECT 1 FROM marker) AND g.main_member_id IS NULL
+                   AND g.pid=i.pid AND i.role='main' AND i.started_at<=g.granted_at
+                   AND (i.ended_at IS NULL OR i.ended_at>=g.granted_at)
+                RETURNING g.id),
+            joins AS (
+                UPDATE board_members b SET main_member_id=i.member_id FROM incarnations i
+                 WHERE EXISTS(SELECT 1 FROM marker) AND b.main_member_id IS NULL
+                   AND b.pid=i.pid AND i.role='main' AND i.started_at<=b.added_at
+                   AND (i.ended_at IS NULL OR i.ended_at>=b.added_at)
+                RETURNING b.pid),
+            fields AS (
+                SELECT b.id,v.field,v.pid,consumer_main_member(v.pid) AS member
+                  FROM boards b CROSS JOIN LATERAL (
+                    SELECT 'orchestrator_pid' AS field,b.orchestrator_pid AS pid
+                    UNION ALL SELECT 'steward_pid',b.steward_pid
+                    UNION ALL SELECT 'gate_editors',unnest(b.gate_editors)
+                    UNION ALL SELECT 'waiver_grantors',unnest(b.waiver_grantors)) v
+                 WHERE EXISTS(SELECT 1 FROM marker)),
+            captures AS (
+                SELECT id,field,jsonb_object_agg(pid,member) AS members FROM fields
+                 WHERE member IS NOT NULL GROUP BY id,field),
+            bindings AS (
+                SELECT id,jsonb_object_agg(field,members) AS value FROM captures GROUP BY id),
+            boards AS (
+                UPDATE boards b SET consumer_bindings=x.value FROM bindings x
+                 WHERE b.id=x.id AND b.consumer_bindings='{}'::jsonb RETURNING b.id)
+            SELECT (SELECT count(*) FROM holds) AS holds,
+                   (SELECT count(*) FROM pushes) AS pushes,
+                   (SELECT count(*) FROM grants) AS grants,
+                   (SELECT count(*) FROM launches) AS launches,
+                   (SELECT count(*) FROM joins) AS joins,
+                   (SELECT count(*) FROM boards) AS boards""", BACKFILL)
+
+
+async def reconcile_member_locked(conn, member_id: str) -> dict:
+    """Materialize one seat's consumers in its occupancy transaction.
+
+    Caller owns the org/task advisory lock. Lock affected boards in UUID
+    order before changing their holders, authority pointers or push routes.
+    All SQL readers (including old clients) therefore see one committed
+    replacement. Vacancy keeps the seat using an undeliverable member token.
+    """
+    if not enabled():
+        return {'handed_back': [], 'kept': []}
+    await require_compatible(conn)
+    main = await conn.fetchrow("""SELECT i.*,coalesce(s.name,m.handle) AS name
+        FROM incarnations i JOIN members m ON m.id=i.member_id
+        LEFT JOIN session_states s ON s.pid=i.pid
+        WHERE i.member_id=$1 AND i.role='main' AND i.ended_at IS NULL""", member_id)
+    pid = main['pid'] if main else f'member:{member_id}'
+    daemon = main['daemon_id'] if main else None
+    uid = main['session_uid'] if main else None
+    name = main['name'] if main else await conn.fetchval('SELECT handle FROM members WHERE id=$1', member_id)
+    boards = await conn.fetch("""SELECT b.* FROM boards b WHERE
+        EXISTS (SELECT 1 FROM item_holders h JOIN items i ON i.id=h.item_id
+                 WHERE i.board_id=b.id AND h.main_member_id=$1 AND h.pid<>$2 AND i.closed_at IS NULL)
+        OR EXISTS (SELECT 1 FROM board_members j WHERE j.board_id=b.id AND j.main_member_id=$1 AND j.pid<>$2)
+        OR EXISTS (SELECT 1 FROM item_pushes p WHERE p.board_id=b.id AND p.main_member_id=$1
+                    AND p.pid<>$2 AND p.delivered_at IS NULL AND p.superseded_by IS NULL)
+        OR EXISTS (SELECT 1 FROM jsonb_each(b.consumer_bindings) f,
+                                jsonb_each_text(f.value) v WHERE v.value=$1 AND v.key<>$2)
+        ORDER BY b.id FOR UPDATE""", member_id, pid)
+    handed = []
+    for raw_board in boards:
+        board = dict(raw_board)
+        bid = board['id']
+        holds = await conn.fetch("""SELECT h.*,i.number FROM item_holders h
+            JOIN items i ON i.id=h.item_id WHERE i.board_id=$1 AND h.main_member_id=$2
+              AND h.pid<>$3 AND i.closed_at IS NULL AND i.archived_at IS NULL
+              AND i.link_archived_at IS NULL ORDER BY i.id,h.pid FOR UPDATE OF h""", bid, member_id, pid)
+        for h in holds:
+            await conn.execute('DELETE FROM item_holders WHERE item_id=$1 AND pid=$2', h['item_id'], h['pid'])
+            await conn.execute("""INSERT INTO item_holders(item_id,pid,session_uid,daemon_id,name,
+                added_at,role,member_id,via_member_id,attribution,main_member_id)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$8)
+                ON CONFLICT(item_id,pid) DO UPDATE SET
+                    role=CASE WHEN EXCLUDED.role='owner' THEN 'owner' ELSE coalesce(item_holders.role,EXCLUDED.role) END,
+                    main_member_id=EXCLUDED.main_member_id,member_id=EXCLUDED.member_id,
+                    added_at=least(item_holders.added_at,EXCLUDED.added_at)""",
+                h['item_id'], pid, uid if main else h['session_uid'], daemon if main else h['daemon_id'], name, h['added_at'], h['role'], member_id,
+                h['via_member_id'], h['attribution'])
+            await conn.execute("""INSERT INTO item_events(board_id,item_id,item_number,actor_pid,type,prev,new,reason)
+                VALUES($1,$2,$3,'owner','holder_rebound',$4,$5,'member main changed')""", bid, h['item_id'], h['number'],
+                {'pid': h['pid'], 'member_id': member_id}, {'pid': pid, 'member_id': member_id, 'role': h['role']})
+            handed.append({'board': board['slug'], 'n': h['number'], 'role': h['role'], 'to': pid})
+        bindings = {field: dict(values) for field, values in board['consumer_bindings'].items()}
+        changed = {}
+        for field in BOARD_FIELDS:
+            bound = bindings.get(field, {})
+            prior = {p for p, m in bound.items() if m == member_id}
+            if not prior or prior == {pid}:
+                continue
+            if field in ('gate_editors', 'waiver_grantors'):
+                changed[field] = sorted(({*board[field]} - prior) | {pid})
+            else:
+                changed[field] = pid
+            bindings[field] = {**{p: m for p, m in bound.items() if m != member_id}, pid: member_id}
+        if changed:
+            cols = ', '.join(f'{key}=${i+3}' for i, key in enumerate(changed))
+            await conn.execute(f'UPDATE boards SET consumer_bindings=$2,{cols},updated_at=now() WHERE id=$1',
+                               bid, bindings, *changed.values())
+            await conn.execute("""INSERT INTO item_events(board_id,actor_pid,type,new,reason)
+                VALUES($1,'owner','authority_rebound',$2,'member main changed')""", bid, changed)
+        joins = await conn.fetch('SELECT * FROM board_members WHERE board_id=$1 AND main_member_id=$2 AND pid<>$3',
+                                 bid, member_id, pid)
+        for join in joins:
+            await conn.execute('DELETE FROM board_members WHERE board_id=$1 AND pid=$2', bid, join['pid'])
+            await conn.execute("""INSERT INTO board_members(board_id,pid,name,session_uid,daemon_id,group_id,
+                added_by,reason,added_at,main_member_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                ON CONFLICT(board_id,pid) DO NOTHING""", bid, pid, name, uid, daemon,
+                join['group_id'], join['added_by'], join['reason'], join['added_at'], member_id)
+    # Launch scope follows an existing grant, never the act of becoming an
+    # owner. Merge an already-present destination grant without broadening it.
+    await conn.execute("""UPDATE launch_grants g SET revoked_at=now(),reason='member replacement merged existing grant'
+        WHERE g.main_member_id=$1 AND g.pid<>$2 AND g.revoked_at IS NULL
+          AND EXISTS(SELECT 1 FROM launch_grants x WHERE x.task_id=g.task_id AND x.pid=$2 AND x.revoked_at IS NULL)""", member_id, pid)
+    await conn.execute("""UPDATE launch_grants SET pid=$2,daemon_id=$3,session_uid=$4
+        WHERE main_member_id=$1 AND pid<>$2 AND revoked_at IS NULL""", member_id, pid, daemon, uid)
+    if main:
+        await _retarget_pushes(conn, member_id, main)
+    return {'handed_back': handed, 'kept': []}
+
+
+async def _retarget_pushes(conn, member_id, main):
+    # A new delivery ID fences late acknowledgements from the old daemon,
+    # including replacement on the SAME host. Keep the original outbox row
+    # and immutable text/dedupe trail, linked to the successor delivery.
+    rows = await conn.fetch("""SELECT * FROM item_pushes WHERE main_member_id=$1 AND pid<>$2
+        AND delivered_at IS NULL AND superseded_by IS NULL ORDER BY id FOR UPDATE""", member_id, main['pid'])
+    for push in rows:
+        routed = await conn.fetchval("""INSERT INTO item_pushes(board_id,daemon_id,session_uid,pid,kind,text,
+            dedupe,owner_alert,created_at,member_id,main_member_id)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+            ON CONFLICT(dedupe) DO UPDATE SET dedupe=EXCLUDED.dedupe RETURNING id""",
+            push['board_id'], main['daemon_id'], main['session_uid'], main['pid'], push['kind'], push['text'],
+            f"{push['dedupe']}:main-route:{main['id']}", push['owner_alert'], push['created_at'],
+            push['member_id'], member_id)
+        await conn.execute('UPDATE item_pushes SET superseded_by=$2 WHERE id=$1', push['id'], routed)
+
+
+def delivery_filter(alias: str) -> str:
+    if not enabled():
+        return 'TRUE'
+    return f"""({alias}.main_member_id IS NULL OR EXISTS(
+        SELECT 1 FROM incarnations i WHERE i.member_id={alias}.main_member_id
+          AND i.role='main' AND i.ended_at IS NULL AND i.pid={alias}.pid))"""
+
+
+async def reconcile(pool):
+    if not enabled():
+        return
+    from dispatch import org_db
+    async with pool.acquire() as conn, conn.transaction():
+        await org_db._lock(conn)
+        await require_compatible(conn)
+        for member in await conn.fetch("SELECT id FROM members WHERE kind<>'owner' ORDER BY id"):
+            await reconcile_member_locked(conn, member['id'])

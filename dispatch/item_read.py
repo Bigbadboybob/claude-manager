@@ -172,7 +172,7 @@ async def read(pool, ref, n, *, task_id=None, section="summary", field=None, ind
             # One list record per request, itself chunked as JSON text; this
             # permits retrieval even when attribution or history JSON is large.
             sources = {
-                "holders": ("item_holders x", "x.item_id=$1", "x.added_at,x.pid", "to_jsonb(x)::text"),
+                "holders": ("item_holders x", "x.item_id=$1", "x.added_at,x.pid", "(to_jsonb(x)-'main_member_id')::text"),
                 "history": ("item_events x", "x.item_id=$1", "x.id DESC", "to_jsonb(x)::text"),
                 "flags": ("item_flags x", "x.item_id=$1 AND x.resolved_at IS NULL", "x.raised_at,x.id", "to_jsonb(x)::text"),
                 "blocked_by": ("item_deps d JOIN items x ON x.id=d.blocker_id", "d.item_id=$1", "x.number", "jsonb_build_object('n',x.number,'status',x.status)::text"),

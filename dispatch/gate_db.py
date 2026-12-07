@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 
 from dispatch import gate_rules as gr
 from dispatch import items_db
+from dispatch import member_consumers
 from dispatch.items_rules import CLOSED, OWNER_PID, BoardTx, ItemsError, iso
 
 GateError = gr.GateError
@@ -55,6 +56,7 @@ def _row_grant(row, slug: str, n: int) -> dict:
         "cmd_digest": row["cmd_digest"], "reason": row["reason"], "risk": row["risk"],
         "message_id": row["message_id"], "message_check": row["message_check"] or {},
         "revoked_at": row["revoked_at"], "created_at": row["created_at"],
+        'grantor_member_id': row.get('grantor_member_id'),
     }
 
 
@@ -103,7 +105,8 @@ async def _grants(conn, board: dict, item_ids: list[int], profiles_by_item: dict
     who = grantors(board)
     for r in rows:
         grant = _row_grant(r, board["slug"], r["number"])
-        grant["problems"] = gr.grant_problems(grant, profiles_by_item.get(r["item_id"]), who)
+        allowed = who | {grant['grantor_pid']} if member_consumers.grantor_allowed(board, grant['grantor_member_id']) else who
+        grant["problems"] = gr.grant_problems(grant, profiles_by_item.get(r["item_id"]), allowed)
         out.setdefault(r["item_id"], []).append(grant)
     return out
 
@@ -575,7 +578,8 @@ async def update_grant(pool, ref: str, actor: dict, n: int, label: str, *,
             if grant is None:
                 raise ItemsError(404, "not_found", f"no grant {label} on #{n}")
             if revoke:
-                if actor["pid"] not in (grant["grantor_pid"], OWNER_PID):
+                inherited = await member_consumers.actor_is_main(conn, actor['pid'], grant['grantor_member_id'])
+                if actor["pid"] not in (grant["grantor_pid"], OWNER_PID) and not inherited:
                     raise ItemsError(403, "forbidden", "only the grantor or Owner revokes a grant")
                 if grant["revoked_at"] is None:
                     await conn.execute("UPDATE item_grants SET revoked_at = $2 WHERE id = $1",

@@ -236,6 +236,10 @@ async def held_items(request: Request, holder_pid: str = Query(..., min_length=1
 @router.post("/hosts/{daemon_id}/heartbeat")
 async def heartbeat(body: HeartbeatBody, request: Request,
                     daemon_id: str = Path(min_length=1, max_length=200)):
+    from dispatch import member_consumers
+    if member_consumers.enabled() and 'occupancy_v1' not in (body.capabilities or []):
+        raise HTTPException(409, detail={'code': 'member_consumers_unsupported',
+                            'message': 'CM_MEMBER_CONSUMERS=on requires occupancy_v1 on this daemon'})
     reply = await _call(items_db.heartbeat(
         _pool(request), daemon_id, host_label=body.host_label,
         sessions=body.sessions, exited=body.exited,

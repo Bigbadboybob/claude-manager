@@ -1411,30 +1411,34 @@ async def rebind_main(pool, actor: dict, ref: str, *, session: str,
         if target["engine"] in ("bash", "shell"):
             raise _err(422, "agent_only", "a main must be an agent session; shells are excluded")
         from dispatch import occupancy
+        from dispatch import member_consumers
         old = await occupancy.current(conn, member_id)
-        if old is None:
+        if old is None and not member_consumers.enabled():
             raise _err(409, "no_main", f"{member['handle']} has no open main incarnation")
         claim = await occupancy.claim_locked(
             conn, actor, member, dict(target),
             expected_generation=expected_generation if expected_generation is not None else member["occupancy_generation"],
             reason=reason, replace=True, request_id=request_id)
-        if old["pid"] == session:
+        if old and old["pid"] == session:
             return await _detail(conn, member_id)
         generation = claim["occupancy_generation"]
-        holds = await hand_back_holds(conn, actor, old["pid"], session,
-                                      reason=f"main rebound: {reason}")
+        if member_consumers.enabled():
+            holds = claim.get('consumer_handoff', {'handed_back': [], 'kept': []})
+        else:
+            holds = await hand_back_holds(conn, actor, old["pid"], session,
+                                          reason=f"main rebound: {reason}")
         incarnation = claim["occupancy_id"]
         await _event(conn, "member", member_id, "main_rebound", actor,
-                     prev={"pid": old["pid"], "session_uid": old["session_uid"], "incarnation": old["id"]},
+                     prev={"pid": old["pid"], "session_uid": old["session_uid"], "incarnation": old["id"]} if old else None,
                      new={"pid": target["pid"], "session_uid": target["session_uid"], "incarnation": incarnation,
                           "occupancy_generation": generation, "holds": holds},
                      reason=reason, request_id=request_id)
         detail = await _detail(conn, member_id)
-        return {"member": detail["member"], "old_main": {"pid": old["pid"], "session_uid": old["session_uid"]},
+        return {"member": detail["member"], "old_main": {"pid": old["pid"], "session_uid": old["session_uid"]} if old else None,
                 "new_main": {"pid": target["pid"], "session_uid": target["session_uid"], "daemon_id": target["daemon_id"]},
                 "holds": holds,
-                "notices": [{"session_uid": old["session_uid"], "kind": "main_rebound"},
-                            {"session_uid": target["session_uid"], "kind": "main_rebound"}]}
+                "notices": ([{"session_uid": old["session_uid"], "kind": "main_rebound"}] if old else []) +
+                           [{"session_uid": target["session_uid"], "kind": "main_rebound"}]}
 
     response = await _member_write(pool, actor, request_id, "rebind_main", body)
     async with pool.acquire() as conn:

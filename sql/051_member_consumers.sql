@@ -8,6 +8,8 @@ ALTER TABLE item_pushes ADD COLUMN IF NOT EXISTS main_member_id TEXT;
 ALTER TABLE item_pushes ADD COLUMN IF NOT EXISTS superseded_by BIGINT REFERENCES item_pushes(id);
 ALTER TABLE boards ADD COLUMN IF NOT EXISTS consumer_bindings JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE item_grants ADD COLUMN IF NOT EXISTS grantor_member_id TEXT;
+ALTER TABLE board_members ADD COLUMN IF NOT EXISTS main_member_id TEXT;
+ALTER TABLE launch_grants ADD COLUMN IF NOT EXISTS main_member_id TEXT;
 
 CREATE INDEX IF NOT EXISTS item_holders_main_member ON item_holders(main_member_id)
     WHERE main_member_id IS NOT NULL;
@@ -39,6 +41,9 @@ CREATE OR REPLACE FUNCTION consumer_capture_board() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE field TEXT; who TEXT; member TEXT; bindings JSONB; captured JSONB;
 BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.consumer_bindings IS DISTINCT FROM OLD.consumer_bindings THEN
+        RETURN NEW; -- trusted replacement transaction supplies the new PID keys
+    END IF;
     bindings := NEW.consumer_bindings;
     FOREACH field IN ARRAY ARRAY['orchestrator_pid','steward_pid','gate_editors','waiver_grantors'] LOOP
         IF TG_OP = 'UPDATE' AND to_jsonb(NEW)->field IS NOT DISTINCT FROM to_jsonb(OLD)->field THEN
@@ -76,5 +81,13 @@ DO $$ BEGIN
         CREATE TRIGGER consumer_board_binding BEFORE INSERT OR UPDATE OF
             orchestrator_pid,steward_pid,gate_editors,waiver_grantors ON boards
             FOR EACH ROW EXECUTE FUNCTION consumer_capture_board();
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='consumer_board_member_binding') THEN
+        CREATE TRIGGER consumer_board_member_binding BEFORE INSERT ON board_members
+            FOR EACH ROW EXECUTE FUNCTION consumer_capture_binding();
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='consumer_launch_binding') THEN
+        CREATE TRIGGER consumer_launch_binding BEFORE INSERT ON launch_grants
+            FOR EACH ROW EXECUTE FUNCTION consumer_capture_binding();
     END IF;
 END $$;

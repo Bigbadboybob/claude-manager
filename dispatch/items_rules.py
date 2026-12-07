@@ -476,6 +476,7 @@ class BoardTx:
             "kind": kind,
             "text": text,
             "dedupe": f"{kind}:{self.board['id']}:{it.n}:{holder['pid']}:{self.now.isoformat()}",
+            **({'main_member_id': holder['_main_member_id']} if holder.get('_main_member_id') else {}),
         })
 
     def _prefix(self) -> str:
@@ -821,7 +822,7 @@ class BoardTx:
             if old is not None:
                 # Old daemon full replacements omit these fields. Never copy
                 # them to a different PID or accept caller-supplied via.
-                for key in ("member_id", "via_member_id", "attribution"):
+                for key in ("member_id", "via_member_id", "attribution", "_main_member_id"):
                     if key not in h and old.get(key) is not None:
                         h[key] = old[key]
         new_holders = self._assign_roles(new_holders, set(prev_pids), replaced=holders is not None)

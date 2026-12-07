@@ -79,6 +79,9 @@ async def init_db(pool: asyncpg.Pool):
             await conn.execute(sql_file.read_text())
     from dispatch import occupancy
     await occupancy.backfill(pool)
+    from dispatch import member_consumers
+    await member_consumers.backfill(pool)
+    await member_consumers.reconcile(pool)
 
 
 async def add_task(pool: asyncpg.Pool, repo_url: str, repo_branch: str,

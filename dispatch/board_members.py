@@ -131,11 +131,13 @@ EXIT_GRACE_S = 1800
 async def end_exited(conn, daemon_id: str | None = None) -> int:
     """End the joins of sessions that exited for good (gone EXIT_GRACE_S),
     optionally only for one daemon's sessions. Returns how many ended."""
+    from dispatch import member_consumers
+    keep_seats = 'AND bm.main_member_id IS NULL' if member_consumers.enabled() else ''
     result = await conn.execute(
-        """DELETE FROM board_members bm USING session_states s
+        f"""DELETE FROM board_members bm USING session_states s
             WHERE s.pid = bm.pid AND s.exited_at IS NOT NULL
               AND s.exited_at < now() - make_interval(secs => $1)
-              AND ($2::text IS NULL OR s.daemon_id = $2)""", EXIT_GRACE_S, daemon_id)
+              AND ($2::text IS NULL OR s.daemon_id = $2) {keep_seats}""", EXIT_GRACE_S, daemon_id)
     return int(result.split()[-1]) if result else 0
 
 
