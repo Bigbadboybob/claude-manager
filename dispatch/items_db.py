@@ -355,7 +355,7 @@ async def _apply(conn, tx: BoardTx, *, mirror: bool = False) -> None:
                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)""",
                 it.id, h["pid"], h.get("session_uid"), h.get("daemon_id"), h.get("name"),
                 h.get("added_at") or now, h.get("role"), h.get("member_id"),
-                h.get("via_member_id"), h.get("attribution"), prior_bindings.get(h['pid']) or h.get('_main_member_id'),
+                h.get("via_member_id"), h.get("attribution"), h.get('_main_member_id') or prior_bindings.get(h['pid']),
             )
     for n in sorted(tx.deps_changed):
         it = tx.items[n]
@@ -1301,6 +1301,12 @@ async def heartbeat(pool, daemon_id: str, *, host_label: str | None, sessions: l
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # A delivery receipt precedes this snapshot's exit observations.
+            # ON receipts are fenced by incarnation identity, not liveness.
+            # OFF retains the legacy ordering and SQL behavior.
+            from dispatch import member_consumers
+            if member_consumers.enabled():
+                await _ack_pushes(conn, daemon_id, acked_push_ids, observed_lease_push_ids, now)
             # #25: an engine change on a live pid is a handoff at the same CM
             # identity. Members keep their seat (incarnations are keyed by
             # pid); the switch is recorded in org_events.
@@ -1362,8 +1368,8 @@ async def heartbeat(pool, daemon_id: str, *, host_label: str | None, sessions: l
             # free capacity and edit rights never accumulate.
             from dispatch import board_members
             await board_members.end_exited(conn, daemon_id)
-            await _ack_pushes(conn, daemon_id, acked_push_ids, observed_lease_push_ids, now)
-            from dispatch import member_consumers
+            if not member_consumers.enabled():
+                await _ack_pushes(conn, daemon_id, acked_push_ids, observed_lease_push_ids, now)
             # Give up on pushes handed out too often without an ack.
             await conn.execute(
                 f"""UPDATE item_pushes

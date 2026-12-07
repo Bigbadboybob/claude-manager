@@ -49,7 +49,6 @@ async def capture_inferred_locked(conn, pid: str):
     """Bind the inferred seat before closing its main, while task/member locks hold."""
     if not enabled():
         return
-    from dispatch import items_db
     member_id = await conn.fetchval("SELECT member_id FROM incarnations WHERE pid=$1 AND role='main' AND ended_at IS NULL", pid)
     if not member_id:
         return
@@ -61,8 +60,13 @@ async def capture_inferred_locked(conn, pid: str):
                AND s.task_id=coalesce(t.coordinator_task_id,b.root_task_id))
         ORDER BY b.id FOR UPDATE OF b""", member_id)
     for board in boards:
-        selected = await conn.fetchrow(items_db.ORCHESTRATOR_CANDIDATES_SQL, board['consumer_anchor'],
-                                      items_db.utcnow()-timedelta(seconds=items_db.STATE_FRESH_S))
+        # Authority belongs to the main binding even after its process dies
+        # or its last report goes stale. Prefer a bound main over unrelated
+        # task workers; do not require a deliverable session to capture it.
+        selected = await conn.fetchrow("""SELECT s.pid FROM session_states s
+            JOIN incarnations i ON i.pid=s.pid AND i.role='main'
+            WHERE s.task_id=$1 AND coalesce(s.engine,'')<>'bash'
+            ORDER BY (i.ended_at IS NULL) DESC,i.id DESC LIMIT 1""", board['consumer_anchor'])
         selected_member = await conn.fetchval("""SELECT member_id FROM incarnations
             WHERE pid=$1 AND role='main' ORDER BY id DESC LIMIT 1""", selected['pid']) if selected else None
         if selected_member == member_id:
@@ -100,6 +104,7 @@ async def resolve_reopened(conn, tx):
     for row in closed:
         it = candidates[row['id']]
         merged = {}
+        moves = {}
         for source in it.holders:
             h = dict(source)
             member_id = h.get('_main_member_id')
@@ -110,17 +115,31 @@ async def resolve_reopened(conn, tx):
                 h.update(pid=main['pid'] if main else f'member:{member_id}', member_id=member_id)
                 if main:
                     h.update(daemon_id=main['daemon_id'],session_uid=main['session_uid'],name=main['name'])
-                for push in tx.pushes:
-                    if push.get('n') == it.n and push['pid'] == source['pid']:
-                        push.update(pid=h['pid'],daemon_id=h.get('daemon_id'),session_uid=h.get('session_uid'),main_member_id=member_id)
+                moves[source['pid']] = dict(pid=h['pid'], daemon_id=h.get('daemon_id'),
+                    session_uid=h.get('session_uid'), main_member_id=member_id)
             prior = merged.setdefault(h['pid'], h)
             if h.get('role') == 'owner':
                 prior['role'] = 'owner'
         updated = list(merged.values())
+        # Match each outbox source once, before any destinations are applied.
+        # A successor may occupy a different member's historical source PID.
+        push_moves = [(push, moves[push['pid']]) for push in tx.pushes
+                      if push.get('n') == it.n and push['pid'] in moves]
+        for push, destination in push_moves:
+            push.update(destination)
         if updated != it.holders:
             it.holders = updated
             tx.holders_changed.add(it.n)
             tx._event(it, 'holder_rebound', new={'holders': [h['pid'] for h in updated]}, reason='member main resolved on reopen')
+        # BoardTx computed these before resolving the historical holds. Use
+        # the final owner object, including a promotion made by this write.
+        # Closed items have no live grant, so reopening an unchanged owner
+        # also needs to restore its launch grant through the normal rules.
+        owner = next((h for h in updated if h.get('role') == 'owner'), None)
+        changes = [(n, old, new) for n, old, new in tx.owner_changes if n == it.n]
+        tx.owner_changes = [(n, old, new) for n, old, new in tx.owner_changes if n != it.n]
+        if changes or owner:
+            tx.owner_changes.append((it.n, changes[0][1] if changes else None, owner))
 
 
 async def require_compatible(conn):
@@ -407,7 +426,13 @@ async def ack_filter(conn, daemon_id: str, ids) -> str:
         AND kind<>'compute_lease' ORDER BY main_member_id""", daemon_id, list(ids))
     for member in members:
         await lock_member(conn, member['main_member_id'])
-    return f"(item_pushes.superseded_by IS NULL AND {delivery_filter('item_pushes')})"
+    # A receipt confirms delivery before process exit, even if this beat or
+    # an earlier one marks it gone. Replacement/release, rather than session
+    # liveness, fences receipts from an outgoing incarnation.
+    return """(item_pushes.superseded_by IS NULL AND (item_pushes.main_member_id IS NULL OR EXISTS(
+        SELECT 1 FROM incarnations i WHERE i.member_id=item_pushes.main_member_id
+          AND i.role='main' AND i.ended_at IS NULL AND i.pid=item_pushes.pid
+          AND i.id=item_pushes.main_occupancy_id)))"""
 
 
 async def reconcile(pool):

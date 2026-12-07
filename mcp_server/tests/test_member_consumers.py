@@ -443,9 +443,13 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(occupancy, 'backfill', side_effect=broken_backfill):
             with self.assertRaisesRegex(Exception, 'division by zero'):
                 await db.init_db(self.pool)
-        async with self.pool.acquire() as conn:
+        import asyncpg
+        conn = await asyncpg.connect(DSN)
+        try:
             self.assertTrue(await conn.fetchval("SELECT pg_try_advisory_lock(hashtext('cm_schema_init'))"))
             await conn.execute("SELECT pg_advisory_unlock(hashtext('cm_schema_init'))")
+        finally:
+            await conn.close()
         await asyncio.wait_for(db.init_db(self.pool), timeout=10)
 
     async def test_claimed_main_push_waits_until_its_process_is_in_the_heartbeat(self):
@@ -604,7 +608,7 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await conn.fetchval("SELECT role FROM incarnations WHERE pid=$1 AND ended_at IS NULL", helper['pid']), 'main')
                 self.assertEqual(await conn.fetchval("SELECT count(*) FROM incarnations WHERE pid=$1 AND role='assistant' AND ended_at IS NOT NULL", helper['pid']), 1)
 
-    async def inferred_case(self, *, coordinator=False, inherit=True):
+    async def inferred_case(self, *, coordinator=False, inherit=True, outgoing=None):
         from api import board_engine
         await self.seed(authorities=False)
         who = await self.session()
@@ -618,6 +622,11 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
                 await conn.execute('UPDATE boards SET root_task_id=$2 WHERE id=$1', self.bid, root)
         before = await self.http.get('/boards/work')
         self.assertEqual(before.json()['board']['orchestrator']['pid'], actor()['pid'])
+        if outgoing:
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE session_states SET reported_at=now()-interval '2 hours' WHERE pid=$1", actor()['pid'])
+                if outgoing == 'exited':
+                    await conn.execute("UPDATE session_states SET state='exited',exited_at=now() WHERE pid=$1", actor()['pid'])
         await self.claim()
         after = await self.http.get('/boards/work')
         expected = who['pid'] if inherit else actor()['pid']
@@ -626,7 +635,7 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(before.content, after.content)
         async with self.pool.acquire() as conn:
             self.assertIsNone(await conn.fetchval('SELECT task_id FROM session_states WHERE pid=$1', who['pid']))
-            self.assertIsNone(await conn.fetchval('SELECT exited_at FROM session_states WHERE pid=$1', actor()['pid']))
+            self.assertEqual(await conn.fetchval('SELECT exited_at IS NOT NULL FROM session_states WHERE pid=$1', actor()['pid']), outgoing == 'exited')
             selected = await board_engine._orchestrator_row(conn, await items_db._board_by_ref(conn, 'work'), items_db.utcnow())
             self.assertEqual(selected['pid'], expected)
         for caller, status in [(who, 200 if inherit else 403), (actor(), 403 if inherit else 200)]:
@@ -641,6 +650,12 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
 
     async def test_inferred_coordinator_orchestrator_follows_a_taskless_successor(self):
         await self.inferred_case(coordinator=True)
+
+    async def test_inferred_orchestrator_follows_its_member_after_the_old_main_exits(self):
+        await self.inferred_case(outgoing='exited')
+
+    async def test_inferred_orchestrator_follows_its_member_when_the_old_main_is_stale(self):
+        await self.inferred_case(coordinator=True, outgoing='stale')
 
     async def test_off_inferred_orchestrator_keeps_legacy_bytes_and_authority(self):
         with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
@@ -677,6 +692,89 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
                 'reopen': True, 'reason': 'resume work', 'set': {'status': 'active'}})
             self.assertEqual(reopened.status_code, 200, reopened.text)
             self.assertEqual((await self.http.get('/boards/work')).json()['items'][0]['holders'][0]['pid'], actor()['pid'])
+
+    async def closed_holds_after_pid_reuse(self):
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            await self.seed(authorities=False)
+            async with self.pool.acquire() as conn:
+                # B sorts before A, and B's destination will be A's source.
+                await conn.execute("""INSERT INTO item_holders(item_id,pid,daemon_id,session_uid,role,added_at)
+                    VALUES($1,'agent:d1:mgr','d1','mgr','reviewer','2000-01-01')""", self.iid)
+                await conn.execute("UPDATE item_holders SET added_at='2001-01-01' WHERE item_id=$1 AND pid=$2", self.iid, actor()['pid'])
+            closed = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1], 'set': {'status': 'done'}})
+            self.assertEqual(closed.status_code, 200, closed.text)
+            await self.session('free', 'd2')
+            await self.claim('free', 'd2', 'subject')
+            await self.claim('subject', 'd1', 'mgr')
+        await member_consumers.reconcile(self.pool)
+        reopened = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1],
+            'reopen': True, 'reason': 'resume both members',
+            'set': {'status': 'active', 'description': 'both successors need this brief'}})
+        self.assertEqual(reopened.status_code, 200, reopened.text)
+
+    async def test_reopen_preserves_member_bindings_after_off_period_pid_reuse(self):
+        await self.closed_holds_after_pid_reuse()
+        async with self.pool.acquire() as conn:
+            holds = await conn.fetch('SELECT pid,role,main_member_id FROM item_holders WHERE item_id=$1', self.iid)
+            self.assertEqual({(h['pid'], h['role'], h['main_member_id']) for h in holds}, {
+                (actor('free', 'd2')['pid'], 'owner', 'mem_subject'), (actor()['pid'], 'reviewer', 'mem_mgr')})
+        await self.session('third', 'd2')
+        await self.claim('third', 'd2', generation=2)
+        async with self.pool.acquire() as conn:
+            holds = await conn.fetch('SELECT pid,main_member_id FROM item_holders WHERE item_id=$1', self.iid)
+            self.assertEqual({(h['pid'], h['main_member_id']) for h in holds}, {
+                (actor('third', 'd2')['pid'], 'mem_subject'), (actor()['pid'], 'mem_mgr')})
+
+    async def test_reopen_push_projection_never_rematches_an_already_moved_destination(self):
+        await self.closed_holds_after_pid_reuse()
+        async with self.pool.acquire() as conn:
+            pushes = await conn.fetch("SELECT pid,main_member_id FROM item_pushes WHERE board_id=$1 AND kind='description_changed'", self.bid)
+            self.assertEqual({(p['pid'], p['main_member_id']) for p in pushes}, {
+                (actor('free', 'd2')['pid'], 'mem_subject'), (actor()['pid'], 'mem_mgr')})
+            self.assertEqual(len(pushes), 2)
+
+    async def test_reopen_owner_promotion_grants_only_the_resolved_current_main(self):
+        await self.seed(authorities=False)
+        async with self.pool.acquire() as conn:
+            task = await conn.fetchval("INSERT INTO tasks(repo_url,prompt,name) VALUES('r','brief','task') RETURNING id")
+            await conn.execute('UPDATE items SET task_id=$2 WHERE id=$1', self.iid, task)
+            await conn.execute("UPDATE item_holders SET role='reviewer' WHERE item_id=$1", self.iid)
+        closed = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1], 'set': {'status': 'done'}})
+        self.assertEqual(closed.status_code, 200, closed.text)
+        who = await self.session()
+        await self.claim()
+        reopened = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1],
+            'reopen': True, 'reason': 'successor owns resumed work', 'set': {'status': 'active'},
+            'holders': [{**actor(), 'role': 'owner'}]})
+        self.assertEqual(reopened.status_code, 200, reopened.text)
+        async with self.pool.acquire() as conn:
+            grants = await conn.fetch('SELECT pid,main_member_id FROM launch_grants WHERE task_id=$1 AND revoked_at IS NULL', task)
+            self.assertEqual([(g['pid'], g['main_member_id']) for g in grants], [(who['pid'], 'mem_subject')])
+
+    async def exit_ack_case(self, *, already_exited=False):
+        await self.seed()
+        await self.beat('d1', [actor() | {'state': 'working', 'engine': 'codex'}])
+        if already_exited:
+            await self.beat('d1')
+        real_ack = items_db._ack_pushes
+
+        async def observed_ack(conn, *args):
+            self.assertEqual(await conn.fetchval('SELECT exited_at IS NOT NULL FROM session_states WHERE pid=$1', actor()['pid']), already_exited)
+            await real_ack(conn, *args)
+
+        with mock.patch.object(items_db, '_ack_pushes', side_effect=observed_ack):
+            await self.beat('d1', acked=[self.push_id])
+        async with self.pool.acquire() as conn:
+            self.assertIsNotNone(await conn.fetchval('SELECT delivered_at FROM item_pushes WHERE id=$1', self.push_id))
+            self.assertIsNotNone(await conn.fetchval('SELECT exited_at FROM session_states WHERE pid=$1', actor()['pid']))
+        revived = await self.beat('d1', [actor() | {'state': 'working', 'engine': 'codex'}])
+        self.assertNotIn(self.push_id, [p['id'] for p in revived['pushes']])
+
+    async def test_current_incarnation_ack_precedes_exit_in_the_same_heartbeat(self):
+        await self.exit_ack_case()
+
+    async def test_current_incarnation_ack_is_accepted_after_an_earlier_exit_beat(self):
+        await self.exit_ack_case(already_exited=True)
 
     async def test_vacancy_delayed_ack_keeps_the_delivery_pending_for_successor(self):
         await self.seed()
