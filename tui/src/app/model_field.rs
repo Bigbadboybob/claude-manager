@@ -59,6 +59,8 @@ impl ModelField {
         // Even when the local row lacks a stamp, the host may have one (or
         // can read the transcript); don't override it with a viewer default.
         if field.takes_model() {
+            field.text.clear();
+            field.effort.clear();
             field.origin = Some("source unknown");
             field.effort_origin = Some("source unknown");
         }

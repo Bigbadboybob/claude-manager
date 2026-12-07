@@ -6488,7 +6488,7 @@ mod input_handler_tests {
                     let (mut stream, _) = listener.accept().unwrap();
                     let request = wire::read_request(&mut stream).unwrap().unwrap();
                     wire::write_response(&mut stream, &Response::ok(request.id.clone(), serde_json::json!({
-                        "session_uid": "ts-aaaa-0", "workspace_id": "remote-ws"
+                        "session_uid": "ts-aaaa-0", "workspace_id": "remote-ws", "worktree_path": "/remote/worktree"
                     }))).unwrap();
                     request
                 });
