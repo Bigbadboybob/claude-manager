@@ -311,8 +311,10 @@ class CleanupTests(unittest.TestCase):
             sent.append((method, params))
             return {'ok': True, 'result': {}}
 
+        job = self.job()
+        job['closing_sessions'] = [{'session_uid': 'ts-mine', 'task_id': 'task-1'}]
         with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'daemon_rpc', side_effect=rpc):
-            closed = cleanup.close_job_sessions(self.job())
+            closed = cleanup.close_job_sessions(job)
         self.assertEqual(closed, ['ts-mine'])
         self.assertEqual(sent, [('kill_session', {'session_uid': 'ts-mine'})])
 
@@ -321,6 +323,69 @@ class CleanupTests(unittest.TestCase):
         with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'daemon_rpc', side_effect=OSError('socket gone')):
             self.assertEqual(cleanup.close_job_sessions(job), [])
         self.assertTrue(any('could not list sessions' in w for w in job.get('warnings', [])))
+
+    def test_review107_kept_unfinished_remains_kept_after_terminal_transition(self):
+        job = self.job()
+        job.update(unfinished_sessions=[{'session_uid': 'kept', 'task_id': 'task-1'}],
+                   closing_sessions=[], approved_unfinished_sessions=[])
+        rows = [{'session_uid': 'kept', 'task_id': 'task-1', 'type': 'codex'}]
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}) as rpc:
+            self.assertEqual(cleanup.close_job_sessions(job), [])
+            self.assertFalse(any(c.args[0] == 'kill_session' for c in rpc.call_args_list))
+
+    def test_review107_late_terminal_session_never_closes(self):
+        job = self.job()
+        job.update(unfinished_sessions=[], closing_sessions=[{'session_uid': 'seen', 'task_id': 'task-1'}],
+                   approved_unfinished_sessions=[])
+        rows = [{'session_uid': 'seen', 'task_id': 'task-1', 'type': 'codex'},
+                {'session_uid': 'late', 'task_id': 'task-1', 'type': 'codex'}]
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}):
+            self.assertEqual(cleanup.close_job_sessions(job), ['seen'])
+
+    def test_review107_owner_shell_never_closes_even_if_previewed(self):
+        job = self.job()
+        job.update(unfinished_sessions=[], closing_sessions=[{'session_uid': 'shell', 'task_id': 'task-1'}],
+                   approved_unfinished_sessions=[])
+        rows = [{'session_uid': 'shell', 'task_id': 'task-1', 'type': 'bash', 'kind': 'shell'}]
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}) as rpc:
+            self.assertEqual(cleanup.close_job_sessions(job), [])
+            self.assertTrue(any(c.args[1] == {'include_shells': True} for c in rpc.call_args_list))
+
+    def test_review107_unversioned_apply_is_rejected_before_and_after_preview(self):
+        job = self.job()
+        for phase in ('scanning', 'preview'):
+            with self.subTest(phase=phase):
+                job['phase'] = phase
+                cleanup.write_job(job)
+                with patch.object(cleanup, 'spawn') as spawn:
+                    with self.assertRaisesRegex(ValueError, '(?i)upgrade.*tui'):
+                        cleanup.request({'action': 'apply', 'id': job['id']})
+                    spawn.assert_not_called()
+                self.assertEqual(cleanup.read_job(job['id'])['phase'], phase)
+
+    def test_review107_legacy_queued_job_never_resumes_apply(self):
+        job = self.job()
+        cleanup.write_job(job)
+        with patch.object(cleanup, 'apply') as apply:
+            cleanup.worker(job['id'])
+            apply.assert_not_called()
+        result = cleanup.read_job(job['id'])
+        self.assertEqual(result['phase'], 'error')
+        self.assertIn('Upgrade the TUI', result['message'])
+
+    def test_review107_previewed_terminal_reopened_or_reassigned_is_kept(self):
+        self.context.tasks['task-1'] = dataclasses.replace(self.context.tasks['task-1'], status='running')
+        job = self.job()
+        job['closing_sessions'] = [{'session_uid': 'reopened', 'task_id': 'task-1'},
+                                   {'session_uid': 'moved', 'task_id': 'old-task'}]
+        rows = [{'session_uid': 'reopened', 'task_id': 'task-1', 'type': 'codex'},
+                {'session_uid': 'moved', 'task_id': 'task-1', 'type': 'codex'}]
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}):
+            self.assertEqual(cleanup.close_job_sessions(job), [])
 
     def test_unfinished_sessions_require_previewed_identity_approval(self):
         self.context.tasks['child'] = reaper.TaskFacts('child', 'running', 'oneshot', None, None, None, 'task-1')
@@ -334,8 +399,8 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(job['closing_sessions'][0]['label'], 'Root')
         with patch.object(cleanup, 'spawn'):
             with self.assertRaises(ValueError):
-                cleanup.request({'action': 'apply', 'id': job['id'], 'approved_unfinished_sessions': ['new']})
-            queued = cleanup.request({'action': 'apply', 'id': job['id'], 'approved_unfinished_sessions': ['child-one']})
+                cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 1, 'approved_unfinished_sessions': ['new']})
+            queued = cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 1, 'approved_unfinished_sessions': ['child-one']})
         rows.append({'session_uid': 'new', 'task_id': 'child', 'label': 'Late worker'})
         sent = []
         def rpc(method, params, timeout=15):
@@ -371,8 +436,8 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(self.worktree.exists())
         self.assertEqual(cleanup.read_job(job['id'])['phase'], 'preview')
         with patch.object(cleanup, 'spawn') as spawn:
-            first = cleanup.request({'action': 'apply', 'id': job['id']})
-            second = cleanup.request({'action': 'apply', 'id': job['id']})
+            first = cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 1})
+            second = cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 1})
         self.assertEqual(first['phase'], 'queued')
         self.assertEqual(second['phase'], 'queued')
         spawn.assert_called_once_with(job['id'])
@@ -656,36 +721,35 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(result['results'][0]['removed'])
         self.assertIn('task_not_terminal', result['results'][0]['message'])
 
-    def test_apply_during_scan_is_accepted_and_runs_right_after_the_preview(self):
+    def test_versioned_apply_during_scan_requires_a_completed_preview(self):
         job = self.job()
         job.update(phase='scanning', worktree_path=str(self.worktree))
         cleanup.write_job(job)
         with patch.object(cleanup, 'spawn') as spawn:
-            accepted = cleanup.request({'action': 'apply', 'id': job['id']})
-            again = cleanup.request({'action': 'apply', 'id': job['id']})
-        spawn.assert_not_called()  # the scanning worker carries on
-        self.assertEqual((accepted['phase'], accepted['apply_requested']), ('scanning', True))
-        self.assertTrue(again['apply_requested'])
+            with self.assertRaisesRegex(ValueError, 'preview is not ready'):
+                cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 1})
+        spawn.assert_not_called()
         with patch.object(cleanup, 'base_context', return_value=self.context), \
                 patch.object(cleanup, 'family_sessions', return_value=[]), \
                 patch.object(reaper, 'refresh_dynamic_state'), \
                 patch.object(reaper, 'process_references', return_value={}):
             cleanup.worker(job['id'])
         done = cleanup.read_job(job['id'])
-        self.assertEqual(done['phase'], 'complete')
-        self.assertTrue(done['results'][0]['removed'])
+        self.assertEqual(done['phase'], 'preview')
+        self.assertTrue(self.worktree.exists())
 
-    def test_preview_keeps_an_apply_request_that_arrived_while_it_scanned(self):
+    def test_preview_ignores_legacy_apply_requested_during_scan(self):
         job = self.job()
         job.update(phase='scanning', worktree_path=str(self.worktree))
         cleanup.write_job(job)
         in_memory = dict(job)  # the worker's copy, read before the request
-        cleanup.request({'action': 'apply', 'id': job['id']})
+        job['apply_requested'] = True
+        cleanup.write_job(job)
         with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'family_sessions', return_value=[]):
             cleanup.preview(in_memory)
         saved = cleanup.read_job(job['id'])
-        self.assertEqual(saved['phase'], 'queued')
-        self.assertTrue(saved['apply_requested'])
+        self.assertEqual(saved['phase'], 'preview')
+        self.assertNotIn('apply_requested', saved)
         self.assertTrue(saved['candidates'])
 
     def test_fast_git_reads_match_git_for_linked_primary_and_detached_checkouts(self):
@@ -733,7 +797,7 @@ class CleanupTests(unittest.TestCase):
         with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'family_sessions', return_value=[]), patch.object(reaper, 'refresh_dynamic_state'), patch.object(reaper, 'process_references', return_value={}):
             cleanup.worker(job['id'])
             with patch.object(cleanup, 'spawn'):
-                cleanup.request({'action': 'apply', 'id': job['id']})
+                cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 1})
             cleanup.worker(job['id'])
             before = cleanup.read_job(job['id'])
             cleanup.worker(job['id'])

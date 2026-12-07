@@ -289,6 +289,7 @@ def family_sessions(family: set[str]) -> list[dict]:
         raise RuntimeError('could not list sessions')
     return [row for row in response['result'] if isinstance(row, dict)
             and row.get('task_id') in family and row.get('state') != 'exited'
+            and row.get('kind') != 'shell' and row.get('type') not in ('bash', 'shell')
             and not row.get('continuous_task_id') and not row.get('workflow_run_id')
             and isinstance(row.get('session_uid'), str)]
 
@@ -296,9 +297,8 @@ def family_sessions(family: set[str]) -> list[dict]:
 def close_job_sessions(job: dict) -> list[str]:
     """Close the sessions belonging to the tasks this job was approved for.
 
-    Terminal tasks and explicitly approved unfinished sessions are eligible.
-    Scope is limited to the approved family, never a checkout's co-tenants;
-    unavailable state leaves sessions alone.
+    Only previewed IDs in their original classification can close. A terminal
+    preview row is rechecked; an unfinished preview row needs explicit opt-in.
     """
     family = set(job.get('family') or ()) | job_roots(job)
     if not family:
@@ -310,10 +310,16 @@ def close_job_sessions(job: dict) -> list[str]:
     except Exception as exc:  # noqa: BLE001 - never let this fail the job
         job.setdefault('warnings', []).append(f'could not list sessions to close: {exc}')
         return []
+    closing = {row['session_uid']: row.get('task_id') for row in job.get('closing_sessions', [])}
+    unfinished = {row['session_uid']: row.get('task_id') for row in job.get('unfinished_sessions', [])}
+    approved = set(job.get('approved_unfinished_sessions', []))
     for row in rows:
         uid = row.get('session_uid')
         task = ctx.tasks.get(row['task_id'])
-        if (not task or task.status not in reaper.TERMINAL_TASK_STATUSES) and uid not in job.get('approved_unfinished_sessions', []):
+        if not task:
+            continue
+        if not ((closing.get(uid) == row['task_id'] and task.status in reaper.TERMINAL_TASK_STATUSES)
+                or (uid in approved and unfinished.get(uid) == row['task_id'])):
             continue
         try:
             daemon_rpc('kill_session', {'session_uid': uid})
@@ -407,28 +413,17 @@ def preview(job: dict) -> None:
             reason = check.reason
         planned.append({**row, 'owners': sorted(own), 'reason': reason})
     prefix = 'Workspace checkout already absent. ' if missing_root else ''
-    job.update(phase='preview', family=sorted(family), candidates=planned, warnings=warnings,
+    job.update(phase='preview', confirmation_protocol=1, family=sorted(family), candidates=planned, warnings=warnings,
                missing_root=missing_root,
                message=prefix + f'{len(planned)} tracked checkout(s). Active/shared work is retained; state is checked again after closing.')
     finish_preview(job)
 
 
 def finish_preview(job: dict) -> None:
-    """Save the preview, honouring an apply that arrived while it scanned.
-
-    An API client may apply while scanning: `request(apply)` then only
-    records `apply_requested` on the scanning job. Merge that flag
-    under the request lock so this final write cannot drop it."""
+    """Save the preview; old queued-during-scan requests are not approval."""
     path = job_path(job['id'])
     with lineage.locked(path.with_suffix('.request-lock')):
-        try:
-            saved = read_job(job['id'])
-            requested = saved.get('apply_requested')
-        except FileNotFoundError:
-            requested = False
-        if requested:
-            job.update(apply_requested=True, phase='queued',
-                       message='Cleanup queued; waiting for task closure.')
+        job.pop('apply_requested', None)
         write_job(job)
 
 
@@ -529,24 +524,24 @@ def request(params: dict) -> dict:
     if action == 'status':
         return read_job(ident)
     if action == 'apply':
+        if params.get('confirmation_version') != 1:
+            raise ValueError('Upgrade the TUI: cleanup apply requires confirmation version 1')
         with lineage.locked(job_path(ident).with_suffix('.request-lock')):
             job = read_job(ident)
             if job['phase'] in ('queued', 'running', 'complete'):
                 return job
             if job['phase'] == 'scanning':
-                # Accepted durably now; the scanning worker runs the cleanup
-                # as soon as its preview is saved (finish_preview).
-                job.update(apply_requested=True,
-                           message='Cleanup accepted; it starts when the preview finishes.')
-                write_job(job)
-                return job
+                raise ValueError('preview is not ready')
             if job['phase'] != 'preview':
                 raise ValueError('preview is not ready')
+            if job.get('confirmation_protocol') != 1:
+                raise ValueError('Upgrade the TUI and run a fresh cleanup preview')
             approved = params.get('approved_unfinished_sessions', [])
             offered = {row['session_uid'] for row in job.get('unfinished_sessions', [])}
             if not isinstance(approved, list) or any(not isinstance(uid, str) or uid not in offered for uid in approved):
                 raise ValueError('unfinished session approval must match the preview')
             job['approved_unfinished_sessions'] = approved
+            job['confirmation_version'] = 1
             job.update(phase='queued', message='Cleanup queued; waiting for task closure.')
             write_job(job)
             spawn(ident)
@@ -563,6 +558,8 @@ def worker(ident: str) -> None:
                 preview(job)
             # A preview that found an apply request continues straight on.
             if job['phase'] in ('queued', 'running'):
+                if job.get('confirmation_version') != 1:
+                    raise ValueError('Upgrade the TUI: legacy cleanup apply was not confirmed')
                 # Serialize with the daily reaper. UI/RPC returns independently.
                 with lineage.locked(home() / 'worktree-reaper.lock'):
                     job.update(phase='running')

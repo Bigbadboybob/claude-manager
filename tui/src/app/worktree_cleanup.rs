@@ -74,7 +74,7 @@ impl Menu {
                         break;
                     }
                     match command_rx.recv_timeout(Duration::from_secs(1)) {
-                        Ok(approved) => params = json!({"action":"apply", "id":id, "approved_unfinished_sessions":approved}),
+                        Ok(approved) => params = json!({"action":"apply", "id":id, "confirmation_version":1, "approved_unfinished_sessions":approved}),
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
@@ -122,13 +122,35 @@ impl Menu {
         self.errors.is_empty()
             && !self.commands.is_empty()
             && self.commands.len() == self.jobs.len()
-            && self.jobs.values().all(|job| job["phase"] == "preview" && job["unfinished_sessions"].is_array() && job["closing_sessions"].is_array())
+            && self.jobs.values().all(|job| job["phase"] == "preview" && job["confirmation_protocol"] == 1 && job["unfinished_sessions"].is_array() && job["closing_sessions"].is_array())
     }
 
     fn approved_sessions(&self, host: &HostId) -> Vec<String> {
         if !self.include_unfinished { return Vec::new(); }
         self.jobs.get(host).and_then(|j| j["unfinished_sessions"].as_array())
             .into_iter().flatten().filter_map(|s| s["session_uid"].as_str().map(str::to_owned)).collect()
+    }
+
+    /// IDs actually named by this host's confirmation for the local workspace.
+    fn confirmed_local_sessions(&self, host: &HostId, tasks: &[TaskEntry], sessions: &[TerminalSession]) -> HashSet<String> {
+        let Some(job) = self.jobs.get(host) else { return HashSet::new(); };
+        let roots = self.completion_task_ids();
+        let closing = job["closing_sessions"].as_array().into_iter().flatten().filter(|row| {
+            row["task_id"].as_str().is_some_and(|id| {
+                (self.mark_done && roots.iter().any(|r| r == id))
+                    || tasks.iter().any(|t| t.task_id.as_deref() == Some(id) && t.api_status == TaskStatus::Done)
+            })
+        });
+        let unfinished = job["unfinished_sessions"].as_array().into_iter().flatten()
+            .filter(|_| self.include_unfinished);
+        closing.chain(unfinished).filter(|row| row["workspace_id"].as_str() == Some(self.workspace_id.as_str()))
+            .filter(|row| !self.mark_done || row["task_id"].as_str().is_some_and(|id| roots.iter().any(|r| r == id)))
+            .filter(|row| row["kind"] != "shell" && row["type"] != "bash" && row["type"] != "shell")
+            .filter(|row| sessions.iter().any(|ts| {
+                row["session_uid"].as_str() == Some(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
+                    && row["task_id"].as_str() == ts.task_id.as_deref()
+            }))
+            .filter_map(|row| row["session_uid"].as_str().map(str::to_owned)).collect()
     }
 
     fn completion_task_ids(&self) -> Vec<String> {
@@ -164,6 +186,9 @@ impl Menu {
             KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Char('i') if !self.submitted && self.ready() => self.include_unfinished = !self.include_unfinished,
             KeyCode::Enter if !self.submitted => {
+                if self.jobs.values().any(|job| job["phase"] == "preview" && job["confirmation_protocol"] != 1) {
+                    return InputOutcome::Status("Upgrade the host cleanup helper and reopen this dialog.".into());
+                }
                 if !self.ready() {
                     return InputOutcome::Status(
                         "Wait for the host to resolve task ownership and the cleanup preview."
@@ -502,6 +527,10 @@ impl App {
     }
 
     pub(super) fn complete_with_cleanup(&mut self, mut menu: Menu) {
+        if !menu.ready() {
+            self.set_status_msg("Cleanup preview is not ready; reopen the confirmation.");
+            return;
+        }
         let Some(wi) = self
             .workspaces
             .iter()
@@ -521,15 +550,12 @@ impl App {
             menu.task_id = ids.into_iter().next();
         }
         self.cursor = Cursor::Workspace(wi);
-        // Reap submits at once: the hosts accept it durably (even mid-preview)
-        // and resolve + reap in the background with the usual safety checks,
-        // so the task is closed now and the dialog goes away.
+        let confirmed = menu.confirmed_local_sessions(&self.workspaces[wi].host_id, &self.tasks, &self.workspaces[wi].sessions);
         let reaping = !menu.submitted && menu.start();
         if menu.mark_done {
-            self.mark_done_in_workspace(menu.task_id.clone());
+            self.mark_done_in_workspace_confirmed(menu.task_id.clone(), &confirmed);
         } else {
-            let approved: HashSet<String> = menu.commands.keys().flat_map(|h| menu.approved_sessions(h)).collect();
-            self.close_cleanup_workspace(&approved);
+            self.close_cleanup_workspace(&confirmed);
         }
         if reaping {
             menu.closed = true;
@@ -627,12 +653,65 @@ mod tests {
         crossterm::event::KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn review107_app(rows: Vec<(&str, &str, Option<&str>)>) -> App {
+        let mut app = App::new(crate::config::Config {
+            api_url: String::new(), api_token: String::new(), gcp_project: String::new(),
+            gcp_zone: String::new(), repos: HashMap::new(),
+        });
+        let sessions = rows.into_iter().map(|(uid, kind, task)| {
+            let mut row = super::super::lifecycle::revive_session_tests::dummy_ts(uid, false, HostId::local());
+            row.session_type = kind.into();
+            row.task_id = task.map(str::to_owned);
+            row
+        }).collect();
+        app.workspaces = vec![Workspace {
+            org: None, color: None, pinned: false, id: "captured-workspace".into(),
+            name: "test".into(), is_closed: false, is_cloud: false, repo_url: None,
+            worktree_path: None, main_repo_path: None, worker_vm: None, worker_zone: None,
+            host_id: HostId::new("sessions"), sessions, tombstones: vec![],
+        }];
+        app.cursor = Cursor::Workspace(0);
+        app
+    }
+
+    #[test]
+    fn review107_local_finish_closes_only_previewed_sessions_and_never_shells() {
+        for reap in [false, true] {
+            let (mut menu, tx, _rx) = fixture();
+            menu.reap = reap;
+            menu.commands.retain(|host, _| host.as_str() == "sessions");
+            tx.send((HostId::new("sessions"), Ok(json!({"phase":"preview", "confirmation_protocol":1, "unfinished_sessions":[],
+                "closing_sessions":[{"session_uid":"seen", "task_id":"captured-task", "workspace_id":"captured-workspace"},
+                                    {"session_uid":"shell", "task_id":"captured-task", "workspace_id":"captured-workspace", "kind":"shell"}]})))).unwrap();
+            menu.poll();
+            let mut app = review107_app(vec![("seen", "codex", Some("captured-task")),
+                ("late", "codex", Some("captured-task")), ("shell", "bash", Some("captured-task"))]);
+            app.complete_with_cleanup(menu);
+            let left: Vec<_> = app.workspaces[0].sessions.iter().map(|s| s.uid.as_str()).collect();
+            assert_eq!(left, ["late", "shell"], "reap={reap}");
+        }
+    }
+
+    #[test]
+    fn review107_workspace_keep_does_not_close_unseen_taskless_or_shell_sessions() {
+        let (mut menu, tx, _rx) = fixture();
+        menu.mark_done = false;
+        menu.task_id = None;
+        menu.commands.retain(|host, _| host.as_str() == "sessions");
+        tx.send((HostId::new("sessions"), Ok(json!({"phase":"preview", "confirmation_protocol":1, "unfinished_sessions":[], "closing_sessions":[]})))).unwrap();
+        menu.poll();
+        let mut app = review107_app(vec![("unseen", "codex", None), ("shell", "bash", None)]);
+        app.complete_with_cleanup(menu);
+        let left: Vec<_> = app.workspaces[0].sessions.iter().map(|s| s.uid.as_str()).collect();
+        assert_eq!(left, ["unseen", "shell"]);
+    }
+
     #[test]
     fn worktree_cleanup_keep_default_waits_for_names_and_does_not_queue() {
         let (mut menu, tx, receivers) = fixture();
         assert!(matches!(menu.key(key(KeyCode::Enter)), InputOutcome::Status(_)));
         for host in ["sessions", "manager"] {
-            tx.send((HostId::new(host), Ok(json!({"phase":"preview", "unfinished_sessions":[], "closing_sessions":[]})))).unwrap();
+            tx.send((HostId::new(host), Ok(json!({"phase":"preview", "confirmation_protocol":1, "unfinished_sessions":[], "closing_sessions":[]})))).unwrap();
         }
         menu.poll();
         assert!(matches!(
@@ -650,7 +729,7 @@ mod tests {
         menu.key(key(KeyCode::Tab));
         assert!(matches!(menu.key(key(KeyCode::Enter)), InputOutcome::Status(_)));
         for host in ["sessions", "manager"] {
-            tx.send((HostId::new(host), Ok(json!({"phase":"preview", "unfinished_sessions":
+            tx.send((HostId::new(host), Ok(json!({"phase":"preview", "confirmation_protocol":1, "unfinished_sessions":
                 [{"session_uid":format!("{host}-uid"), "label":"Worker One", "task_id":"child"}],
                 "closing_sessions":[{"session_uid":"done-uid", "label":"Finished Worker", "task_id":"done"}]})))).unwrap();
         }
@@ -669,7 +748,7 @@ mod tests {
         assert!(menu.finished().is_none());
         let (mut menu, tx, receivers) = fixture();
         for host in ["sessions", "manager"] {
-            tx.send((HostId::new(host), Ok(json!({"phase":"preview", "unfinished_sessions":[{"session_uid":format!("{host}-uid") }], "closing_sessions":[]})))).unwrap();
+            tx.send((HostId::new(host), Ok(json!({"phase":"preview", "confirmation_protocol":1, "unfinished_sessions":[{"session_uid":format!("{host}-uid") }], "closing_sessions":[]})))).unwrap();
         }
         menu.poll();
         menu.key(key(KeyCode::Tab));
@@ -742,7 +821,7 @@ mod tests {
         ));
         tx.send((
             HostId::new("manager"),
-            Ok(json!({"phase":"preview", "root_task_ids":["host-task"], "unfinished_sessions":[], "closing_sessions":[]})),
+            Ok(json!({"phase":"preview", "confirmation_protocol":1, "root_task_ids":["host-task"], "unfinished_sessions":[], "closing_sessions":[]})),
         ))
         .unwrap();
         menu.poll();
@@ -806,7 +885,7 @@ mod tests {
         menu.commands.retain(|host, _| host.as_str() == "manager");
         tx.send((
             HostId::new("manager"),
-            Ok(json!({"phase":"preview", "root_task_ids":["one","two"], "unfinished_sessions":[], "closing_sessions":[]})),
+            Ok(json!({"phase":"preview", "confirmation_protocol":1, "root_task_ids":["one","two"], "unfinished_sessions":[], "closing_sessions":[]})),
         ))
         .unwrap();
         menu.poll();
@@ -826,7 +905,7 @@ mod tests {
             .collect();
         tx.send((
             HostId::new("sessions"),
-            Ok(json!({"phase":"preview", "candidates":rows})),
+            Ok(json!({"phase":"preview", "confirmation_protocol":1, "candidates":rows})),
         ))
         .unwrap();
         menu.poll();

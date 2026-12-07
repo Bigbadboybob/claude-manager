@@ -1294,15 +1294,14 @@ impl App {
         self.set_status_msg("Workspace closed");
     }
 
-    /// Cleanup may close only the unfinished-task sessions named in its preview.
+    /// Cleanup may close only non-shell sessions confirmed in its preview.
     pub(super) fn close_cleanup_workspace(&mut self, approved: &std::collections::HashSet<String>) {
         let Some(wi) = self.active_workspace_index() else { return; };
-        let done: std::collections::HashSet<String> = self.tasks.iter()
-            .filter(|t| t.api_status == TaskStatus::Done)
-            .filter_map(|t| t.task_id.clone()).collect();
         self.tombstone_and_remove(wi, |ts| {
             ts.continuous_task_id.is_none() && ts.workflow_run_id.is_none()
-                && (ts.task_id.as_ref().is_none_or(|id| done.contains(id)) || approved.contains(&ts.uid))
+                && ts.session_type != "bash" && ts.session_type != "shell"
+                && !is_open_assistant_row(ts)
+                && approved.contains(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
         });
         if self.workspaces[wi].sessions.is_empty() {
             self.workspaces[wi].is_closed = true;
@@ -3544,6 +3543,14 @@ impl App {
     /// workspace (the A-d cleanup dialog's choice); `None` resolves it
     /// from the workspace's bound tasks.
     pub(super) fn mark_done_in_workspace(&mut self, scoped_tid: Option<String>) {
+        self.mark_done_in_workspace_inner(scoped_tid, None);
+    }
+
+    pub(super) fn mark_done_in_workspace_confirmed(&mut self, scoped_tid: Option<String>, confirmed: &std::collections::HashSet<String>) {
+        self.mark_done_in_workspace_inner(scoped_tid, Some(confirmed));
+    }
+
+    fn mark_done_in_workspace_inner(&mut self, scoped_tid: Option<String>, confirmed: Option<&std::collections::HashSet<String>>) {
         let Some(wi) = self.active_workspace_index() else {
             return;
         };
@@ -3573,7 +3580,12 @@ impl App {
                         // workspace. Tombstone each so the resolver
                         // can still answer `read_session_output`.
                         // Helper persists the manifest internally.
-                        self.tombstone_and_remove(wi, |_| true);
+                        self.tombstone_and_remove(wi, |ts| confirmed.is_none_or(|ids| {
+                            ts.session_type != "bash" && ts.session_type != "shell"
+                                && ts.continuous_task_id.is_none() && ts.workflow_run_id.is_none()
+                                && !is_open_assistant_row(ts)
+                                && ids.contains(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
+                        }));
                         self.cursor = Cursor::Workspace(wi);
                         self.clamp_cursor();
                         self.set_status_msg("Cleared sessions");
@@ -3607,6 +3619,11 @@ impl App {
         let target = tid.clone();
         self.tombstone_and_remove(wi, |ts| {
             ts.task_id.as_deref() == Some(target.as_str()) && !is_open_assistant_row(ts)
+                && confirmed.is_none_or(|ids| {
+                    ts.session_type != "bash" && ts.session_type != "shell"
+                        && ts.continuous_task_id.is_none() && ts.workflow_run_id.is_none()
+                        && ids.contains(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
+                })
         });
         // Spent-workspace cleanup is no longer a per-site call here: the
         // task was just marked Done locally, so `is_past_workspace` hides

@@ -17,6 +17,9 @@ failed); a clean finish is a status line. Paths and reasons that have arrived
 are shown while the dialog is open; j/k scrolls them. Escape cancels before
 submission. The Keep choice also waits for the preview so it can name the
 sessions being closed and resolve any task that owns the workspace.
+Cleanup never closes bash or shell sessions, even when they belong to the
+selected task or workspace. A session kept at preview remains kept for this
+operation even if its task finishes before cleanup runs.
 
 **Alt+Shift+w** opens the same choice for closing a workspace. Its preview also
 lists unfinished-task sessions, which stay open unless included. Closing a
@@ -197,17 +200,20 @@ returns `root_tasks` with their current status, including ownership resolved
 from a workspace path. Agent session callers cannot invoke
 this destructive RPC through MCP. Normal task/session permissions are unchanged.
 
-For API clients, `apply` is accepted at any point after `preview`: during the
-scan it is recorded durably on the job (`apply_requested`), and the scanning
-worker merges it under the request lock when it saves the preview, then
-continues straight into the cleanup with no unfinished sessions approved. The
-TUI waits for previews before submitting Reap. Once queued, a detached host
+`apply` requires a completed preview and `confirmation_version: 1`; an
+unversioned apply is refused with an upgrade-TUI error. The TUI waits for
+previews before submitting Reap. Once queued, a detached host
 worker continues without the viewer and
 waits briefly for closure; a failed status update retains a
 nonterminal task's checkout. Requests and per-path results are saved after every
 step under `~/.cm/worktree-cleanup/<id>.json`, with a sibling `.log`. The daemon
 resumes unfinished jobs at startup; a worker lock prevents duplicate execution.
 Cleanup shares the scheduled reaper's host lock.
+
+**Upgrade order:** deploy the host helper/daemon first, then upgrade the laptop
+TUI. An old TUI's unversioned host apply is refused, but the old TUI can still
+close sessions locally before the refusal; that local behavior remains until
+the laptop TUI is upgraded. Avoid the old cleanup dialog during the gap.
 
 To inspect an existing job from the CM checkout:
 
