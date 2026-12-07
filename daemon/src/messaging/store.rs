@@ -444,6 +444,8 @@ pub struct Store {
     pub owner_availability: Value,
     member_routes: Value,
     member_route_event: Option<String>,
+    // Authenticated API evidence for this brain only. Never checkpointed.
+    member_projection_received: Option<(u64, bool, std::time::Instant)>,
     member_channels: BTreeMap<String, BTreeSet<String>>,
     member_channel_sources: BTreeMap<String, String>,
     pub owner_notifications: Option<std::sync::Arc<crate::owner_notifications::Feed>>,
@@ -548,6 +550,7 @@ impl Store {
             owner_availability: Value::Null,
             member_routes: Value::Null,
             member_route_event: None,
+            member_projection_received: None,
             member_channels: BTreeMap::new(),
             member_channel_sources: BTreeMap::new(),
             channel_norms: BTreeMap::new(),

@@ -244,7 +244,7 @@ impl Store {
         let path = self.root.join(FILE);
         // The authenticated ON projection vouches for the fleet's advertised
         // capability intersection; also recheck this process's rollback pin.
-        let version = if self.member_continuity_enabled()
+        let version = if self.member_continuity_enabled() && self.fresh_member_projection()
             && capabilities.iter().any(|c|c == crate::capabilities::MEMBER_CONTINUITY_V1) {
             CONTINUITY_VERSION
         } else { LEGACY_VERSION };

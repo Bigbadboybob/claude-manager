@@ -3,10 +3,33 @@
 use super::*;
 
 pub(super) const ROUTES_EVENT: &str = "member.routes";
+pub(super) const FLEET_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl Store {
     pub(crate) fn member_continuity_enabled(&self) -> bool {
         self.member_routes["enabled"] == true
+    }
+
+    pub(crate) fn absorb_api_member_projection(&mut self, projection: &Value) -> Result<()> {
+        Self::validate_member_projection(projection)?;
+        let revision = projection["revision"].as_u64().unwrap();
+        if self.member_routes["revision"].as_u64().is_some_and(|old|old>revision)
+            || self.member_projection_received.is_some_and(|(old,_,_)|old>revision) { return Ok(()); }
+        if self.member_routes["revision"] == projection["revision"] && self.member_routes != *projection {
+            return Err(err("identity_conflict","Conflicting authenticated member projection"));
+        }
+        // Withdrawal invalidates local evidence before any publication IO.
+        // A failed ON publication cannot renew the safe-checkpoint interval.
+        self.member_projection_received = Some((revision,false,std::time::Instant::now()));
+        if self.is_coordinator() { self.publish_member_routes(projection)?; }
+        self.member_projection_received = Some((revision,projection["enabled"]==true,std::time::Instant::now()));
+        Ok(())
+    }
+
+    pub(super) fn fresh_member_projection(&self) -> bool {
+        self.member_projection_received.is_some_and(|(revision,enabled,received)|
+            enabled && self.member_routes["revision"].as_u64()==Some(revision)
+                && received.elapsed() <= FLEET_MAX_AGE)
     }
 
     pub(crate) fn publish_member_routes(&mut self, projection: &Value) -> Result<()> {

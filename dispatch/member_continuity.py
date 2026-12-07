@@ -19,15 +19,21 @@ def enabled() -> bool:
 async def require_compatible(conn):
     if not enabled():
         return
-    from dispatch import member_consumers, org_db
+    message = await incompatibility(conn)
+    if message:
+        from dispatch import org_db
+        raise org_db._err(409, 'member_continuity_unsupported', message)
+
+
+async def incompatibility(conn):
+    from dispatch import member_consumers
     if not member_consumers.enabled():
-        raise org_db._err(409, 'member_continuity_unsupported',
-                          'CM_MEMBER_CONTINUITY=on requires CM_MEMBER_CONSUMERS=on')
+        return 'CM_MEMBER_CONTINUITY=on requires CM_MEMBER_CONSUMERS=on'
     missing = await conn.fetchval("""SELECT daemon_id FROM org_daemons
         WHERE NOT ($1=ANY(capabilities)) ORDER BY daemon_id LIMIT 1""", CAPABILITY)
     if missing:
-        raise org_db._err(409, 'member_continuity_unsupported',
-                          f'CM_MEMBER_CONTINUITY=on requires {CAPABILITY} on every daemon; {missing} is missing it')
+        return f'CM_MEMBER_CONTINUITY=on requires {CAPABILITY} on every daemon; {missing} is missing it'
+    return None
 
 
 async def projection(pool, *, daemon_id=None, facts=()):
@@ -43,13 +49,13 @@ async def projection(pool, *, daemon_id=None, facts=()):
                 'SELECT 1 FROM member_continuity_projection WHERE singleton'):
             return None
         await org_db._lock(conn)
-        if enabled():
-            await require_compatible(conn)
+        active = enabled() and await incompatibility(conn) is None
+        if active:
             await ingest_facts_locked(conn, daemon_id, facts)
         await conn.execute('INSERT INTO member_continuity_projection(singleton) VALUES(true) ON CONFLICT DO NOTHING')
         current = await conn.fetchrow('SELECT * FROM member_continuity_projection WHERE singleton FOR UPDATE')
-        payload = {'enabled': enabled(), 'members': []}
-        if enabled():
+        payload = {'enabled': active, 'members': []}
+        if active:
             rows = await conn.fetch("""SELECT m.id,m.org_id,m.handle,m.status,i.id AS occupancy_id,
                 i.pid,i.occupancy_generation,
                 (SELECT f.resources->'channel_follows' FROM member_continuity_facts f

@@ -157,11 +157,14 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
         from dispatch import org_db
         async with self.pool.acquire() as conn:
             await conn.execute("UPDATE org_daemons SET capabilities=ARRAY['occupancy_v1'] WHERE daemon_id='d1'")
-        with self.assertRaises(org_db.OrgError) as caught:
-            await member_continuity.projection(self.pool)
+        disabled = await member_continuity.projection(self.pool)
+        self.assertFalse(disabled['enabled'])
+        async with self.pool.acquire() as conn:
+            with self.assertRaises(org_db.OrgError) as caught:
+                await member_continuity.require_compatible(conn)
         self.assertEqual(caught.exception.code, 'member_continuity_unsupported')
         with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
-            self.assertIsNone(await member_continuity.projection(self.pool))
+            self.assertFalse((await member_continuity.projection(self.pool))['enabled'])
 
     async def test_replacement_checklist_requires_each_entry_and_acceptance_unpauses_pushes(self):
         from .test_member_consumers import OWNER
@@ -552,3 +555,34 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clear.status_code, 200, clear.text)
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval("SELECT pid FROM item_pushes WHERE kind='owner_blocked' ORDER BY id DESC LIMIT 1"), successor['pid'])
+
+    async def test_capability_withdrawal_publishes_disabled_revision_across_restart_until_fleet_recovers(self):
+        from dispatch import db
+
+        from .test_member_consumers import actor
+        enabled = await member_continuity.projection(self.pool)
+        self.assertTrue(enabled['enabled'])
+        withdrawn = await self.http.post('/hosts/d2/heartbeat', json={'capabilities': ['occupancy_v1']})
+        self.assertEqual(withdrawn.status_code, 409, withdrawn.text)
+        async with self.pool.acquire() as conn:
+            stored = await conn.fetchrow('SELECT * FROM member_continuity_projection WHERE singleton')
+        self.assertFalse(stored['payload']['enabled'], 'withdrawal itself commits a disabled revision')
+        self.assertGreater(stored['revision'], enabled['revision'])
+        await db.init_db(self.pool)
+        reply = await self.beat('d1', [actor() | {'state': 'working', 'engine': 'codex'}])
+        disabled = reply['org']['member_continuity']
+        self.assertFalse(disabled['enabled'])
+        self.assertEqual(disabled['revision'], stored['revision'])
+        recovered = await self.beat('d2')
+        fresh = recovered['org']['member_continuity']
+        self.assertTrue(fresh['enabled'])
+        self.assertGreater(fresh['revision'], disabled['revision'])
+
+    async def test_on_heartbeat_cannot_hide_a_failed_continuity_projection(self):
+        with mock.patch.object(member_continuity, 'projection', side_effect=RuntimeError('projection unavailable')):
+            failed = await self.http.post('/hosts/d1/heartbeat', json={'capabilities': ['occupancy_v1', 'member_continuity_v1']})
+            self.assertEqual(failed.status_code, 503, failed.text)
+            self.assertEqual(failed.json()['detail']['code'], 'member_continuity_unavailable')
+            with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
+                legacy = await self.http.post('/hosts/d1/heartbeat', json={'capabilities': ['occupancy_v1']})
+            self.assertEqual(legacy.status_code, 200, legacy.text)

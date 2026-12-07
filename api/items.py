@@ -247,6 +247,10 @@ async def heartbeat(body: HeartbeatBody, request: Request,
                 VALUES($1,$2) ON CONFLICT(daemon_id) DO UPDATE SET
                     capabilities=EXCLUDED.capabilities,seen_at=now()""", daemon_id,
                 sorted({c[:64] for c in (body.capabilities or []) if isinstance(c, str)})[:64])
+        if member_continuity.enabled():
+            # Commit a disabled revision even though this host's ordinary
+            # heartbeat is refused. Compatible hosts must learn withdrawal.
+            await member_continuity.projection(_pool(request))
         raise HTTPException(409, detail={'code': 'member_continuity_unsupported' if missing_continuity else 'member_consumers_unsupported',
                             'message': ('CM_MEMBER_CONTINUITY=on requires member_continuity_v1 on this daemon'
                                         if missing_continuity else 'CM_MEMBER_CONSUMERS=on requires occupancy_v1 on this daemon')})
@@ -263,6 +267,9 @@ async def heartbeat(body: HeartbeatBody, request: Request,
             continuity_facts=body.member_continuity_facts)
     except Exception:  # noqa: BLE001
         logger.exception("org heartbeat extras failed for %s", daemon_id)
+        if member_continuity.enabled():
+            raise HTTPException(503, detail={'code': 'member_continuity_unavailable',
+                'message': 'Could not establish current member continuity compatibility'}) from None
     return reply
 
 

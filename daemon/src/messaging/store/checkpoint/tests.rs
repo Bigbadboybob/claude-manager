@@ -76,13 +76,16 @@ fn v3_requires_on_and_a_safe_rollback_pin_and_v2_recovers_continuity_metadata() 
     let route = json!({"revision":1,"enabled":true,"members":[{"id":"mem_main","org_id":"main",
         "handle":"main","aliases":["main"],"pid":pid,"occupancy_id":1,
         "main_history":[pid],"participants":[pid]}]});
-    store.publish_member_routes(&route).unwrap();
+    store.absorb_api_member_projection(&route).unwrap();
     store.save_checkpoint_with_capabilities(&[]).unwrap();
     assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&2_u32.to_le_bytes());
     drop(store);
-    let store = Store::open(dir.path()).unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
     assert_eq!(store.member_routes,route,"v2 rebuilds only C3 metadata from cached events");
     assert!(store.open_report.contains("checkpoint=hit"),"{}",store.open_report);
+    store.save_checkpoint_with_capabilities(&[crate::capabilities::MEMBER_CONTINUITY_V1.into()]).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&2_u32.to_le_bytes(),"a restored ON projection is not fresh fleet evidence");
+    store.absorb_api_member_projection(&route).unwrap();
     store.save_checkpoint_with_capabilities(&[crate::capabilities::MEMBER_CONTINUITY_V1.into()]).unwrap();
     assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&3_u32.to_le_bytes());
     drop(store);
@@ -92,6 +95,38 @@ fn v3_requires_on_and_a_safe_rollback_pin_and_v2_recovers_continuity_metadata() 
     store.publish_member_routes(&json!({"revision":2,"enabled":false,"members":[]})).unwrap();
     store.save_checkpoint_with_capabilities(&[crate::capabilities::MEMBER_CONTINUITY_V1.into()]).unwrap();
     assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&2_u32.to_le_bytes());
+}
+
+#[test]
+fn persisted_on_withdrawal_restart_and_stale_fleet_evidence_keep_v2_until_fresh_compatibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let compatible = json!({"revision":1,"enabled":true,"members":[]});
+    let pins = [crate::capabilities::MEMBER_CONTINUITY_V1.into()];
+    store.absorb_api_member_projection(&compatible).unwrap();
+    store.save_checkpoint_with_capabilities(&pins).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&3_u32.to_le_bytes());
+    // Another host withdraws while this host is disconnected. The persisted
+    // ON cache survives; its freshness proof must not survive this brain.
+    let withdrawn = json!({"revision":2,"enabled":false,"members":[]});
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    store.save_checkpoint_with_capabilities(&pins).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&2_u32.to_le_bytes());
+    store.absorb_api_member_projection(&withdrawn).unwrap();
+    store.absorb_api_member_projection(&compatible).unwrap(); // delayed pre-withdrawal reply
+    store.save_checkpoint_with_capabilities(&pins).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&2_u32.to_le_bytes());
+    let recovered = json!({"revision":3,"enabled":true,"members":[]});
+    store.absorb_api_member_projection(&recovered).unwrap();
+    store.save_checkpoint_with_capabilities(&pins).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&3_u32.to_le_bytes());
+    store.member_projection_received = Some((3,true,Instant::now()-member_continuity::FLEET_MAX_AGE-std::time::Duration::from_secs(1)));
+    store.save_checkpoint_with_capabilities(&pins).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&2_u32.to_le_bytes(),"stale proof cannot select v3");
+    store.absorb_api_member_projection(&recovered).unwrap(); // same revision renews its bounded lease
+    store.save_checkpoint_with_capabilities(&pins).unwrap();
+    assert_eq!(&fs::read(store.root.join(FILE)).unwrap()[8..12],&3_u32.to_le_bytes());
 }
 
 fn send(store: &mut Store, id: &str, body: &str) -> Value {

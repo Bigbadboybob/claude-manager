@@ -95,8 +95,8 @@ pub(crate) fn absorb_api_reply(state: &Arc<Mutex<DaemonState>>, reply: &Value) {
             eprintln!("cm messaging: private member preferences: {error}");
         }
     }
-    if let Some(projection) = reply["org"].get("member_continuity").filter(|_|authority.is_coordinator()) {
-        if let Err(error) = authority.publish_member_routes(projection) {
+    if let Some(projection) = reply["org"].get("member_continuity") {
+        if let Err(error) = authority.absorb_api_member_projection(projection) {
             eprintln!("cm messaging: API member routes: {error}");
         }
     }
