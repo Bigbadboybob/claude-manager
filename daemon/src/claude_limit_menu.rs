@@ -114,6 +114,18 @@ pub(crate) fn limit_menu(lines: &[String]) -> Option<MenuView> {
     Some(MenuView { selected: options.iter().find(|r| r.starts_with('❯')).cloned() })
 }
 
+/// Render the live replay ring with the same detector used by the menu worker.
+/// A closed ring is unknown, not evidence that the menu disappeared.
+pub(crate) fn current_limit_menu(fanout: &crate::session::PtyByteFanout, cols: u16, rows: u16)
+    -> Option<(bool, u64, u64)> {
+    let geometry = fanout.geometry_version();
+    let snapshot = fanout.snapshot_since(None);
+    if snapshot.closed || snapshot.bytes.is_empty() { return None; }
+    let mut screen = PtyModeTracker::with_size(cols.max(1) as usize, rows.max(1) as usize);
+    screen.feed(&snapshot.bytes, Instant::now());
+    Some((limit_menu(&screen.visible_lines()).is_some(), snapshot.cursor, geometry))
+}
+
 #[derive(Debug, PartialEq)]
 enum Action {
     Wait,
@@ -291,6 +303,12 @@ fn step(state: &Arc<Mutex<DaemonState>>, memo: &mut Memo, t: &Target, enabled: b
         memo.watches.remove(&t.uid);
         return;
     };
+    if view.is_none() {
+        let mut cell = t.cell.lock().unwrap_or_else(|p| p.into_inner());
+        if cell.inputs.turn_seq == t.turn_seq {
+            cell.inputs.limit_account_switch = None;
+        }
+    }
     let now = Instant::now();
     let seen_for = match (&view, t.dialog) {
         (Some(view), true) => {
@@ -604,6 +622,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(std::fs::read(&got).unwrap_or_default().is_empty(), "no Escape inside the grace");
+        cell.lock().unwrap().inputs.limit_account_switch = Some(crate::agent_state::LimitAccountSwitch {
+            at: now - 1801.0, observed_at: now, turn_seq: 0,
+        });
         memo.watches.get_mut("ts-menu-0").unwrap().since = Instant::now() - GRACE;
         pass(&state, &mut memo);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -622,6 +643,8 @@ mod tests {
             assert!(Instant::now() < deadline, "the cleared menu was never recorded");
             std::thread::sleep(Duration::from_millis(50));
         }
+        assert!(cell.lock().unwrap().inputs.limit_account_switch.is_none(),
+            "the unstamped Escape also clears the screen deadline");
         for (_, mut s) in state.lock().unwrap().sessions.drain() {
             let _ = s.kill();
         }

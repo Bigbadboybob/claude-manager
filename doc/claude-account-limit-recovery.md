@@ -25,6 +25,21 @@ brain was down across a switch, or the initial account identity was unavailable,
 the switch cannot be proven. Recovery then waits for a valid structured reset;
 without one it stays unarmed.
 
+Independently of recovery, CM observes account switches and Claude's currently
+rendered usage-limit menu. If the menu is visible at least 30 minutes after an
+observed account switch, `agent_state` becomes `waiting-on-human` with
+`waiting_for=rate_limit_after_account_switch` (`list_sessions` reports
+`needs_human`). A fresh non-menu screen resolves the candidate, including
+when it has not previously shown a menu; a later limit is a new event. A new
+turn also clears it. Unavailable screen observations keep the candidate pending.
+The timer starts when CM observes the account switch,
+including the first observation after downtime, and survives a normal brain
+restart. A fresh screen observation is still required to surface the state.
+If an older version dropped the switch time, the timer starts anew when a menu
+is next observed. If the old account or the session's profile cannot be
+established, CM does not infer a switch. This observation does not submit input
+or enable recovery.
+
 An attempt is persisted before publication or terminal input. A crash or an
 uncertain effect is never replayed automatically. A `[cm-recovery]` system
 notice aggregates each manager's results after receipts settle or at ten

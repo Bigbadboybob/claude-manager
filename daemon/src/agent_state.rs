@@ -44,6 +44,7 @@ pub enum Source {
     Relay,
     Transcript,
     Pty,
+    Screen,
 }
 impl Source {
     pub fn engine_reported(self) -> bool {
@@ -118,6 +119,13 @@ pub struct LimitMenuRecord {
     pub outcome: LimitMenuOutcome,
     pub at: f64,
     pub attempts: u32,
+    pub turn_seq: u64,
+}
+/// A currently observed limit menu following an account switch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LimitAccountSwitch {
+    pub at: f64,
+    pub observed_at: f64,
     pub turn_seq: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,6 +417,10 @@ pub struct Inputs {
     pub previous: Option<AgentState>,
     #[serde(default)]
     pub limit_menu: Option<LimitMenuRecord>,
+    // A restart must re-observe the screen. The switch time is stored
+    // separately; if an older brain dropped it, observation starts it anew.
+    #[serde(skip)]
+    pub limit_account_switch: Option<LimitAccountSwitch>,
 }
 fn newer(edge: Option<f64>, than: Option<f64>) -> bool {
     edge.is_some_and(|at| than.is_none_or(|other| at > other))
@@ -428,12 +440,15 @@ pub(crate) fn wait_floor(input: &Inputs) -> f64 {
 /// How long Claude's status file must stay non-waiting after an id-less
 /// permission hook before the wait counts as settled.
 const PRESENCE_SETTLE_SECS: f64 = 10.0;
+/// The screen observer polls every two seconds; stale observations cannot
+/// prove that the menu is still on screen if that worker stops or stalls.
+const LIMIT_SCREEN_FRESH_SECS: f64 = 10.0;
 
 pub fn derive(input: &Inputs, now: f64) -> AgentState {
     let hooks = &input.hooks;
     let presence = input.presence.as_ref();
     let relay = input.relay.as_ref();
-    let (source, observed_at, version) = if let Some(r) = relay {
+    let (mut source, mut observed_at, version) = if let Some(r) = relay {
         (Source::Relay, r.observed_at, r.engine_version.clone())
     } else if let Some(p) = presence {
         (Source::Presence, p.observed_at, p.engine_version.clone())
@@ -685,6 +700,16 @@ pub fn derive(input: &Inputs, now: f64) -> AgentState {
             entered = old.since;
         }
     }
+    if let Some(switch) = input.limit_account_switch.as_ref().filter(|switch|
+        !input.exited && input.turn_seq == switch.turn_seq && now - switch.at >= 1800.0
+            && switch.observed_at <= now && now - switch.observed_at <= LIMIT_SCREEN_FRESH_SECS)
+    {
+        state = State::WaitingOnHuman;
+        entered = switch.at + 1800.0;
+        detail.waiting_for = Some("rate_limit_after_account_switch".into());
+        source = Source::Screen;
+        observed_at = switch.observed_at;
+    }
     let progress = max_time(input.last_progress_at, start).unwrap_or(input.spawned_at);
     let stalled_since =
         if matches!(state, State::Working | State::WorkingBackground) && now - progress >= 900.0 {
@@ -834,6 +859,7 @@ impl StateCell {
                 last_progress_at: None,
                 previous: None,
                 limit_menu: None,
+                limit_account_switch: None,
             },
             epoch: None,
             seq: 0,
@@ -1405,11 +1431,20 @@ struct RestartRecord {
 }
 impl RestartRecord {
     fn capture(session: &DaemonSession) -> Self {
-        let state = current(session);
+        let mut state = current(session);
         let c = session
             .agent_state
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if state.source == Source::Screen {
+            // Screen observations are ephemeral. Persist only the underlying
+            // state so an older brain can read the sidecar and a later new
+            // brain must re-observe the menu before using the persisted switch time.
+            let mut inputs = c.inputs.clone();
+            inputs.limit_account_switch = None;
+            inputs.previous = None;
+            state = derive(&inputs, unix_now());
+        }
         let mut relay = c.inputs.relay.clone();
         // The normalized background lives once, in inputs.background.
         if let Some(r) = &mut relay {
@@ -1456,6 +1491,7 @@ impl RestartRecord {
             last_progress_at: Some(self.stalled_since.map_or(now, |at| at - 900.0)),
             previous: None,
             limit_menu: self.limit_menu,
+            limit_account_switch: None,
         };
         let mut state = derive(&cell.inputs, now);
         if state.state == self.state && state.source == self.source {
