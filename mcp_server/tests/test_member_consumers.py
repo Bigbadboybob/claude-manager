@@ -303,6 +303,11 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
 
     async def test_manager_after_brain_restart_retains_authority_over_reports(self):
         await self.seed()
+        own = await self.http.post('/boards/work/items', json={'actor': OWNER, 'items': [
+            {'title': 'Manager work', 'status': 'active', 'holders': [{**actor('mgr'), 'role': 'owner'}]}]})
+        self.assertEqual(own.status_code, 200, own.text)
+        closed = await self.http.patch('/boards/work/items', json={'actor': actor('mgr'), 'ns': [2], 'set': {'status': 'done'}})
+        self.assertEqual(closed.status_code, 200, closed.text)
         who = await self.session('manager-next', 'd2')
         await self.claim('manager-next', 'd2', 'mgr')
         # A brain restart replays the same UID through observation, not a new
@@ -313,6 +318,54 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         result = await org_db.authority(self.pool, who, 'subject', session=actor()['pid'])
         self.assertTrue(result['allowed'])
         self.assertEqual(result['acting_member'], 'mem_mgr')
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT status FROM items WHERE id=$1', self.iid), 'active')
+
+    async def test_board_admin_authority_and_cached_placement_scope_follow_the_main(self):
+        await self.seed()
+        who = await self.session()
+        async with self.pool.acquire() as conn:
+            task = await conn.fetchval("INSERT INTO tasks(repo_url,prompt,name) VALUES('r','brief','task') RETURNING id")
+            await conn.execute('UPDATE items SET task_id=$2 WHERE id=$1', self.iid, task)
+        await self.claim()
+        snapshot = await task_object_scope.snapshot(self.pool)
+        self.assertEqual(snapshot['items'][0]['admin_pids'], [who['pid']])
+        self.assertEqual(snapshot['items'][0]['admin_members'], ['mem_subject'])
+        r = await self.http.patch('/boards/work', json={'actor': who, 'idle_s': 60})
+        self.assertEqual(r.status_code, 200, r.text)
+        stale = await self.http.patch('/boards/work', json={'actor': actor(), 'idle_s': 120})
+        self.assertEqual(stale.status_code, 403, stale.text)
+
+    async def test_old_full_holder_write_preserves_binding_without_new_parameters(self):
+        await self.seed()
+        who = await self.session()
+        await self.claim()
+        r = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1],
+            'set': {'holders': [{**who, 'role': 'owner'}]}})
+        self.assertEqual(r.status_code, 200, r.text)
+        await self.session('third', 'd1')
+        await self.claim('third', 'd1', generation=2)
+        self.assertEqual((await self.http.get('/boards/work')).json()['items'][0]['holders'][0]['pid'], actor('third')['pid'])
+
+    async def test_existing_destination_hold_merges_without_duplicate_or_lost_owner(self):
+        await self.seed()
+        who = await self.session()
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO item_holders(item_id,pid,daemon_id,session_uid,role) VALUES($1,$2,'d2','next','reviewer')", self.iid, who['pid'])
+        await self.claim()
+        holders = (await self.http.get('/boards/work')).json()['items'][0]['holders']
+        self.assertEqual([(h['pid'], h['role']) for h in holders], [(who['pid'], 'owner')])
+
+    async def test_two_api_restarts_on_migrated_database_do_not_replay_handoffs(self):
+        await self.seed()
+        await self.session()
+        await self.claim()
+        before = (await self.http.get('/boards/work')).content
+        await asyncio.gather(db.init_db(self.pool), db.init_db(self.pool))
+        after = (await self.http.get('/boards/work')).content
+        self.assertEqual(before, after)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM item_pushes WHERE board_id=$1', self.bid), 2)
 
     async def test_old_daemon_is_unchanged_off_and_refused_before_mutation_on(self):
         await self.seed()
