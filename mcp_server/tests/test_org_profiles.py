@@ -482,6 +482,8 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
             ("ASCII title", ["src/İmplement.py"], "implement", False),
             ("ASCII title", ["src/kernel.py"], "kernel", True),
             ("Parser", ["src/kernel.py"], "parser kernel", True),
+            ("Parser_Kernel", [], "parser_kernel", True),
+            ("ParserXKernel", [], "parser_kernel", False),
         ]
         async with self.pool.acquire() as conn:
             await org_profiles.refresh(conn)
@@ -573,6 +575,89 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
             {"title": " ".join(tags)+" K", "ref": {"paths": ["src/Kernel.py"]}, "weight": 1}
         ]) for tag in tags))
         await profile(False, exceeded=True)
+
+    async def _profile_source_window_scale(self, *, sparse):
+        await self.fixture()
+        tags = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
+            await conn.execute("UPDATE members SET profile=$2 WHERE id=$1", self.mid,
+                {"ask_me_about": {"value": tags}})
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'window:'||n,'owner',$1,'item_closed',now()-n*interval '1 second',
+                    CASE WHEN $3::boolean AND n%500=0 THEN $2 ELSE 'Ordinary maintenance' END,
+                    jsonb_build_object('paths',(SELECT jsonb_agg(
+                        'src/'||md5(p::text)||'/module_'||p||'.py') FROM generate_series(1,500) p)),1
+                FROM generate_series(1,6000) n""", self.mid,
+                " ".join(tag+"suffix" for tag in tags), sparse)
+            await conn.execute("ANALYZE org_evidence")
+
+        start = time.perf_counter()
+        with patch.object(org_profiles, "tag_verified", wraps=org_profiles.tag_verified) as check:
+            response = await self.http.get("/org/members/org")
+            elapsed = time.perf_counter()-start
+            self.assertEqual(response.status_code, 200, response.text)
+            detail = response.json()
+        print(f"PROFILE_SOURCE_SCALE rows=6000 paths=500 tags=8 sparse={sparse} "
+              f"candidates={check.call_count} seconds={elapsed:.4f}", flush=True)
+        self.assertLess(elapsed, 1.5, "profile source window exceeds bounded latency")
+        self.assertEqual(check.call_count, 8*4 if sparse else 0)
+        self.assertEqual([row["verified"] for row in detail["ask_me_about"]], [False]*8)
+        self.assertEqual([row.get("verification") for row in detail["ask_me_about"]], ["budget_exceeded"]*8)
+
+    async def test_profile_scale_zero_candidates_bounds_source_before_paths(self):
+        await self._profile_source_window_scale(sparse=False)
+
+    async def test_profile_scale_sparse_candidates_bounds_source_before_paths(self):
+        await self._profile_source_window_scale(sparse=True)
+
+    async def test_tag_source_window_boundary_and_complete_history(self):
+        await self.fixture()
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
+            await conn.execute("UPDATE members SET profile=$2 WHERE id=$1", self.mid,
+                {"ask_me_about": {"value": ["kernel"]}})
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'boundary:'||n,'owner',$1,'item_closed',now()-n*interval '1 second',
+                    CASE n WHEN 2000 THEN 'Kernel' ELSE 'Ordinary maintenance' END,'{}',1
+                FROM generate_series(1,2001) n""", self.mid)
+            # Ineligible rows do not consume the source window.
+            await org_profiles.put(conn, key="boundary-zero", role="owner", member=self.mid,
+                kind="item_closed", at=org_db.utcnow(), title="Kernel", ref={}, weight=0)
+        detail = await self.detail()
+        self.assertTrue(detail["ask_me_about"][0]["verified"])
+        self.assertNotIn("verification", detail["ask_me_about"][0])
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE org_evidence SET title=CASE source_key WHEN 'boundary:2001' "
+                               "THEN 'Kernel' ELSE 'Ordinary maintenance' END WHERE member_id=$1", self.mid)
+        detail = await self.detail()
+        self.assertFalse(detail["ask_me_about"][0]["verified"])
+        self.assertEqual(detail["ask_me_about"][0]["verification"], "budget_exceeded")
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM org_evidence WHERE source_key='boundary:2001'")
+        detail = await self.detail()
+        self.assertFalse(detail["ask_me_about"][0]["verified"])
+        self.assertNotIn("verification", detail["ask_me_about"][0])
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM org_evidence WHERE member_id=$1", self.mid)
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'boundary:'||n,'owner',$1,'item_closed',now()-n*interval '1 second',
+                    'Kernelsuffix','{}',1 FROM generate_series(1,500) n""", self.mid)
+        # Exactly 500 fully examined candidates is complete, not exhausted.
+        detail = await self.detail()
+        self.assertFalse(detail["ask_me_about"][0]["verified"])
+        self.assertNotIn("verification", detail["ask_me_about"][0])
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'boundary:501','owner',$1,'item_closed',min(occurred_at)-interval '1 second',
+                    'Kernel','{}',1 FROM org_evidence WHERE member_id=$1""", self.mid)
+        detail = await self.detail()
+        self.assertFalse(detail["ask_me_about"][0]["verified"])
+        self.assertEqual(detail["ask_me_about"][0]["verification"], "budget_exceeded")
 
     async def test_public_cap_is_applied_after_corrections(self):
         await self.fixture()

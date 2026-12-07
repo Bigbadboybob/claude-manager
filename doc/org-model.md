@@ -737,9 +737,11 @@ behind a `migrations_applied` marker. Source changes and their pending keys
 commit together, including late lower event IDs. Reads check only this queue
 for completeness and use a read-only REPEATABLE READ snapshot for evidence
 and coverage. Evidence display is capped in SQL; profile expertise retains
-all-history semantics through SQL aggregates. Tag verification examines at most
-500 newest SQL candidates per tag (token substrings or non-ASCII title/path
-text), then applies the original Python lowercasing and word check exactly;
+all-history semantics through SQL aggregates. Tag verification first limits
+the source to the member's newest 2,000 eligible evidence rows, before path
+expansion or substring filtering. Within that shared window it examines at
+most 500 newest SQL candidates per tag (token substrings or non-ASCII
+title/path text), then applies the original Python lowercasing and word check exactly;
 budget exhaustion is reported conservatively as described in §8.5. Commit
 correction checks traverse only the referenced commit's revert descendants.
 While catch-up remains, reads return existing evidence with
@@ -813,15 +815,21 @@ a separate deploy decision; D1 installs no timer or always-on process.
    one-line `profile_hint` only when computed drift crosses a threshold. This
    does not depend on observing compaction, which Codex does not expose.
 3. **Show staleness.** `ask_me_about` tags without evidence show "unverified".
-   Verification inspects at most the newest 500 candidate evidence rows per
-   tag (`TAG_VERIFICATION_ROW_LIMIT`), up to 4,000 rows for eight tags per
-   request. A Python-proven match sets `verified=true`. If 500 candidates are
-   examined without a match, the tag stays `verified=false` with
-   `verification="budget_exceeded"`; a matching older row may still exist.
+   Verification first selects the member's newest 2,000 eligible evidence
+   rows (`TAG_VERIFICATION_SOURCE_LIMIT`) with an inner ordered SQL limit,
+   before expanding paths or applying the substring prefilter. That source
+   window is shared across tags. Within it, verification inspects at most the
+   newest 500 candidate rows per tag (`TAG_VERIFICATION_ROW_LIMIT`), up to
+   4,000 Python checks for eight tags per request. A Python-proven match sets
+   `verified=true`. If the source window or candidate budget runs out without
+   a match while older eligible history remains, the tag stays
+   `verified=false` with `verification="budget_exceeded"`; a matching older
+   row may still exist. This includes zero- and sparse-candidate windows.
    This is a deliberate conservative exception to all-history equivalence:
    budget exhaustion never verifies a tag falsely and is independent of
-   ingestion completeness. Below the budget, the exact Python word check
-   decides verification as before.
+   ingestion completeness. If all eligible history was examined, a missing
+   match stays ordinarily unverified without a budget marker. The exact
+   Python word check decides every positive verification as before.
    A `mandate` older than 60 days whose work has shifted raises
    `profile_drift` to the manager at most once per two weeks. Closing an epic
    prompts the manager to review the mandate of each kept member.

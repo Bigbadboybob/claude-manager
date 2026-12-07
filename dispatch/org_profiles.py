@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 COMMIT_REF_CAP = 10.0  # Provisional: five matching authored commits per repo/ref.
 TAG_VERIFICATION_ROW_LIMIT = 500
+TAG_VERIFICATION_SOURCE_LIMIT = 2000
 
 
 def untrusted(value):
@@ -625,41 +626,85 @@ async def tag_verifications(conn, member, reports_for, tags):
     Valid tag tokens are ASCII. Their substrings must occur in an accepted
     ASCII title/path body. Any non-ASCII body is retained because Python
     lowercasing can expand or change its characters differently from SQL.
-    Inspect at most TAG_VERIFICATION_ROW_LIMIT newest candidates per tag.
+    Bound the source window before expanding paths, then inspect at most
+    TAG_VERIFICATION_ROW_LIMIT newest candidates per tag within that window.
     This is deliberately conservative: an older match may remain unverified,
     but exhausting the budget can never produce a false verification.
     """
     import re
     results = {}
+    requested = []
     for tag in tags:
         if tag in results:
             continue
         results[tag] = "unverified"
         tokens = sorted(set(re.findall(r"\w+", tag.lower())))
-        if not tokens:
-            continue
-        query = f"""SELECT h.title,h.ref->'paths' AS paths
+        if tokens:
+            requested.append({"tag": tag, "tokens": tokens})
+    if not requested:
+        return results
+    # MATERIALIZED and the inner LIMIT keep path expansion inside one shared
+    # source window, even when the substring prefilter returns no candidates.
+    # Only ASCII bodies are folded in SQL. A NULL search body retains every
+    # non-ASCII row, so SQL case conversion never decides Unicode semantics.
+    query = f"""WITH source_window AS MATERIALIZED (
+            SELECT h.source_key,h.occurred_at,h.title,h.ref
             FROM ({_EVIDENCE_SELECT} AND e.member_id=$5::text) h
-            CROSS JOIN LATERAL (SELECT h.title||' '||coalesce(
-                (SELECT string_agg(path,' ') FROM jsonb_array_elements_text(
-                    CASE WHEN jsonb_typeof(h.ref->'paths')='array' THEN h.ref->'paths' ELSE '[]'::jsonb END
-                ) AS paths(path)), '') AS body) candidate
             WHERE h.weight>0 AND NOT h.corrected AND h.item_status IS DISTINCT FROM 'dropped'
-              AND (octet_length(candidate.body)<>char_length(candidate.body) OR NOT EXISTS (
-                  SELECT 1 FROM unnest($3::text[]) AS terms(token)
-                  WHERE candidate.body COLLATE "C" NOT ILIKE '%'||token||'%'))
-            ORDER BY h.occurred_at DESC,h.source_key DESC LIMIT $4"""
-        seen = 0
-        async for row in conn.cursor(query, [member], list(reports_for), tokens,
-                                     TAG_VERIFICATION_ROW_LIMIT, member, prefetch=32):
-            seen += 1
-            # Eligibility was checked in SQL; only title and paths cross the
-            # wire. Keep the original Python lower/word decision unchanged.
-            candidate = {"title": row["title"], "ref": {"paths": row["paths"]}, "weight": 1}
-            if tag_verified(tag, [candidate]):
-                results[tag] = "verified"
-                break
-        if seen == TAG_VERIFICATION_ROW_LIMIT and results[tag] != "verified":
+            ORDER BY h.occurred_at DESC,h.source_key DESC LIMIT $6
+        ), boundary AS MATERIALIZED (
+            SELECT occurred_at,source_key FROM source_window
+            ORDER BY occurred_at,source_key LIMIT 1
+        ), status AS MATERIALIZED (
+            SELECT CASE WHEN (SELECT count(*) FROM source_window)<$6 THEN false ELSE EXISTS (
+                SELECT 1 FROM ({_EVIDENCE_SELECT} AND e.member_id=$5::text) h, boundary b
+                WHERE h.weight>0 AND NOT h.corrected AND h.item_status IS DISTINCT FROM 'dropped'
+                    AND (h.occurred_at,h.source_key)<(b.occurred_at,b.source_key) LIMIT 1
+            ) END AS older_history
+        ), requested AS MATERIALIZED (
+            SELECT * FROM jsonb_to_recordset($3::jsonb) AS tags(tag text,tokens text[])
+        ), matches AS MATERIALIZED (
+            SELECT h.*,ARRAY(SELECT t.tag FROM requested t
+                WHERE folded.ascii_body IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM unnest(t.tokens) AS terms(token)
+                    WHERE strpos(folded.ascii_body,token)=0)) AS candidate_tags
+            FROM source_window h CROSS JOIN LATERAL (
+                SELECT h.title||' '||coalesce(
+                    (SELECT string_agg(path,' ') FROM jsonb_array_elements_text(
+                        CASE WHEN jsonb_typeof(h.ref->'paths')='array' THEN h.ref->'paths' ELSE '[]'::jsonb END
+                    ) AS paths(path)), '') AS body OFFSET 0
+            ) candidate
+            CROSS JOIN LATERAL (
+                SELECT CASE WHEN octet_length(candidate.body)<>char_length(candidate.body)
+                    THEN NULL ELSE lower(candidate.body COLLATE "C") END AS ascii_body OFFSET 0
+            ) folded
+        )
+        SELECT requested.tag,page.title,page.paths,page.is_candidate,status.older_history,
+            page.more_in_window
+        FROM requested CROSS JOIN status
+        LEFT JOIN LATERAL (
+            SELECT h.title,h.ref->'paths' AS paths,true AS is_candidate,
+                (h.occurred_at,h.source_key)>(b.occurred_at,b.source_key) AS more_in_window
+            FROM matches h CROSS JOIN boundary b
+            WHERE requested.tag=ANY(h.candidate_tags)
+            ORDER BY h.occurred_at DESC,h.source_key DESC LIMIT $4
+        ) page ON true"""
+    counts = defaultdict(int)
+    async for row in conn.cursor(query, [member], list(reports_for), requested,
+                                 TAG_VERIFICATION_ROW_LIMIT, member, TAG_VERIFICATION_SOURCE_LIMIT, prefetch=32):
+        tag = row["tag"]
+        if results[tag] == "verified":
+            continue
+        if row["older_history"]:
+            results[tag] = "budget_exceeded"
+        if not row["is_candidate"]:
+            continue
+        counts[tag] += 1
+        # Eligibility was checked in SQL; only title and paths cross the wire.
+        candidate = {"title": row["title"], "ref": {"paths": row["paths"]}, "weight": 1}
+        if tag_verified(tag, [candidate]):
+            results[tag] = "verified"
+        elif counts[tag] == TAG_VERIFICATION_ROW_LIMIT and row["more_in_window"]:
             results[tag] = "budget_exceeded"
     return results
 
