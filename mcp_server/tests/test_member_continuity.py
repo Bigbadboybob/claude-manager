@@ -71,6 +71,9 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
     async def claim(self, *args, **kwargs):
         return await self.base.claim(self, *args, **kwargs)
 
+    async def issue_grant(self, *args, **kwargs):
+        return await self.base.issue_grant(self, *args, **kwargs)
+
     async def beat(self, daemon, sessions=(), acked=()):
         return await self.base.beat(self, daemon, sessions, acked,
             capabilities=('occupancy_v1', 'member_continuity_v1'))
@@ -431,3 +434,51 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe LIKE $1", f"handover:release:{entry['id']}:%"), 0)
             self.assertIsNotNone(await conn.fetchval('SELECT delivered_at FROM item_pushes WHERE id=$1', push['id']))
             self.assertIsNone(await conn.fetchval('SELECT superseded_by FROM item_pushes WHERE id=$1', push['id']))
+
+    async def test_pending_gate_grant_keeps_its_authority_during_handover(self):
+        # Drive the C2 gate issue/edit/revoke API scenario with C3 enabled.
+        # Unsettled responsibility does not revoke the successor's authority.
+        from .test_member_consumers import actor
+        await self.base.test_pending_grant_keeps_content_and_successor_can_issue_edit_and_revoke(self)
+        handover = (await self.checklist(actor('next', 'd2')))[-1]
+        self.assertEqual(handover['phase'], 'reconciling')
+        self.assertTrue(any(e['kind'] == 'item' and e['disposition'] == 'pending' for e in handover['entries']))
+
+    async def test_restarted_manager_can_reconcile_reports_and_receives_their_handbacks(self):
+        from dispatch import db
+
+        from .test_member_consumers import OWNER
+        await self.seed(authorities=False)
+        manager = await self.session('manager-next', 'd2')
+        await self.claim('manager-next', 'd2', 'mgr')
+        await db.init_db(self.pool)
+        observed = await self.http.post('/org/occupancy/observe', json={'daemon_id': 'd2', 'sessions': [
+            {'session_uid': 'manager-next', 'engine': 'codex', 'reviving': True}]})
+        self.assertEqual(observed.status_code, 200, observed.text)
+        successor = await self.session()
+        await self.claim()
+        entries = (await self.checklist(manager))[-1]['entries']
+        item = next(e for e in entries if e['kind'] == 'item')
+        await self.decide(manager, item, 'release')
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT pid FROM item_holders WHERE item_id=$1', self.iid), manager['pid'])
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM incarnations WHERE member_id='mem_mgr' AND role='main' AND ended_at IS NULL"), 1)
+        # The remaining observed resources can be reconciled by Owner too.
+        for entry in (await self.checklist(successor))[-1]['entries']:
+            if entry['disposition'] == 'pending':
+                await self.decide(OWNER, entry)
+
+    async def test_central_workspace_association_preserves_reported_dirty_observation(self):
+        await self.seed(authorities=False)
+        await self.source_resources()
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO member_workspaces(id,daemon_id,request_id,actor_pid,member_id,
+                board_id,item_number,project,repo_url,branch,path,kind,state)
+                VALUES('stream','d1','workspace-observation','owner','mem_subject',$1,1,'project','repo',
+                    'cm-ws/subject-stream','/tracked/checkout','stream','ready')""", self.bid)
+        who = await self.session()
+        await self.claim()
+        workspace = next(e for e in (await self.checklist(who))[-1]['entries'] if e['kind'] == 'workspace')
+        self.assertEqual(workspace['item_id'], self.iid)
+        self.assertEqual(workspace['detail']['dirty_state'], 'dirty')
+        self.assertIsNotNone(workspace['detail']['observed_at'])

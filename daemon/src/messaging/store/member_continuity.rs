@@ -496,4 +496,25 @@ mod tests {
             "body":"future DM","request_id":"future-dm"}),&people).unwrap();
         assert!(!store.wake_intents().get("new").into_iter().flatten().any(|w|w.event_id==future["event_id"].as_str().unwrap()));
     }
+
+    #[test]
+    fn stale_private_replies_cannot_overwrite_a_newer_binding_or_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let people = people(&mut store);
+        store.publish_member_routes(&projection(&people, 2, true)).unwrap();
+        let old = json!([{"member_id":"mem_ep","pid":people[2].id,"occupancy_id":1,
+            "follows":{"rules":{"stale":{"scope":{"dms":true},"inbox":true,"wake":false,"since":0}}}}]);
+        let before = serde_json::to_value(store.personal_state(&people[2].id)).unwrap();
+        store.absorb_private_member_preferences(&old).unwrap();
+        assert_eq!(serde_json::to_value(store.personal_state(&people[2].id)).unwrap(), before);
+        // A per-host private reply may get ahead of the hub's route stream.
+        store.absorb_private_member_preferences(&json!([{"member_id":"mem_ep","pid":people[2].id,
+            "occupancy_id":3,"follows":null}])).unwrap();
+        let newer = serde_json::to_value(store.personal_state(&people[2].id)).unwrap();
+        let mut delayed = old;
+        delayed[0]["occupancy_id"] = json!(2);
+        store.absorb_private_member_preferences(&delayed).unwrap();
+        assert_eq!(serde_json::to_value(store.personal_state(&people[2].id)).unwrap(), newer);
+    }
 }
