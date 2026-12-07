@@ -595,10 +595,8 @@ async def evidence_for(conn, member_ids, *, reports_for=(), limit=200, public=Fa
     return result
 
 
-async def history_summary(conn, member, reports_for, tags, now):
+async def history_summary(conn, member, reports_for, now):
     """Preserve all-history derived fields without returning historical refs."""
-    import re
-    tag_inputs = [{"tag": tag, "tokens": re.findall(r"\w+", tag.lower())} for tag in tags]
     return await conn.fetchrow(f"""WITH history AS MATERIALIZED ({_EVIDENCE_SELECT}),
         effective AS MATERIALIZED (SELECT * FROM history
             WHERE NOT corrected AND item_status IS DISTINCT FROM 'dropped'),
@@ -607,21 +605,47 @@ async def history_summary(conn, member, reports_for, tags, now):
             GROUP BY item_id,CASE WHEN item_id IS NULL THEN source_key END,
                 CASE WHEN kind IN ('review','receipt') THEN 'review' ELSE kind END
             UNION ALL
-            SELECT least($5::float8,sum(weight)) FROM effective WHERE kind='commit'
+            SELECT least($4::float8,sum(weight)) FROM effective WHERE kind='commit'
             GROUP BY ref->>'repo',ref->>'branch'
         )
         SELECT coalesce((SELECT sum(weight) FROM weights),0)::float8 AS expertise_score,
-            ARRAY(SELECT tag FROM jsonb_to_recordset($3::jsonb) AS tags(tag text,tokens text[])
-                WHERE cardinality(tokens)>0 AND EXISTS (
-                    SELECT 1 FROM effective h WHERE h.weight>0 AND tokens <@ ARRAY(
-                        SELECT word[1] FROM regexp_matches(lower(h.title||' '||coalesce(
-                            (SELECT string_agg(path,' ') FROM jsonb_array_elements_text(
-                                CASE WHEN jsonb_typeof(h.ref->'paths')='array' THEN h.ref->'paths' ELSE '[]'::jsonb END
-                            ) AS paths(path)),'')) COLLATE "C.utf8", '\\w+', 'g') AS word
-                    ))) AS verified_tags,
-            ARRAY(SELECT title FROM history WHERE kind='report_done' AND occurred_at>$4
+            ARRAY(SELECT title FROM history WHERE kind='report_done' AND occurred_at>$3
                 ORDER BY occurred_at DESC,source_key DESC LIMIT 3) AS report_focus""",
-        [member], list(reports_for), tag_inputs, now-timedelta(days=7), COMMIT_REF_CAP)
+        [member], list(reports_for), now-timedelta(days=7), COMMIT_REF_CAP)
+
+
+async def verified_tags(conn, member, reports_for, tags):
+    """SQL prefilters a superset; Python owns lowercasing and word semantics.
+
+    Valid tag tokens are ASCII. Their substrings must occur in an accepted
+    ASCII title/path body. Any non-ASCII body is retained because Python
+    lowercasing can expand or change its characters differently from SQL.
+    Stream candidates in small batches: a false-positive prefix must never
+    hide an older matching row, and full historical refs need not be loaded.
+    """
+    import re
+    verified = set()
+    for tag in tags:
+        tokens = sorted(set(re.findall(r"\w+", tag.lower())))
+        if not tokens or tag in verified:
+            continue
+        query = f"""SELECT h.title,jsonb_build_object('paths',h.ref->'paths') AS ref,
+                h.weight,h.corrected,h.item_status
+            FROM ({_EVIDENCE_SELECT}) h
+            CROSS JOIN LATERAL (SELECT h.title||' '||coalesce(
+                (SELECT string_agg(path,' ') FROM jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(h.ref->'paths')='array' THEN h.ref->'paths' ELSE '[]'::jsonb END
+                ) AS paths(path)), '') AS body) candidate
+            WHERE h.weight>0 AND NOT h.corrected AND h.item_status IS DISTINCT FROM 'dropped'
+              AND (octet_length(candidate.body)<>char_length(candidate.body) OR NOT EXISTS (
+                  SELECT 1 FROM unnest($3::text[]) AS terms(token)
+                  WHERE candidate.body COLLATE "C" NOT ILIKE '%'||token||'%'))
+            ORDER BY h.occurred_at DESC,h.source_key DESC"""
+        async for row in conn.cursor(query, [member], list(reports_for), tokens, prefetch=32):
+            if tag_verified(tag, [row]):
+                verified.add(tag)
+                break
+    return verified
 
 
 async def projection(conn, member, *, viewer_pid=None):
@@ -685,7 +709,9 @@ async def projection(conn, member, *, viewer_pid=None):
         return entry.get("value")
 
     tags = value("ask_me_about") or []
-    summary = await history_summary(conn, mid, [mid] if can_read_reports else [], tags, now)
+    reports_for = [mid] if can_read_reports else []
+    summary = await history_summary(conn, mid, reports_for, now)
+    verified = await verified_tags(conn, mid, reports_for, tags)
     focus = value("focus_pinned") or [h["title"]["untrusted_text"] for h in owns[:3]]
     if not focus:
         focus = list(summary["report_focus"])
@@ -705,7 +731,7 @@ async def projection(conn, member, *, viewer_pid=None):
             "profile_history": [{"field": h["field"], "previous": authored_field(h["previous"]),
                                  "authored": authored_field(h["authored"]), "revision": h["revision"],
                                  "at": h["created_at"].isoformat()} for h in history],
-            "mandate_stale": stale, "ask_me_about": [{"tag": untrusted(t), "verified": t in summary["verified_tags"]} for t in tags],
+            "mandate_stale": stale, "ask_me_about": [{"tag": untrusted(t), "verified": t in verified} for t in tags],
             "owns_now": owns, "doing_now": current,
             "worked_on": [r for r in evidence if r["kind"] not in ("review", "receipt")],
             "reviewed": [r for r in evidence if r["kind"] in ("review", "receipt")],

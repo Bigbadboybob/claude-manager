@@ -457,6 +457,55 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["expertise_score"], 399*3)
         self.assertEqual([tag["verified"] for tag in detail["ask_me_about"]], [True, False, True])
 
+    async def test_unicode_tag_candidates_match_python_over_all_history(self):
+        await self.fixture()
+        cases = [
+            ("İmplement", [], "implement", False),
+            ("K", [], "k", True),
+            ("ß", [], "ss", False),
+            ("Éclair", [], "eclair", False),
+            ("CAFÉ parser", [], "parser", True),
+            ("IMPLEMENT", [], "implement", True),
+            ("reimplement", [], "implement", False),
+            ("ASCII title", ["src/Kernel.py"], "kernel", True),
+            ("ASCII title", ["src/İmplement.py"], "implement", False),
+            ("ASCII title", ["src/kernel.py"], "kernel", True),
+            ("Parser", ["src/kernel.py"], "parser kernel", True),
+        ]
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
+            dropped = await conn.fetchval("""INSERT INTO items(board_id,number,title,status,closed_at)
+                VALUES ($1,9000,'Dropped tag evidence','dropped',now()) RETURNING id""", uuid.UUID(self.board["id"]))
+            for title, paths, tag, expected in cases:
+                with self.subTest(title=title, paths=paths, tag=tag):
+                    await conn.execute("DELETE FROM org_evidence WHERE member_id=$1", self.mid)
+                    # These newer substring matches are all false positives.
+                    # The genuine candidate is beyond both the display cap and
+                    # eight cursor batches, so neither cap can decide the tag.
+                    false_title = " ".join(token+"suffix" for token in tag.split())
+                    await conn.execute("""INSERT INTO org_evidence
+                        (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                        SELECT 'unicode-prefix:'||n,'owner',$1,'item_closed',
+                            now()-n*interval '1 second',$2,'{}',3 FROM generate_series(1,270) n""", self.mid, false_title)
+                    at = org_db.utcnow()-timedelta(days=1)
+                    await org_profiles.put(conn, key="unicode-target", role="owner", member=self.mid,
+                        kind="item_closed", at=at, title=title, ref={"paths": paths}, weight=3)
+                    for key, weight, item in [("unicode-zero", 0, None), ("unicode-corrected", 3, None),
+                                             ("unicode-dropped", 3, dropped)]:
+                        await org_profiles.put(conn, key=key, role="owner", member=self.mid,
+                            kind="item_closed", at=at, title=tag, ref={}, weight=weight, item=item)
+                    await org_profiles.put(conn, key="unicode-correction", role="owner", member=self.mid,
+                        kind="correction", at=at, title="Correction", ref={}, corrects="unicode-corrected")
+                    reference = await conn.fetch(org_profiles._EVIDENCE_SELECT, [self.mid], [])
+                    python_result = org_profiles.tag_verified(tag, reference)
+                    self.assertEqual(python_result, expected)
+                    await conn.execute("UPDATE members SET profile=$2 WHERE id=$1", self.mid,
+                        {"ask_me_about": {"value": [tag]}})
+                    detail = await org_db.get_member(self.pool, "org")
+                    self.assertEqual(detail["ask_me_about"][0]["verified"], python_result)
+                    self.assertEqual(len(detail["evidence"]), 200)
+                    self.assertNotIn("unicode-target", [r["source_key"] for r in detail["evidence"]])
+
     async def test_public_cap_is_applied_after_corrections(self):
         await self.fixture()
         async with self.pool.acquire() as conn:

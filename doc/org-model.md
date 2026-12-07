@@ -736,8 +736,10 @@ SQL 054 installs a transactional pending-source queue, bootstrapped once
 behind a `migrations_applied` marker. Source changes and their pending keys
 commit together, including late lower event IDs. Reads check only this queue
 for completeness and use a read-only REPEATABLE READ snapshot for evidence
-and coverage. Evidence display is capped in SQL; profile expertise and tag
-verification retain all-history semantics through SQL aggregates. Commit
+and coverage. Evidence display is capped in SQL; profile expertise retains
+all-history semantics through SQL aggregates. Tag verification streams SQL
+candidates (token substrings or non-ASCII title/path text) in small batches,
+then applies the original Python lowercasing and word check exactly. Commit
 correction checks traverse only the referenced commit's revert descendants.
 While catch-up remains, reads return existing evidence with
 `evidence_complete=false`; another read does not advance ingestion. Live
