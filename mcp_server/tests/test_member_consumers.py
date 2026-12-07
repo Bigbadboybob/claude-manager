@@ -634,6 +634,18 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         descriptions = [p for p in delivered['pushes'] if p['kind'] == 'description_changed']
         self.assertEqual([p['pid'] for p in descriptions], [who['pid']])
 
+    async def test_off_reopen_keeps_the_legacy_pid_holder(self):
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            await self.seed()
+            closed = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1], 'set': {'status': 'done'}})
+            self.assertEqual(closed.status_code, 200, closed.text)
+            await self.session()
+            await self.claim()
+            reopened = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1],
+                'reopen': True, 'reason': 'resume work', 'set': {'status': 'active'}})
+            self.assertEqual(reopened.status_code, 200, reopened.text)
+            self.assertEqual((await self.http.get('/boards/work')).json()['items'][0]['holders'][0]['pid'], actor()['pid'])
+
     async def test_vacancy_delayed_ack_keeps_the_delivery_pending_for_successor(self):
         await self.seed()
         fetched = await self.beat('d1', [actor() | {'state': 'working', 'engine': 'codex'}])
