@@ -399,23 +399,26 @@ async def _retarget_pushes(conn, member_id, main):
         AND delivered_at IS NULL AND superseded_by IS NULL ORDER BY id FOR UPDATE""", member_id, main['pid'], main['id'])
     for push in rows:
         routed = await conn.fetchval("""INSERT INTO item_pushes(board_id,daemon_id,session_uid,pid,kind,text,
-            dedupe,owner_alert,created_at,member_id,main_member_id,main_occupancy_id)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+            dedupe,owner_alert,created_at,member_id,main_member_id,main_occupancy_id,item_id)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
             ON CONFLICT(dedupe) DO UPDATE SET dedupe=EXCLUDED.dedupe RETURNING id""",
             push['board_id'], main['daemon_id'], main['session_uid'], main['pid'], push['kind'], push['text'],
             f"main-route:{push['id']}:{main['id']}", push['owner_alert'], push['created_at'],
-            push['member_id'], member_id, main['id'])
+            push['member_id'], member_id, main['id'], push['item_id'])
         await conn.execute('UPDATE item_pushes SET superseded_by=$2 WHERE id=$1', push['id'], routed)
 
 
 def delivery_filter(alias: str) -> str:
     if not enabled():
         return 'TRUE'
-    return f"""({alias}.main_member_id IS NULL OR EXISTS(
+    from dispatch import member_continuity
+    handover = (f" AND NOT EXISTS(SELECT 1 FROM member_handover_entries e WHERE e.kind='push' "
+                f"AND e.resource_key={alias}.id::text AND e.disposition='pending')") if member_continuity.enabled() else ''
+    return f"""(({alias}.main_member_id IS NULL OR EXISTS(
         SELECT 1 FROM incarnations i WHERE i.member_id={alias}.main_member_id
           AND i.role='main' AND i.ended_at IS NULL AND i.pid={alias}.pid AND i.id={alias}.main_occupancy_id
           AND EXISTS(SELECT 1 FROM session_states s WHERE s.pid=i.pid
-                     AND s.exited_at IS NULL AND s.state<>'exited')))"""
+                     AND s.exited_at IS NULL AND s.state<>'exited'))){handover})"""
 
 
 async def ack_filter(conn, daemon_id: str, ids) -> str:

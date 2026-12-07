@@ -305,7 +305,24 @@ What close-out 3 and 4 still need (audit of main 55729fad):
   observations. Every API schema start, including with consumers off, has a
   configurable `CM_SCHEMA_INIT_TIMEOUT_S` deadline (default 120 seconds);
   timeout fails startup and releases the schema guard.
-  C3 still supplies `@handle` and handover.
+  C3 (`51f7e6eb`, `b66e2f88`, `7836b2e9`, pending review) adds API-authored
+  cached handle routes, qualified body mentions, member channel/public follows
+  and durable per-entry handover. `CM_MEMBER_CONTINUITY=off` is the API default;
+  enabling needs C2 on plus `member_continuity_v1` on every daemon, including
+  the messaging coordinator and each rollback pin. SQL 053 is additive and
+  idempotent. Deploy API/SQL, brains and MCP together before enabling; no TUI
+  payload or required tool parameter changes. `org(action="handover", member=...)`
+  reads pending responsibility; optional `decision`, `entry_id`, `reason` and
+  `request_id` accept it or hand it back. Pending pushes pause, affected items
+  show `handover`, and board alerts reach the manager. Private DM history stays
+  with its PID audience. Monitor/job/workspace decisions never stop or delete
+  anything. OFF parity and ON/OFF mutations cover the real routing/checklist
+  paths; same-UID recovery, continuous Persistent/Fresh, API/brain restarts and
+  replacement during unfinished handover retain their distinct identities.
+  Review fixes (`cde94919`, `2b7b0f56`) preserve v2 checkpoint bytes while OFF,
+  gate v3 on rollback support, keep assistant-targeted checklists intact during
+  main replacement, derive first-activation channels from incarnation history,
+  and route third-party `owner_blocked` transition alerts to the manager too.
   `cm-ws/` workspaces and `start_session(hire=…)` are built.
 
 Lanes. Every lane is a Codex Sol worker in its own worktree; tests run on a

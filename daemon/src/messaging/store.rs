@@ -48,6 +48,7 @@ mod availability;
 mod maintenance;
 mod inbox;
 mod mentions;
+mod member_continuity;
 mod preferences;
 mod watches;
 use membership::mention_recipients;
@@ -74,11 +75,11 @@ fn err(code: &str, message: impl Into<String>) -> ChatError {
 const MAX_EVENT_BYTES: usize = 64 * 1024;
 const MAX_HOST_DIRECTORY_BYTES: usize = 1024 * 1024;
 fn check_event_size(event: &Value, len: usize) -> Result<()> {
-    if event["type"] == "host.update" && event["actor"]["id"] == "system" {
+    if matches!(event["type"].as_str(), Some("host.update" | "member.routes")) && event["actor"]["id"] == "system" {
         if len > MAX_HOST_DIRECTORY_BYTES {
             return Err(err(
                 "event_too_large",
-                format!("Host directory event is {len} bytes, over the 1 MiB limit"),
+                format!("System directory event is {len} bytes, over the 1 MiB limit"),
             ));
         }
     } else if len > MAX_EVENT_BYTES {
@@ -441,6 +442,12 @@ pub struct Store {
     pub norms: Value,
     /// Latest `owner.availability` record (Null until Owner sets a level).
     pub owner_availability: Value,
+    member_routes: Value,
+    member_route_event: Option<String>,
+    // Authenticated API evidence for this brain only. Never checkpointed.
+    member_projection_received: Option<(u64, bool, std::time::Instant)>,
+    member_channels: BTreeMap<String, BTreeSet<String>>,
+    member_channel_sources: BTreeMap<String, String>,
     pub owner_notifications: Option<std::sync::Arc<crate::owner_notifications::Feed>>,
     channel_norms: BTreeMap<String, Value>,
     enrollment_revision: String,
@@ -541,6 +548,11 @@ impl Store {
             personal: BTreeMap::new(),
             norms: json!({}),
             owner_availability: Value::Null,
+            member_routes: Value::Null,
+            member_route_event: None,
+            member_projection_received: None,
+            member_channels: BTreeMap::new(),
+            member_channel_sources: BTreeMap::new(),
             channel_norms: BTreeMap::new(),
             enrollment_revision: required(&meta, "enrollment_revision")?,
             owner_identity_revision: required(&meta, "owner_identity_revision")?,
@@ -875,6 +887,7 @@ impl Store {
         }
         self.reduce_membership(e)?;
         self.reduce_replication(e)?;
+        self.reduce_member_event(e)?;
         self.reduce_private_sync(e)?;
         self.reduce_reaction(e)?;
         if let Some(c) = e["data"].get("conversation_create") {
@@ -1455,7 +1468,7 @@ impl Store {
                 || self.names.contains_key(&peer)
                 || people.iter().any(|x| x.id == peer);
             let typed = peer.clone();
-            let peer = match self.resolve_participant_ref(&peer, people) {
+            let peer = match self.resolve_member_participant_ref(actor, &peer, people) {
                 mentions::ParticipantRef::Found(id) => {
                     if !by_id {
                         self.refuse_closed_name_with_live_successor(&typed, &id, people)?;

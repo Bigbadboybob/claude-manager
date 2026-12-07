@@ -8,7 +8,8 @@ use std::time::Instant;
 const FILE: &str = "_replication/startup-checkpoint.bin";
 const MAGIC: &[u8; 8] = b"CMCHATCP";
 // Bump when any serialized model changes meaning or representation.
-const VERSION: u32 = 2;
+const LEGACY_VERSION: u32 = 2;
+const CONTINUITY_VERSION: u32 = 3;
 const EVENT_SECTIONS: usize = 8;
 const HEADER: u64 = 200;
 const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -51,6 +52,46 @@ snapshot_fields! {
     owner_identity_revision: String,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct ContinuitySnapshot {
+    member_routes: Value,
+    member_route_event: Option<String>,
+    member_channels: BTreeMap<String, BTreeSet<String>>,
+    member_channel_sources: BTreeMap<String, String>,
+}
+impl ContinuitySnapshot {
+    // v2 keeps its original model bytes. The new reader recovers only C3
+    // metadata from its already-validated immutable event cache, without
+    // replaying membership mutations over the final v2 model.
+    fn from_legacy(model: &Snapshot, events: &[Published]) -> io::Result<Self> {
+        let mut result = Self::default();
+        for published in events {
+            let event = &published.event;
+            if event["type"] != member_continuity::ROUTES_EVENT
+                || result.member_routes["revision"].as_u64().is_some_and(|old|
+                    old >= event["data"]["revision"].as_u64().unwrap_or(0)) { continue; }
+            result.member_routes = event["data"].clone();
+            result.member_routes.as_object_mut().ok_or_else(||invalid("invalid cached member routes"))?.remove("channel_state");
+            result.member_route_event = Some(strv(event,"id").into());
+            if event["data"]["enabled"] == true {
+                let state = &event["data"]["channel_state"];
+                result.member_channels = serde_json::from_value(state["member_channels"].clone()).map_err(|e|invalid(e.to_string()))?;
+                result.member_channel_sources = serde_json::from_value(state["sources"].clone()).map_err(|e|invalid(e.to_string()))?;
+            }
+        }
+        if result.member_routes["enabled"] == true {
+            for record in result.member_routes["members"].as_array().into_iter().flatten() {
+                if let (Some(id),Some(pid)) = (record["id"].as_str(),record["pid"].as_str()) {
+                    let channels = model.memberships.iter().filter(|(_,members)|members.contains(pid))
+                        .map(|(channel,_)|channel.clone()).collect();
+                    result.member_channels.insert(id.into(),channels);
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
 struct DigestWriter<W> {
     inner: W,
     digest: Sha256,
@@ -91,10 +132,10 @@ impl Read for SectionReader<'_> {
     }
 }
 enum Decoded {
-    Model(Snapshot),
+    Model(Snapshot, Option<ContinuitySnapshot>),
     Events(Vec<Published>),
 }
-fn decode_sections(file: &File, sections: &[(u64, u64)]) -> io::Result<(Snapshot, Vec<Published>)> {
+fn decode_sections(file: &File, sections: &[(u64, u64)], version: u32) -> io::Result<(Snapshot, Option<ContinuitySnapshot>, Vec<Published>)> {
     let workers = rebuild::worker_count().min(sections.len());
     let decoded = std::thread::scope(|scope| -> io::Result<Vec<Option<Decoded>>> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -113,7 +154,12 @@ fn decode_sections(file: &File, sections: &[(u64, u64)]) -> io::Result<(Snapshot
                             });
                             let mut decoder = rmp_serde::Deserializer::new(&mut reader);
                             let value = if i == 0 {
-                                Snapshot::deserialize(&mut decoder).map(Decoded::Model)
+                                if version == CONTINUITY_VERSION {
+                                    <(Snapshot,ContinuitySnapshot)>::deserialize(&mut decoder)
+                                        .map(|(model,continuity)|Decoded::Model(model,Some(continuity)))
+                                } else {
+                                    Snapshot::deserialize(&mut decoder).map(|model|Decoded::Model(model,None))
+                                }
                             } else {
                                 Vec::<Published>::deserialize(&mut decoder).map(Decoded::Events)
                             }
@@ -140,7 +186,7 @@ fn decode_sections(file: &File, sections: &[(u64, u64)]) -> io::Result<(Snapshot
         Ok(decoded)
     })?;
     let mut decoded = decoded.into_iter();
-    let Some(Some(Decoded::Model(model))) = decoded.next() else {
+    let Some(Some(Decoded::Model(model, continuity))) = decoded.next() else {
         return Err(invalid("checkpoint model section missing"));
     };
     let mut events = Vec::with_capacity(model.event_index.len());
@@ -150,7 +196,7 @@ fn decode_sections(file: &File, sections: &[(u64, u64)]) -> io::Result<(Snapshot
         };
         events.append(&mut chunk);
     }
-    Ok((model, events))
+    Ok((model, continuity, events))
 }
 
 impl Store {
@@ -179,6 +225,16 @@ impl Store {
     /// Stream under the writer lock, between committed ingest pages. Failure
     /// leaves the previous cache and authoritative history usable.
     pub fn save_startup_checkpoint(&self) -> Result<u64> {
+        // Never probe the holder under Store. report(None) conservatively
+        // treats an unknown split-mode pin as configured and uses its ledger.
+        let capabilities = if self.member_continuity_enabled() {
+            crate::capabilities::report(None)["advertised"].as_array().into_iter().flatten()
+                .filter_map(|c|c.as_str().map(str::to_owned)).collect::<Vec<_>>()
+        } else { Vec::new() };
+        self.save_checkpoint_with_capabilities(&capabilities)
+    }
+
+    fn save_checkpoint_with_capabilities(&self, capabilities: &[String]) -> Result<u64> {
         if self.degraded.is_some() || self.ingest_batch.is_some() {
             return Err(err(
                 "checkpoint_unavailable",
@@ -186,6 +242,12 @@ impl Store {
             ));
         }
         let path = self.root.join(FILE);
+        // The authenticated ON projection vouches for the fleet's advertised
+        // capability intersection; also recheck this process's rollback pin.
+        let version = if self.member_continuity_enabled() && self.fresh_member_projection()
+            && capabilities.iter().any(|c|c == crate::capabilities::MEMBER_CONTINUITY_V1) {
+            CONTINUITY_VERSION
+        } else { LEGACY_VERSION };
         let parent = path.parent().unwrap();
         mkdir(parent)?;
         let temp = parent.join(format!(".startup-checkpoint-{}", uuid()));
@@ -204,8 +266,13 @@ impl Store {
                 digest: Sha256::new(),
                 bytes: 0,
             });
-            self.checkpoint_view()
-                .serialize(&mut rmp_serde::Serializer::new(&mut writer))
+            let mut serializer = rmp_serde::Serializer::new(&mut writer);
+            (if version == CONTINUITY_VERSION {
+                (self.checkpoint_view(), ContinuitySnapshot {
+                    member_routes:self.member_routes.clone(),member_route_event:self.member_route_event.clone(),
+                    member_channels:self.member_channels.clone(),member_channel_sources:self.member_channel_sources.clone(),
+                }).serialize(&mut serializer)
+            } else { self.checkpoint_view().serialize(&mut serializer) })
                 .map_err(|e| invalid(format!("encode startup checkpoint: {e}")))?;
             writer.flush()?;
             let mut lengths = vec![writer.get_ref().bytes];
@@ -226,7 +293,7 @@ impl Store {
             drop(writer);
             file.seek(SeekFrom::Start(0))?;
             file.write_all(MAGIC)?;
-            file.write_all(&VERSION.to_le_bytes())?;
+            file.write_all(&version.to_le_bytes())?;
             file.write_all(&length.to_le_bytes())?;
             file.write_all(&self.position.to_le_bytes())?;
             file.write_all(&identity)?;
@@ -249,7 +316,7 @@ impl Store {
         result.map_err(ChatError::from)
     }
 
-    fn read_startup_checkpoint(&self) -> io::Result<(Snapshot, Vec<Published>, u64)> {
+    fn read_startup_checkpoint(&self) -> io::Result<(Snapshot, ContinuitySnapshot, Vec<Published>, u64)> {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -259,7 +326,8 @@ impl Store {
         }
         let mut header = [0; HEADER as usize];
         file.read_exact(&mut header)?;
-        if &header[..8] != MAGIC || u32::from_le_bytes(header[8..12].try_into().unwrap()) != VERSION
+        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        if &header[..8] != MAGIC || ![LEGACY_VERSION,CONTINUITY_VERSION].contains(&version)
         {
             return Err(invalid("unsupported startup checkpoint schema"));
         }
@@ -304,7 +372,7 @@ impl Store {
         if header[92..124] != digest.finalize()[..] {
             return Err(invalid("startup checkpoint digest mismatch"));
         }
-        let (snapshot, events) = decode_sections(&file, &sections)?;
+        let (snapshot, continuity, events) = decode_sections(&file, &sections, version)?;
         if snapshot.position != position || events.len() != snapshot.event_index.len() {
             return Err(invalid("startup checkpoint model shape mismatch"));
         }
@@ -319,15 +387,23 @@ impl Store {
             }
             previous = event.position;
         }
-        Ok((snapshot, events, length + HEADER))
+        let continuity = match continuity {
+            Some(state) => state,
+            None => ContinuitySnapshot::from_legacy(&snapshot,&events)?,
+        };
+        Ok((snapshot, continuity, events, length + HEADER))
     }
 
     pub(super) fn restore_startup_checkpoint(&mut self) {
         let began = Instant::now();
         match self.read_startup_checkpoint() {
-            Ok((snapshot, events, bytes)) => {
+            Ok((snapshot, continuity, events, bytes)) => {
                 let position = snapshot.position;
                 self.install_checkpoint(snapshot);
+                self.member_routes = continuity.member_routes;
+                self.member_route_event = continuity.member_route_event;
+                self.member_channels = continuity.member_channels;
+                self.member_channel_sources = continuity.member_channel_sources;
                 self.events = events;
                 self.checkpoint_prefix = Some(position);
                 self.open_report = format!(

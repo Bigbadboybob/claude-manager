@@ -13,6 +13,7 @@ checks, the handle checks and the org change feed are serialised.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import secrets
@@ -1110,6 +1111,8 @@ async def _create_member(conn, actor, *, handle, kind, title, manager_ref, team_
         from dispatch import member_consumers
         await member_consumers.lock_member(conn, member_id)
         await member_consumers.capture_existing_main_locked(conn, member_id, session['pid'])
+        from dispatch import member_handover
+        await member_handover.promoted_target_locked(conn, actor, member_id, session['pid'])
     if continuous:
         await conn.execute(
             """INSERT INTO continuous_members (daemon_id, continuous_id, member_id, planning_task_id)
@@ -2358,7 +2361,7 @@ async def team_update(pool, actor: dict, ref: str, changes: dict, *, reason=None
 # ---- heartbeat ---------------------------------------------------------------
 
 async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities=None,
-                           acked_mark_ids=(), reports=()) -> dict:
+                           acked_mark_ids=(), reports=(), continuity_facts=()) -> dict:
     """The org half of a daemon heartbeat: record per-session facts, record
     capabilities, confirm acked home marks, and return
     `{members: {session_uid: member summary}, workspace_marks: [...]}` for
@@ -2579,7 +2582,7 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
     async with pool.acquire() as conn:
         async with conn.transaction():
             reports_acked = await org_profiles.ingest_reports(conn, daemon_id, reports)
-    return {
+    result = {
         "profiles_v1": True,
         "reports_acked": reports_acked,
         "members": {r["main_session_uid"]: {**member_summary(_shape_member(r)), "acting_as": "main"}
@@ -2590,6 +2593,25 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
         "capable": bool(capable),
         "occupancies": occupancy_rows,
     }
+    from dispatch import member_continuity
+    try:
+        continuity = await member_continuity.projection(pool, daemon_id=daemon_id, facts=continuity_facts)
+    except Exception:  # noqa: BLE001
+        if not member_continuity.enabled():
+            raise
+        logging.getLogger(__name__).exception('member continuity projection unavailable for %s', daemon_id)
+        continuity = await member_continuity.unavailable(pool)
+    if continuity is not None:
+        result['member_continuity'] = continuity
+    if member_continuity.enabled() and not (continuity or {}).get('unavailable'):
+        from dispatch import member_handover
+        async with pool.acquire() as conn:
+            summaries = await member_handover.pending_summaries(conn, daemon_id)
+            result['member_private_preferences'] = await member_continuity.private_preferences(conn, daemon_id)
+        for uid, summary in summaries.items():
+            if uid in result['members']:
+                result['members'][uid]['handover'] = summary
+    return result
 
 
 async def list_events(pool, *, subject_type=None, subject_id=None, limit=100) -> list[dict]:

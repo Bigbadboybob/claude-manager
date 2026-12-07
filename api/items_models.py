@@ -269,6 +269,7 @@ class ItemResolveBody(_Strict):
 
 class HeartbeatBody(_Strict):
     org_reports: list[dict] = Field(default_factory=list, max_length=1000)
+    member_continuity_facts: list[dict] = Field(default_factory=list, max_length=1000)
     # Rows are validated one by one in dispatch.items_db.heartbeat: one bad
     # row is clipped or dropped, never the whole host's beat.
     host_label: str | None = None

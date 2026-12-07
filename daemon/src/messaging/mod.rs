@@ -5,6 +5,7 @@ pub mod sync;
 pub mod rpc;
 pub mod startup;
 pub mod tasks;
+pub(crate) mod members;
 mod task_authority;
 mod store;
 pub use store::{atomic_replace, atomic_replace_json, live_sessions, now, ChatError, LiveSession, Name, Person, Store, TaskBinding, WakeIntent, norms_diff};

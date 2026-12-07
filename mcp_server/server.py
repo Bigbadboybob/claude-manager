@@ -1751,6 +1751,8 @@ def org(
     with_subtree: bool = True,
     query: str | None = None,
     project: str | None = None,
+    decision: str | None = None,
+    entry_id: int | None = None,
 ) -> dict:
     """Find your place in the org: your boss, your reports, your division.
 
@@ -1857,6 +1859,15 @@ def org(
         handle, manager chain and teams remain unchanged; the old main is
         closed and both local sessions receive a `[cm-org]` notice when
         present on this host. Allowed for Owner or the member's manager chain.
+      - `action="handover", member=...`: list the durable handover checklist.
+        Pass `decision="accept"` or `"release"`, `entry_id=...` and a
+        `request_id` to decide one entry (release also needs `reason`). Accept
+        takes responsibility. Release hands items and pending pushes to the
+        manager; monitor/job/workspace entries record a disposition without
+        stopping processes or deleting work. Until entries settle, affected
+        items show `handover` and board alerts go to the manager. Requires
+        member continuity to be enabled. The current incoming holder, its
+        member's main or manager chain, and Owner may act.
       - `action="setup", session_uid=..., name=, channels=, board=, group=,
         epic=, items=, poc_of=, hire=`: set up a session you spawned, the
         same steps as `start_session`'s spawn-time setup (see there), with
@@ -1887,7 +1898,8 @@ def org(
             "items": items, "poc_of": poc_of, "hire": hire,
         }.items() if value not in (None, "", [])}
         return _org_untrusted({"session_uid": session_uid, "setup": _setup_session(session_uid, spec)})
-    if action in ("move", "retire", "reinstate", "close_assistant", "promote", "reassign", "rebind_main") and request_id is None:
+    if (action in ("move", "retire", "reinstate", "close_assistant", "promote", "reassign", "rebind_main")
+            or action == "handover" and decision in ("accept", "release")) and request_id is None:
         request_id = f"org-{action}-{uuid.uuid4()}"
     params = {key: value for key, value in {
         "view": view, "action": action, "task_id": task_id,
@@ -1896,6 +1908,8 @@ def org(
         "reason": reason, "request_id": request_id, "session": session,
         "handle": handle, "title": title,
         "with_subtree": with_subtree if action == "promote" else None,
+        "decision": decision if action == "handover" else None,
+        "entry_id": entry_id if action == "handover" else None,
     }.items() if value is not None}
     route = control_client.resolve_socket_route()
     if not route.chose_daemon:
@@ -1903,6 +1917,9 @@ def org(
     try:
         return _org_untrusted(control_client.call("org", params, socket_path=route.path))
     except control_client.ControlError as e:
+        if action == "handover" and (str(e.code).lower() in ('unknown_method', 'unsupported_feature')
+                or e.message.startswith("org: unknown action 'handover'")):
+            raise RuntimeError("org handover needs a C3 brain/API deploy") from e
         raise RuntimeError(f"org failed ({e.code}): {e.message}") from e
 
 
@@ -1912,6 +1929,7 @@ _ORG_IDS = frozenset({
     "main_pid", "main_session_uid", "main_daemon_id", "home_workspace_id",
     "source_daemon_id", "set_by", "stand_in", "deputy", "source_key", "corrects",
     "sha", "head", "head_sha", "base_sha", "mf_sha", "occupancy_id",
+    "handover_id", "entry_id", "source_pid", "target_pid", "decision_digest",
 })
 _ORG_ENUMS = {
     "type": {"item_event", "item", "receipt", "review_hold", "epic", "team", "commit",
@@ -1933,6 +1951,10 @@ _ORG_ENUMS = {
     "private_reports": {"excluded"},
     "attribution": {"member_trailer", "session_org_facts", "historical_session"},
     "outcome": {"done", "cancelled"},
+    "phase": {"replacing", "reconciling", "ready"},
+    "disposition": {"pending", "accepted", "released", "superseded"},
+    "decision": {"get", "accept", "release"},
+    "dirty_state": {"clean", "dirty", "not tracked"},
     "field": {"title", "mandate", "focus_pinned", "focus_note", "ask_me_about"},
     "changed": {"title", "mandate", "focus_pinned", "focus_note", "ask_me_about"},
 }

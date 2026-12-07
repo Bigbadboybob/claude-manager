@@ -201,9 +201,11 @@ note is an optimisation, because a killed session cannot write one.
 - `@ep` and `chat_send(dm="ep")` deliver to the member's current main session,
   creating or reusing an ordinary DM with that session's pid. No message
   history moves between sessions in v1.
-- Qualified body mentions (`@main/ep`) need a tokenizer change (today `/` ends
-  the token); until it ships (S6), qualified references are accepted only in
-  explicit `mentions=[…]` and `dm=` arguments.
+- C3 implements qualified body mentions (`@main/ep`, `@ep/main`, and
+  `@member:mem_id`) behind `CM_MEMBER_CONTINUITY=off` by default. With it off,
+  the existing participant-name tokenizer and routing stay unchanged.
+  A bare handle colliding with an unrelated participant name warns and
+  notifies nobody; a member's own former main names yield to its handle.
 - The handle → main-session mapping lives in the messaging layer, written only
   by the API and replicated to every daemon like names are today. When the API
   is unreachable, `@handle` resolves to the last known main session.
@@ -622,6 +624,22 @@ Replacement and reassignment run through a durable, idempotent checklist:
 - The incoming main session (or, on reassignment, the new holder) accepts or
   releases each entry. Until it does, those items show `handover` on the board
   and route to the manager. Nothing transfers silently.
+- C3's `org(action="handover", member=...)` reads the checklist;
+  `decision="accept"|"release", entry_id=..., reason=..., request_id=...`
+  records a decision. Accept takes responsibility. Releasing items and pending
+  pushes uses the normal audited handback to the current manager. Releasing
+  monitor, job, workspace or private-follow entries only records a disposition;
+  it never stops a process, edits a checkout or deletes resources. Repeated
+  decisions and restarts preserve the checklist, including A→B→C replacement.
+- Channel and public-thread follows reapply to the new main without replaying
+  old messages as wakes. Fixed private conversations and private threads retain
+  their immutable PID audience and appear as disposition-only entries. Peer-DM
+  and incoming-DM preferences apply only to the successor's future DMs; those
+  settings travel in its host's authenticated reply, never the shared route map.
+- A main replacement continues only that outgoing main's checklist. Live
+  assistants keep their delegated entries and unbound deliveries unchanged.
+  First activation derives inherited channel sources from main-incarnation
+  history and removes historical mains before adding the current main.
 
 ### 7.6 Finishing an epic
 
@@ -1011,6 +1029,12 @@ Rules:
   | `org_marks_v1` | applies and acks the `home`/`stream` workspace marks the heartbeat reply pushes (S2) | the central home-mark push |
   | `org_stamp_v1` | stamps `member_id` / `acting_as` on writes (S4) | member attribution |
   | `occupancy_v1` | maintains occupancy rows and generations on spawn, revive and Fresh fires; standby; fencing (S6) | inherited holds, replacement |
+  | `member_continuity_v1` | API-owned replicated handle routes, member follows and explicit handover (S6 C3) | `CM_MEMBER_CONTINUITY=on` |
+
+  With continuity off, startup checkpoints retain the v2 format byte for byte.
+  C3 writes v3 only with an enabled API projection and compatible rollback
+  support; it reads both versions and recovers C3 metadata from v2's cached
+  events. Unknown rollback support keeps v2 (`cde94919`, `2b7b0f56`).
 
 - **Brain-only capabilities.** `org_marks_v1` and `lifecycle_guard_v1` run
   in the brain; the holder only carries the `org` object they write. The
@@ -1057,7 +1081,7 @@ clients working. Permission changes run in shadow before they enforce.
 | **S3 epics, groups, placement** | `groups` with headings and epics; PoC as a member id with a real team; staffing flow; epic close plan (§7.6); link-first placement (§7.1) with field ownership, status mirror, translated legacy writes, `terminal_via=item` and the lock order; item roles, single owner, holder migration; description revisions; launch grants for owner-role holders; `possible_duplicate`; the planning view's read-only "on boards" section. **Lifecycle guard:** the terminal sweep skips `terminal_via=item` closes for non-ephemeral sessions; the sweep and `mark_subtask_done` teardown both skip members' main sessions and never remove `home`/`stream`/pinned workspaces; ephemeral and unclassified workspaces keep today's teardown | per host: daemons ship and advertise `lifecycle_guard_v1` first; central mirroring for a task turns on only when every daemon holding its sessions advertises it. Rollback with placed tasks: mirroring off, links kept |
 | **S4 daemon stamping** | daemons stamp `member_id` and `acting_as` (`org_stamp_v1`); standing-rules delivery (§8.4) | occupancy rows and fencing wait for S6 (`occupancy_v1`) |
 | **S5 profiles, discovery, shadow scope** | `profile_set`, `org(view=member/team/directory)`, `who` over items, epics, receipts, `report_done`, commits and tags; staleness display; manager-chain scope and new board-edit rule computed and logged beside the old rules (observational) | end of v1 |
-| **S6 members become real** | C1 occupancy (`6e42aa82`), C1b admission hardening (`d3fe13c6`, admission default off); C2 consumer boundary (`ce214275`, `b3076c05`, API setting default off); C3 handles and handover follows. Spawn defaults and `hire` (§4.2); offline standby queued records; member workspaces and `cm-ws/` branches; `start_session(item=…)`; bootstrap allow rules (§6.3) | consumers roll before inherited holds turn on |
+| **S6 members become real** | C1 occupancy (`6e42aa82`), C1b admission hardening (`d3fe13c6`, admission default off); C2 consumer boundary (merged `8b5b0913`, API setting default off); C3 handles and handover (`51f7e6eb`, `b66e2f88`, `7836b2e9`, pending review; `CM_MEMBER_CONTINUITY=off`). Spawn defaults and `hire` (§4.2); offline standby queued records; member workspaces and `cm-ws/` branches; `start_session(item=…)`; bootstrap allow rules (§6.3) | consumers roll before inherited holds turn on; C3 also requires C2 on and every daemon advertising `member_continuity_v1` |
 | **S7 scope cutover** | per host, after a week of shadow logs with only expected differences: manager-chain scope and the new board-edit rule authoritative | rollback = shadow with bootstrap rules (§6.3) |
 
 **C1 built in `c46312c8` (2026-12-06; handoff merge includes current main);

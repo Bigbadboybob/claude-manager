@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from api.auth import verify_token
 from api.items_models import Actor, AttributedActor
-from dispatch import member_workspaces, occupancy, org_db
+from dispatch import member_handover, member_workspaces, occupancy, org_db
 from dispatch.items_rules import ItemsError
 
 router = APIRouter(prefix="/org", dependencies=[Depends(verify_token)])
@@ -71,6 +71,14 @@ class CloseAssistantBody(_Strict):
     # "kill_session": an agent already killed it under kill_session's own
     # scope; record it and hand its holds back without the close check.
     ended_by: str | None = Field(default=None, pattern=r"^kill_session$")
+    request_id: RequestId | None = None
+
+
+class HandoverBody(_Strict):
+    actor: Actor
+    decision: Literal['get', 'accept', 'release'] = 'get'
+    entry_id: int | None = Field(default=None, ge=1)
+    reason: Annotated[str, Field(max_length=500)] | None = None
     request_id: RequestId | None = None
 
 
@@ -467,6 +475,13 @@ async def member_authority_batch(body: AuthorityBatchBody, request: Request):
     return await _call(org_db.authority_batch(
         _pool(request), body.actor.model_dump(),
         [target.model_dump() for target in body.targets], self_ok=body.self_ok))
+
+
+@router.post("/members/{ref:path}/handover")
+async def handover(ref: Ref, body: HandoverBody, request: Request):
+    return await _call(member_handover.get_or_decide(
+        _pool(request), body.actor.model_dump(), ref, decision=body.decision,
+        entry_id=body.entry_id, reason=body.reason, request_id=body.request_id))
 
 
 @router.post("/members/{ref:path}/rebind_main")

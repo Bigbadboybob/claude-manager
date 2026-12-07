@@ -41,9 +41,10 @@ async def claim_locked(conn, actor, member, target, *, expected_generation, reas
     Same-UID recovery returns the existing row before checking stale retries.
     """
     member_id = member["id"]
-    from dispatch import member_consumers
+    from dispatch import member_consumers, member_continuity
     await member_consumers.lock_member(conn, member_id)
     await member_consumers.require_compatible(conn)
+    await member_continuity.require_compatible(conn)
     old = await current(conn, member_id)
     if old:
         await member_consumers.capture_inferred_locked(conn, old['pid'])
@@ -92,6 +93,12 @@ async def claim_locked(conn, actor, member, target, *, expected_generation, reas
     handoff = await member_consumers.reconcile_member_locked(conn, member_id)
     if member_consumers.enabled():
         result['consumer_handoff'] = handoff
+    if member_continuity.enabled() and member['occupancy_generation'] > 0:
+        from dispatch import member_handover
+        source_pid = old['pid'] if old else await conn.fetchval("""SELECT pid FROM incarnations
+            WHERE member_id=$1 AND role='main' AND id<>$2 ORDER BY occupancy_generation DESC,id DESC LIMIT 1""", member_id, row['id'])
+        result['handover_id'] = await member_handover.begin_locked(conn, actor, member_id, row,
+            source_pid=source_pid, kind='replacement', key=f"replacement:{row['id']}")
     await org_db._event(conn, "member", member_id, "main_replaced" if old else "main_claimed", actor,
                         prev=wire(old, member) if old else None, new=result,
                         reason=reason, request_id=request_id)

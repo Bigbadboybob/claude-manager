@@ -525,6 +525,7 @@ pub fn tick(state: &Arc<Mutex<DaemonState>>) {
         let Some(store) = slot.as_mut() else { return; };
         let mut authority = super::task_authority::View::new(store);
         let store = &mut *authority;
+        if store.apply_member_preferences().is_err() { return; }
         if store.degraded.is_some() || store.advance_monitors_at(chrono::Utc::now()).is_err() {
             return;
         }

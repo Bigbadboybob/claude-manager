@@ -211,6 +211,7 @@ impl Store {
     }
 
     pub fn follow(&mut self, actor: &str, p: &Value, people: &[Person]) -> Result<Value> {
+        self.apply_member_preferences()?;
         let action = p["action"].as_str().unwrap_or("get");
         if !["get", "set", "remove"].contains(&action) {
             return Err(err(

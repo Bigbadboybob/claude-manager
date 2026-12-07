@@ -357,6 +357,10 @@ impl Beat {
             "exited": [],
             "acked_push_ids": acked,
         });
+        let continuity_facts = crate::messaging::members::heartbeat_facts(state);
+        if !continuity_facts.is_empty() {
+            body["member_continuity_facts"] = json!(continuity_facts);
+        }
         if self.profiles_v1 && !snap.reports.is_empty() {
             body["org_reports"] = json!(snap.reports);
         }
@@ -401,6 +405,13 @@ impl Beat {
             }
         }
         if let Err((crate::control::protocol::ErrorCode::InvalidParams, message)) = &result {
+            if message.contains("member_continuity_facts") {
+                // API rollback: retain facts locally and keep the legacy beat.
+                body.as_object_mut().map(|b| b.remove("member_continuity_facts"));
+                result = api.post(&path, &body);
+            }
+        }
+        if let Err((crate::control::protocol::ErrorCode::InvalidParams, message)) = &result {
             if message.contains("org_reports") {
                 // API rollback: retain the durable queue and the normal beat.
                 body.as_object_mut().map(|b| b.remove("org_reports"));
@@ -436,6 +447,7 @@ impl Beat {
             }
         }
         super::org::absorb_reply(&reply, crate::agent_state::unix_now());
+        crate::messaging::members::absorb_api_reply(state, &reply);
         if reply["org"]["members"].is_object() {
             super::org::save_cache(&snap.root);
         }
