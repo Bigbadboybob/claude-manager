@@ -16,7 +16,9 @@ use crate::client_session::DaemonRpcError;
 use cm_daemon::control::protocol::ErrorCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 /// While an org screen (F6, the roster, a dialog) is open.
 const POLL: Duration = Duration::from_secs(5);
@@ -27,6 +29,7 @@ const BACKGROUND_POLL: Duration = Duration::from_secs(15);
 /// snapshot is re-read this often, and whenever a screen opens.
 pub(super) const FULL_READ: Duration = Duration::from_secs(300);
 const ERROR_RETRY: Duration = Duration::from_secs(15);
+const DETAIL_TTL: Duration = Duration::from_secs(60);
 /// An unsupported feature is asked again this long after it was turned off.
 pub(super) const OFF_RETRY: Duration = Duration::from_secs(300);
 
@@ -153,6 +156,29 @@ pub(super) fn spawn_owner_org_snapshot(targets: Vec<(String, PathBuf, String)>, 
     rx
 }
 
+pub(super) fn spawn_owner_member_detail(
+    targets: Vec<(String, PathBuf, String)>, member: String,
+) -> mpsc::Receiver<(String, Result<Value, RpcFail>)> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let params = json!({"member": member.clone()});
+        let result = owner_rpc(&targets, "org.member", &params);
+        let _ = tx.send((member, result));
+    });
+    rx
+}
+
+pub(super) fn spawn_owner_who(
+    targets: Vec<(String, PathBuf, String)>, topic: String,
+) -> mpsc::Receiver<Result<Value, RpcFail>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let params = json!({"topic": topic, "scope": "org", "limit": 20});
+        let _ = tx.send(owner_rpc(&targets, "org.who", &params));
+    });
+    rx
+}
+
 // ---- shapes (org-tui-shapes, agreed with #13 and #14) ----------------------
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -217,6 +243,13 @@ pub(super) struct Member {
     pub home_workspace: Option<HomeWorkspace>,
     pub assistants: Vec<MemberSession>,
     pub revision: i64,
+    /// S5 member facts when a newer snapshot/API includes them. Older
+    /// daemons omit these fields and keep the existing compact card.
+    pub worked_on: Vec<Value>,
+    pub reviewed: Vec<Value>,
+    pub owns_now: Vec<Value>,
+    pub may_decide: Vec<Value>,
+    pub mandate_stale: bool,
 }
 
 impl Member {
@@ -431,11 +464,124 @@ pub(super) struct RosterRejection {
 
 // ---- state -----------------------------------------------------------------
 
+const FILTER_REFRESH: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq)]
+enum FilterKind { Scan, Refresh(Vec<String>) }
+
+#[derive(Clone, Debug)]
+struct FilterJob { generation: u64, query: String, kind: FilterKind }
+
+struct FilterReply {
+    job: FilterJob,
+    boards: Result<Vec<(String, Result<Vec<Value>, ()>)>, ()>,
+}
+
+fn run_filter_job(
+    job: &FilterJob,
+    generation: &AtomicU64,
+    list: impl FnOnce() -> Result<Vec<String>, ()>,
+    mut read: impl FnMut(&str) -> Result<Vec<Value>, ()>,
+) -> Result<Vec<(String, Result<Vec<Value>, ()>)>, ()> {
+    let active = || generation.load(Ordering::SeqCst) == job.generation;
+    if !active() { return Err(()); }
+    let boards = match &job.kind {
+        FilterKind::Scan => list()?,
+        FilterKind::Refresh(boards) => boards.clone(),
+    };
+    let mut out = Vec::new();
+    for slug in boards {
+        if !active() { return Err(()); }
+        out.push((slug.clone(), read(&slug)));
+    }
+    if active() { Ok(out) } else { Err(()) }
+}
+
+/// Scheduling is independent of the worker, so the same due/retry logic can
+/// be driven with a controlled clock in tests. One worker owns the slot until
+/// it returns, even after cancellation.
+#[derive(Default)]
+struct FilterSchedule {
+    query: Option<String>,
+    generation: Arc<AtomicU64>,
+    in_flight: bool,
+    resolved: bool,
+    boards: Vec<String>,
+    due: Option<Instant>,
+    stale: bool,
+}
+
+impl FilterSchedule {
+    fn next(&mut self, query: Option<String>, now: Instant, items: &mut HashMap<String, Vec<Value>>) -> Option<FilterJob> {
+        if self.query != query {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.query = query;
+            self.resolved = false;
+            self.boards.clear();
+            self.due = None;
+            self.stale = false;
+            items.clear();
+        }
+        let query = self.query.clone()?;
+        if self.in_flight || self.due.is_some_and(|due| now < due) { return None; }
+        let kind = if self.resolved {
+            if self.boards.is_empty() { self.due = Some(now + FILTER_REFRESH); return None; }
+            FilterKind::Refresh(self.boards.clone())
+        } else { FilterKind::Scan };
+        self.in_flight = true;
+        Some(FilterJob { generation: self.generation.load(Ordering::SeqCst), query, kind })
+    }
+
+    fn finish(&mut self, reply: FilterReply, now: Instant, items: &mut HashMap<String, Vec<Value>>) {
+        self.in_flight = false;
+        if reply.job.generation != self.generation.load(Ordering::SeqCst) { return; }
+        let scan = matches!(reply.job.kind, FilterKind::Scan);
+        let mut failed = false;
+        match reply.boards {
+            Err(()) => failed = true,
+            Ok(boards) => {
+                let mut found = Vec::new();
+                for (slug, result) in boards {
+                    match result {
+                        Ok(rows) => {
+                            if !scan || rows.iter().any(|item| super::nav::filter_item_matches(&slug, item, &reply.job.query)) {
+                                found.push(slug.clone());
+                                items.insert(slug, rows);
+                            }
+                        }
+                        Err(()) => failed = true,
+                    }
+                }
+                if scan && !failed {
+                    items.retain(|slug, _| found.contains(slug));
+                    self.boards = found;
+                    self.resolved = true;
+                }
+            }
+        }
+        self.stale = failed;
+        self.due = Some(now + if failed { ERROR_RETRY } else { FILTER_REFRESH });
+    }
+}
+
 #[derive(Default)]
 pub(super) struct OrgState {
     pub(super) support: Support,
     pub(super) snapshot: Option<OrgSnapshot>,
     rx: Option<mpsc::Receiver<Result<Value, RpcFail>>>,
+    pub(super) detail_rx: Option<mpsc::Receiver<(String, Result<Value, RpcFail>)>>,
+    pub(super) member_details: HashMap<String, Value>,
+    detail_read_at: HashMap<String, Instant>,
+    detail_retry_at: Option<Instant>,
+    detail_support: Support,
+    detail_next_check: Option<Instant>,
+    detail_focus: Option<String>,
+    pub(super) topic_rx: Option<(u64, mpsc::Receiver<Result<Value, RpcFail>>)>,
+    topic_generation: u64,
+    pub(super) filter_items: HashMap<String, Vec<Value>>,
+    filter_rx: Option<mpsc::Receiver<FilterReply>>,
+    filter_schedule: FilterSchedule,
+    pub(super) topic_members: HashSet<String>,
     last_poll: Option<Instant>,
     last_full: Option<Instant>,
     retry_at: Option<Instant>,
@@ -443,6 +589,12 @@ pub(super) struct OrgState {
 }
 
 impl OrgState {
+    fn detail_check_due(&self, focus: Option<&str>, now: Instant) -> bool {
+        self.detail_rx.is_none()
+            && self.detail_retry_at.is_none_or(|t| now >= t)
+            && (self.detail_focus.as_deref() != focus || self.detail_next_check.is_none_or(|t| now >= t))
+    }
+
     /// The snapshot when the org model is live and has members.
     pub(super) fn live(&self) -> Option<&OrgSnapshot> {
         (self.support == Support::On).then_some(self.snapshot.as_ref()).flatten().filter(|s| s.has_members())
@@ -520,6 +672,37 @@ impl App {
 
     /// Replies, and the visible-only poll.
     pub fn org_tick(&mut self) {
+        self.sidebar_filter_tick();
+        if let Some((generation, r)) = self.org.topic_rx.as_ref().and_then(|(generation, rx)| rx.try_recv().ok().map(|r| (*generation, r))) {
+            self.org.topic_rx = None;
+            if generation == self.org.topic_generation && self.orgchart.visible {
+              if let Ok(value) = r {
+                self.org.topic_members = value["members"].as_array().into_iter().flatten()
+                    .filter_map(|row| row["member"].as_str().or_else(|| row["id"].as_str()))
+                    .map(str::to_owned).collect();
+                self.needs_redraw = true;
+              }
+            }
+        }
+        if let Some((member, r)) = self.org.detail_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.org.detail_rx = None;
+            match r {
+                Ok(value) => {
+                    self.org.detail_support = Support::On;
+                    let now = Instant::now();
+                    self.org.detail_read_at.insert(member.clone(), now);
+                    self.org.detail_next_check = Some(now + DETAIL_TTL);
+                    self.org.member_details.insert(member, value);
+                    self.org.detail_retry_at = None;
+                    self.needs_redraw = true;
+                }
+                Err(f) => {
+                    if f.unsupported { self.org.detail_support = Support::Off; }
+                    self.org.detail_retry_at = Some(Instant::now() + if f.unsupported { OFF_RETRY } else { ERROR_RETRY });
+                    self.org.detail_next_check = self.org.detail_retry_at;
+                }
+            }
+        }
         if let Some(r) = self.org.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.org.rx = None;
             self.needs_redraw = true;
@@ -530,28 +713,121 @@ impl App {
         }
         self.member_section_migration_tick();
         if !self.org_wanted() || self.org.rx.is_some() {
-            return;
+            // A member detail read is independent of the snapshot poll.
+        } else {
+            let every = if self.org_screen_open() { POLL } else { BACKGROUND_POLL };
+            if !(self.org.retry_at.is_some_and(|t| Instant::now() < t) || self.org.last_poll.is_some_and(|t| t.elapsed() < every)) {
+            let mut params = json!({});
+            let full_due = self.org.last_full.is_none_or(|t| t.elapsed() >= FULL_READ);
+            match (&self.org.snapshot, full_due) {
+                (Some(s), false) => params["since_version"] = json!(s.version),
+                _ => self.org.last_full = Some(Instant::now()),
+            }
+            self.org.last_poll = Some(Instant::now());
+            self.org.retry_at = None;
+            let targets = self.owner_rpc_targets();
+            if targets.is_empty() {
+                self.org.retry_at = Some(Instant::now() + ERROR_RETRY);
+            } else {
+                self.org.rx = Some(spawn_owner_org_snapshot(targets, params));
+            }
+            }
         }
-        let every = if self.org_screen_open() { POLL } else { BACKGROUND_POLL };
-        if self.org.retry_at.is_some_and(|t| Instant::now() < t) || self.org.last_poll.is_some_and(|t| t.elapsed() < every) {
-            return;
+        if self.orgchart.visible && self.org.detail_check_due(self.orgchart.focus.as_deref(), Instant::now()) {
+            self.org.detail_focus = self.orgchart.focus.clone();
+            let model = self.org_model(false);
+            let focus = self.orgchart_focus(&model);
+            let member = model.nodes.get(focus).and_then(|n| n.card.as_ref()).and_then(|c| c.member_id.clone());
+            self.org.detail_next_check = Some(Instant::now() + DETAIL_TTL);
+            if let Some(member) = member {
+                if let Some(last) = self.org.detail_read_at.get(&member).filter(|t| t.elapsed() < DETAIL_TTL) {
+                    self.org.detail_next_check = Some(*last + DETAIL_TTL);
+                } else {
+                    let targets = self.owner_rpc_targets();
+                    if !targets.is_empty() {
+                        self.org.detail_rx = Some(spawn_owner_member_detail(targets, member));
+                    } else {
+                        self.org.detail_retry_at = Some(Instant::now() + ERROR_RETRY);
+                        self.org.detail_next_check = self.org.detail_retry_at;
+                    }
+                }
+            }
         }
-        let mut params = json!({});
-        let full_due = self.org.last_full.is_none_or(|t| t.elapsed() >= FULL_READ);
-        match (&self.org.snapshot, full_due) {
-            (Some(s), false) => params["since_version"] = json!(s.version),
-            _ => self.org.last_full = Some(Instant::now()),
+    }
+
+    /// Refresh board holders independently of F6, only while the sidebar
+    /// filter is active. Each matched board read uses two API requests
+    /// (resolve + GET), or 2M every 30 seconds for M matched boards. All
+    /// network work stays off the UI thread.
+    pub(super) fn sidebar_filter_tick(&mut self) {
+        let query = self.sidebar_filter.as_ref().filter(|_| self.sidebar_filter_dim).map(|s| s.to_lowercase());
+        let now = Instant::now();
+        // Observe query changes before accepting replies, so an old worker
+        // cannot publish to a newly selected filter.
+        let mut job = self.org.filter_schedule.next(query.clone(), now, &mut self.org.filter_items);
+        if let Some(rx) = self.org.filter_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(reply) => {
+                    self.org.filter_rx = None;
+                    self.org.filter_schedule.finish(reply, now, &mut self.org.filter_items);
+                    self.needs_redraw = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.org.filter_rx = None;
+                    self.org.filter_schedule.in_flight = false;
+                    self.org.filter_schedule.stale = true;
+                    self.org.filter_schedule.due = Some(now + ERROR_RETRY);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
-        self.org.last_poll = Some(Instant::now());
-        self.org.retry_at = None;
+        if job.is_none() && self.org.filter_rx.is_none() {
+            job = self.org.filter_schedule.next(query, now, &mut self.org.filter_items);
+        }
+        let Some(job) = job else { return; };
+        let (url, token) = (self.config.api_url.clone(), self.config.api_token.clone());
         let targets = self.owner_rpc_targets();
         if targets.is_empty() {
-            // Tests, or no daemon yet: nothing to ask.
-            self.org.retry_at = Some(Instant::now() + ERROR_RETRY);
+            self.org.filter_schedule.finish(FilterReply { job, boards: Err(()) }, now, &mut self.org.filter_items);
             return;
         }
-        self.org.rx = Some(spawn_owner_org_snapshot(targets, params));
+        let generation = self.org.filter_schedule.generation.clone();
+        let (tx, rx) = mpsc::channel();
+        self.org.filter_rx = Some(rx);
+        std::thread::spawn(move || {
+            let active = || generation.load(Ordering::SeqCst) == job.generation;
+            let boards = run_filter_job(&job, &generation,
+                || crate::api::list_open_boards(&url, &token)
+                    .map(|boards| boards.into_iter().filter_map(|b| b["slug"].as_str().map(str::to_owned)).collect()).map_err(|_| ()),
+                |slug| {
+                    let mut result = Err(());
+                    for (_, socket, token) in &targets {
+                        if !active() { break; }
+                        if let Ok(value) = crate::client_session::rpc_messaging_board(socket, token, "board.read", json!({"board":slug,"view":"full"})) {
+                            result = value["items"].as_array().cloned().ok_or(());
+                            break;
+                        }
+                    }
+                    result
+                });
+            let _ = tx.send(FilterReply { job, boards });
+        });
     }
+
+    pub(super) fn org_topic_search(&mut self, topic: &str) {
+        self.org_clear_topic();
+        let targets = self.owner_rpc_targets();
+        if topic.trim().is_empty() || targets.is_empty() { return; }
+        self.org.topic_rx = Some((self.org.topic_generation, spawn_owner_who(targets, topic.trim().to_owned())));
+    }
+
+    pub(super) fn org_clear_topic(&mut self) {
+        self.org.topic_generation = self.org.topic_generation.wrapping_add(1);
+        self.org.topic_members.clear();
+        self.org.topic_rx = None;
+    }
+
+    pub(super) fn sidebar_filter_stale(&self) -> bool { self.org.filter_schedule.stale }
 }
 
 #[cfg(test)]
@@ -596,6 +872,128 @@ pub(super) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn filter_scheduler_scans_once_refreshes_matches_and_keeps_stale_data() {
+        let now = Instant::now();
+        let mut scheduler = FilterSchedule::default();
+        let mut items = HashMap::new();
+        let query = Some("parser".to_owned());
+        let job = scheduler.next(query.clone(), now, &mut items).unwrap();
+        assert_eq!(job.kind, FilterKind::Scan);
+        assert!(scheduler.next(query.clone(), now, &mut items).is_none());
+        scheduler.finish(FilterReply { job, boards: Ok(vec![
+            ("a".into(), Ok(vec![json!({"n":7,"title":"Parser","holders":[{"pid":"old"}]})])),
+            ("b".into(), Ok(vec![json!({"n":8,"title":"Other"})])),
+        ]) }, now, &mut items);
+        assert_eq!(scheduler.boards, ["a"]);
+        assert!(scheduler.next(query.clone(), now + FILTER_REFRESH - Duration::from_millis(1), &mut items).is_none());
+        let job = scheduler.next(query.clone(), now + FILTER_REFRESH, &mut items).unwrap();
+        assert_eq!(job.kind, FilterKind::Refresh(vec!["a".into()]));
+        scheduler.finish(FilterReply { job, boards: Ok(vec![("a".into(), Err(()))]) }, now + FILTER_REFRESH, &mut items);
+        assert!(scheduler.stale);
+        assert_eq!(items["a"][0]["holders"][0]["pid"], "old");
+        assert!(scheduler.next(query.clone(), now + FILTER_REFRESH + ERROR_RETRY - Duration::from_millis(1), &mut items).is_none());
+        let job = scheduler.next(query.clone(), now + FILTER_REFRESH + ERROR_RETRY, &mut items).unwrap();
+        scheduler.finish(FilterReply { job, boards: Ok(vec![("a".into(), Ok(vec![json!({"title":"Parser", "holders":[{"pid":"new"}]})]))]) }, now + FILTER_REFRESH + ERROR_RETRY, &mut items);
+        assert!(!scheduler.stale);
+        assert_eq!(items["a"][0]["holders"][0]["pid"], "new");
+    }
+
+    #[test]
+    fn filter_scheduler_cancels_and_serializes_scans() {
+        let now = Instant::now();
+        let mut scheduler = FilterSchedule::default();
+        let mut items = HashMap::new();
+        let old = scheduler.next(Some("first".into()), now, &mut items).unwrap();
+        let token = scheduler.generation.clone();
+        assert_eq!(token.load(Ordering::SeqCst), old.generation);
+        assert!(scheduler.next(Some("second".into()), now, &mut items).is_none(), "old worker retains the slot");
+        assert_ne!(token.load(Ordering::SeqCst), old.generation, "worker sees cancellation between calls");
+        scheduler.finish(FilterReply { job: old, boards: Ok(vec![("old".into(), Ok(vec![json!({"title":"first"})]))]) }, now, &mut items);
+        assert!(items.is_empty());
+        let current = scheduler.next(Some("second".into()), now, &mut items).unwrap();
+        assert_eq!(current.kind, FilterKind::Scan);
+        assert!(scheduler.next(None, now, &mut items).is_none());
+        assert_ne!(token.load(Ordering::SeqCst), current.generation);
+        scheduler.finish(FilterReply { job: current, boards: Err(()) }, now, &mut items);
+        assert!(scheduler.next(None, now + FILTER_REFRESH, &mut items).is_none());
+    }
+
+    #[test]
+    fn scan_worker_stops_between_calls_after_cancellation() {
+        let now = Instant::now();
+        let mut scheduler = FilterSchedule::default();
+        let mut items = HashMap::new();
+        let job = scheduler.next(Some("parser".into()), now, &mut items).unwrap();
+        let generation = scheduler.generation.clone();
+        let mut calls = Vec::new();
+        let result = run_filter_job(&job, &generation, || Ok(vec!["a".into(), "b".into()]), |slug| {
+            calls.push(slug.to_owned());
+            generation.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![])
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, ["a"], "cancelled scan never calls the next board");
+    }
+
+    #[test]
+    fn filter_scheduler_backs_off_after_failed_discovery() {
+        let now = Instant::now();
+        let mut scheduler = FilterSchedule::default();
+        let mut items = HashMap::new();
+        let q = Some("x".into());
+        let job = scheduler.next(q.clone(), now, &mut items).unwrap();
+        scheduler.finish(FilterReply { job, boards: Err(()) }, now, &mut items);
+        assert!(scheduler.stale && !scheduler.resolved);
+        assert!(scheduler.next(q.clone(), now + ERROR_RETRY - Duration::from_millis(1), &mut items).is_none());
+        assert_eq!(scheduler.next(q, now + ERROR_RETRY, &mut items).unwrap().kind, FilterKind::Scan);
+    }
+
+    #[test]
+    fn member_detail_has_ttl_and_unsupported_backoff() {
+        let mut app = crate::app::sections::layout_tests::test_app();
+        let (tx, rx) = mpsc::channel();
+        app.org.detail_rx = Some(rx);
+        tx.send(("m1".into(), Ok(json!({"focus":{"untrusted_text":"first"}})))).unwrap();
+        app.org_tick();
+        assert!(app.org.detail_read_at["m1"].elapsed() < Duration::from_secs(60));
+        app.org.detail_read_at.insert("m1".into(), Instant::now() - DETAIL_TTL);
+        assert!(app.org.detail_read_at["m1"].elapsed() >= DETAIL_TTL, "cached detail becomes due after 60 seconds");
+        let (tx, rx) = mpsc::channel();
+        app.org.detail_rx = Some(rx);
+        tx.send(("m1".into(), Err(RpcFail { unsupported:true, message:"UnknownMethod".into() }))).unwrap();
+        app.org_tick();
+        assert_eq!(app.org.detail_support, Support::Off);
+        assert!(app.org.detail_retry_at.unwrap() > Instant::now() + ERROR_RETRY);
+        assert!(app.org.detail_rx.is_none());
+    }
+
+    #[test]
+    fn detail_chart_build_is_throttled_until_focus_change_or_ttl() {
+        let now = Instant::now();
+        let mut org = OrgState::default();
+        org.detail_focus = Some("member:m1".into());
+        org.detail_next_check = Some(now + DETAIL_TTL);
+        assert!(!org.detail_check_due(Some("member:m1"), now));
+        assert!(org.detail_check_due(Some("member:m2"), now));
+        assert!(org.detail_check_due(Some("member:m1"), now + DETAIL_TTL));
+        org.detail_retry_at = Some(now + OFF_RETRY);
+        assert!(!org.detail_check_due(Some("member:m2"), now + ERROR_RETRY));
+    }
+
+    #[test]
+    fn clearing_topic_discards_pending_and_late_results() {
+        let mut app = crate::app::sections::layout_tests::test_app();
+        app.orgchart.visible = true;
+        let (tx, rx) = mpsc::channel();
+        app.org.topic_rx = Some((app.org.topic_generation, rx));
+        app.org.topic_members.insert("old".into());
+        app.org_clear_topic();
+        assert!(tx.send(Ok(json!({"members":[{"member":"late"}]}))).is_err());
+        app.org_tick();
+        assert!(app.org.topic_members.is_empty() && app.org.topic_rx.is_none());
+    }
 
     #[test]
     fn session_identity_and_subtree_are_host_qualified_and_cycle_safe() {

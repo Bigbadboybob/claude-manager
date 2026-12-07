@@ -30,7 +30,28 @@
 use super::org_model::{Member, OrgSnapshot, Team};
 use super::orgchart::{ChartModel, ChartNode, ChartSession, NodeKind, OrgCard};
 use super::*;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+
+/// Text from S5 projections is explicitly marked untrusted. Treat both the
+/// current wrapper and older bare values as data, never terminal controls.
+fn projection_text(value: &Value) -> Option<String> {
+    fn collect(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(s) => {
+                let clean: String = s.chars().filter(|c| !c.is_control()).take(400).collect();
+                if !clean.is_empty() { out.push(clean); }
+            }
+            Value::Array(values) => for v in values.iter().take(10) { collect(v, out); },
+            Value::Object(map) => if let Some(v) = map.get("untrusted_text") { collect(v, out); },
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    collect(value, &mut parts);
+    let text: String = parts.join("; ").chars().take(400).collect();
+    (!text.is_empty()).then_some(text)
+}
 
 /// The Owner-level box for sessions with no path to a member that some
 /// session spawned (rare: the spawner leads nowhere either).
@@ -388,6 +409,12 @@ impl App {
             }
         }
         let mut m = m.prune();
+        for node in &mut m.nodes {
+            if let Some(card) = node.card.as_mut() {
+                card.topic_match = card.member_id.as_deref().is_some_and(|id| self.org.topic_members.contains(id))
+                    || (node.kind == NodeKind::Team && card.team_id.as_deref().and_then(|id| snap.team(id)).and_then(|team| team.lead_member_id.as_deref()).is_some_and(|id| self.org.topic_members.contains(id)));
+            }
+        }
         // Teams and members with reports stack their leaf reports, as do
         // other boxes (Owner, Unassigned) with a wide fan-out of leaves.
         for i in 0..m.nodes.len() {
@@ -749,10 +776,13 @@ impl App {
     pub(super) fn org_card_info(&self, node: &ChartNode, card: &OrgCard, width: usize) -> Vec<Line<'static>> {
         let Some(snap) = self.org_live() else { return Vec::new() };
         let label = |s: &str| Span::styled(format!("{s:<9}"), Style::default().fg(theme::DIM));
-        let text = |s: String| Span::styled(crate::planning::truncate_with_ellipsis(&s, width.saturating_sub(9)), Style::default().fg(theme::TEXT));
+        let text = |s: String| {
+            let safe = projection_text(&Value::String(s)).unwrap_or_default();
+            Span::styled(crate::planning::truncate_with_ellipsis(&safe, width.saturating_sub(9)), Style::default().fg(theme::TEXT))
+        };
         let mut lines = Vec::new();
         if let Some(t) = card.team_id.as_deref().and_then(|t| snap.team(t)).filter(|_| node.kind == NodeKind::Team) {
-            lines.push(Line::styled(t.name.clone(), Style::default().fg(theme::HEADER).add_modifier(Modifier::BOLD)));
+            lines.push(Line::styled(projection_text(&Value::String(t.name.clone())).unwrap_or_default(), Style::default().fg(theme::HEADER).add_modifier(Modifier::BOLD)));
             lines.push(Line::from(vec![label("kind"), text(format!("{} \u{00b7} {}", t.kind, if t.status.is_empty() { "active" } else { &t.status }))]));
             let lead = t.lead_member_id.as_deref().map_or_else(|| "none".to_owned(), |l| snap.handle(l));
             lines.push(Line::from(vec![label("lead"), text(lead)]));
@@ -773,7 +803,7 @@ impl App {
             lines.push(Line::from(""));
         }
         let Some(x) = card.member_id.as_deref().and_then(|id| snap.member(id)) else { return lines };
-        lines.push(Line::styled(member_line(x), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)));
+        lines.push(Line::styled(projection_text(&Value::String(member_line(x))).unwrap_or_default(), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)));
         lines.push(Line::from(vec![label("member"), text(format!("{} \u{00b7} {}", x.kind, if x.status.is_empty() { "active" } else { &x.status }))]));
         let team = x.primary_team_id.as_deref().map_or_else(|| "none".to_owned(), |t| snap.team(t).map_or_else(|| t.to_owned(), |t| t.name.clone()));
         lines.push(Line::from(vec![label("team"), text(team)]));
@@ -788,10 +818,40 @@ impl App {
         if x.vacant() {
             lines.push(Line::from(vec![label("vacant"), text(self.vacant_line(snap, x))]));
         }
-        if let Some(md) = x.mandate.as_deref().filter(|s| !s.is_empty()) {
-            lines.push(Line::from(vec![label("mandate"), text(md.to_owned())]));
+        let detail = self.org.member_details.get(&x.id);
+        let detail_string = |key: &str| detail.and_then(|v| v.get(key)).and_then(projection_text);
+        let mandate = detail.and_then(|v| v.get("member")).and_then(|v| v.get("mandate")).and_then(projection_text)
+            .or_else(|| x.mandate.as_ref().and_then(|s| projection_text(&Value::String(s.clone()))));
+        if let Some(md) = mandate {
+            let stale = detail.and_then(|v| v.get("mandate_stale")).and_then(Value::as_bool).unwrap_or(x.mandate_stale);
+            let suffix = if stale { " (stale)" } else { "" };
+            lines.push(Line::from(vec![label("mandate"), text(format!("{md}{suffix}"))]));
         }
-        lines.push(Line::from(vec![label("focus"), text(x.focus_text().unwrap_or("—").to_owned())]));
+        let focus = detail_string("focus")
+            .or_else(|| detail_string("focus_pinned"))
+            .or_else(|| detail_string("focus_note"))
+            .or_else(|| x.focus_text().and_then(|s| projection_text(&Value::String(s.to_owned()))))
+            .unwrap_or_else(|| "—".into());
+        lines.push(Line::from(vec![label("focus"), text(focus)]));
+        let fact_text = |v: &Value| {
+            ["title", "job", "gate", "name", "text"].iter()
+                .filter_map(|key| v.get(key).and_then(projection_text))
+                .collect::<Vec<_>>().join(" · ")
+        };
+        // The compact snapshot keeps old-daemon compatibility. When F6 has
+        // fetched the Owner-visible org.member detail, prefer its four facts
+        // while preserving snapshot fields that older APIs already provide.
+        for (label_name, key, fallback) in [
+            ("worked on", "worked_on", &x.worked_on),
+            ("reviewed", "reviewed", &x.reviewed),
+            ("owns now", "owns_now", &x.owns_now),
+            ("may decide", "may_decide", &x.may_decide),
+        ] {
+            let values = detail.and_then(|v| v.get(key)).and_then(Value::as_array).filter(|v| !v.is_empty()).unwrap_or(fallback);
+            if !values.is_empty() {
+                lines.push(Line::from(vec![label(label_name), text(values.iter().map(fact_text).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; "))]));
+            }
+        }
         let uids: Vec<&str> = node.sessions.iter().map(|s| s.uid.as_str()).chain(card.folded.iter().filter_map(|&(wi, si)| self.workspaces.get(wi)?.sessions.get(si).map(|t| t.uid.as_str()))).collect();
         let held = self.orgchart.boards.held_by_member(&x.id, &uids);
         lines.push(Line::styled(format!("Current items ({})", held.len()), Style::default().fg(theme::HEADER)));
@@ -803,7 +863,7 @@ impl App {
                 Span::styled(format!("{mark} "), mark_style),
                 Span::styled(format!("{} #{} ", h.board, h.item["n"]), Style::default().fg(theme::MUTED)),
                 Span::styled(format!("{badge} "), badge_style),
-                Span::styled(crate::planning::truncate_with_ellipsis(h.item["title"].as_str().unwrap_or(""), width.saturating_sub(20)), Style::default().fg(theme::TEXT)),
+                Span::styled(crate::planning::truncate_with_ellipsis(&projection_text(&h.item["title"]).unwrap_or_default(), width.saturating_sub(20)), Style::default().fg(theme::TEXT)),
             ]));
         }
         lines.push(Line::from(""));
@@ -1138,14 +1198,58 @@ mod tests {
         app.cursor = Cursor::Session(1, 0); // orgchart
         app.handle_event(&key(KeyCode::F(6)));
         app.orgchart.boards.items.insert("swarm".into(), vec![json!({"n": 15, "status": "active", "title": "Org model TUI", "holders": [{"session_uid": "ts-20-0"}]})]);
+        // This mirrors org_db._detail + org_profiles.projection/evidence_row:
+        // authored strings and lists are wrapped in untrusted_text.
+        app.org.member_details.insert("m2".into(), json!({
+            "member": {"id":"m2", "mandate":"new detail mandate", "focus":{"untrusted_text":["workspace filter"]}},
+            "worked_on": [{"kind":"item_event", "title": {"untrusted_text":"workspace filter\u{1b}[31m"}}],
+            "reviewed": [{"kind":"review", "title": {"untrusted_text":"F6 pane"}}],
+            "owns_now": [{"type":"item", "title": {"untrusted_text":"org model TUI"}, "job":{"untrusted_text":"ship it"}}],
+            "may_decide": [{"type":"gate_grant", "gate": {"untrusted_text":"release"}}],
+            "mandate_stale": true,
+            "focus": {"untrusted_text":["workspace filter", "review"]}
+        }));
         let m = app.org_model(false);
         let text: Vec<String> = app.orgchart_info_lines(&m, app.orgchart_focus(&m), 70).iter().map(|l| l.to_string()).collect();
         let joined = text.join("\n");
-        for want in ["orgchart \u{00b7} orgchart title", "team     Swarm", "manager  ep", "guest in Items", "mandate  orgchart mandate", "focus    org model TUI", "Current items (1)", "swarm #15", "engine"] {
+        for want in ["orgchart \u{00b7} orgchart title", "team     Swarm", "manager  ep", "guest in Items", "mandate  new detail mandate (stale)", "focus    workspace filter", "worked on", "workspace filter", "reviewed", "F6 pane", "owns now", "org model TUI", "ship it", "may decide", "release", "Current items (1)", "swarm #15", "engine"] {
             assert!(joined.contains(want), "missing {want:?}:\n{joined}");
         }
         // The session's own items aren't listed a second time.
         assert!(!joined.contains("Board items"), "{joined}");
+        assert!(!joined.contains('\u{1b}'), "control characters must not reach the terminal");
+    }
+
+    #[test]
+    fn who_results_highlight_matching_member_cards() {
+        let mut app = team_app();
+        app.org.topic_members.insert("m2".into());
+        let chart = app.org_model(false);
+        assert!(node(&chart, "member:m2").card.as_ref().is_some_and(|card| card.topic_match));
+        assert!(!node(&chart, "member:m4").card.as_ref().is_some_and(|card| card.topic_match));
+        app.org.topic_members.clear();
+        app.org.topic_members.insert("m1".into());
+        let chart = app.org_model(false);
+        assert!(node(&chart, "team:t1").card.as_ref().unwrap().topic_match);
+        assert!(!node(&chart, "member:m2").card.as_ref().unwrap().topic_match);
+    }
+
+    #[test]
+    fn projection_text_handles_wrapped_lists_and_bounds_hostile_text() {
+        assert_eq!(projection_text(&json!({"untrusted_text":["first\u{1b}X", "second\nline"]})).as_deref(), Some("firstX; secondline"));
+        assert_eq!(projection_text(&json!({"untrusted_text":"a".repeat(900)})).unwrap().chars().count(), 400);
+    }
+
+    #[test]
+    fn closing_chart_clears_topic_and_drops_inflight_search() {
+        let mut app = team_app();
+        app.handle_event(&key(KeyCode::F(6)));
+        app.org.topic_members.insert("m2".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.org.topic_rx = Some((0, rx));
+        app.handle_event(&key(KeyCode::Esc));
+        assert!(!app.orgchart.visible && app.org.topic_members.is_empty() && app.org.topic_rx.is_none());
+        assert!(tx.send(Ok(json!({"members":[{"member":"m2"}]}))).is_err());
     }
 
     #[test]

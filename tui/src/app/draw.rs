@@ -1879,7 +1879,7 @@ impl App {
             SidebarView::Task | SidebarView::Team => " Workspaces ",
         };
         let view_label = if let Some(filter) = self.sidebar_filter.as_deref() {
-            format!("{} · /{} ", view_label.trim(), filter)
+            format!("{} · /{}{} ", view_label.trim(), filter, if self.sidebar_filter_stale() { " · stale" } else { "" })
         } else {
             view_label.to_string()
         };
@@ -2039,13 +2039,15 @@ impl App {
             t
         };
         // Leader marks: the lead of each task with subtasks, by level.
-        let marks = tree.as_ref().map_or_else(HashMap::new, |t| self.leader_marks(&t.org));
+        // Leadership marks come from host-qualified org facts only. A task
+        // tree without a live org snapshot has no marks.
+        let marks: HashMap<String, &'static str> = HashMap::new();
         let org_marks = tree.as_ref().map(|t| &t.org_marks);
         let org_rows: HashSet<_> = tree.as_ref().into_iter().flat_map(|t| t.session_members.keys().copied()).collect();
         // Owner-led tasks (pinned, or standing in for a division root): their
         // workspace header carries the level's leader mark with Owner's ♔
         // beside it.
-        let owner_led = if tree.is_some() { self.owner_leads() } else { HashMap::new() };
+        let owner_led: HashMap<String, bool> = HashMap::new();
         let owner_mark = |task_id: &str| -> Option<Vec<Span<'static>>> {
             owner_led.get(task_id)?;
             let level = tree.as_ref().map_or(1, |t| t.org.level(task_id));
@@ -2062,6 +2064,7 @@ impl App {
         let section_backgrounds = self.sidebar_section_backgrounds(&visual, &section_of,
             tree.as_ref().map_or(&empty_sections, |t| &t.row_sections),
             tree.as_ref().map_or(&empty_boxed, |t| &t.boxed_rows));
+        let filter_query = self.sidebar_filter.as_ref().filter(|_| self.sidebar_filter_dim).map(|q| q.to_lowercase());
         for (row_index, (vi, background)) in visual.iter().zip(section_backgrounds).enumerate() {
             let first_item = items.len();
             match vi {
@@ -2166,7 +2169,14 @@ impl App {
                                 .find_map(|t| self.task_colors.get(t.as_str()).map(String::as_str))
                         })
                         .and_then(theme::user_color);
-                    let base_style = if is_selected {
+                    let filter_dim = self.sidebar_filter_dim
+                        && self.sidebar_filter.is_some()
+                        && matches!(self.sidebar_view, SidebarView::Task | SidebarView::Team)
+                        && !self.visual_item_matches(vi, filter_query.as_deref().unwrap_or(""));
+                    let base_style = if filter_dim {
+                        let style = Style::default().fg(theme::DIM);
+                        if is_selected { style.add_modifier(Modifier::BOLD) } else { style }
+                    } else if is_selected {
                         Style::default()
                             .fg(theme::TEXT)
                             .add_modifier(Modifier::BOLD)
@@ -2396,7 +2406,14 @@ impl App {
                         .as_deref()
                         .or(ws.color.as_deref())
                         .and_then(theme::user_color);
-                    let base_style = if is_selected {
+                    let filter_dim = self.sidebar_filter_dim
+                        && self.sidebar_filter.is_some()
+                        && matches!(self.sidebar_view, SidebarView::Task | SidebarView::Team)
+                        && !self.visual_item_matches(vi, filter_query.as_deref().unwrap_or(""));
+                    let base_style = if filter_dim {
+                        let style = Style::default().fg(theme::DIM);
+                        if is_selected { style.add_modifier(Modifier::BOLD) } else { style }
+                    } else if is_selected {
                         Style::default()
                             .fg(theme::TEXT)
                             .add_modifier(Modifier::BOLD)
@@ -2512,7 +2529,10 @@ impl App {
                     let name = division.as_ref().map_or_else(|| "division".to_string(), |d| d.name.clone());
                     let name = crate::planning::truncate_with_ellipsis(&name, max_name);
                     let accent = division.as_ref().and_then(|d| d.color.as_deref()).and_then(theme::user_color);
-                    let base_style = if is_selected {
+                    let filter_dim = filter_query.as_deref().is_some_and(|q| !self.visual_item_matches(vi, q));
+                    let base_style = if filter_dim {
+                        Style::default().fg(theme::DIM).add_modifier(Modifier::BOLD)
+                    } else if is_selected {
                         Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(accent.unwrap_or(theme::HEADER)).add_modifier(Modifier::BOLD)
@@ -2554,7 +2574,10 @@ impl App {
                         .saturating_sub(tail.chars().count());
                     let name = crate::planning::truncate_with_ellipsis(&sec.name, max_name);
                     let accent = sec.color.as_deref().and_then(theme::user_color);
-                    let base_style = if is_selected {
+                    let filter_dim = filter_query.as_deref().is_some_and(|q| !self.visual_item_matches(vi, q));
+                    let base_style = if filter_dim {
+                        Style::default().fg(theme::DIM).add_modifier(Modifier::BOLD)
+                    } else if is_selected {
                         Style::default()
                             .fg(theme::TEXT)
                             .add_modifier(Modifier::BOLD)
@@ -2594,6 +2617,7 @@ impl App {
                     items.push(ListItem::new(Line::from(Span::styled(line, Style::default().fg(theme::HEADER).add_modifier(Modifier::BOLD)))));
                 }
                 VisualItem::OrgHeader { key, depth } => {
+                    let dimmed = filter_query.as_deref().is_some_and(|q| !self.visual_item_matches(vi, q));
                     if let Some((t, label)) = tree.as_ref().and_then(|t| t.org_labels.get(key).map(|label| (t, label))) {
                         let glyph = if key.starts_with("sidebar:team:") {
                             if self.folded_org.contains(key) { "▸ ◆ " } else { "▾ ◆ " }
@@ -2605,6 +2629,7 @@ impl App {
                             spans.insert(0, Span::styled("│ ", Style::default().fg(theme::HEADER)));
                             spans.push(Span::styled(" │", Style::default().fg(theme::HEADER)));
                         }
+                        if dimmed { for span in &mut spans { span.style = span.style.fg(theme::DIM); } }
                         let mut lines = vec![Line::from(spans)];
                         if t.boxed_last.contains(vi) { lines.push(Line::from(Span::styled(continuous_team_box_footer(), Style::default().fg(theme::HEADER)))); }
                         let style = if matches!(&self.cursor, Cursor::Org(selected) if selected == key) {
@@ -2612,7 +2637,9 @@ impl App {
                         } else { Style::default() };
                         items.push(ListItem::new(lines).style(style));
                     } else {
-                        items.push(ListItem::new(self.org_header_line(key, *depth, inner.width as usize)));
+                        let mut line = self.org_header_line(key, *depth, inner.width as usize);
+                        if dimmed { line.style = line.style.fg(theme::DIM); for span in &mut line.spans { span.style = span.style.fg(theme::DIM); } }
+                        items.push(ListItem::new(line));
                     }
                 }
                 VisualItem::BacktestHeader

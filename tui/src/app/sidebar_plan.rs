@@ -781,6 +781,23 @@ mod tests {
         a
     }
 
+    #[test]
+    fn folded_workspace_team_header_matches_a_members_held_item() {
+        let mut a = fill();
+        a.org.filter_items.insert("swarm".into(), vec![json!({"n":7,"title":"Parser", "holders":[{"pid":"agent:d1:ep", "daemon_id":"d1", "session_uid":"ep"}]})]);
+        a.sidebar_filter = Some("Parser".into());
+        a.sidebar_filter_dim = true;
+        let header = a.visual_items().into_iter().find(|row| matches!(row, VisualItem::OrgHeader { key, .. } if key.starts_with("sidebar:team:"))).expect("workspace team header");
+        let VisualItem::OrgHeader { key, .. } = &header else { unreachable!() };
+        a.folded_org.insert(key.clone());
+        assert!(a.visual_item_matches(&header, "parser"));
+        assert!(a.visual_items().contains(&header), "folded header remains visible");
+        let buffer = sidebar_buffer(&mut a, 20);
+        let y = (0..buffer.area.height).find(|&y| (0..buffer.area.width).map(|x| buffer[(x,y)].symbol()).collect::<String>().contains("Execution Pipeline")).unwrap();
+        let x = (0..buffer.area.width).find(|&x| buffer[(x,y)].symbol() == "E").unwrap();
+        assert_ne!(buffer[(x,y)].fg, theme::DIM);
+    }
+
     fn neural() -> App {
         let mut a = app(&[
             "Neural-Exchange-Perf",

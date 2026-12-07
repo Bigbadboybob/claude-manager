@@ -340,13 +340,13 @@ impl App {
     #[cfg(test)]
     pub(super) fn task_tree(&self) -> TaskTree {
         // While filtering, folds are ignored so a match is never hidden.
-        self.task_tree_shared_with(self.sidebar_filter.is_none()).as_ref().clone()
+        self.task_tree_shared_with(self.sidebar_filter.is_none() || self.sidebar_filter_dim).as_ref().clone()
     }
 
     /// Shared tree model for rendering. The draw path only needs immutable
     /// access, so avoid cloning all row metadata on every frame.
     pub(super) fn task_tree_shared(&self) -> std::rc::Rc<TaskTree> {
-        self.task_tree_shared_with(self.sidebar_filter.is_none())
+        self.task_tree_shared_with(self.sidebar_filter.is_none() || self.sidebar_filter_dim)
     }
     /// Hash the inputs read by the forest/emitter. This keeps the cache
     /// correct across manifest refreshes and fold changes without requiring
@@ -570,10 +570,14 @@ impl App {
             return false;
         }
         let mut changed = false;
-        // Filtering ignores folds, so a filter that hides the row is the
-        // reason: drop it.
-        if self.sidebar_filter.is_some() {
+        // A dim filter never hides a row. A hide filter is dropped only when
+        // it excludes this row; a fold alone must not discard either filter.
+        let filter_hides_row = self.sidebar_filter.is_some() && !self.sidebar_filter_dim
+            && !self.filter_visual_items(vec![row.clone()]).contains(&row);
+        if filter_hides_row {
             self.sidebar_filter = None;
+            self.sidebar_filter_dim = false;
+            self.sidebar_filter_tick();
             changed = true;
             if shown(self) {
                 self.needs_redraw = true;
@@ -744,6 +748,7 @@ impl App {
             // A filtered-out header cannot hold the selection after collapse.
             if self.sidebar_filter.is_some() && self.sidebar_cursor_index(&self.visual_items()).is_none() {
                 self.sidebar_filter = None;
+                self.sidebar_filter_dim = false;
             }
             self.note_session_focus_change(previous_session);
         } else {
@@ -1213,7 +1218,7 @@ mod task_command_tests {
             ("ts-16-0".to_string(), "\u{2727}"), // tz: y
         ]);
         assert_eq!(marks, expected, "leaves (tr2, to, ty, tl) carry none");
-        assert_eq!(chart_marks(&app), expected, "the org chart agrees");
+        assert!(chart_marks(&app).is_empty(), "task ancestry does not create displayed org marks");
     }
 
     #[test]
@@ -1225,7 +1230,8 @@ mod task_command_tests {
             app
         };
         let mut app = base();
-        assert_eq!(sidebar_marks(&mut app).get("ts-12-0"), Some(&"\u{2606}"));
+        assert!(sidebar_marks(&mut app).is_empty());
+        assert!(chart_marks(&app).is_empty());
 
         // Sessionless: g's workspace stays, its session is gone.
         let mut app = base();
@@ -1254,8 +1260,7 @@ mod task_command_tests {
             let sidebar = sidebar_marks(app);
             assert!(!sidebar.contains_key("ts-12-0"), "{case}: no mark on tc's lead");
             assert_eq!(chart_marks(app), sidebar, "{case}: the chart agrees");
-            // tr still has live reports (o's to): its mark stays.
-            assert_eq!(sidebar.get("ts-10-0"), Some(&"\u{2605}"), "{case}");
+            assert!(sidebar.is_empty(), "{case}: no task-derived marks");
         }
 
         // tr's lead exits: the mark moves to its next live agent, in both
@@ -1264,7 +1269,7 @@ mod task_command_tests {
         session(&mut app, 0, "tr", "ts-30-0", "claude");
         app.workspaces[0].sessions[0].session.exited = true; // ts-10-0
         let sidebar = sidebar_marks(&mut app);
-        assert_eq!(sidebar.get("ts-30-0"), Some(&"\u{2605}"));
+        assert!(sidebar.is_empty());
         assert!(!sidebar.contains_key("ts-10-0"));
         assert_eq!(chart_marks(&app), sidebar);
         let last = app.workspaces[0].sessions.len() - 1;
@@ -1415,8 +1420,8 @@ mod task_command_tests {
         let rows: Vec<String> = (0..30u16).map(|y| (0..40u16).map(|x| buffer[(x, y)].symbol().to_string()).collect()).collect();
         let joined = rows.join("\n");
         assert!(!joined.contains("Trader"), "legacy division headings do not place workspace rows: {joined}");
-        assert!(rows.iter().any(|r| r.contains("\u{2605}\u{2654} \u{25c6} r")), "r, tr's workspace (level 1, coordinator ◆): {joined}");
-        assert!(rows.iter().any(|r| r.contains("\u{2606}\u{2654} c")), "c, tc's workspace (level 2): {joined}");
+        assert!(!rows.iter().any(|r| r.contains("\u{2605}\u{2654} \u{25c6} r")), "task-derived Owner mark: {joined}");
+        assert!(!rows.iter().any(|r| r.contains("\u{2606}\u{2654} c")), "task-derived Owner mark: {joined}");
         assert!(!rows.iter().any(|r| r.contains("\u{2654} l")), "tl is led by its session: {joined}");
     }
 
