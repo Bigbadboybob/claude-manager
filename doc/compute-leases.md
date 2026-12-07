@@ -191,8 +191,9 @@ and jd since 2026-12-07; regen2b at its next start). Operator setup is in
 [compute-unit-lease-phase1_5-deploy.md](compute-unit-lease-phase1_5-deploy.md).
 
 1. Hold a normal lease (`compute_request`).
-2. Put the job script and the spec **directly in the lease workdir**, not in a
-   subdirectory. The script is executed directly, so it needs a shebang such as
+2. Put the spec **directly in the lease workdir**, not in a subdirectory. The
+   job script and any `stage` sources may sit anywhere inside the workdir. The
+   script is executed directly, so it needs a shebang such as
    `#!/usr/bin/python3`; without one, systemd reports exit status 203.
 3. Write the spec. Output paths live under `/var/lib/cm-lease-outputs/`, and
    each `mkdirs` entry is one new directory directly under that root (its parent
