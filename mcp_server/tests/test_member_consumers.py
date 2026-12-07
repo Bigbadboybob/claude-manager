@@ -446,6 +446,28 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await conn.fetchval("SELECT occupancy_generation FROM members WHERE id='mem_subject'"), 1)
             self.assertEqual(await conn.fetchval('SELECT pid FROM item_holders WHERE item_id=$1', self.iid), actor()['pid'])
             self.assertIsNone(await conn.fetchval('SELECT superseded_by FROM item_pushes WHERE id=$1', self.push_id))
+        await self.claim()
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT pid FROM item_holders WHERE item_id=$1', self.iid), actor('next', 'd2')['pid'])
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM item_pushes WHERE board_id=$1', self.bid), 2)
+
+    async def test_two_hosts_racing_a_fill_move_consumers_only_to_the_winner(self):
+        await self.seed()
+        first = await self.session('first', 'd1')
+        second = await self.session('second', 'd2')
+        async def submit(who):
+            return await self.http.post('/org/occupancy/claim', json={'actor': OWNER, 'member': 'subject',
+                'daemon_id': who['daemon_id'], 'session_uid': who['session_uid'], 'workspace_id': 'ws',
+                'expected_generation': 1, 'replace': True, 'reason': 'racing replacement',
+                'request_id': f"race:{who['pid']}"})
+        results = await asyncio.gather(submit(first), submit(second))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 409])
+        winner = next(r.json() for r in results if r.status_code == 200)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT pid FROM item_holders WHERE item_id=$1', self.iid), winner['pid'])
+            route = await conn.fetchval('SELECT superseded_by FROM item_pushes WHERE id=$1', self.push_id)
+            self.assertEqual(await conn.fetchval('SELECT pid FROM item_pushes WHERE id=$1', route), winner['pid'])
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM item_pushes WHERE board_id=$1', self.bid), 2)
 
     async def test_daemon_rollback_withdraws_capability_before_new_inheritance(self):
         await self.seed()
