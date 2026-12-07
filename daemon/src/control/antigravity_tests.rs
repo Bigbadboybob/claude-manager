@@ -587,6 +587,33 @@ fn antigravity_hook_turn_edges_use_authenticated_bound_conversation() {
 }
 
 #[test]
+fn antigravity_authenticated_stop_clears_osc_overflow() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let uid = fixture.launch("overflow");
+        let id = fixture.id(&uid, "current-id");
+        let mut report = agy_report(&uid, fixture.worktree.path(), &id);
+        report["event"] = json!("PreInvocation");
+        assert_eq!(fixture.report(&uid, &report)["ok"], true);
+        let fanout = fixture.state.lock().unwrap().sessions[&uid].fanout.clone();
+        for _ in 0..129 { fanout.push(b"\x1b]7501;state=working:app=antigravity\x07"); }
+        {
+            let state = fixture.state.lock().unwrap();
+            let current = crate::agent_state::current(&state.sessions[&uid]);
+            assert_ne!(current.state, crate::agent_state::State::Unknown);
+            assert!(state.sessions[&uid].agent_state.lock().unwrap().inputs.agy_osc_overflow);
+        }
+        report["event"] = json!("Stop");
+        report["payload"]["fullyIdle"] = json!(true);
+        assert_eq!(fixture.report(&uid, &report)["ok"], true);
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(crate::agent_state::current(&state.sessions[&uid]).state, crate::agent_state::State::Idle);
+        assert!(!state.sessions[&uid].agent_state.lock().unwrap().inputs.agy_osc_overflow);
+    });
+}
+
+#[test]
 fn antigravity_interrupt_is_bound_and_idempotent_without_stop_hook() {
     with_temp_home(|| {
         let fixture = agy_fixture();
@@ -709,7 +736,7 @@ fn antigravity_revive_preserves_conversation_and_rejects_missing_or_wrong_proven
         std::fs::remove_file(&path).unwrap();
         assert!(revive_session(&fixture.state, &json!({"uid":uid})).unwrap_err().1.contains("transcript is missing"));
         assert!(!fixture.state.lock().unwrap().sessions.contains_key(&uid));
-        std::fs::write(&path, "").unwrap();
+        std::fs::write(&path, "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-07T00:00:00Z\",\"content\":\"<USER_REQUEST>hello</USER_REQUEST>\"}\n").unwrap();
         let db = crate::antigravity::app_data().unwrap().join("conversations").join(format!("{id}.db"));
         std::fs::remove_file(&db).unwrap();
         assert!(revive_session(&fixture.state, &json!({"uid":uid})).unwrap_err().1.contains("database is missing"));

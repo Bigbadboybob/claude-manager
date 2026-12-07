@@ -80,7 +80,7 @@ function launch(program,args,env,log){
   launch(process.execPath,[path.join(repo,'scripts/antigravity/fake-model.cjs')],base,'fake-model.log');
   const port=await until(()=>{try{return fs.readFileSync(path.join(evidence,'model-port'),'utf8');}catch{return false;}},'fake-model port');
   const config=path.join(home,'.cm/daemon.toml');
-  const configText=enabled=>`api_url = ""\napi_token = ""\nmcp_server_path = ${JSON.stringify(path.join(repo,'mcp_server/server.py'))}\nmcp_proxy = false\n[scheduler]\nenabled = false\n[antigravity]\nenabled = ${enabled}\nbinary = ${JSON.stringify(process.env.CM_AGY_BINARY)}\n`;
+  const configText=enabled=>`api_url = ""\napi_token = ""\nmcp_server_path = ${JSON.stringify(process.env.CM_AGY_MCP_SERVER||path.join(repo,'mcp_server/server.py'))}\nmcp_proxy = false\n[scheduler]\nenabled = false\n[antigravity]\nenabled = ${enabled}\nbinary = ${JSON.stringify(process.env.CM_AGY_BINARY)}\n`;
   fs.writeFileSync(config,configText(false));
   const daemonEnv={...base,
     GEMINI_API_KEY:'fake-offline-key',GOOGLE_GEMINI_BASE_URL:'http://127.0.0.1:'+port,
@@ -284,7 +284,25 @@ asyncio.run(main())`;
       monitor_ids:watchers,before:before.map(({row,identity,start,state})=>({uid:row.session_uid,conversation:row.transcript_id,pid:identity.pid,incarnation:identity.incarnation,start_ticks:start,agent_state:state})),
       after:[],events:[],timestamps:{}};
     const writeBoundary=()=>fs.writeFileSync(path.join(evidence,'delivery-boundary.json'),JSON.stringify(boundary,null,2));
-    let note=null, queueHold=null, queuedPath=null, uncertainPath=null, queuedMarker=null, uncertainMarker=null;
+    let note=null, queueHold=null, queuedPath=null, uncertainPath=null, queuedMarker=null, uncertainMarker=null, nativePath=null, nativeProcess=null;
+    if(deliveryCase==='native'){
+      assert.ok(process.env.CM_AGY_MCP_SERVER, 'native boundary requires the isolated instrumented MCP overlay');
+      const row=rows[0], id='split-native-inflight', marker='[cm-native-boundary]';
+      const publish='import sys; from mcp_server.notifications import Queue; Queue(sys.argv[1]).publish(sys.argv[2], "test", sys.argv[3], sys.argv[4])';
+      execFileSync('python3',['-c',publish,row.session_uid,id,marker+' wake',marker],{env:base,cwd:repo});
+      nativePath=path.join(home,'.cm/notifications',hash(row.session_uid),hash(id)+'.json');
+      await until(()=>fs.existsSync(path.join(evidence,'native-route-held')),'native route held',45);
+      const event=JSON.parse(fs.readFileSync(nativePath));
+      const pid=Number(fs.readFileSync(path.join(evidence,'native-agentapi-pid'),'utf8'));
+      const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8').split(') ').slice(1).join(') ').split(' ');
+      nativeProcess={pid,start_ticks:stat[19]};
+      const beforeOccurrences=fs.readFileSync(row.transcript_path,'utf8').split(marker).length-1;
+      check('native wake held after authenticated route lookup',()=>{
+        assert.equal(event.status,'submitting');assert.equal(event.binding.conversation_id,row.transcript_id);
+        assert.ok(['T','t'].includes(stat[0]));assert.ok(beforeOccurrences<=1);
+      });
+      boundary.events.push({phase:'native-after-route',event,process:nativeProcess,before_occurrences:beforeOccurrences});writeBoundary();
+    }
     if(deliveryCase==='queued'||deliveryCase==='mid'){
       const row=rows[0], dir=path.join(home,'.cm/notifications',hash(row.session_uid));
       queueHold=path.join(dir,'hold'); fs.writeFileSync(queueHold,JSON.stringify({until:Date.now()/1000+180}));
@@ -329,6 +347,26 @@ q.change(sys.argv[5],{"pending"},status="uncertain",binding=prior["binding"],err
       assert.equal(daemon.pid,holderPid);assert.ok(fs.existsSync('/proc/'+holderPid));
       assert.notEqual(next.brain_pid,oldBrain);
     });
+    if(nativePath){
+      boundary.new_brain_pid=next.brain_pid;boundary.new_epoch=next.holder_epoch;
+      const stat=fs.readFileSync('/proc/'+nativeProcess.pid+'/stat','utf8').split(') ').slice(1).join(') ').split(' ');
+      check('same stopped agentapi helper spans the brain restart',()=>{
+        assert.equal(stat[19],nativeProcess.start_ticks);assert.ok(['T','t'].includes(stat[0]));
+      });
+      fs.writeFileSync(path.join(evidence,'native-release'),'continue');
+      const event=await until(()=>{try{const e=JSON.parse(fs.readFileSync(nativePath));return e.status==='uncertain'&&e;}catch{return false;}},'ambiguous native wake retained',80);
+      await until(()=>fs.existsSync(path.join(evidence,'native-agentapi-accepted')),'agentapi succeeded before lost acknowledgement',30);
+      const marker='[cm-native-boundary]';
+      await until(()=>fs.readFileSync(rows[0].transcript_path,'utf8').includes(marker),'native boundary marker in transcript',60);
+      await wait(3000);
+      const settled=JSON.parse(fs.readFileSync(nativePath));
+      const occurrences=fs.readFileSync(rows[0].transcript_path,'utf8').split(marker).length-1;
+      const calls=fs.readFileSync(path.join(evidence,'native-calls'),'utf8').trim().split('\n').length;
+      check('ambiguous native wake stays uncertain with no replay across restart',()=>{
+        assert.equal(settled.status,'uncertain');assert.equal(calls,1);assert.equal(occurrences,1);
+      });
+      boundary.events.push({phase:'native-settled',event,settled,calls,occurrences});writeBoundary();
+    }
     if(note){
       boundary.timestamps.new_brain=Date.now();boundary.new_brain_pid=next.brain_pid;boundary.new_epoch=next.holder_epoch;
       boundary.events.push({phase:'after-deploy',held:JSON.parse(fs.readFileSync(queuedPath)),uncertain:JSON.parse(fs.readFileSync(uncertainPath))});
@@ -357,7 +395,7 @@ q.change(sys.argv[5],{"pending"},status="uncertain",binding=prior["binding"],err
         assert.equal(current.pid,identity.pid);assert.equal(current.incarnation,identity.incarnation);assert.equal(stat[19],start);
         assert.equal(found.transcript_id,row.transcript_id);assert.equal(found.workspace_id,row.workspace_id);assert.equal(found.worktree_path,work);
         assert.equal(found.agent_state.state,'idle');assert.equal(found.agent_state.source,state.source);
-        if(note)assert.ok(found.agent_state.turn_seq>=state.turn_seq);
+        if(note||nativePath)assert.ok(found.agent_state.turn_seq>=state.turn_seq);
         else assert.equal(found.agent_state.turn_seq,state.turn_seq);
       });
       const id='after-split-'+row.session_uid, marker='[cm-after-split '+row.session_uid+']';

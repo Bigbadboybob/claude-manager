@@ -275,6 +275,9 @@ pub(super) fn agent_report(
         "Stop" if payload.fully_idle.is_some() => Some(crate::agent_state::HookEvent::Stop),
         _ => None,
     };
+    // Re-establish sync only after this hook has passed all binding and
+    // process-provenance checks above. Synthetic OSC edges cannot clear it.
+    if matches!(event, "PreInvocation" | "Stop") { cell.clear_agy_osc_overflow(); }
     let background = if event == "Stop" {
         payload.fully_idle.map(|idle| {
             let now = crate::agent_state::unix_now();

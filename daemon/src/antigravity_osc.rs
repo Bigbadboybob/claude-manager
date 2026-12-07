@@ -46,6 +46,14 @@ impl Tracker {
         self.events.push_back(Event { state: state.into(), kind, message, at: crate::agent_state::unix_now() });
     }
     pub fn take(&mut self) -> (bool, Vec<Event>) { (std::mem::take(&mut self.overflowed), self.events.drain(..).collect()) }
+    /// A restart must not adopt a lost-sync latch or its incomplete suffix.
+    pub fn reset_restart_overflow(&mut self) {
+        if self.overflowed {
+            self.overflowed = false;
+            self.events.clear();
+            self.scan = Scan::Ground;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -60,6 +68,21 @@ mod tests {
         restored.feed(b"le:app=antigravity\x07");
         let (_, events) = restored.take();
         assert_eq!(events.iter().map(|e| e.state.as_str()).collect::<Vec<_>>(), ["working", "idle"]);
+    }
+    #[test]
+    fn restart_discards_overflow_and_incomplete_suffix() {
+        let mut tracker = Tracker::default();
+        for _ in 0..129 { tracker.feed(b"\x1b]7501;state=working:app=antigravity\x07"); }
+        tracker.feed(b"\x1b]7501;state=id");
+        tracker.reset_restart_overflow();
+        let bytes = serde_json::to_vec(&tracker).unwrap();
+        let mut restored: Tracker = serde_json::from_slice(&bytes).unwrap();
+        restored.feed(b"le:app=antigravity\x07");
+        let (overflow, events) = restored.take();
+        assert!(!overflow);
+        assert!(events.is_empty());
+        restored.feed(b"\x1b]7501;state=idle:app=antigravity\x07");
+        assert_eq!(restored.take().1[0].state, "idle");
     }
     #[test]
     fn fragmented_bel_and_st_and_bounded_unknown_sequences() {

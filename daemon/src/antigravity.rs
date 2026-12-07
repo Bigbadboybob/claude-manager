@@ -117,6 +117,11 @@ pub fn validate_resume(
     if !path.is_file() {
         return Err("antigravity resume transcript is missing".into());
     }
+    // Official 1.5.21 and 1.5.25 fake-model root transcripts begin with
+    // a USER_INPUT step (step_index/source/type/status/created_at/content),
+    // which contains no conversation or root ID to compare. The trusted
+    // binding is the recorded UUID/path/workspace plus the launched-root
+    // verification; transcript content is within the same-user trust boundary.
     let conversations = app_data().ok_or("HOME is unset")?.join("conversations");
     let database = conversations.join(format!("{id}.db"));
     if fs::symlink_metadata(&conversations).map_or(true, |m| !m.is_dir() || m.file_type().is_symlink())

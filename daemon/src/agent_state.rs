@@ -703,7 +703,7 @@ pub fn derive(input: &Inputs, now: f64) -> AgentState {
         State::Working
     };
     let mut state = state;
-    if !input.exited {
+    if !input.exited && !input.agy_osc_overflow {
         if let Some(osc) = input.agy_osc.as_ref() {
             let hook_end = max_time(input.hooks.stop_at, input.hooks.failure_at);
             if osc.state == "idle" && input.agy_interrupted_at == Some(osc.at)
@@ -719,10 +719,7 @@ pub fn derive(input: &Inputs, now: f64) -> AgentState {
             }
         }
     }
-    if !input.exited && input.agy_osc_overflow {
-        state = State::Unknown;
-        detail.error_kind = Some("antigravity_osc_overflow".into());
-    } else if !input.exited {
+    if !input.exited && !input.agy_osc_overflow {
         if let Some(osc) = input.agy_osc.as_ref().filter(|o| !newer(input.hooks.stop_at, Some(o.at)) && !newer(input.hooks.failure_at, Some(o.at))) {
             if osc.state == "blocked" && osc.kind.as_deref() == Some("auth") && now - osc.at >= 15.0 {
                 state = State::Errored;
@@ -944,10 +941,19 @@ impl StateCell {
     /// OSC is observed only on this session's PTY; it never binds identity.
     /// Hook reports remain authoritative for identity and can supersede it.
     pub fn apply_agy_osc(&mut self, overflow: bool, events: Vec<crate::antigravity_osc::Event>) {
-        if overflow { self.inputs.agy_osc_overflow = true; }
+        if overflow {
+            // The retained suffix has a gap in its history. Discard it and
+            // fall back to authenticated hooks/transcript until a fresh edge.
+            self.inputs.agy_osc_overflow = true;
+            self.inputs.agy_osc = None;
+            self.inputs.agy_interrupted_at = None;
+            self.inputs.agy_osc_opened = false;
+            return;
+        }
         for event in events {
             let at = event.at;
             if at < self.inputs.spawned_at || self.inputs.agy_osc.as_ref().is_some_and(|old| old.at >= at) { continue; }
+            self.inputs.agy_osc_overflow = false;
             let ended = max_time(self.inputs.hooks.stop_at, self.inputs.hooks.failure_at);
             let open = newer(self.inputs.hooks.prompt_at, ended);
             let report = match event.state.as_str() {
@@ -983,6 +989,7 @@ impl StateCell {
         }
     }
     pub fn apply_agy_prompt(&mut self, now: f64) -> Result<Applied, String> {
+        self.clear_agy_osc_overflow();
         let open = newer(self.inputs.hooks.prompt_at, max_time(self.inputs.hooks.stop_at, self.inputs.hooks.failure_at));
         if self.inputs.agy_osc_opened && open {
             self.inputs.agy_osc_opened = false;
@@ -991,6 +998,10 @@ impl StateCell {
             return Ok(Applied { accepted: true, ..Default::default() });
         }
         self.apply(Report::Hook { event: HookEvent::UserPromptSubmit, payload: HookPayload::default() }, now)
+    }
+    /// Called only after an authenticated AGY prompt or Stop hook.
+    pub fn clear_agy_osc_overflow(&mut self) {
+        self.inputs.agy_osc_overflow = false;
     }
     pub fn recompute(&mut self, now: f64) -> AgentState {
         let mut state = derive(&self.inputs, now);
@@ -1536,7 +1547,6 @@ struct RestartRecord {
     #[serde(default)] agy_osc: Option<crate::antigravity_osc::Event>,
     #[serde(default)] agy_interrupted_at: Option<f64>,
     #[serde(default)] agy_osc_opened: bool,
-    #[serde(default)] agy_osc_overflow: bool,
 }
 impl RestartRecord {
     fn capture(session: &DaemonSession) -> Self {
@@ -1582,7 +1592,7 @@ impl RestartRecord {
             pending_starts: c.pending_starts,
             limit_menu: c.inputs.limit_menu.clone(),
             agy_osc: c.inputs.agy_osc.clone(), agy_interrupted_at: c.inputs.agy_interrupted_at,
-            agy_osc_opened: c.inputs.agy_osc_opened, agy_osc_overflow: c.inputs.agy_osc_overflow,
+            agy_osc_opened: c.inputs.agy_osc_opened,
         }
     }
     fn restore(self, cell: &mut StateCell, legacy: LegacyObs, now: f64) {
@@ -1604,7 +1614,7 @@ impl RestartRecord {
             limit_menu: self.limit_menu,
             limit_account_switch: None,
             agy_osc: self.agy_osc, agy_interrupted_at: self.agy_interrupted_at,
-            agy_osc_opened: self.agy_osc_opened, agy_osc_overflow: self.agy_osc_overflow,
+            agy_osc_opened: self.agy_osc_opened, agy_osc_overflow: false,
         };
         let mut state = derive(&cell.inputs, now);
         if state.state == self.state && state.source == self.source {
@@ -1931,7 +1941,7 @@ mod tests {
         assert_eq!(a.last_turn.status, Some(TurnStatus::Completed));
     }
     #[test]
-    fn agy_osc_blocked_auth_grace_error_and_overflow_fail_closed() {
+    fn agy_osc_blocked_auth_grace_error_and_overflow_recovers() {
         let mut cell = StateCell::new(0.0, Some(42));
         cell.apply_agy_osc(false, vec![osc("working", None, None, 1.0), osc("blocked", Some("permission"), None, 2.0)]);
         assert_eq!(cell.recompute(3.0).state, State::WaitingOnHuman);
@@ -1944,7 +1954,25 @@ mod tests {
         assert_eq!(startup.recompute(2.0).state, State::WaitingOnHuman);
         assert_eq!(startup.recompute(17.0).state, State::Errored);
         startup.apply_agy_osc(true, vec![]);
-        assert_eq!(startup.recompute(18.0).state, State::Unknown);
+        assert_ne!(startup.recompute(18.0).state, State::Unknown);
+        assert!(startup.inputs.agy_osc_overflow);
+        startup.apply_agy_osc(false, vec![osc("idle", None, None, 19.0)]);
+        assert!(!startup.inputs.agy_osc_overflow);
+    }
+    #[test]
+    fn review144_osc_overflow_recovers_on_authenticated_turn() {
+        let mut cell = StateCell::new(0.0, Some(42));
+        cell.inputs.legacy.has_transcript = true;
+        let mut tracker = crate::antigravity_osc::Tracker::default();
+        for _ in 0..129 { tracker.feed(b"\x1b]7501;state=working:app=antigravity\x07"); }
+        let (overflow, events) = tracker.take();
+        assert!(overflow);
+        cell.apply_agy_osc(overflow, events);
+        let at = unix_now() + 1.0;
+        cell.apply_agy_prompt(at).unwrap();
+        cell.apply(Report::Hook { event: HookEvent::Stop, payload: HookPayload::default() }, at + 1.0).unwrap();
+        let state = cell.recompute(at + 4.0);
+        assert_eq!(state.state, State::Idle, "fresh authenticated turn must restore monitor state");
     }
     fn inputs() -> Inputs {
         let mut i = StateCell::new(0.0, Some(42)).inputs;
@@ -3201,6 +3229,29 @@ mod tests {
         value["boot_id"] = "another boot".into();
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(restore(&state).unwrap(), 0);
+    }
+
+    #[test]
+    fn agy_osc_overflow_is_not_restored_from_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = session_state();
+        state.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        let uid = "ts-agent-state";
+        let now = unix_now();
+        state.sessions[uid].agent_state.lock().unwrap().inputs.agy_osc_overflow = true;
+        let state = Arc::new(Mutex::new(state));
+        save_checked(&state).unwrap();
+        let state = state.lock().unwrap();
+        let sidecar = path(&state).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        assert!(value["sessions"][uid].get("agy_osc_overflow").is_none());
+        // Older snapshots may contain a latched bit: ignore it on restore.
+        value["sessions"][uid]["agy_osc_overflow"] = true.into();
+        std::fs::write(&sidecar, serde_json::to_vec(&value).unwrap()).unwrap();
+        let identity = state.sessions[uid].agent_state.lock().unwrap().child_start_time;
+        *state.sessions[uid].agent_state.lock().unwrap() = StateCell::new(now, identity);
+        assert_eq!(restore(&state).unwrap(), 1);
+        assert!(!state.sessions[uid].agent_state.lock().unwrap().inputs.agy_osc_overflow);
     }
 
     #[test]
