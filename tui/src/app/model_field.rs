@@ -52,15 +52,15 @@ impl ModelField {
     }
 
     /// Prefill with a session's recorded model and effort (a fork keeps
-    /// its source's). Untouched, they submit as "no explicit choice" and
-    /// the host reuses the recorded ones.
+    /// its source's). Send known values; when a stamp is missing the host
+    /// resolves it from the source session or transcript.
     pub(crate) fn recorded(session_type: &str, model: Option<&str>, effort: Option<&str>) -> Self {
         let mut field = Self::new(session_type);
         // Even when the local row lacks a stamp, the host may have one (or
         // can read the transcript); don't override it with a viewer default.
         if field.takes_model() {
-            field.origin = Some("source session");
-            field.effort_origin = Some("source session");
+            field.origin = Some("source unknown");
+            field.effort_origin = Some("source unknown");
         }
         if let Some(m) = model.filter(|_| field.takes_model()) {
             field.text = m.to_string();
@@ -166,17 +166,17 @@ impl ModelField {
     }
 
     /// Send engine defaults explicitly: the target host may use different defaults.
-    /// Task and source defaults can be resolved by the host.
+    /// Missing source stamps are resolved by the host.
     pub(crate) fn effort_value(&self) -> Option<String> {
-        (self.takes_model() && !matches!(self.effort_origin, Some("task default" | "source session")) && !self.effort.is_empty()).then(|| self.effort.clone())
+        (self.takes_model() && self.effort_origin != Some("source unknown") && !self.effort.is_empty()).then(|| self.effort.clone())
     }
 
     /// The explicit model to send, validated. `Ok(None)` for bash and for
-    /// an untouched task/source prefill or an emptied field. Engine defaults
+    /// an unavailable source stamp or an emptied field. All known prefills
     /// are sent because the target host's defaults may differ.
     pub(crate) fn value(&self) -> Result<Option<String>, String> {
         let text = self.text.trim();
-        if !self.takes_model() || matches!(self.origin, Some("task default" | "source session")) || text.is_empty() {
+        if !self.takes_model() || self.origin == Some("source unknown") || text.is_empty() {
             return Ok(None);
         }
         cm_daemon::models::validate_model(text)
@@ -416,15 +416,15 @@ mod tests {
     }
 
     #[test]
-    fn inherited_and_recorded_values_leave_host_resolution_intact() {
+    fn inherited_values_are_sent_and_missing_recorded_values_defer_to_host() {
         let models = [("codex".into(), "gpt-6-luna".into())].into();
         let efforts = [("codex".into(), "low".into())].into();
         let mut field = ModelField::new("codex");
         field.set_task_defaults("codex", models, efforts);
         assert_eq!(field.text, "gpt-6-luna");
         assert_eq!(field.effort, "low");
-        assert_eq!(field.value(), Ok(None));
-        assert_eq!(field.effort_value(), None);
+        assert_eq!(field.value(), Ok(Some("gpt-6-luna".into())));
+        assert_eq!(field.effort_value(), Some("low".into()));
         let source = ModelField::recorded("codex", None, None);
         assert_eq!(source.value(), Ok(None));
         assert_eq!(source.effort_value(), None);
@@ -509,7 +509,7 @@ mod tests {
         t.retarget("codex");
         assert_eq!((t.effort.as_str(), t.effort_value()), (cm_daemon::models::DEFAULT_EFFORT, Some(cm_daemon::models::DEFAULT_EFFORT.into())));
         let r = ModelField::recorded("codex", Some("gpt-6-luna"), Some("medium"));
-        assert_eq!((r.effort.as_str(), r.effort_value()), ("medium", None));
+        assert_eq!((r.effort.as_str(), r.effort_value()), ("medium", Some("medium".into())));
         t.retarget("bash");
         assert_eq!(t.effort_value(), None);
     }

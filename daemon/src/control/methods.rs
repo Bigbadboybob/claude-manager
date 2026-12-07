@@ -19062,7 +19062,7 @@ pub(crate) struct TaskDefaults {
     pub effort: Option<String>,
     /// The lookup didn't answer in time (the restore budget, or the
     /// request's own timeout): a config default it leads to is recorded
-    /// as `lookup_timeout` and resolved again on the next respawn.
+    /// as `lookup_timeout`; the chosen value is pinned on respawn.
     pub timed_out: bool,
 }
 
@@ -19190,7 +19190,7 @@ fn resolve_spawn_pick_with_rule(
                         .is_err()
                 }) {
                     crate::models::check_engine(engine, rule).map_err(|e| (ErrorCode::InvalidParams, e))?;
-                    // A timed-out task lookup remains provisional on restore.
+                    // Record that the task lookup timed out.
                     let source = if task.timed_out { crate::models::ModelSource::LookupTimeout }
                         else { crate::models::ModelSource::StaffingRule };
                     return setting.resolve(engine, None, Some((rule, source)))
