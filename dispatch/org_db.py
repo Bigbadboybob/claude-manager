@@ -1741,11 +1741,9 @@ async def promote(pool, actor: dict, *, pid: str, handle: str, title: str | None
             raise _err(404, "not_found", f"{pid} is not a live session")
         if facts["engine"] not in (None, "claude-code", "claude", "codex"):
             raise _err(409, "not_an_agent", f"{pid} is a {facts['engine']} session, not an agent")
-        from dispatch import member_consumers
-        main_only = "AND i.role='main'" if member_consumers.enabled() else ''
         holder = await conn.fetchval(
-            f"""SELECT m.handle FROM incarnations i JOIN members m ON m.id = i.member_id
-                WHERE i.pid = $1 AND i.ended_at IS NULL {main_only}""", pid)
+            """SELECT m.handle FROM incarnations i JOIN members m ON m.id = i.member_id
+                WHERE i.pid = $1 AND i.role='main' AND i.ended_at IS NULL""", pid)
         if holder:
             raise _err(409, "already_member", f"{pid} is already {holder}'s main session")
         if facts["continuous_task_id"]:

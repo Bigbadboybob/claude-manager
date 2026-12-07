@@ -480,12 +480,6 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         r = await self.http.post('/boards/work/items', json={'actor': OWNER, 'items': [
             {'title': 'Helper work', 'status': 'active', 'holders': [{**helper, 'role': 'owner'}]}]})
         self.assertEqual(r.status_code, 200, r.text)
-        # C1 recorded assistants too, but the legacy promote preflight treats
-        # any open incarnation as a main. Keep that OFF behavior unchanged;
-        # C2 ON must recognize the assistant and preserve its retained work.
-        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}), self.assertRaises(org_db.OrgError):
-            await org_db.promote(self.pool, OWNER, pid=helper['pid'], handle='new-member',
-                                 reason='independent work', with_subtree=False)
         await org_db.promote(self.pool, OWNER, pid=helper['pid'], handle='new-member',
                              reason='independent work', with_subtree=False)
         who = await self.session('promoted-next', 'd2')
@@ -509,3 +503,22 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
             async with self.pool.acquire() as conn:
                 self.assertEqual(await conn.fetchval('SELECT main_member_id FROM item_holders WHERE item_id=$1', self.iid), 'mem_subject')
                 self.assertEqual(await conn.fetchval('SELECT count(*) FROM migrations_applied WHERE name=$1', member_consumers.BACKFILL), 1)
+
+    async def test_c1_off_observed_assistant_can_be_promoted(self):
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            await self.seed()
+            helper = await self.session('observed-helper', 'd1')
+            async with self.pool.acquire() as conn:
+                await conn.execute("""INSERT INTO org_session_facts(pid,daemon_id,session_uid,
+                    member_id,acting_as,assignment_authoritative)
+                    VALUES($1,'d1','observed-helper','mem_subject','assistant',true)""", helper['pid'])
+            observed = await self.http.post('/org/occupancy/observe', json={'daemon_id': 'd1', 'sessions': [
+                {'session_uid': 'observed-helper', 'engine': 'codex', 'member_id': 'mem_subject', 'acting_as': 'assistant'}]})
+            self.assertEqual(observed.status_code, 200, observed.text)
+            self.assertEqual(observed.json()['occupancies']['observed-helper']['acting_as'], 'assistant')
+            promoted = await org_db.promote(self.pool, OWNER, pid=helper['pid'], handle='observed-main',
+                                            reason='independent work', with_subtree=False)
+            self.assertEqual(promoted['member']['handle'], 'observed-main')
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval("SELECT role FROM incarnations WHERE pid=$1 AND ended_at IS NULL", helper['pid']), 'main')
+                self.assertEqual(await conn.fetchval("SELECT count(*) FROM incarnations WHERE pid=$1 AND role='assistant' AND ended_at IS NOT NULL", helper['pid']), 1)
