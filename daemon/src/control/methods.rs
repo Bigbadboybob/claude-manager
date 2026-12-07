@@ -29001,6 +29001,16 @@ while True:
                 e.effort = Some("medium".into());
                 let v = compose_restore_params(&state, "ws", &wt, &e).unwrap();
                 check("restore/revive, recorded", engine, &v, "recorded-1", "medium");
+                e.model_source = Some("lookup_timeout".into());
+                e.effort_source = Some("lookup_timeout".into());
+                let v = compose_restore_params(&state, "ws", &wt, &e).unwrap();
+                check("restore/revive, timeout stamp remains pinned", engine, &v, "recorded-1", "medium");
+                if engine == "codex" {
+                    e.model = Some("gpt-6.1-terra".into());
+                    e.model_source = Some("capacity_downgrade".into());
+                    let v = compose_restore_params(&state, "ws", &wt, &e).unwrap();
+                    check("restore/revive, capacity downgrade remains pinned", engine, &v, "gpt-6.1-terra", "medium");
+                }
 
                 let v = compose_continuous_spawn_params(
                     &state, &fresh_test_uid(), "ws", "l", engine, &wt, None, "ct-unknown", None, 80, 24,

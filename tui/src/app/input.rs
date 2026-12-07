@@ -5939,6 +5939,43 @@ mod input_handler_tests {
 
     // ── NewSession seed-from (chunk 5) ────────────────────────────
 
+    #[test]
+    fn new_workspace_and_reporting_launch_submit_the_shown_settings() {
+        use crate::task_picker::{ReportsTo, TaskChoice};
+        let (mut label, mut branch, mut timeout, mut repo, mut host, mut active) =
+            new_session_state("probe", "", "2", "git@x:r.git", 1);
+        let mut engine = LaunchEngine::Codex;
+        let mut model = super::super::model_field::ModelField::new("codex");
+        let mut parent = ReportsTo::Standalone;
+        let mut submit = |model: &mut super::super::model_field::ModelField, parent: &mut ReportsTo| {
+            handle_new_session(NewSessionMut {
+                model, engine: &mut engine, label_text: &mut label, branch_text: &mut branch,
+                idle_timeout_text: &mut timeout, repo_url: &mut repo, seed_from: &mut None,
+                host_id: &mut host, active_field: &mut active, reports_to: parent,
+                picker: &mut None, report_tasks: &[],
+            }, ctx_no_repos(), &key(KeyCode::Enter))
+        };
+        let shown_model = model.text.clone();
+        let shown_effort = model.effort.clone();
+        match submit(&mut model, &mut parent) {
+            InputOutcome::Submit(SubmitAction::CreateLocalSession { model, effort, .. }) => {
+                assert_eq!(model, Some(shown_model));
+                assert_eq!(effort, Some(shown_effort));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        model.set_task_defaults("codex", [("codex".into(), "gpt-6-luna".into())].into(), [("codex".into(), "low".into())].into());
+        parent = ReportsTo::Task(TaskChoice { task_id: "parent".into(), name: "Parent".into() });
+        match submit(&mut model, &mut parent) {
+            InputOutcome::Submit(SubmitAction::CreateReportingWorkspace { parent, model, effort, .. }) => {
+                assert_eq!(parent.task_id, "parent");
+                assert_eq!(model.as_deref(), Some("gpt-6-luna"));
+                assert_eq!(effort.as_deref(), Some("low"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
     /// Field 7 "Reports to": Enter (or typing) opens the task picker, a pick
     /// sets the parent, and the submit becomes a reporting-workspace create.
     #[test]
