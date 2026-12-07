@@ -504,6 +504,7 @@ impl App {
         // Open workspaces hash with their index: closing or removing one
         // shifts the indices after it.
         self.workspaces.len().hash(&mut h);
+        let mut has_workspace_rollups = false;
         for (wi, ws) in self.workspaces.iter().enumerate() {
             if ws.is_closed && ws.sessions.is_empty() {
                 continue;
@@ -515,7 +516,9 @@ impl App {
             ws.host_id.hash(&mut h);
             ws.worktree_path.hash(&mut h);
             // Folds are read for drawn workspaces only.
-            self.folded_workspaces.contains(&ws.id).hash(&mut h);
+            let folded = self.folded_workspaces.contains(&ws.id);
+            folded.hash(&mut h);
+            has_workspace_rollups |= folds && !ws.is_closed && folded;
             for ts in &ws.sessions {
                 ts.uid.hash(&mut h);
                 ts.host_id.hash(&mut h);
@@ -537,7 +540,7 @@ impl App {
         // Agent state and alert changes only affect cached fold rollups; row
         // badges themselves are drawn from live state. Avoid rebuilding the
         // forest on every remote heartbeat when no workspace is folded.
-        if folds && !self.folded_workspaces.is_empty() {
+        if has_workspace_rollups {
         let agent_states = self.agent_states.iter().map(|((host, uid), state)| {
             let activity = match state.activity {
                 super::agent_state::Activity::Working => 0u8,
