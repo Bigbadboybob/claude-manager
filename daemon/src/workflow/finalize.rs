@@ -1225,6 +1225,44 @@ to = "manager"
     }
 
     #[test]
+    fn review_148_unconfirmed_workflow_activation_never_replays_enter_or_body() {
+        let _g = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let wt = home.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let wf = workflow();
+        let tracker = PtyModeTracker::new();
+        let id = "wf-review148-no-repeat";
+        seed_run(id, &wt, "reviewer", 2, TriggerKind::Initial,
+            "frozen review prompt", true, &[("reviewer", None)], vec![hist("reviewer", 2, None, 0)]);
+        let make_ctx = |now| FinalizeCtx {
+            role_engines: [("reviewer".into(), Engine::Codex)].into_iter().collect(),
+            codex_rollout_id: None,
+            ..ctx(id, &wf, &wt, now, 0)
+        };
+        let target = DeliveryTarget { root: home.path(), uid: "uid-reviewer", pid: 42, incarnation: Some(1) };
+        let mut active = None;
+        let mut writes = Vec::<Vec<u8>>::new();
+        loop {
+            let step = advance_receipted(&make_ctx(1_000), &tracker, &target, &mut active,
+                |b| { writes.push(b.to_vec()); Ok(()) }).unwrap();
+            if step == FinalizeStep::Advanced(ActivationPhase::RebindPending) { break; }
+            assert!(matches!(step, FinalizeStep::Advanced(_)), "unexpected {step:?}");
+        }
+        let initial = writes.clone();
+        assert!(initial.iter().any(|w| String::from_utf8_lossy(w).contains("frozen review prompt")));
+        assert_eq!(initial.iter().filter(|w| w.as_slice() == b"\r").count(), 2, "/clear Enter and prompt Enter");
+        for now in [9_000, 19_000, 33_000, 33_300, 34_300] {
+            let _ = advance_receipted(&make_ctx(now), &tracker, &target, &mut active,
+                |b| { writes.push(b.to_vec()); Ok(()) }).unwrap();
+        }
+        assert_eq!(writes, initial, "missing confirmation must not resend Enter, interrupt, or paste the prompt");
+        std::env::remove_var("HOME");
+    }
+
+
+    #[test]
     fn codex_fresh_delivery_retries_once_and_binds_only_owned_new_rollout() {
         let _g = env_guard();
         let home = tempfile::tempdir().unwrap();
