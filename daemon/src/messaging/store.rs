@@ -37,6 +37,8 @@ pub(crate) use memory::StoreMemorySnapshot;
 #[cfg(test)]
 mod tests_b;
 #[cfg(test)]
+mod attestations_tests;
+#[cfg(test)]
 mod tests_alloc56;
 mod wake_intents;
 pub use wake_intents::WakeIntent;
@@ -395,6 +397,64 @@ struct Published {
     event_sha256: String,
 }
 
+/// Derived from the immutable event stream, including a restored checkpoint.
+/// Keep invalid attestations too: repair has always parsed the entire set
+/// before committing any of them, and must continue to fail in that case.
+#[derive(Default)]
+struct AttestationIndex {
+    pending: BTreeMap<usize, Value>,
+    by_id: HashMap<String, BTreeSet<usize>>,
+    invalid: Option<String>,
+    identity_updates: Vec<usize>,
+    identities: HashMap<(String, String), Vec<usize>>,
+}
+impl AttestationIndex {
+    fn observe(&mut self, event: &Value, index: usize, event_index: &HashMap<String, usize>) {
+        let published_id = strv(event, "id");
+        if let Some(indices) = self.by_id.remove(published_id) {
+            for i in indices {
+                self.pending.remove(&i);
+            }
+        }
+        if event["type"] == "identity.update" {
+            self.identity_updates.push(index);
+            let identity = &event["data"]["identity"];
+            if let (Some(actor), Some(revision)) = (
+                identity["participant_id"].as_str(),
+                identity["revision_id"].as_str(),
+            ) {
+                self.identities
+                    .entry((actor.to_owned(), revision.to_owned()))
+                    .or_default()
+                    .push(index);
+            }
+        }
+        if let Some(raw) = event["data"]["identity_attestation"].as_str() {
+            match serde_json::from_str::<Value>(raw) {
+                Ok(attestation) => {
+                    let id = strv(&attestation, "id").to_owned();
+                    if !event_index.contains_key(&id) {
+                        self.pending.insert(index, attestation);
+                        self.by_id.entry(id).or_default().insert(index);
+                    }
+                }
+                Err(error) => {
+                    if self.invalid.is_none() {
+                        self.invalid = Some(error.to_string());
+                    }
+                }
+            }
+        }
+    }
+    fn rebuild(events: &[Published], event_index: &HashMap<String, usize>) -> Self {
+        let mut index = Self::default();
+        for (i, published) in events.iter().enumerate() {
+            index.observe(&published.event, i, event_index);
+        }
+        index
+    }
+}
+
 pub struct Store {
     pub root: PathBuf,
     pub daemon_id: String,
@@ -415,6 +475,9 @@ pub struct Store {
     events: Vec<Published>,
     /// Event ID -> index into `events` (append-only, so indices are stable).
     event_index: HashMap<String, usize>,
+    /// Runtime-only index, rebuilt after checkpoint restore without changing
+    /// the checkpoint wire format.
+    attestations: AttestationIndex,
     /// Lookups the hub's per-peer sync loop and replica-ingest validation
     /// used to answer by scanning every retained event under the store slot
     /// (~22 ms per uploaded message on cm-manager at 243k events, growing
@@ -530,6 +593,7 @@ impl Store {
             _lock: lock,
             events: Vec::new(),
             event_index: HashMap::new(),
+            attestations: AttestationIndex::default(),
             lookups: EventLookups::default(),
             ingest_batch: None,
             compactor: None,
@@ -859,6 +923,8 @@ impl Store {
             .observe(&published.event, published.position, self.events.len());
         self.event_index
             .insert(strv(&published.event, "id").to_owned(), self.events.len());
+        self.attestations
+            .observe(&published.event, self.events.len(), &self.event_index);
         self.events.push(published);
     }
     /// O(1) lookup of a retained publication by event ID.
@@ -1004,12 +1070,10 @@ impl Store {
         Ok(())
     }
     fn repair_attestations(&mut self) -> Result<()> {
-        let missing = self
-            .events
-            .iter()
-            .filter_map(|p| p.event["data"]["identity_attestation"].as_str())
-            .map(|s| serde_json::from_str::<Value>(s))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if let Some(error) = &self.attestations.invalid {
+            return Err(err("invalid_record", error.clone()));
+        }
+        let missing: Vec<_> = self.attestations.pending.values().cloned().collect();
         for event in missing {
             if !self.has_event(strv(&event, "id")) {
                 self.commit(event)?;
@@ -1685,13 +1749,9 @@ impl Store {
         }
         let reply = p["reply_to"].as_str();
         let root = if let Some(id) = reply {
-            let parent = self
-                .events
-                .iter()
-                .find(|e| {
-                    e.event["id"] == id
-                        && e.event["type"] == "message.create"
-                        && e.event["conversation_id"] == conv
+            let parent = self.published(id)
+                .filter(|e| {
+                    e.event["type"] == "message.create" && e.event["conversation_id"] == conv
                 })
                 .ok_or_else(|| err("not_found", "Reply parent not found in this conversation"))?;
             Some(
@@ -1825,7 +1885,17 @@ impl Store {
         Ok(result)
     }
     fn send_response(&self, e: &Value) -> Value {
-        json!({"event":e,"event_id":e["id"],"created_at":e["created_at"],"name":e["actor"]["name"],"operation":{"space_id":self.space_id,"actor_id":e["actor"]["id"],"origin_daemon_id":e["request"]["origin_daemon_id"],"request_id":e["request"]["key"]},"position":self.position_token(self.position),"replication":self.event_replication(strv(e,"id"))["status"],"sync":self.sync_status(),"notification":self.notification_status(e),"name_publication":if e["data"]["identity_claim"].is_null() || self.events.iter().any(|v|v.event["type"]=="identity.update" && v.event["data"]["identity"]==e["data"]["identity_claim"]){"published"}else{"pending"},"norms":self.norms})
+        let claim = &e["data"]["identity_claim"];
+        let candidates = match (claim["participant_id"].as_str(), claim["revision_id"].as_str()) {
+            (Some(actor), Some(revision)) => self.attestations.identities
+                .get(&(actor.to_owned(), revision.to_owned()))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            _ => self.attestations.identity_updates.as_slice(),
+        };
+        let published = claim.is_null()
+            || candidates.iter().any(|i| self.events[*i].event["data"]["identity"] == *claim);
+        json!({"event":e,"event_id":e["id"],"created_at":e["created_at"],"name":e["actor"]["name"],"operation":{"space_id":self.space_id,"actor_id":e["actor"]["id"],"origin_daemon_id":e["request"]["origin_daemon_id"],"request_id":e["request"]["key"]},"position":self.position_token(self.position),"replication":self.event_replication(strv(e,"id"))["status"],"sync":self.sync_status(),"notification":self.notification_status(e),"name_publication":if published {"published"} else {"pending"},"norms":self.norms})
     }
     pub fn rename(&mut self, actor: &str, uid: &str, p: &Value) -> Result<Value> {
         let initiator = p["_authenticated_actor"].as_str().unwrap_or(actor);
