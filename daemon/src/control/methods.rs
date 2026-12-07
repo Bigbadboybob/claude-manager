@@ -10541,6 +10541,9 @@ fn start_agent_with_context(
 ) -> MethodResult {
     let mut p: McpStartSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("mcp_start_session params: {}", e)))?;
+    if p.member.is_some() && !crate::occupancy::admission_enabled(state_arc) {
+        return Err((ErrorCode::Conflict, "occupancy_admission is off on this host; member main launches are disabled".into()));
+    }
     if p.item.is_some() && (p.task_id.is_some() || operator_launch.is_some() || p.allow_shared_workspace) {
         return Err((ErrorCode::InvalidParams, "pass item or task_id, never both".into()));
     }
@@ -13080,6 +13083,10 @@ pub(crate) fn restore_one_session_launch(
             // central fencing reject member writes later.
             match crate::occupancy::observed_org(state_arc,&e.uid,&e.session_type,workspace_id,e.org.clone()) {
                 Ok(org)=>(org,None),
+                Err((_,message)) if !crate::occupancy::admission_enabled(state_arc) => {
+                    eprintln!("cm occupancy {}: restore observation failed with admission off: {}; using cached org", e.uid, message);
+                    (e.org.clone(),None)
+                }
                 Err((ErrorCode::Internal,_))=>(e.org.clone(),None),
                 Err((ErrorCode::NotFound,_))=>(e.org.clone(),None),
                 Err(error)=>return Err(error),
@@ -28044,6 +28051,47 @@ while True:
     }
 
     #[test]
+    fn occupancy_admission_reload_toggles_off_on_off_without_restart() {
+        with_temp_home(|| {
+            use std::os::unix::fs::PermissionsExt;
+
+            let state = make_state_arc();
+            let path = crate::config::default_config_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let params =
+                json!({"type":"codex", "label":"member", "member":"subject", "task_id":"task-x"});
+            assert!(!crate::occupancy::admission_enabled(&state));
+            for (name, enabled) in [("off", false), ("on", true), ("off", false)] {
+                std::fs::write(&path, format!("occupancy_admission = \"{name}\"\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let changed = crate::occupancy::admission_enabled(&state) != enabled;
+                let response = reload_config(&state).expect("hot reload");
+                assert_eq!(response["requires_restart"], json!([]));
+                assert_eq!(
+                    response["changed"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|k| k == "occupancy_admission"),
+                    changed
+                );
+                assert_eq!(crate::occupancy::admission_enabled(&state), enabled);
+                let (code, message) = mcp_start_session(&state, &params, None).unwrap_err();
+                if enabled {
+                    assert!(matches!(code, ErrorCode::InvalidParams));
+                    assert_eq!(
+                        message,
+                        "member main fill cannot also name item/task_id or a shared checkout"
+                    );
+                } else {
+                    assert!(matches!(code, ErrorCode::Conflict));
+                    assert_eq!(message, "occupancy_admission is off on this host; member main launches are disabled");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn task_object_scope_reload_applies_all_modes_without_restart() {
         with_temp_home(|| {
             let state = make_state_arc();
@@ -29191,32 +29239,47 @@ while True:
     #[test]
     fn restore_with_admission_off_keeps_legacy_spawn_without_claim_or_standby() {
         with_temp_home(|| {
-            let wt = std::env::var_os("HOME").map(std::path::PathBuf::from)
-                .unwrap().join("restore-admission-off");
-            std::fs::create_dir_all(&wt).unwrap();
-            let stub = spawn_routed_stub(|_method, _path, _body| {
-                (404, r#"{"detail":"unexpected occupancy call"}"#.into())
-            });
-            set_api_env(stub.port);
-            let state = make_state_arc();
-            let uid = "ts-cccccccccccccccc-7";
-            let entry = me(uid, "bash");
-            let mut ws = crate::manifest::ManifestWorkspace::default();
-            ws.id = "ws-admission-off".into();
-            ws.worktree_path = Some(wt.clone());
-            state.lock().unwrap().workspaces.insert(ws.id.clone(), ws);
-            recovery_test_restore_program(true);
-            let result = restore_one_session_launch(&state, "ws-admission-off", &wt, &entry, None, false)
-                .expect("legacy restore");
-            recovery_test_restore_program(false);
-            assert_eq!(result["session_uid"], uid);
-            assert!(crate::occupancy::snapshot(&state.lock().unwrap(), None).is_empty());
-            let requests = stub.requests.lock().unwrap();
-            assert!(!requests.iter().any(|r| r.path.starts_with("/org/occupancy/")),
-                "admission off restore must make no occupancy call: {:?}", *requests);
-            drop(requests);
-            state.lock().unwrap().sessions.clear();
-            clear_api_env();
+            for status in [403, 409] {
+                let wt = std::env::var_os("HOME").map(std::path::PathBuf::from)
+                    .unwrap().join(format!("restore-admission-off-{status}"));
+                std::fs::create_dir_all(&wt).unwrap();
+                let stub = spawn_routed_stub(move |method, path, _body| match (method, path) {
+                    ("POST", "/org/occupancy/observe") => (status, r#"{"detail":"refused"}"#.into()),
+                    _ => (404, r#"{"detail":"unexpected"}"#.into()),
+                });
+                set_api_env(stub.port);
+                let state = make_state_arc();
+                crate::capabilities::record_boot(crate::capabilities::current_epoch(&state.lock().unwrap()));
+                crate::messaging::startup::open_for_test(&state).expect("messaging identity");
+                let uid = "ts-cccccccccccccccc-7";
+                let mut entry = me(uid, "codex");
+                let mut org = cm_holder_proto::org::OrgObject::new();
+                org.insert("member_id".into(), json!("mem-existing"));
+                org.insert("acting_as".into(), json!("main"));
+                org.insert("occupancy_id".into(), json!(4));
+                org.insert("occupancy_generation".into(), json!(1));
+                entry.org = Some(org);
+                let mut ws = crate::manifest::ManifestWorkspace::default();
+                ws.id = "ws-admission-off".into();
+                ws.worktree_path = Some(wt.clone());
+                ws.sessions = vec![entry.clone()];
+                state.lock().unwrap().workspaces.insert(ws.id.clone(), ws);
+                recovery_test_restore_program(true);
+                let result = restore_one_session_launch(&state, "ws-admission-off", &wt, &entry, None, false)
+                    .expect("legacy restore");
+                recovery_test_restore_program(false);
+                assert_eq!(result["session_uid"], uid);
+                let s = state.lock().unwrap();
+                assert_eq!(s.sessions[uid].org, entry.org);
+                assert!(crate::occupancy::snapshot(&s, None).is_empty());
+                drop(s);
+                let requests = stub.requests.lock().unwrap();
+                assert!(requests.iter().any(|r| r.path == "/org/occupancy/observe"));
+                assert!(!requests.iter().any(|r| r.path == "/org/occupancy/claim"));
+                drop(requests);
+                state.lock().unwrap().sessions.clear();
+                clear_api_env();
+            }
         });
     }
 
@@ -32888,7 +32951,7 @@ while True:
     }
 
     #[test]
-    fn mcp_member_spawn_with_admission_off_uses_legacy_spawn_without_claim() {
+    fn mcp_member_spawn_with_admission_off_refuses_before_other_member_handling() {
         let _tmp = with_temp_home(|| {
             let state = make_state_arc();
             seed_mcp_spawn_fixture(&state, "ts-caller", None);
@@ -32896,19 +32959,18 @@ while True:
                 (404, r#"{"detail":"unexpected occupancy call"}"#.into())
             });
             set_api_env(stub.port);
-            set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["120".into()])));
-            let response = mcp_start_session(&state,
-                &json!({"type":"codex","label":"legacy member","member":"subject"}),
-                Some("ts-caller")).expect("admission-off spawn");
-            set_spawn_program_override_for_test(None);
-            assert!(response["session_uid"].as_str().is_some());
+            for extra in [json!({}), json!({"task_id":"task-x"}), json!({"item":1}), json!({"allow_shared_workspace":true})] {
+                let mut params = json!({"type":"codex","label":"member","member":"subject"});
+                params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                let (_, message) = mcp_start_session(&state, &params, Some("ts-caller")).unwrap_err();
+                assert_eq!(message, "occupancy_admission is off on this host; member main launches are disabled");
+            }
             assert!(crate::occupancy::snapshot(&state.lock().unwrap(), None).is_empty());
             let requests = stub.requests.lock().unwrap();
             assert!(!requests.iter().any(|r| r.path == "/org/occupancy/claim"),
                 "admission off must make no member claim: {:?}", *requests);
             drop(requests);
             clear_api_env();
-            kill_all_sessions(&state);
         });
     }
 
@@ -36791,12 +36853,18 @@ while True:
             let response = trigger(&state, &Caller::operator("op-token"),
                 &json!({"task_id":"ct-admission-off"})).expect("legacy fire");
             assert_eq!(response["fired"], json!(true));
+            assert_eq!(response["run_mode"], json!("fresh"));
+            let uid = response["session_uid"].as_str().expect("fresh uid");
+            assert!(is_valid_session_uid(uid));
             assert!(crate::occupancy::snapshot(&state.lock().unwrap(), None).is_empty());
             let requests = stub.requests.lock().unwrap();
             assert!(!requests.iter().any(|r| r.path == "/org/occupancy/claim"),
                 "admission off must make no occupancy claim: {:?}", *requests);
             drop(requests);
-            let _ = take_continuous_spawn_spy_for_test();
+            let captured = take_continuous_spawn_spy_for_test();
+            assert_eq!(captured.len(), 1, "one legacy fresh spawn");
+            assert_eq!(captured[0]["continuous_task_id"], json!("ct-admission-off"));
+            assert_eq!(captured[0]["uid"], json!(uid));
             clear_api_env();
         });
     }
