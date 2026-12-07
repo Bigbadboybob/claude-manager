@@ -1668,6 +1668,8 @@ fn start_session_with_origin(
         cleanup.disarm();
     }
     drop(_launch);
+    #[cfg(test)]
+    occupancy_spawn_hook("before_promotion");
     // session_actor resolves the messaging store slot. Do it only after the
     // later per-UID launch lock has been released.
     if completed && !p.skip_task_status_promotion {
@@ -13782,6 +13784,14 @@ pub(crate) fn take_continuous_delivery_spy_for_test() -> Vec<(String, String, bo
 /// Test seam: when [`CONTINUOUS_SPAWN_SPY`] is armed the composed params are
 /// recorded and a synthetic `{session_uid}` is returned without spawning.
 fn continuous_fresh_spawn(state_arc: &Arc<Mutex<DaemonState>>, full: &Value) -> MethodResult {
+    #[cfg(test)]
+    let test_full=SPAWN_PROGRAM_OVERRIDE.with(|program|program.borrow().clone()).map(|(program,args)| {
+        let mut params=full.clone();
+        params["argv"]=json!(std::iter::once(program).chain(args).collect::<Vec<_>>());
+        params
+    });
+    #[cfg(test)]
+    let full=test_full.as_ref().unwrap_or(full);
     #[cfg(test)]
     {
         // Boot-failure injection (takes precedence over the record-only spy):

@@ -8,6 +8,7 @@ struct C1bCentral {
     claims: Vec<Value>,
     releases: Vec<Value>,
     observation_down: bool,
+    processes: std::collections::HashMap<(String,u64),libc::pid_t>,
 }
 
 struct C1bFixture {
@@ -19,6 +20,9 @@ struct C1bFixture {
 
 impl Drop for C1bFixture {
     fn drop(&mut self) {
+        OCCUPANCY_REGISTER_OBSERVER.with(|observer|*observer.borrow_mut()=None);
+        OCCUPANCY_EXIT_DELAY.with(|delay|*delay.borrow_mut()=None);
+        OCCUPANCY_SPAWN_HOOKS.with(|hooks|hooks.borrow_mut().clear());
         set_spawn_program_override_for_test(None);
         kill_all_sessions(&self.state);
     }
@@ -31,6 +35,12 @@ fn c1b_fixture() -> C1bFixture {
     let handle = state.lock().unwrap().messaging.clone();
     let daemon = handle.lock().unwrap().as_ref().unwrap().daemon_id.clone();
     let central = Arc::new(Mutex::new(C1bCentral { generation: 1, ..Default::default() }));
+    let process_log=Arc::clone(&central);
+    OCCUPANCY_REGISTER_OBSERVER.with(|observer|*observer.borrow_mut()=Some(Box::new(move |uid,pid| {
+        let mut c=process_log.lock().unwrap();
+        let incarnation=c.live.as_ref().and_then(|r|r["occupancy_id"].as_u64()).unwrap_or(0);
+        c.processes.insert((uid.into(),incarnation),pid);
+    })));
     let api_central = Arc::clone(&central);
     let api_state = Arc::clone(&state);
     let stub = spawn_routed_stub(move |method, path, body| {
@@ -56,6 +66,10 @@ fn c1b_fixture() -> C1bFixture {
                 (200, row.to_string())
             }
             ("POST", "/org/occupancy/release") => {
+                if let Some(pid)=body["session_uid"].as_str().and_then(|uid|
+                    body["occupancy_id"].as_u64().and_then(|id|c.processes.get(&(uid.into(),id)))) {
+                    assert_ne!(unsafe {libc::kill(*pid,0)},0,"claim released while process {pid} was alive");
+                }
                 c.releases.push(body.clone());
                 let released = c.live.as_ref().is_some_and(|row|
                     row["occupancy_id"] == body["occupancy_id"]
@@ -390,6 +404,7 @@ fn c1b_continuous_heartbeat_commit_wins_deferred_cancel_and_keeps_seat() {
             let s=state.lock().unwrap();
             let r=s.occupancy_launches.values().find(|r|r.kind=="raw").unwrap();
             assert_eq!(r.state,"running");
+            assert!(r.claim.as_ref().is_some_and(|c|c["occupancy_id"].is_number()),"handoff must retain its claim identity");
             assert!(s.sessions.contains_key(&r.uid));
         });
         let response=trigger(&fixture.state,&Caller::operator("op-token"),&json!({"task_id":"ct-c1b-race"})).unwrap();
@@ -484,6 +499,132 @@ fn c1b_cancel_and_tick_wait_for_store_slot_before_taking_launch_lock() {
             assert!(fixture.central.lock().unwrap().live.is_none());
             drop(plan);
         }
+    });
+}
+
+#[test]
+fn c1b_first_stop_timeout_second_stop_success_keeps_compensation_pending() {
+    with_temp_home(|| {
+        let fixture=c1b_fixture();
+        let delay=Arc::new(std::sync::Barrier::new(2));
+        OCCUPANCY_EXIT_DELAY.with(|slot|*slot.borrow_mut()=Some(Arc::clone(&delay)));
+        let central=Arc::clone(&fixture.central);
+        let timed_out=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timeout_result=Arc::clone(&timed_out);
+        c1b_hook("stop_timeout",move || {
+            assert!(central.lock().unwrap().live.is_some());
+            assert!(central.lock().unwrap().releases.is_empty(),"no release before actual exit confirmation");
+            timeout_result.store(true,std::sync::atomic::Ordering::SeqCst);
+        });
+        // The first stop must return its timeout while the reaper is still
+        // paused. Only ProcessCleanup's second stop is allowed to unblock it.
+        c1b_hook("cleanup_retry",move || {delay.wait();});
+        let state=Arc::clone(&fixture.state);
+        c1b_hook("after_spawn",move || {
+            let mut s=state.lock().unwrap();
+            let uid=s.sessions.values().find(|s|s.uid!="ts-caller").unwrap().uid.clone();
+            s.occupancy_launches.get_mut(&uid).unwrap().deadline=crate::agent_state::unix_now()-1.0;
+        });
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(),vec!["60".into()])));
+        let error=mcp_start_session(&fixture.state,&c1b_params("first-stop-timeout"),Some("ts-caller")).unwrap_err();
+        assert!(error.1.contains("exit was not confirmed"),"{error:?}");
+        assert!(timed_out.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(fixture.state.lock().unwrap().sessions.len(),1);
+        let uid=fixture.central.lock().unwrap().claims[0]["session_uid"].as_str().unwrap().to_owned();
+        assert!(fixture.state.lock().unwrap().occupancy_launches[&uid].release_pending);
+        crate::occupancy::tick(&fixture.state);
+        assert!(fixture.central.lock().unwrap().live.is_none());
+        assert!(!fixture.state.lock().unwrap().occupancy_launches[&uid].release_pending);
+    });
+}
+
+#[test]
+fn c1b_continuous_failed_stop_without_standby_journals_claim_until_exit() {
+    with_temp_home(|| {
+        let fixture=c1b_fixture();
+        let wt=fixture.state.lock().unwrap().workspaces["ws-1"].worktree_path.clone().unwrap();
+        let task=continuous_task("ct-c1b-no-standby",crate::continuous::task::Engine::Claude,
+            crate::continuous::task::RunMode::Fresh,&wt);
+        crate::continuous::task::save(&task).unwrap();
+        // Keep the real raw funnel but replace the test engine program.
+        let state=Arc::clone(&fixture.state);
+        c1b_hook("after_check",move || {
+            // No standby record exists on a successful first observation.
+            assert!(state.lock().unwrap().occupancy_launches.is_empty());
+        });
+        let state=Arc::clone(&fixture.state);
+        c1b_hook("continuous_before_commit",move || {
+            let mut s=state.lock().unwrap();
+            s.sessions.values_mut().find(|s|s.uid!="ts-caller").unwrap().holder_incarnation=Some(77);
+            drop(s);
+            panic!("continuous initialization failed after spawn");
+        });
+        // compose_continuous_spawn_params uses this existing test override.
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(),vec!["60".into()])));
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||trigger(&fixture.state,
+            &Caller::operator("op-token"),&json!({"task_id":"ct-c1b-no-standby"}))));
+        assert!(result.is_err());
+        let uid=fixture.central.lock().unwrap().claims[0]["session_uid"].as_str().unwrap().to_owned();
+        {
+            let s=fixture.state.lock().unwrap();
+            let r=s.occupancy_launches.values().find(|r|r.uid==uid).unwrap();
+            assert!(r.cleanup_pending);
+            assert!(r.claim.as_ref().is_some_and(|c|c["occupancy_id"].is_number()));
+            assert!(!r.release_pending);
+        }
+        assert!(fixture.central.lock().unwrap().live.is_some());
+        let pid=fixture.state.lock().unwrap().sessions[&uid].pid;
+        fixture.state.lock().unwrap().sessions.get_mut(&uid).unwrap().kill().unwrap();
+        c1b_wait_stopped(pid);
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while fixture.state.lock().unwrap().sessions.contains_key(&uid) {
+            assert!(std::time::Instant::now()<until);
+            std::thread::yield_now();
+        }
+        crate::occupancy::tick(&fixture.state);
+        assert!(fixture.central.lock().unwrap().live.is_none());
+        assert!(!fixture.state.lock().unwrap().occupancy_launches.values().any(|r|r.uid==uid&&r.cleanup_pending));
+    });
+}
+
+#[test]
+fn c1b_task_promotion_resolves_actor_only_after_releasing_launch_lock() {
+    with_temp_home(|| {
+        let fixture=c1b_fixture();
+        let mut plan=c1b_plan(&fixture,"task-promotion");
+        let uid=plan.claim_guard.uid().to_owned();
+        let wt=plan.worktree_path.clone();
+        let state=Arc::clone(&fixture.state);
+        let slot_holder=Arc::new(Mutex::new(None));
+        let holder_result=Arc::clone(&slot_holder);
+        c1b_hook("after_check",move || {
+            let handle=state.lock().unwrap().messaging.clone();
+            let (held_tx,held_rx)=std::sync::mpsc::channel();
+            let (release_tx,release_rx)=std::sync::mpsc::channel();
+            let worker=std::thread::spawn(move || {
+                let _slot=handle.lock().unwrap();
+                held_tx.send(()).unwrap();
+                release_rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok()
+            });
+            held_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            *holder_result.lock().unwrap()=Some((worker,release_tx));
+        });
+        let lock=crate::occupancy::launch_lock(&fixture.state,&uid);
+        let holder_result=Arc::clone(&slot_holder);
+        c1b_hook("before_promotion",move || {
+            assert!(lock.try_lock().is_ok(),"session_actor must not run under launch_lock");
+            let (worker,release_tx)=holder_result.lock().unwrap().take().unwrap();
+            release_tx.send(()).unwrap();
+            assert!(worker.join().unwrap());
+        });
+        let response=start_session_with_origin(&fixture.state,&json!({
+            "uid":uid,"workspace_id":"ws-1","working_dir":wt,"label":"promotion",
+            "argv":["/bin/sleep","60"],"session_type":"codex","model":"gpt-6.1-sol","effort":"xhigh",
+            "task_id":"task-promote","org":plan.org,
+        }),crate::session_watch::default_watcher_spawn_fn(),false,OccupancySpawn::Claimed(&mut plan.claim_guard)).unwrap();
+        plan.claim_guard.finish_initialization();
+        assert_eq!(response["session_uid"],uid);
+        assert!(fixture.state.lock().unwrap().sessions.contains_key(&uid));
     });
 }
 
