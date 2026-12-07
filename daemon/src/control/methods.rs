@@ -29435,7 +29435,7 @@ while True:
                     kind: "release".into(), params: json!({}), created_at: 0.0, deadline: 0.0,
                     state: "failed".into(), reason: "spawn_failed".into(),
                     claim: Some(json!({"occupancy_id":7,"occupancy_generation":2})),
-                    result: None, worktree_path: None, release_pending: true,
+                    result: None, claim_request: None, worktree_path: None, release_pending: true,
                 });
             }
             let _host = seed_occupancy_test_host(&state);

@@ -59,7 +59,7 @@ mod tests {
             kind: "member".into(), params: json!({}), created_at: 0.0,
             deadline: crate::agent_state::unix_now() + 60.0, state: "cancelled".into(),
             reason: "cancelled".into(), claim: Some(json!({"occupancy_id": 9, "occupancy_generation": 2})),
-            result: None, worktree_path: None, release_pending: true,
+            result: None, claim_request: None, worktree_path: None, release_pending: true,
         });
         let admission = Admission { key: "cancel-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone() };
         assert!(!admission.finish(&state, json!({"session_uid": uid})).unwrap());
@@ -75,7 +75,7 @@ mod tests {
             kind: "member".into(), params: json!({}), created_at: 0.0,
             deadline: crate::agent_state::unix_now() - 1.0, state: "admitting".into(),
             reason: "expired".into(), claim: Some(json!({"occupancy_id": 10, "occupancy_generation": 3})),
-            result: None, worktree_path: None, release_pending: true,
+            result: None, claim_request: None, worktree_path: None, release_pending: true,
         });
         let admission = Admission { key: "deadline-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone() };
         assert!(!admission.finish(&state, json!({"session_uid": uid})).unwrap());
@@ -114,6 +114,9 @@ pub struct Launch {
     pub state: String,
     pub reason: String,
     pub claim: Option<Value>,
+    /// Durable CAS request, distinct from the accepted claim used to release.
+    #[serde(default)]
+    pub claim_request: Option<Value>,
     pub result: Option<Value>,
     #[serde(default)]
     pub worktree_path: Option<PathBuf>,
@@ -212,6 +215,17 @@ pub(crate) fn cancel(state: &Arc<Mutex<DaemonState>>, uid: &str, caller: Option<
 }
 
 fn flights() -> &'static Mutex<HashSet<String>> { static SET:OnceLock<Mutex<HashSet<String>>>=OnceLock::new(); SET.get_or_init(||Mutex::new(HashSet::new())) }
+
+fn release_request_id(request_id: &str, claim: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let intent = json!([request_id, claim["occupancy_id"], claim["occupancy_generation"]]);
+    let digest = Sha256::digest(intent.to_string().as_bytes());
+    format!("release-{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+fn release_key(request_id: &str, claim: &Value) -> String {
+    format!("release:{}", release_request_id(request_id, claim))
+}
 pub(crate) struct Admission { key:String, pub record:Launch }
 impl Drop for Admission { fn drop(&mut self) { flights().lock().unwrap_or_else(|p|p.into_inner()).remove(&self.key); } }
 
@@ -288,7 +302,7 @@ impl ClaimGuard {
         let body = json!({"actor":{"pid":"owner","name":"Owner"},"daemon_id":daemon,
             "session_uid":self.uid,"occupancy_id":self.claim["occupancy_id"],
             "occupancy_generation":self.claim["occupancy_generation"],
-            "reason":self.reason,"request_id":format!("release:{}",self.request_id)});
+            "reason":self.reason,"request_id":release_request_id(&self.request_id, &self.claim)});
         let reply = api.post("/org/occupancy/release", &body)?;
         Ok(reply.is_object())
     }
@@ -309,12 +323,12 @@ impl ClaimGuard {
             // Continuous fires have no standby row, but their compensation
             // still needs a durable retry record if the API is down at drop.
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let key = format!("release: {}", self.request_id).replace(' ', "");
+            let key = release_key(&self.request_id, &self.claim);
             state.occupancy_launches.entry(key.clone()).or_insert_with(|| Launch {
                 uid: self.uid.clone(), request_id: self.request_id.clone(), caller_uid: None,
                 kind: "release".into(), params: json!({}), created_at: crate::agent_state::unix_now(),
                 deadline: crate::agent_state::unix_now() + TIMEOUT_SECS, state: "failed".into(),
-                reason: self.reason.clone(), claim: Some(self.claim.clone()), result: None,
+                reason: self.reason.clone(), claim: Some(self.claim.clone()), claim_request: None, result: None,
                 worktree_path: None, release_pending: true,
             });
             drop(state);
@@ -334,7 +348,7 @@ impl ClaimGuard {
                         let _ = persist(&self.state);
                     } else {
                         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        let key = format!("release: {}", self.request_id).replace(' ', "");
+                        let key = release_key(&self.request_id, &self.claim);
                         state.occupancy_launches.remove(&key);
                         drop(state);
                         let _ = persist(&self.state);
@@ -389,15 +403,17 @@ impl Admission {
         let body=json!({"actor":{"pid":"owner","name":"Owner"},"daemon_id":daemon,
             "session_uid":self.record.uid,"occupancy_id":claim["occupancy_id"],
             "occupancy_generation":claim["occupancy_generation"],
-            "reason":self.record.reason,"request_id":format!("release:{}",self.record.request_id)});
+            "reason":self.record.reason,"request_id":release_request_id(&self.record.request_id, &claim)});
         let reply=api.post("/org/occupancy/release",&body)?;
         let released=reply["released"].as_bool().unwrap_or(false);
         if released || reply.is_object() {
             {
                 let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
                 if self.record.kind == "release" {
-                    let key = format!("release: {}", self.record.request_id).replace(' ', "");
-                    s.occupancy_launches.remove(&key);
+                    // Include old C1 queue keys while never deleting a newer
+                    // compensation record for a re-admitted incarnation.
+                    s.occupancy_launches.retain(|_, r| !(r.kind == "release"
+                        && r.request_id == self.record.request_id && r.claim == self.record.claim));
                 } else if let Some(r)=s.occupancy_launches.get_mut(&self.record.uid){r.release_pending=false;}
             }
             persist(state)?;
@@ -436,10 +452,12 @@ pub(crate) fn begin(state:&Arc<Mutex<DaemonState>>, uid:&str, request_id:&str,
                 return Ok(Begin::Existing(prior.result.clone().unwrap_or_else(||json!({"session_uid":prior.uid,"launched":true,
                     "replayed":true,"warning":"the admitted session already exists; inspect it before sending more work"}))));
             }
-            if !matches!(prior.state.as_str(),"standby"|"admitting") {return Ok(Begin::Existing(prior.public(now)))};
+            let compensated = prior.state == "failed" && prior.claim.as_ref().is_some_and(|c| c["occupancy_id"].is_number())
+                && !prior.release_pending && now < prior.deadline;
+            if !matches!(prior.state.as_str(),"standby"|"admitting") && !compensated {return Ok(Begin::Existing(prior.public(now)))};
         }
         let record=prior.unwrap_or_else(||Launch {uid:uid.into(),request_id:request_id.into(),caller_uid:caller.map(str::to_owned),
-            kind:kind.into(),params:params.clone(),created_at:now,deadline:now+TIMEOUT_SECS,state:"standby".into(),reason:REASON.into(),claim:None,result:None,worktree_path:None,release_pending:false});
+            kind:kind.into(),params:params.clone(),created_at:now,deadline:now+TIMEOUT_SECS,state:"standby".into(),reason:REASON.into(),claim:None,claim_request:None,result:None,worktree_path:None,release_pending:false});
         let key=format!("{}:{}",s.messaging_root.display(),record.uid);
         if !flights().lock().unwrap_or_else(|p|p.into_inner()).insert(key.clone()) {
             return Ok(Begin::Existing(record.public(now)));
@@ -629,11 +647,11 @@ pub(crate) fn member_plan(state:&Arc<Mutex<DaemonState>>, params:&Value, caller_
         let claim={
             let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
             let r=s.occupancy_launches.get_mut(uid).unwrap();
-            if let (Some(claim),Some(stored_path))=(&r.claim,&r.worktree_path) {
+            if let (Some(claim),Some(stored_path))=(r.claim_request.as_ref().or(r.claim.as_ref()),&r.worktree_path) {
                 workspace_id=claim["workspace_id"].as_str().unwrap_or_default().into();
                 path=stored_path.clone();
             } else {r.worktree_path=Some(path.clone());}
-            r.claim.get_or_insert_with(||json!({"member":member_ref,"daemon_id":ctx.daemon_id,
+            r.claim_request.get_or_insert_with(||json!({"member":member_ref,"daemon_id":ctx.daemon_id,
                 "session_uid":uid,"workspace_id":workspace_id,"expected_generation":member["occupancy_generation"],
                 "reason":"fill member main","request_id":request_id})).clone()
         };
