@@ -11503,6 +11503,8 @@ fn start_agent_with_context(
         }
         None => (program, argv_tail),
     };
+    #[cfg(test)]
+    capture_composed_argv(&p.type_, &final_program, &final_argv_tail);
     // MCP fixtures use the same thread-local fake-agent seam as workflow
     // fixtures. Keep argv/config composition above real, but never launch an
     // installed agent (or its native frontend) when the fixture requested a
@@ -18559,6 +18561,25 @@ thread_local! {
     /// without depending on the agent binaries.
     static SPAWN_PROGRAM_OVERRIDE: std::cell::RefCell<Option<(String, Vec<String>)>> =
         const { std::cell::RefCell::new(None) };
+    static COMPOSED_ARGV: std::cell::RefCell<Option<Vec<(String, Vec<String>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn capture_composed_argv(engine: &str, program: &str, tail: &[String]) {
+    COMPOSED_ARGV.with(|slot| {
+        if let Some(rows) = slot.borrow_mut().as_mut() {
+            rows.push((engine.to_owned(), std::iter::once(program.to_owned()).chain(tail.iter().cloned()).collect()));
+        }
+    });
+}
+
+#[cfg(test)]
+fn arm_composed_argv() { COMPOSED_ARGV.with(|slot| *slot.borrow_mut() = Some(Vec::new())); }
+
+#[cfg(test)]
+fn take_composed_argv() -> Vec<(String, Vec<String>)> {
+    COMPOSED_ARGV.with(|slot| slot.borrow_mut().take().unwrap_or_default())
 }
 
 /// Run a test substitute while retaining the resolved flags for the same
@@ -18616,6 +18637,10 @@ fn resolve_workflow_spawn_program(
             ))
         });
         if let Some(ov) = SPAWN_PROGRAM_OVERRIDE.with(|c| c.borrow().clone()) {
+            if COMPOSED_ARGV.with(|slot| slot.borrow().is_some()) {
+                let (program, tail, _) = crate::mcp_config::build_args(session_type, uid, workflow, server_path_override, None, model, effort)?;
+                capture_composed_argv(session_type, &program, &tail);
+            }
             return Ok(fake_spawn_with_settings(ov, session_type, model, effort));
         }
     }
@@ -29492,6 +29517,7 @@ while True:
             }
             set_spawn_program_override_for_test(Some(("/bin/sleep".to_string(), vec!["120".to_string()])));
             set_disable_workflow_detector_for_test(true);
+            arm_composed_argv();
             start_workflow(&state, &Caller::operator("op"), &json!({
                 "workflow_name": "models",
                 "goal": "g",
@@ -29502,6 +29528,12 @@ while True:
             })).expect("start_workflow ok");
             set_spawn_program_override_for_test(None);
             set_disable_workflow_detector_for_test(false);
+            let composed = take_composed_argv();
+            assert_eq!(composed.len(), 3);
+            for (engine, argv) in composed {
+                assert!(crate::models::argv_model(&engine, &argv).is_some());
+                assert!(crate::models::argv_effort(&engine, &argv).is_some());
+            }
             let mut s = state.lock().unwrap();
             let by_role: BTreeMap<String, (Option<String>, Option<String>, Option<String>, Option<String>)> = s
                 .sessions
@@ -33499,8 +33531,13 @@ while True:
                 }
                 resp.map(|r| (r, seen.unwrap()))
             };
+            arm_composed_argv();
             let (explicit, (_, explicit_row)) =
                 spawn(json!({"type": "codex", "label": "a", "model": "gpt-6-astra", "effort": "LOW"})).unwrap();
+            let composed = take_composed_argv();
+            assert_eq!(composed.len(), 1);
+            assert_eq!(crate::models::argv_model("codex", &composed[0].1), Some("gpt-6-astra"));
+            assert_eq!(crate::models::argv_effort("codex", &composed[0].1).as_deref(), Some("low"));
             let (task, (task_recorded, _)) = spawn(json!({"type": "codex", "label": "b"})).unwrap();
             let (engine, _) = spawn(json!({"type": "codex", "label": "c", "task_id": "task-2",
                                       "allow_shared_workspace": true})).unwrap();
@@ -42202,8 +42239,13 @@ while True:
                 s.sessions.get_mut("ts-orch").unwrap().session_type = "codex".into();
             }
             set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["120".into()])));
+            arm_composed_argv();
             let result = create_subtask(&state, &json!({"name":"child", "prompt":"brief", "worktree_mode":"branch", "launch":true}), Some("ts-orch")).unwrap();
             set_spawn_program_override_for_test(None);
+            let composed = take_composed_argv();
+            assert_eq!(composed.len(), 1);
+            assert_eq!(crate::models::argv_model("codex", &composed[0].1), Some("gpt-6.1-sol"));
+            assert_eq!(crate::models::argv_effort("codex", &composed[0].1).as_deref(), Some("high"));
             assert_eq!(result["task_id"], "child");
             assert_eq!(result["item"], json!({"board":"work","n":7}));
             assert_eq!(result["launched"], true);
