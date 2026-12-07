@@ -469,12 +469,6 @@ impl ModelSource {
         }
     }
 
-    /// A stand-in recorded only because the real answer wasn't available
-    /// yet; a respawn resolves again instead of reusing it.
-    pub fn is_provisional(self) -> bool {
-        self == ModelSource::LookupTimeout
-    }
-
     /// The inverse of [`ModelSource::as_str`], for persisted sources.
     pub fn parse(s: &str) -> Option<Self> {
         [
@@ -903,7 +897,6 @@ mod tests {
         for s in [ModelSource::TaskInvalidFallback, ModelSource::LookupTimeout] {
             assert_eq!(ModelSource::parse(s.as_str()), Some(s));
         }
-        assert!(ModelSource::LookupTimeout.is_provisional() && !ModelSource::Engine.is_provisional());
         assert_eq!(r("claude-code", None, None), Some((DEFAULT_EFFORT.into(), ModelSource::Engine)));
         assert!(resolve_effort("codex", Some("max"), None).is_err());
         assert_eq!(task_effort(&json!({"efforts": {"codex": "low"}}), "codex"), Some("low"));

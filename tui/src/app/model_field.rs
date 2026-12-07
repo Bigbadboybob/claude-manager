@@ -184,15 +184,11 @@ impl ModelField {
             .map_err(|e| format!("Model: {e}"))
     }
 
-    /// A picked transcript must keep its own settings unless the user edited
-    /// the form. The host resolves the recorded/transcript values on resume.
-    pub(crate) fn resume_value(&self) -> Result<Option<String>, String> {
-        if self.origin.is_some() { Ok(None) } else { self.value() }
-    }
+    /// A picked transcript must keep its own settings. The host resolves
+    /// the recorded/transcript values regardless of edits to the fresh form.
+    pub(crate) fn resume_value(&self) -> Result<Option<String>, String> { Ok(None) }
 
-    pub(crate) fn resume_effort_value(&self) -> Option<String> {
-        if self.effort_origin.is_some() { None } else { self.effort_value() }
-    }
+    pub(crate) fn resume_effort_value(&self) -> Option<String> { None }
 
     /// Change the inherited defaults when a reporting parent is selected,
     /// preserving any value the user already edited.
