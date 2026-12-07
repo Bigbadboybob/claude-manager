@@ -92,6 +92,12 @@ fn engine_for(ctx: &FinalizeCtx, role: &str) -> Engine {
     ctx.role_engines.get(role).cloned().unwrap_or(Engine::ClaudeCode)
 }
 
+#[cfg(test)]
+fn advance_delivery_regression<W>(ctx: &FinalizeCtx, tracker: &PtyModeTracker, write: W) -> Result<FinalizeStep, PersistError>
+where W: FnMut(&[u8]) -> std::io::Result<()> {
+    advance_finalization(ctx, tracker, write)
+}
+
 /// Advance the run's pending activation by one phase, persisting the step.
 /// `tracker` supplies PTY-quiet timing + live terminal mode; `write` is the
 /// owned session's PTY sink (body + Enter).
@@ -1524,6 +1530,41 @@ to = "manager"
             vec![b"deliver me".to_vec(), b"\r".to_vec()],
             "post-swap re-drive delivers body + Enter exactly once"
         );
+        std::env::remove_var("HOME");
+    }
+
+    #[test]
+    fn activation_crash_after_bytes_does_not_redeliver_on_recovery() {
+        let _g = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let wt = home.path().join("wt");
+        let dir = claude_dir(home.path(), &wt);
+        write_transcript(&dir, "mgr", &[(true, "ok")]);
+        let wf = workflow();
+        seed_run(
+            "wf-write-error", &wt, "manager", 2,
+            TriggerKind::McpTransition { from_role: "reviewer".into(), prompt: "deliver me".into(), event_id: "e".into() },
+            "deliver me", false, &[("manager", Some("mgr"))],
+            vec![hist("worker", 1, Some("wkr"), 0)],
+        );
+        let tracker = PtyModeTracker::new();
+        let c = ctx("wf-write-error", &wf, &wt, 5_000, 0);
+        loop {
+            let step = advance_delivery_regression(&c, &tracker, |_| Ok(())).unwrap();
+            if step == FinalizeStep::Advanced(ActivationPhase::Appended) { break; }
+            assert!(matches!(step, FinalizeStep::Advanced(_)));
+        }
+        let mut writes = Vec::new();
+        // Model a brain lost immediately after the bytes reach the PTY.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = advance_delivery_regression(&c, &tracker, |b| {
+                writes.push(b.to_vec());
+                panic!("simulated brain loss after PTY write");
+            });
+        })).is_err());
+        let _ = advance_delivery_regression(&c, &tracker, |b| { writes.push(b.to_vec()); Ok(()) });
+        assert_eq!(writes, vec![b"deliver me".to_vec()], "an uncertain write must not be replayed");
         std::env::remove_var("HOME");
     }
 
