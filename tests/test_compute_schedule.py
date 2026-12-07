@@ -8,6 +8,7 @@ import pytest
 
 os.environ.setdefault('CM_DB_DSN', 'postgresql://unused')
 os.environ.setdefault('CM_API_TOKEN', 'unused')
+os.environ['CM_COMPUTE_SCHEDULE_MIN_INTERVAL_S'] = '0'  # spacing is tested explicitly below
 from api import compute_schedule as api
 
 
@@ -123,3 +124,31 @@ def test_a_stuck_backlog_still_backs_off_exponentially():
     async def fail_at_once(_conn, delivered):
         raise RuntimeError('portal down')
     assert _backoffs(fail_at_once) == [1, 2, 4, 8]
+
+
+def _drain_with_gap(events, gap):
+    conn = AsyncMock()
+    conn.fetchrow.side_effect = [*events, None]
+    sleeps = []
+    async def sleep(seconds):
+        sleeps.append(seconds)
+    with patch.dict(os.environ, {api.MIN_INTERVAL_ENV: gap}), \
+            patch.object(api, 'portal_call', new_callable=AsyncMock, return_value={'ok': True}) as call, \
+            patch.object(api.asyncio, 'sleep', side_effect=sleep):
+        asyncio.run(api.deliver_pending(conn))
+    return sleeps, call.await_count
+
+
+def test_a_backlog_is_spaced_but_never_after_the_last_send():
+    assert _drain_with_gap([event(1), event(2), event(3)], '5') == ([5.0, 5.0], 3)
+
+
+def test_a_single_new_event_is_sent_without_delay():
+    assert _drain_with_gap([event(7)], '5') == ([], 1)
+
+
+def test_an_unreadable_interval_falls_back_to_the_safe_default():
+    with patch.dict(os.environ, {api.MIN_INTERVAL_ENV: 'soon'}):
+        assert api.min_interval() == 20.0
+    with patch.dict(os.environ, {api.MIN_INTERVAL_ENV: '-3'}):
+        assert api.min_interval() == 0.0
