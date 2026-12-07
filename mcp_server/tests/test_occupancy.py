@@ -106,7 +106,11 @@ class OccupancyDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual((await self.claim("new", key="stable")).json(), first.json())
         conflict = await self.claim("other", key="stable")
-        self.assertEqual(conflict.json()["detail"]["code"], "request_conflict")
+        # A retry may have minted a different UID before it replays the same
+        # durable fire token.  While the accepted row is still live, replay
+        # returns that original claim rather than minting a second main.
+        self.assertEqual(conflict.status_code, 200, conflict.text)
+        self.assertEqual(conflict.json(), first.json())
         self.assertEqual((await self.claim("successor", generation=2)).status_code, 200)
         stale = await self.claim("new", key="stable")
         self.assertEqual(stale.json()["detail"]["code"], "occupancy_conflict")
