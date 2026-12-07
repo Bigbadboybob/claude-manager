@@ -449,9 +449,9 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Future()
 
         with mock.patch.dict(os.environ, {'CM_SCHEMA_INIT_TIMEOUT_S': '0.3'}), \
-                mock.patch.object(occupancy, 'backfill', side_effect=paused_backfill):
-            with self.assertRaisesRegex(RuntimeError, 'startup failed'):
-                await asyncio.wait_for(db.init_db(self.pool), timeout=3)
+                mock.patch.object(occupancy, 'backfill', side_effect=paused_backfill), \
+                self.assertRaisesRegex(RuntimeError, 'startup failed'):
+            await asyncio.wait_for(db.init_db(self.pool), timeout=3)
         conn = await asyncpg.connect(DSN)
         try:
             self.assertTrue(await conn.fetchval("SELECT pg_try_advisory_lock(hashtext('cm_schema_init'))"))
@@ -465,9 +465,9 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
                 await conn.execute('BEGIN')
                 await conn.execute('SELECT 1/0')
 
-        with mock.patch.object(occupancy, 'backfill', side_effect=broken_backfill):
-            with self.assertRaisesRegex(Exception, 'division by zero'):
-                await db.init_db(self.pool)
+        with mock.patch.object(occupancy, 'backfill', side_effect=broken_backfill), \
+                self.assertRaisesRegex(Exception, 'division by zero'):
+            await db.init_db(self.pool)
         import asyncpg
         conn = await asyncpg.connect(DSN)
         try:

@@ -115,8 +115,8 @@ async def resolve_reopened(conn, tx):
                 h.update(pid=main['pid'] if main else f'member:{member_id}', member_id=member_id)
                 if main:
                     h.update(daemon_id=main['daemon_id'],session_uid=main['session_uid'],name=main['name'])
-                moves[source['pid']] = dict(pid=h['pid'], daemon_id=h.get('daemon_id'),
-                    session_uid=h.get('session_uid'), main_member_id=member_id)
+                moves[source['pid']] = {'pid': h['pid'], 'daemon_id': h.get('daemon_id'),
+                    'session_uid': h.get('session_uid'), 'main_member_id': member_id}
             prior = merged.setdefault(h['pid'], h)
             if h.get('role') == 'owner':
                 prior['role'] = 'owner'
