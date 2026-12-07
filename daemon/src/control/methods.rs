@@ -29198,6 +29198,9 @@ while True:
             }
         }
         sites.sort();
+        // The workflow fixture invokes the real builder to capture argv
+        // before replacing the executable; count its function only once.
+        sites.dedup();
         assert_eq!(
             sites,
             [
