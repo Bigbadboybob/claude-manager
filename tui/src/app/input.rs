@@ -4898,8 +4898,9 @@ impl App {
             }
             SubmitAction::SetSidebarFilter { query } => {
                 self.sidebar_filter = (!query.trim().is_empty()).then(|| query.trim().to_string());
-                self.sidebar_filter_dim = self.sidebar_filter.is_some()
-                    && matches!(self.sidebar_view, SidebarView::Task | SidebarView::Team);
+                // Owner 12-07: A-/ hides non-matching rows in every sub-view (the dim
+                // variant from efca1d14 left the cursor cycling through dimmed rows).
+                self.sidebar_filter_dim = false;
                 self.sidebar_filter_tick();
                 self.clamp_cursor();
                 self.set_status_msg(match self.sidebar_filter.as_deref() {

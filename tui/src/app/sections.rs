@@ -620,6 +620,23 @@ pub(crate) mod layout_tests {
     }
 
     #[test]
+    fn alt_slash_filter_hides_non_matching_rows_in_task_view() {
+        // Owner 12-07: A-/ must hide non-matches (not dim them) so the cursor
+        // only cycles through matching rows.
+        let mut app = test_app();
+        app.sidebar_view = SidebarView::Task;
+        app.workspaces = vec![bare_ws("one"), bare_ws("two")];
+        app.tasks = vec![task("t-one", "one", None), task("t-two", "two", None)];
+        add_task_session(&mut app, 0, "t-one");
+        add_task_session(&mut app, 1, "t-two");
+        app.apply_submit_action(crate::app::input::SubmitAction::SetSidebarFilter { query: "t-one".into() });
+        assert!(!app.sidebar_filter_dim);
+        let visual = app.visual_items();
+        assert!(visual.iter().any(|item| matches!(item, VisualItem::Session(0, 0))));
+        assert!(!visual.iter().any(|item| matches!(item, VisualItem::Session(1, 0))), "non-matching session must be hidden");
+    }
+
+    #[test]
     fn escape_clears_an_active_workspace_filter() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
         let mut app = test_app();
