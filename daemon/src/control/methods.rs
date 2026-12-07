@@ -535,8 +535,8 @@ impl SpawnedChild {
 
 /// The model gate every spawn passes: CM never leaves a claude or codex
 /// session on its engine's default model. An agent spawn must name its
-/// model — in `params.model`, in its argv (`--model` / `-m`), or both, in
-/// which case they must agree — and that model is what gets recorded.
+/// model in its argv (`--model` / `-m`). When `params.model` is also
+/// present it must agree, and that model is what gets recorded.
 /// A spawn route that forgets the model fails here, loudly, rather than
 /// quietly launching on whatever the engine picks. Bash takes no model.
 fn start_session_model(
@@ -563,7 +563,8 @@ fn start_session_model(
             }
             d
         }
-        (Some(m), None) | (None, Some(m)) => crate::models::validate_model(m).map_err(invalid)?,
+        (None, Some(m)) => crate::models::validate_model(m).map_err(invalid)?,
+        (Some(_), None) => return Err(invalid(format!("a {session_type} spawn must name its model in argv"))),
         (None, None) => {
             return Err(invalid(format!(
                 "a {session_type} spawn must name its model (`model` or the argv's model flag); \
@@ -576,8 +577,8 @@ fn start_session_model(
 }
 
 /// The effort gate, beside [`start_session_model`]: an agent spawn must
-/// name its reasoning effort in `params.effort`, in its argv (`--effort`
-/// / codex's `model_reasoning_effort` override), or both, agreeing. Bash
+/// name its reasoning effort in its argv (`--effort` / codex's
+/// `model_reasoning_effort` override). A declaration must agree. Bash
 /// takes none.
 fn start_session_effort(
     session_type: &str,
@@ -601,7 +602,8 @@ fn start_session_effort(
             }
             d
         }
-        (Some(e), None) | (None, Some(e)) => crate::models::validate_effort(session_type, e).map_err(invalid)?,
+        (None, Some(e)) => crate::models::validate_effort(session_type, e).map_err(invalid)?,
+        (Some(_), None) => return Err(invalid(format!("a {session_type} spawn must name its effort in argv"))),
         (None, None) => {
             return Err(invalid(format!(
                 "a {session_type} spawn must name its effort (`effort` or the argv's effort flag); \
@@ -29066,6 +29068,7 @@ while True:
                 assert!(matches!(err.0, ErrorCode::InvalidParams) && err.1.contains("must name its model"), "{err:?}");
                 let mut with_model = base.clone();
                 with_model["model"] = json!("m");
+                with_model["argv"] = json!(["/bin/true", if engine == "codex" { "-m" } else { "--model" }, "m"]);
                 with_model["uid"] = json!(fresh_test_uid());
                 let err = start_session(&state, &with_model).unwrap_err();
                 assert!(matches!(err.0, ErrorCode::InvalidParams) && err.1.contains("must name its effort"), "{err:?}");
@@ -29073,6 +29076,8 @@ while True:
                 let argv = vec!["x".to_string(), flag.to_string(), "a".to_string()];
                 assert!(start_session_model(engine, Some("b"), &argv).is_err(), "declared vs argv mismatch");
                 assert_eq!(start_session_model(engine, None, &argv).unwrap().as_deref(), Some("a"));
+                assert!(start_session_model(engine, Some("m"), &[]).is_err(), "a declaration without argv cannot pin the engine");
+                assert!(start_session_effort(engine, Some("high"), &[]).is_err(), "a declaration without argv cannot pin the effort");
                 assert!(start_session_model(engine, Some("bad model"), &[]).is_err());
                 let argv = crate::models::effort_args(engine, "low");
                 assert!(start_session_effort(engine, Some("high"), &argv).is_err(), "declared vs argv mismatch");
