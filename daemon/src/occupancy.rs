@@ -295,10 +295,15 @@ pub(crate) fn snapshot(state: &DaemonState, caller: Option<&str>) -> Vec<Value> 
 }
 
 pub(crate) fn cancel(state: &Arc<Mutex<DaemonState>>, uid: &str, caller: Option<&str>) -> Result<Option<Value>> {
+    load(state)?;
+    // Ordinary kills (including admission OFF) must retain the legacy path
+    // without resolving API identity or waiting for the messaging store.
+    if !state.lock().unwrap_or_else(|p|p.into_inner()).occupancy_launches.contains_key(uid) {
+        return Ok(None);
+    }
     let api_context = api(state).ok(); // store slot before launch lock
     let lock = launch_lock(state, uid);
     let _launch = lock.lock().unwrap_or_else(|p| p.into_inner());
-    load(state)?;
     {
         let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
         let Some(record)=s.occupancy_launches.get_mut(uid) else {return Ok(None)};

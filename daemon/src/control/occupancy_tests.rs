@@ -106,6 +106,24 @@ fn c1b_wait_stopped(pid: libc::pid_t) {
 }
 
 #[test]
+fn c1b_admission_off_kill_without_occupancy_record_ignores_held_store_slot() {
+    with_temp_home(|| {
+        let fixture=c1b_fixture();
+        fixture.state.lock().unwrap().config.occupancy_admission=crate::config::OccupancyAdmission::Off;
+        let handle=fixture.state.lock().unwrap().messaging.clone();
+        let _slot=handle.lock().unwrap();
+        let state=Arc::clone(&fixture.state);
+        let (done_tx,done_rx)=std::sync::mpsc::channel();
+        let worker=std::thread::spawn(move || {
+            done_tx.send(kill_session(&state,&json!({"session_uid":"ts-caller"}),None)).unwrap();
+        });
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(500)).expect("legacy off-mode kill blocked on store slot").is_ok());
+        worker.join().unwrap();
+        assert!(fixture.central.lock().unwrap().claims.is_empty());
+    });
+}
+
+#[test]
 fn c1b_member_replay_after_two_compensations_preserves_request_and_uid() {
     with_temp_home(|| {
         let fixture = c1b_fixture();
