@@ -583,6 +583,7 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(member_continuity, 'projection', side_effect=RuntimeError('projection unavailable')):
             failed = await self.http.post('/hosts/d1/heartbeat', json={'capabilities': ['occupancy_v1', 'member_continuity_v1']})
             self.assertEqual(failed.status_code, 200, failed.text)
+            self.assertIn('member_continuity', failed.json()['org'])
             self.assertEqual(failed.json()['org']['member_continuity'], {'unavailable': True, 'revision': previous['revision']})
             with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
                 legacy = await self.http.post('/hosts/d1/heartbeat', json={'capabilities': ['occupancy_v1']})
@@ -603,11 +604,13 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
                 failed = await self.http.post('/hosts/d1/heartbeat', json=body)
                 self.assertEqual(failed.status_code, 200, failed.text)
                 result = failed.json()
+                self.assertIn('member_continuity', result['org'])
+                self.assertIn('workspace_marks', result['org'])
                 self.assertEqual(result['org']['member_continuity'], {'unavailable': True, 'revision': previous['revision']})
                 pushes.extend(p['id'] for p in result['pushes'])
                 marks.extend(m['id'] for m in result['org']['workspace_marks'])
-                body['acked_push_ids'] = [self.push_id]
-                body['acked_mark_ids'] = [mark_id]
+                body['acked_push_ids'] = list(dict.fromkeys(pushes))
+                body['acked_mark_ids'] = list(dict.fromkeys(marks))
         self.assertEqual(pushes, [self.push_id])
         self.assertEqual(marks, [mark_id])
         recovered = await self.http.post('/hosts/d1/heartbeat', json=body)
@@ -628,8 +631,8 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
             with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': mode}):
                 old = await self.session(f'{mode}-exiting', 'd1')
                 async with self.pool.acquire() as conn:
-                    await conn.execute("""INSERT INTO org_session_facts(pid,daemon_id,session_uid,workspace_id,auto_place_owner)
-                        VALUES($1,'d1',$2,$3,true)""", old['pid'], old['session_uid'], f'{mode}-old-workspace')
+                    await conn.execute("""INSERT INTO org_session_facts(pid,daemon_id,session_uid,workspace_id,worktree_path,auto_place_owner)
+                        VALUES($1,'d1',$2,$3,$4,true)""", old['pid'], old['session_uid'], f'{mode}-old-workspace', f'/tracked/{mode}-old')
                 newcomer = actor(f'{mode}-newcomer') | {'state': 'working', 'engine': 'codex',
                     'auto_place_owner': True, 'workspace_id': f'{mode}-new-workspace', 'worktree_path': f'/tracked/{mode}-new'}
                 response = await self.http.post('/hosts/d1/heartbeat', json={
