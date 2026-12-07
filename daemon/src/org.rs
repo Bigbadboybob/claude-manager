@@ -67,7 +67,7 @@ pub struct LeadCandidate<'a> {
 pub fn is_agent_engine(engine: &str) -> bool {
     matches!(
         engine.trim().to_ascii_lowercase().as_str(),
-        "claude" | "claude-code" | "codex"
+        "claude" | "claude-code" | "codex" | "antigravity"
     )
 }
 
@@ -172,8 +172,8 @@ mod tests {
         assert_eq!(lead_session_uid(None, &[]), None);
         // Only (live) bash sessions → no lead.
         assert_eq!(lead_session_uid(None, &[c(early, "bash", true)]), None);
-        // claude, claude-code and codex all count.
-        for engine in ["claude", "claude-code", "codex"] {
+        // All supported agent session types count.
+        for engine in ["claude", "claude-code", "codex", "antigravity"] {
             assert_eq!(lead_session_uid(None, &[c(early, engine, true)]), Some(early.into()));
         }
         // A uid with no counter is unparseable and sorts last.

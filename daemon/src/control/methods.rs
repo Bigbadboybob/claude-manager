@@ -1554,7 +1554,7 @@ fn start_session_with_origin(
             .antigravity_executable = p.antigravity_executable;
     }
     if local_mcp_spawn && p.managed_by_uid.is_some() && p.workflow_run_id.is_none()
-        && p.continuous_task_id.is_none() && matches!(p.session_type.as_str(), "codex" | "claude-code")
+        && p.continuous_task_id.is_none() && crate::org::is_agent_engine(&p.session_type)
     {
         session.s4_spawn_origin = Some((session.pid, session.holder_incarnation, session.generation, session.org.clone()));
     }
@@ -11192,7 +11192,7 @@ fn start_agent_with_context(
     // worktree is re-created from its branch, an unrecoverable one fails
     // the call. Pre-fix this arm trusted state's `worktree_path` blindly.
     let mut member_plan=if p.member.is_some() && crate::occupancy::admission_enabled(state_arc) {
-        if !matches!(p.type_.as_str(),"claude-code"|"codex") {return Err((ErrorCode::InvalidParams,"a member main must be a Claude or Codex agent".into()));}
+        if !crate::org::is_agent_engine(&p.type_) {return Err((ErrorCode::InvalidParams,"a member main must be an agent session".into()));}
         match crate::occupancy::member_plan(state_arc,params,caller_uid.unwrap())? {
             crate::occupancy::MemberAdmission::Ready(plan)=>{
                 workspace_resolution=WorkspaceResolution::Ready {workspace_id:plan.workspace_id.clone(),working_dir:plan.worktree_path.clone(),shared_with_caller:false};

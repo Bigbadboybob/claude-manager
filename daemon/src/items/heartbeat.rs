@@ -175,7 +175,7 @@ fn capture(state: &Arc<Mutex<DaemonState>>) -> Option<Snapshot> {
             "worktree_path": t.worktree_path,
             // TUI-owned agents are operator-launched. The API seats them
             // under Owner idempotently; no local session stamp is needed.
-            "auto_place_owner": matches!(t.session_type.as_deref(), Some("claude" | "claude-code" | "codex"))
+            "auto_place_owner": t.session_type.as_deref().is_some_and(crate::org::is_agent_engine)
                 && crate::assistants::main_member(uid).is_none(),
         }));
     }
@@ -293,7 +293,7 @@ pub(crate) fn plan(push: &Value, engine_of: impl Fn(&str) -> Option<String>) -> 
         return Plan::Escalate { uid, source, dedupe_key, text };
     }
     match engine_of(&uid).as_deref() {
-        Some("claude-code" | "codex") => Plan::Publish {
+        Some("claude-code" | "codex" | "antigravity") => Plan::Publish {
             uid,
             id: format!("board-push:{id}"),
             // Board names are shared by every push. Give each native receipt
@@ -707,6 +707,9 @@ mod tests {
             text: "[cm-board sfd] hi [cm-board sfd push:7]".into(),
             marker: "[cm-board sfd push:7]".into(),
         });
+        // Antigravity's native adapter consumes the same notification queue.
+        assert_eq!(plan(&push(json!({})), |_| Some("antigravity".into())), planned);
+        assert!(matches!(plan(&push(json!({})), |_| Some("bash".into())), Plan::Drop { .. }));
     }
 
     #[test]

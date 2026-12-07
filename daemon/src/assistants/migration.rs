@@ -101,7 +101,7 @@ fn legacy_placement(state: &DaemonState, snapshot: &Value, daemon_id: &str, uid:
 }
 
 pub(crate) fn needed(state: &DaemonState) -> bool {
-    state.sessions.values().any(|s| matches!(s.session_type.as_str(), "claude" | "claude-code" | "codex")
+    state.sessions.values().any(|s| crate::org::is_agent_engine(&s.session_type)
         && s.org.as_ref().is_none_or(|o| o.get(PLACEMENT_V1).and_then(Value::as_bool) != Some(true)
             && o.get(ACTING_AS).and_then(Value::as_str).is_none()))
 }
@@ -121,7 +121,7 @@ pub(crate) fn run(state: &mut DaemonState, snapshot: &Value, daemon_id: &str) ->
     let mut changed = Vec::new();
     for uid in uids {
         let s = &state.sessions[&uid];
-        if !matches!(s.session_type.as_str(), "claude" | "claude-code" | "codex")
+        if !crate::org::is_agent_engine(&s.session_type)
             || s.org.as_ref().is_some_and(|o| o.get(PLACEMENT_V1).and_then(Value::as_bool) == Some(true)
                 || o.get(ACTING_AS).and_then(Value::as_str).is_some()) { continue }
         let fact = snapshot["members"].as_array().into_iter().flatten().find_map(|member| {

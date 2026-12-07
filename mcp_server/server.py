@@ -1769,7 +1769,7 @@ def org(
     Reporting lines follow the task tree: a task reports to its parent task,
     and a task with no parent is standalone. Each task's lead is its pinned
     `metadata.lead_session_uid` if that session is live, else its
-    earliest-spawned live claude/codex session. Owner can lead too: a pin of
+    earliest-spawned live agent session. Owner can lead too: a pin of
     "owner" names Owner, and a division's root task with no live lead has
     Owner as stand-in. An Owner lead reads `{"owner": true, "stand_in": ...}`.
     Views return names and ids only; reporting is not approval authority.
@@ -1803,7 +1803,7 @@ def org(
         Owner/operator or global-permissions operation; the daemon joins the
         lead's live schedules and bound queue depths into org reads.
       - `action="set_lead", session_uid=None`: pin the lead of your task to
-        `session_uid` (default: you). It must be a live claude/codex session
+        `session_uid` (default: you). It must be a live agent session
         bound to your task.
       - `action="set_lead", session_uid="owner", task_id=...`: make Owner the
         lead of `task_id`. Only an orchestrator may (global permissions, or
