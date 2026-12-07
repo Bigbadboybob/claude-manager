@@ -29012,6 +29012,14 @@ while True:
         }
     }
 
+    #[test]
+    fn review_152_shell_positional_flags_do_not_reach_codex() {
+        let argv = ["/bin/sh", "-c", "exec codex", "--", "-m", "gpt-6.1-terra", "-c", "model_reasoning_effort=\"xhigh\""]
+            .into_iter().map(str::to_string).collect::<Vec<_>>();
+        assert!(start_session_model("codex", Some("gpt-6.1-terra"), &argv).is_err());
+        assert!(start_session_effort("codex", Some("xhigh"), &argv).is_err());
+    }
+
     fn explicit(v: &str) -> Resolved {
         Some((v.to_string(), crate::models::ModelSource::Explicit))
     }
