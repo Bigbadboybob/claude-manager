@@ -1071,7 +1071,7 @@ def split_args(args, permissions=None):
             # default matches so nothing falls back to Codex's own default.
             model = args[index + 1]
             frontend.extend(["-m", model])
-            backend.extend(["-c", "model=" + json.dumps(model)])
+            backend.extend(["-m", model, "-c", "model=" + json.dumps(model)])
             index += 2
         else:
             raise ValueError(f"unsupported CM Codex launch argument: {arg}")

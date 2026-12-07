@@ -124,6 +124,7 @@ class CodexResumeArgsTests(unittest.TestCase):
                 backend, frontend = split_args(argv)
                 self.assertEqual(launch_model(argv), "gpt-6-luna")
                 self.assertIn('model="gpt-6-luna"', backend)
+                self.assertEqual(backend[backend.index("-m") + 1], "gpt-6-luna")
                 self.assertEqual(frontend[frontend.index("-m") + 1], "gpt-6-luna")
                 if argv[0] == "resume":
                     self.assertEqual(frontend[-2:], ["resume", "saved-thread"])
@@ -162,6 +163,7 @@ class CodexResumeArgsTests(unittest.TestCase):
                 self.assertIn('model_reasoning_effort="xhigh"', backend)
                 self.assertIn('model_reasoning_effort="xhigh"', frontend)
                 self.assertIn('model="gpt-6-luna"', backend)
+                self.assertEqual(backend[backend.index("-m") + 1], "gpt-6-luna")
                 self.assertEqual(frontend[frontend.index("-m") + 1], "gpt-6-luna")
                 if argv[0] in ("resume", "fork"):
                     self.assertEqual(frontend[-2:], [argv[0], argv[-1]])
