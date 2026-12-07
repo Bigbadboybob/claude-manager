@@ -957,6 +957,7 @@ pub fn run() -> anyhow::Result<()> {
     // forwards SIGTERM as step 1 of stop-everything; the brain's job
     // is persist + exit(0) (exit skips Drops — holder-owned sessions
     // are inert-Drop anyway — and the HOLDER kills the children).
+    let mut early_receipts = None;
     if holder_active {
         // SAFETY: flag-store-only handler, same shape as SIGHUP's.
         unsafe {
@@ -1176,6 +1177,11 @@ pub fn run() -> anyhow::Result<()> {
                 .take()
                 .expect("holder mode fetched the boot handshake at startup");
             holder_mode::adopt_at_boot(&state, client, boot);
+            // The holder keeps the listener open during a brain replacement.
+            // Serve only receipt reads after adoption, before the potentially
+            // slow MCP self-test and remaining startup. All other RPCs stay
+            // gated until the ordinary accept loop is ready.
+            early_receipts = Some(start_early_receipt_listener(&listener, &state)?);
         }
         let preflight = mcp_config::run_mcp_preflight(server_override_owned.as_deref());
         {
@@ -1389,6 +1395,11 @@ pub fn run() -> anyhow::Result<()> {
 
     worktree_cleanup::bootstrap();
 
+    if let Some((stop, worker)) = early_receipts {
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        worker.join().map_err(|_| anyhow::anyhow!("early receipt listener panicked"))?;
+        listener.set_nonblocking(false)?;
+    }
     eprintln!("cm-daemon: allocator: {allocator}");
     eprintln!("cm-daemon: rpc ready after {:.3}s ({})", startup_at.elapsed().as_secs_f64(), path.display());
     for incoming in listener.incoming() {
@@ -1424,6 +1435,35 @@ pub fn run() -> anyhow::Result<()> {
     // if it was never started (handle is None).
     scheduler.shutdown();
     Ok(())
+}
+
+/// During split adoption, allow only authorized receipt reads. The listener's
+/// nonblocking flag is shared with the holder; it is restored before the main
+/// accept loop takes ownership. No PTY input is issued from this path.
+fn start_early_receipt_listener(
+    listener: &std::os::unix::net::UnixListener,
+    state: &std::sync::Arc<std::sync::Mutex<state::DaemonState>>,
+) -> anyhow::Result<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)> {
+    let early = listener.try_clone()?;
+    early.set_nonblocking(true)?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let state = state.clone();
+    let worker = std::thread::Builder::new().name("cm-early-receipts".into()).spawn(move || {
+        while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+            match early.accept() {
+                Ok((mut stream, _)) => {
+                    let state = state.clone();
+                    let _ = std::thread::Builder::new().name("cm-early-receipt-conn".into()).spawn(move || {
+                        handle_connection_with_policy(&mut stream, state, CONNECTION_READ_TIMEOUT, CONNECTION_WRITE_TIMEOUT, true);
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(e) => { eprintln!("cm-daemon: early receipt accept: {e}"); break; }
+            }
+        }
+    })?;
+    Ok((stop, worker))
 }
 
 /// Maximum time `handle_connection` waits for the request side of
@@ -1467,6 +1507,16 @@ fn handle_connection_with_timeouts(
     read_timeout: std::time::Duration,
     write_timeout: std::time::Duration,
 ) {
+    handle_connection_with_policy(stream, state, read_timeout, write_timeout, false);
+}
+
+fn handle_connection_with_policy(
+    stream: &mut std::os::unix::net::UnixStream,
+    state: std::sync::Arc<std::sync::Mutex<state::DaemonState>>,
+    read_timeout: std::time::Duration,
+    write_timeout: std::time::Duration,
+    receipt_only: bool,
+) {
     // Best-effort: if setting the timeout fails (very unusual on
     // Unix sockets), proceed with the default-blocking behavior.
     // The lower-bound is that on any sane Linux we will get the
@@ -1496,6 +1546,11 @@ fn handle_connection_with_timeouts(
             return;
         }
     };
+    if receipt_only && req.method != "session.input_receipt" {
+        let response = control::protocol::Response::err(req.id, control::protocol::ErrorCode::Conflict, "daemon startup in progress; retry");
+        let _ = control::wire::write_response_or_error(stream, &response);
+        return;
+    }
     // `dispatch_request` returns a DispatchOutcome — most
     // methods produce `Done(response)`; `attach.open` produces
     // `AttachStream { response, handle }` on success so this
