@@ -670,6 +670,18 @@ enum OccupancySpawn<'a> {
     Queued(&'a crate::occupancy::Admission),
 }
 
+#[cfg(test)]
+thread_local! {
+    static OCCUPANCY_SPAWN_HOOKS: std::cell::RefCell<std::collections::HashMap<&'static str, Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(test)]
+fn occupancy_spawn_hook(stage: &'static str) {
+    let hook = OCCUPANCY_SPAWN_HOOKS.with(|hooks| hooks.borrow_mut().remove(stage));
+    if let Some(hook) = hook { hook(); }
+}
+
 fn start_session_with_origin(
     state_arc: &Arc<Mutex<DaemonState>>,
     params: &Value,
@@ -1125,6 +1137,8 @@ fn start_session_with_origin(
     let launch_lock = (standby_guard.is_some()
         || matches!(occupancy, OccupancySpawn::Claimed(_) | OccupancySpawn::Queued(_)))
         .then(|| crate::occupancy::launch_lock(state_arc, &session_uid));
+    #[cfg(test)]
+    if launch_lock.is_some() { occupancy_spawn_hook("before_lock"); }
     let _launch = launch_lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
     match &occupancy {
         OccupancySpawn::Claimed(guard) if !guard.before_spawn()? => return Ok(guard.deferred()),
@@ -1134,6 +1148,8 @@ fn start_session_with_origin(
     if let Some(guard) = &standby_guard {
         if !guard.before_spawn(state_arc)? { return Ok(guard.deferred(state_arc)); }
     }
+    #[cfg(test)]
+    if launch_lock.is_some() { occupancy_spawn_hook("after_check"); }
 
     // === Phase 1: spawn child, no reaper yet. ===
     //
@@ -1630,6 +1646,8 @@ fn start_session_with_origin(
     if let Some(cg) = verified_cgroup_path {
         response["cgroup_path"] = Value::String(cg);
     }
+    #[cfg(test)]
+    if launch_lock.is_some() { occupancy_spawn_hook("after_spawn"); }
     let completed = match &mut occupancy {
         OccupancySpawn::Claimed(guard) => guard.commit(response.clone())?,
         OccupancySpawn::Queued(guard) => guard.finish_spawned(state_arc, response.clone())?,
@@ -28025,6 +28043,7 @@ while True:
 
     include!("adoption_tests.rs");
     include!("antigravity_tests.rs");
+    include!("occupancy_tests.rs");
 
     fn make_state_arc() -> Arc<Mutex<DaemonState>> {
         Arc::new(Mutex::new(DaemonState::new()))

@@ -1,0 +1,309 @@
+// Real C1b admission boundaries. Included in methods::tests so these share
+// the real API stub, spawn funnel and isolated HOME fixture.
+
+#[derive(Default)]
+struct C1bCentral {
+    generation: u64,
+    live: Option<Value>,
+    claims: Vec<Value>,
+    releases: Vec<Value>,
+    observation_down: bool,
+}
+
+struct C1bFixture {
+    state: Arc<Mutex<DaemonState>>,
+    stub: StubApi,
+    central: Arc<Mutex<C1bCentral>>,
+    _host: OccupancyTestHost,
+}
+
+impl Drop for C1bFixture {
+    fn drop(&mut self) {
+        set_spawn_program_override_for_test(None);
+        kill_all_sessions(&self.state);
+    }
+}
+
+fn c1b_fixture() -> C1bFixture {
+    let state = make_state_arc();
+    let wt = seed_mcp_spawn_fixture(&state, "ts-caller", None);
+    let host = seed_occupancy_test_host(&state);
+    let handle = state.lock().unwrap().messaging.clone();
+    let daemon = handle.lock().unwrap().as_ref().unwrap().daemon_id.clone();
+    let central = Arc::new(Mutex::new(C1bCentral { generation: 1, ..Default::default() }));
+    let api_central = Arc::clone(&central);
+    let api_state = Arc::clone(&state);
+    let stub = spawn_routed_stub(move |method, path, body| {
+        assert!(api_state.try_lock().is_ok(), "no daemon-state lock during admission API I/O");
+        let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let mut c = api_central.lock().unwrap();
+        match (method, path) {
+            ("GET", "/org/members/subject") => (200, json!({"member":{
+                "id":"mem-existing", "handle":"subject", "status":"vacant", "occupancy_generation":c.generation,
+                "home_workspace":{"daemon_id":daemon,"workspace_id":"ws-1","path":wt}
+            }}).to_string()),
+            ("POST", "/org/occupancy/claim") => {
+                assert!(body["request_id"].is_string());
+                assert!(body["reason"].is_string());
+                if body["continuous_id"].is_null() { assert_eq!(body["member"], "subject"); }
+                c.claims.push(body.clone());
+                if let Some(live) = &c.live { return (200, live.to_string()); }
+                c.generation += 1;
+                let row = json!({"member_id":"mem-existing", "acting_as":"main",
+                    "occupancy_id":c.generation + 10, "occupancy_generation":c.generation,
+                    "session_uid":body["session_uid"],"workspace_id":body["workspace_id"]});
+                c.live = Some(row.clone());
+                (200, row.to_string())
+            }
+            ("POST", "/org/occupancy/release") => {
+                c.releases.push(body.clone());
+                let released = c.live.as_ref().is_some_and(|row|
+                    row["occupancy_id"] == body["occupancy_id"]
+                    && row["occupancy_generation"] == body["occupancy_generation"]);
+                if released { c.live = None; }
+                (200, json!({"released":released}).to_string())
+            }
+            ("POST", "/org/occupancy/observe") => {
+                if c.observation_down { return (500, r#"{"detail":"observation unavailable"}"#.into()); }
+                let uid = body["sessions"][0]["session_uid"].as_str().unwrap();
+                (200, json!({"occupancies":{uid:{"member_id":"mem-existing","acting_as":"main",
+                    "occupancy_id":12,"occupancy_generation":2}}}).to_string())
+            }
+            _ => (404, r#"{"detail":"unused"}"#.into()),
+        }
+    });
+    {
+        let mut s = state.lock().unwrap();
+        s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+        s.config.api_token = "test-token".into();
+        s.config.occupancy_admission = crate::config::OccupancyAdmission::On;
+    }
+    C1bFixture { state, stub, central, _host: host }
+}
+
+fn c1b_params(key: &str) -> Value {
+    json!({"type":"codex","model":"gpt-6.1-sol","effort":"xhigh",
+        "label":"C1b main","member":"subject","request_id":key})
+}
+
+fn c1b_plan(fixture: &C1bFixture, key: &str) -> crate::occupancy::MemberPlan {
+    match crate::occupancy::member_plan(&fixture.state, &c1b_params(key), "ts-caller").unwrap() {
+        crate::occupancy::MemberAdmission::Ready(plan) => plan,
+        _ => panic!("a real CAS must admit this member"),
+    }
+}
+
+fn c1b_hook(stage: &'static str, hook: impl FnOnce() + 'static) {
+    OCCUPANCY_SPAWN_HOOKS.with(|hooks| { hooks.borrow_mut().insert(stage, Box::new(hook)); });
+}
+
+fn c1b_wait_stopped(pid: libc::pid_t) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(std::time::Instant::now() < until, "failed admission left process {pid} alive");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn c1b_member_replay_after_two_compensations_preserves_request_and_uid() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        let first = c1b_plan(&fixture, "stable-member");
+        let uid = first.claim_guard.uid().to_owned();
+        assert_eq!(first.org["occupancy_generation"], 2);
+        drop(first); // real ClaimGuard compensation, not a synthetic state edit
+        assert!(fixture.central.lock().unwrap().live.is_none());
+        let second = c1b_plan(&fixture, "stable-member");
+        assert_eq!(second.claim_guard.uid(), uid);
+        assert_eq!(second.org["occupancy_generation"], 3);
+        drop(second);
+        let third = c1b_plan(&fixture, "stable-member");
+        assert_eq!(third.claim_guard.uid(), uid);
+        assert_eq!(third.org["occupancy_generation"], 4);
+        drop(third);
+        let c = fixture.central.lock().unwrap();
+        assert_eq!(c.claims.len(), 3);
+        assert_eq!(c.releases.len(), 3);
+        assert!(c.claims.iter().all(|body| body == &c.claims[0]));
+        assert_ne!(c.releases[0]["request_id"], c.releases[1]["request_id"]);
+        assert_ne!(c.releases[1]["request_id"], c.releases[2]["request_id"]);
+        assert!(c.live.is_none());
+    });
+}
+
+#[test]
+fn c1b_cancel_between_preparation_and_spawn_never_starts_a_process() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        let state = Arc::clone(&fixture.state);
+        c1b_hook("before_lock", move || {
+            let uid = state.lock().unwrap().occupancy_launches.values()
+                .find(|r| r.kind == "member").unwrap().uid.clone();
+            assert_eq!(crate::occupancy::cancel(&state, &uid, Some("ts-caller")).unwrap().unwrap()["cancelled"], true);
+        });
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["60".into()])));
+        let response = mcp_start_session(&fixture.state, &c1b_params("cancel-before-spawn"), Some("ts-caller")).unwrap();
+        assert_eq!(response["launched"], false);
+        assert_eq!(fixture.state.lock().unwrap().sessions.len(), 1, "only the caller remains");
+        let c = fixture.central.lock().unwrap();
+        assert_eq!(c.claims.len(), 1);
+        assert!(!c.releases.is_empty());
+        assert!(c.live.is_none());
+    });
+}
+
+#[test]
+fn c1b_cancel_after_final_check_waits_for_process_commit() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        let state = Arc::clone(&fixture.state);
+        let cancel = Arc::new(Mutex::new(None));
+        let cancel_result = Arc::clone(&cancel);
+        c1b_hook("after_check", move || {
+            let uid = state.lock().unwrap().occupancy_launches.values().find(|r| r.kind == "member").unwrap().uid.clone();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = crate::occupancy::cancel(&state, &uid, Some("ts-caller"));
+                done_tx.send(result).unwrap();
+            });
+            started_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            assert!(done_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "cancel must wait behind the launch lock");
+            *cancel_result.lock().unwrap() = Some((worker, done_rx));
+        });
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["60".into()])));
+        let response = mcp_start_session(&fixture.state, &c1b_params("cancel-after-check"), Some("ts-caller")).unwrap();
+        let (worker, done_rx) = cancel.lock().unwrap().take().unwrap();
+        assert!(done_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap().is_none(), "a committed process is no longer a queued cancellation");
+        worker.join().unwrap();
+        let uid = response["session_uid"].as_str().unwrap();
+        assert!(fixture.state.lock().unwrap().sessions.contains_key(uid));
+        assert_eq!(fixture.central.lock().unwrap().releases.len(), 0);
+        assert!(fixture.central.lock().unwrap().live.is_some());
+    });
+}
+
+#[test]
+fn c1b_deadline_tick_releases_a_real_claim_and_prevents_spawn() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        let plan = c1b_plan(&fixture, "deadline-tick");
+        let uid = plan.claim_guard.uid().to_owned();
+        fixture.state.lock().unwrap().occupancy_launches.get_mut(&uid).unwrap().deadline = crate::agent_state::unix_now() - 1.0;
+        crate::occupancy::tick(&fixture.state);
+        assert!(fixture.central.lock().unwrap().live.is_none());
+        assert!(!plan.claim_guard.before_spawn().unwrap());
+        assert!(!fixture.state.lock().unwrap().sessions.contains_key(&uid));
+        drop(plan);
+    });
+}
+
+#[test]
+fn c1b_commit_persist_failure_stops_the_real_process_before_compensation() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        let state = Arc::clone(&fixture.state);
+        let spawned = Arc::new(Mutex::new(None));
+        let pid_result = Arc::clone(&spawned);
+        c1b_hook("after_spawn", move || {
+            let s = state.lock().unwrap();
+            let session = s.sessions.values().find(|s| s.uid != "ts-caller").unwrap();
+            *pid_result.lock().unwrap() = Some(session.pid);
+            std::fs::create_dir(s.messaging_root.join("occupancy-launches.json.tmp")).unwrap();
+        });
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["60".into()])));
+        let error = mcp_start_session(&fixture.state, &c1b_params("commit-failure"), Some("ts-caller")).unwrap_err();
+        assert!(error.1.contains("persist occupancy"), "{error:?}");
+        c1b_wait_stopped(spawned.lock().unwrap().unwrap());
+        assert_eq!(fixture.state.lock().unwrap().sessions.len(), 1);
+        let c = fixture.central.lock().unwrap();
+        assert_eq!(c.claims.len(), 1);
+        assert!(!c.releases.is_empty());
+        assert!(c.live.is_none());
+    });
+}
+
+#[test]
+fn c1b_continuous_deferred_raw_spawn_cancels_standby_and_compensates_cas() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        fixture.central.lock().unwrap().observation_down = true;
+        let wt = fixture.state.lock().unwrap().workspaces["ws-1"].worktree_path.clone().unwrap();
+        let task = continuous_task("ct-c1b-deferred", crate::continuous::task::Engine::Claude,
+            crate::continuous::task::RunMode::Fresh, &wt);
+        crate::continuous::task::save(&task).unwrap();
+        let error = trigger(&fixture.state, &Caller::operator("op-token"), &json!({"task_id":"ct-c1b-deferred"})).unwrap_err();
+        assert!(error.1.contains("deferred before spawn"), "{error:?}");
+        let c = fixture.central.lock().unwrap();
+        assert_eq!(c.claims.len(), 1);
+        assert!(!c.releases.is_empty());
+        assert!(c.live.is_none());
+        let uid = c.claims[0]["session_uid"].as_str().unwrap();
+        let s = fixture.state.lock().unwrap();
+        assert!(!s.sessions.contains_key(uid));
+        assert_eq!(s.occupancy_launches[uid].state, "cancelled");
+        assert!(!s.occupancy_launches[uid].release_pending);
+        let task = crate::continuous::task::load_one("ct-c1b-deferred").unwrap();
+        assert!(task.in_flight.is_none());
+        assert_eq!(task.run_count, 0);
+    });
+}
+
+fn c1b_restore_entry(fixture: &C1bFixture) -> (PathBuf, crate::manifest::ManifestEntry) {
+    let wt = fixture.state.lock().unwrap().workspaces["ws-1"].worktree_path.clone().unwrap();
+    let mut entry = me("ts-ffffffffffffffff-7", "codex");
+    entry.org = Some(serde_json::from_value(json!({"member_id":"mem-existing","acting_as":"main"})).unwrap());
+    (wt, entry)
+}
+
+#[test]
+fn c1b_restore_standby_cancelled_at_spawn_boundary_never_spawns() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        let (wt, entry) = c1b_restore_entry(&fixture);
+        fixture.central.lock().unwrap().observation_down = true;
+        let pending = restore_one_session_launch(&fixture.state, "ws-1", &wt, &entry, None, false).unwrap();
+        assert_eq!(pending["standby"], true);
+        fixture.central.lock().unwrap().observation_down = false;
+        let state = Arc::clone(&fixture.state);
+        let uid = entry.uid.clone();
+        c1b_hook("before_lock", move || {
+            assert_eq!(crate::occupancy::cancel(&state, &uid, None).unwrap().unwrap()["cancelled"], true);
+        });
+        recovery_test_restore_program(true);
+        let response = restore_one_session_launch(&fixture.state, "ws-1", &wt, &entry, None, false).unwrap();
+        recovery_test_restore_program(false);
+        assert_eq!(response["launched"], false);
+        assert!(!fixture.state.lock().unwrap().sessions.contains_key(&entry.uid));
+        assert!(fixture.central.lock().unwrap().releases.is_empty(), "observation does not own a claim");
+    });
+}
+
+#[test]
+fn c1b_restore_standby_expiring_after_spawn_stops_the_process() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        let (wt, entry) = c1b_restore_entry(&fixture);
+        fixture.central.lock().unwrap().observation_down = true;
+        assert_eq!(restore_one_session_launch(&fixture.state, "ws-1", &wt, &entry, None, false).unwrap()["standby"], true);
+        fixture.central.lock().unwrap().observation_down = false;
+        let state = Arc::clone(&fixture.state);
+        let uid = entry.uid.clone();
+        let spawned = Arc::new(Mutex::new(None));
+        let pid_result = Arc::clone(&spawned);
+        c1b_hook("after_spawn", move || {
+            let mut s = state.lock().unwrap();
+            *pid_result.lock().unwrap() = Some(s.sessions[&uid].pid);
+            s.occupancy_launches.get_mut(&uid).unwrap().deadline = crate::agent_state::unix_now() - 1.0;
+        });
+        recovery_test_restore_program(true);
+        let response = restore_one_session_launch(&fixture.state, "ws-1", &wt, &entry, None, false).unwrap();
+        recovery_test_restore_program(false);
+        assert_eq!(response["launched"], false);
+        c1b_wait_stopped(spawned.lock().unwrap().unwrap());
+        assert!(!fixture.state.lock().unwrap().sessions.contains_key(&entry.uid));
+        assert!(fixture.central.lock().unwrap().releases.is_empty());
+    });
+}
