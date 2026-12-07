@@ -11,6 +11,8 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 
 COMMIT_REF_CAP = 10.0  # Provisional: five matching authored commits per repo/ref.
+TAG_VERIFICATION_ROW_LIMIT = 500
+TAG_VERIFICATION_SOURCE_LIMIT = 2000
 
 
 def untrusted(value):
@@ -36,6 +38,51 @@ async def member_at(conn, pid, at, attribution=None, *, recorded_member_id=None)
     return await conn.fetchval(
         """SELECT member_id FROM incarnations WHERE pid = $1 AND started_at <= $2
              AND (ended_at IS NULL OR ended_at >= $2) ORDER BY started_at DESC LIMIT 1""", pid, at)
+
+
+async def hold_members(conn, holds):
+    """Batch member_at's exact precedence for legacy reviewer/approver holds.
+
+    Unlike members_at_times, current assistant facts do not establish historical
+    attribution here. A recorded but missing member must not fall back to a pid.
+    """
+    claims, pids = set(), set()
+    choices = []
+    for h in holds:
+        recorded = h["member_id"]
+        attribution = h["attribution"]
+        attributed = attribution.get("member_id") if isinstance(attribution, dict) else None
+        if recorded:
+            choices.append(("claim", recorded))
+            claims.add(recorded)
+        elif h["pid"] == "owner":
+            choices.append(("owner", "mem_owner"))
+        elif attributed:
+            choices.append(("claim", attributed))
+            claims.add(attributed)
+        else:
+            choices.append(("pid", h["pid"]))
+            pids.add(h["pid"])
+    known = {r["id"] for r in await conn.fetch(
+        "SELECT id FROM members WHERE id=ANY($1::text[])", sorted(claims))} if claims else set()
+    incarnations = defaultdict(list)
+    if pids:
+        for r in await conn.fetch(
+                """SELECT pid,member_id,started_at,ended_at FROM incarnations
+                   WHERE pid=ANY($1::text[]) ORDER BY started_at DESC""", sorted(pids)):
+            incarnations[r["pid"]].append(r)
+    result = []
+    for h, (kind, value) in zip(holds, choices):
+        if kind == "owner":
+            member = value
+        elif kind == "claim":
+            member = value if value in known else None
+        else:
+            member = next((r["member_id"] for r in incarnations[value]
+                           if r["started_at"] <= h["added_at"] and
+                           (r["ended_at"] is None or r["ended_at"] >= h["added_at"])), None)
+        result.append(member)
+    return result
 
 
 async def member_at_time(conn, pid, at):
@@ -287,6 +334,12 @@ async def ingest_commits(pool, *, repo, ref, head, expected_head=None, commits=(
 
 async def ingest_event(conn, event):
     e = dict(event)
+    after = e["new"] or {}
+    # Touches, notes and other unrelated edits cannot emit evidence. Avoid
+    # fetching item/title/owner history for the bulk of a catch-up backlog.
+    if not (after.get("status") in ("done", "dropped") or after.get("reopened")
+            or "owner" in after or "holder_roles" in after):
+        return
     item = await conn.fetchrow(
         "SELECT i.*, b.slug FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=$1", e["item_id"])
     if not item:
@@ -350,21 +403,36 @@ async def ingest_event(conn, event):
                       board=item["board_id"], item=item["id"], corrects=original["source_key"])
 
 
-async def refresh(conn):
-    """Incremental backfill, serialized per transaction; immutable keys dedupe retries.
+PRODUCERS = ("items", "receipts", "epics", "holds")
 
-    Per-source receipts are atomic with inserts. Numeric sequence ids alone
-    are unsafe: two board transactions can allocate ids and commit out of
-    order. A bounded anti-join also catches a lower id that becomes visible
-    after a higher id has already been processed.
+
+async def refresh(conn, *, batch_size=2000):
+    """One independently committed bounded batch for each producer."""
+    return {p: await refresh_batch(conn, p, batch_size=batch_size) for p in PRODUCERS}
+
+
+async def refresh_batch(conn, producer, *, batch_size=2000):
+    """Evidence and queue acknowledgements commit together for this producer.
+
+    Source triggers enqueue changes transactionally, including late lower IDs.
+    A generation check keeps concurrent auxiliary updates queued for a rerun.
     """
+    if not 1 <= batch_size <= 2000:
+        raise ValueError("batch_size must be 1..2000")
+    if producer not in PRODUCERS:
+        raise ValueError("unknown evidence producer")
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext('cm_org_evidence'))")
-        for producer, table in (("items", "item_events"), ("receipts", "item_receipts")):
+        pending = await conn.fetch("""SELECT source_key,source_id,generation FROM org_evidence_pending
+            WHERE producer=$1 ORDER BY source_id NULLS LAST,generation,source_key LIMIT $2""", producer, batch_size)
+        if not pending:
+            return 0
+        keys = [r["source_key"] for r in pending]
+        if producer in ("items", "receipts"):
+            table = "item_events" if producer == "items" else "item_receipts"
             rows = await conn.fetch(
-                f"""SELECT s.* FROM {table} s WHERE NOT EXISTS (
-                    SELECT 1 FROM org_evidence_ingested p WHERE p.producer=$1 AND p.source_id=s.id)
-                    ORDER BY s.id LIMIT 2000""", producer)
+                f"SELECT * FROM {table} WHERE id=ANY($1::bigint[]) ORDER BY id",
+                [r["source_id"] for r in pending])
             for row in rows:
                 if producer == "items":
                     await ingest_event(conn, row)
@@ -381,35 +449,56 @@ async def refresh(conn):
                                   kind="receipt", at=row["posted_at"], title=item["title"],
                                   ref={"type": "receipt", "id": row["id"], "board": item["slug"], "n": item["number"]},
                                   weight=2, board=row["board_id"], item=row["item_id"])
-                await conn.execute("INSERT INTO org_evidence_ingested VALUES ($1,$2) ON CONFLICT DO NOTHING", producer, row["id"])
             if rows:
+                await conn.executemany("INSERT INTO org_evidence_ingested VALUES ($1,$2) ON CONFLICT DO NOTHING",
+                                       [(producer, row["id"]) for row in rows])
                 await conn.execute(
                     """INSERT INTO org_evidence_cursors VALUES ($1,$2)
                        ON CONFLICT (producer) DO UPDATE SET last_id=greatest(org_evidence_cursors.last_id, EXCLUDED.last_id)""", producer, rows[-1]["id"])
-        # Epics are keyed by id and attributed to their PoC, never their closer.
-        epics = await conn.fetch(
+        elif producer == "epics":
+            await ingest_epics(conn, keys)
+        else:
+            await ingest_holds(conn, keys)
+        await conn.execute("""DELETE FROM org_evidence_pending p USING
+            unnest($2::text[],$3::bigint[]) AS done(key,generation)
+            WHERE p.producer=$1 AND p.source_key=done.key AND p.generation=done.generation""",
+            producer, keys, [r["generation"] for r in pending])
+    return len(pending)
+
+
+async def ingest_epics(conn, keys):
+    # Epics are keyed by id and attributed to their PoC, never their closer.
+    epics = await conn.fetch(
             """SELECT g.*, b.slug,
                    coalesce(g.close_record->>'poc_member_id', p.new->>'poc_member_id') AS original_poc
                FROM groups g JOIN boards b ON b.id=g.board_id
                LEFT JOIN LATERAL (SELECT new FROM item_events e WHERE e.board_id=g.board_id
                    AND e.type='poc_set' AND e.new->>'team_id'=g.team_id::text
                    AND e.created_at<=g.closed_at ORDER BY e.id DESC LIMIT 1) p ON TRUE
-               WHERE g.kind='epic' AND g.closed_at IS NOT NULL
+               WHERE g.id=ANY($1::text[]::uuid[]) AND g.kind='epic' AND g.closed_at IS NOT NULL
                  AND coalesce(g.close_record->>'poc_member_id', p.new->>'poc_member_id') IS NOT NULL
-                 AND NOT EXISTS (SELECT 1 FROM org_evidence e WHERE e.source_key='epic:'||g.id::text)""")
-        for g in epics:
-            await put(conn, key=f"epic:{g['id']}", role="poc", member=g["original_poc"],
+                 AND NOT EXISTS (SELECT 1 FROM org_evidence e WHERE e.source_key='epic:'||g.id::text)""", keys)
+    for g in epics:
+        await put(conn, key=f"epic:{g['id']}", role="poc", member=g["original_poc"],
                       kind="epic", at=g["closed_at"], title=g["name"], board=g["board_id"],
                       ref={"type": "epic", "id": str(g["id"]), "board": g["slug"], "outcome": g["epic_status"]})
-        # Pre-S5 current reviewer/approver holds have a durable added_at but
-        # no historical role snapshot. Credit only the recorded hold itself.
-        holds = await conn.fetch(
+
+
+async def ingest_holds(conn, source_keys):
+    # Pre-S5 holds have a durable added_at but no historical role snapshot.
+    holds = await conn.fetch(
             """SELECT h.*, i.title, i.number, i.board_id, b.slug FROM item_holders h
                JOIN items i ON i.id=h.item_id JOIN boards b ON b.id=i.board_id
-               WHERE h.role IN ('reviewer','approver')""")
-        for h in holds:
-            member = await member_at(conn, h["pid"], h["added_at"], h["attribution"], recorded_member_id=h["member_id"])
-            await put(conn, key=f"hold:{h['item_id']}:{h['pid']}:{h['added_at'].isoformat()}",
+               WHERE (h.item_id,h.pid) IN (SELECT (key::jsonb->>0)::bigint,key::jsonb->>1
+                   FROM unnest($1::text[]) AS keys(key))
+                 AND h.role IN ('reviewer','approver')""", source_keys)
+    keys = [f"hold:{h['item_id']}:{h['pid']}:{h['added_at'].isoformat()}" for h in holds]
+    existing = {(r["source_key"], r["attribution_role"], r["member_id"]) for r in await conn.fetch(
+            "SELECT source_key,attribution_role,member_id FROM org_evidence WHERE source_key=ANY($1::text[])", keys)} if keys else set()
+    for h, key, member in zip(holds, keys, await hold_members(conn, holds)):
+        if (key, h["role"], member) in existing:
+            continue
+        await put(conn, key=key,
                       role=h["role"], member=member, kind="review", at=h["added_at"],
                       title=h["title"], board=h["board_id"], item=h["item_id"], weight=2,
                       ref={"type": "review_hold", "board": h["slug"], "n": h["number"], "pid": h["pid"]})
@@ -472,42 +561,152 @@ def current_commits(active, edges):
     return {key for key, value in valid.items() if value}
 
 
-async def evidence_for(conn, member_ids, *, reports_for=()):
+_EVIDENCE_SELECT = """SELECT e.*, i.status AS item_status, correction.corrected
+    FROM org_evidence e LEFT JOIN items i ON i.id=e.item_id
+    CROSS JOIN LATERAL (SELECT
+        CASE WHEN e.kind='commit' THEN NOT org_evidence_commit_current(e.source_key)
+             ELSE coalesce((SELECT true FROM org_evidence c WHERE c.corrects IS NOT NULL
+                         AND c.corrects=e.source_key AND c.member_id=e.member_id LIMIT 1),false) END AS corrected
+        OFFSET 0) correction
+    WHERE e.member_id=ANY($1::text[]) AND (e.kind<>'report_done' OR e.member_id=ANY($2::text[]))
+      AND (e.kind<>'commit' OR NOT correction.corrected OR coalesce((SELECT true FROM org_commit_sources s
+          WHERE s.source_key=e.source_key LIMIT 1),false))
+      AND (coalesce(e.ref->>'type','') NOT IN ('commit_revert','commit_restore','commit_removed') OR EXISTS(
+          SELECT 1 FROM org_commit_scans s WHERE s.repo=e.ref->>'repo'
+              AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head'))"""
+
+
+async def evidence_for(conn, member_ids, *, reports_for=(), limit=200, public=False):
     """One public evidence projection shared by profiles and discovery.
 
     Discovery always leaves reports_for empty, including for Owner: private
     session summaries cannot influence its scores or derived output.
     """
-    rows = await conn.fetch(
-        """SELECT e.*, i.status AS item_status, CASE WHEN e.kind='commit' THEN
-               NOT EXISTS(SELECT 1 FROM org_commit_sources s WHERE s.source_key=e.source_key AND s.active)
-               ELSE EXISTS (SELECT 1 FROM org_evidence c WHERE c.corrects=e.source_key
-               AND c.member_id=e.member_id) END AS corrected
-           FROM org_evidence e LEFT JOIN items i ON i.id=e.item_id
-           WHERE e.member_id=ANY($1::text[]) AND (e.kind<>'report_done' OR e.member_id=ANY($2::text[]))
-             AND (e.kind<>'commit' OR EXISTS(SELECT 1 FROM org_commit_sources s WHERE s.source_key=e.source_key))
-             AND (coalesce(e.ref->>'type','') NOT IN ('commit_revert','commit_restore','commit_removed') OR EXISTS(
-                 SELECT 1 FROM org_commit_scans s WHERE s.repo=e.ref->>'repo'
-                   AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head'))
-           ORDER BY occurred_at DESC, source_key DESC""", list(member_ids), list(reports_for))
-    active = {r["source_key"] for r in await conn.fetch("SELECT DISTINCT source_key FROM org_commit_sources WHERE active")}
-    edges = {}
-    for correction in await conn.fetch("""SELECT e.corrects, e.ref FROM org_evidence e
-        WHERE e.ref->>'type'='commit_revert' AND e.ref->>'direct' IS DISTINCT FROM 'false'
-          AND EXISTS(SELECT 1 FROM org_commit_scans s
-          WHERE s.repo=e.ref->>'repo' AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head')"""):
-        edges.setdefault(correction["corrects"], set()).add(correction["ref"]["source_key"])
-    for edge in await conn.fetch("SELECT source_key,target_key FROM org_commit_reverts"):
-        edges.setdefault(edge["target_key"], set()).add(edge["source_key"])
-    valid_commits = current_commits(active, edges)
-    rows = [dict(r) for r in rows]
-    for r in rows:
-        if r["kind"] == "commit":
-            r["corrected"] = r["source_key"] not in valid_commits
+    # Filter before LIMIT so a long run of corrected/dropped evidence cannot
+    # hide older valid discovery documents. Fetch one sentinel for truncation.
+    rows = await conn.fetch(f"""SELECT page.* FROM unnest($1::text[]) AS wanted(mid)
+        CROSS JOIN LATERAL (
+            SELECT * FROM ({_EVIDENCE_SELECT} AND e.member_id=wanted.mid) projected
+            WHERE NOT $4::boolean OR (NOT corrected AND item_status IS DISTINCT FROM 'dropped' AND weight>0)
+            ORDER BY occurred_at DESC,source_key DESC LIMIT $3
+        ) page ORDER BY occurred_at DESC,source_key DESC""",
+        list(member_ids), list(reports_for), limit, public)
     result = {mid: [] for mid in member_ids}
     for r in rows:
-        result[r["member_id"]].append(r)
+        result[r["member_id"]].append(dict(r))
     return result
+
+
+async def history_summary(conn, member, reports_for, now):
+    """Preserve all-history derived fields without returning historical refs."""
+    return await conn.fetchrow(f"""WITH history AS MATERIALIZED (
+            SELECT source_key,item_id,kind,occurred_at,title,weight,item_status,corrected,
+                CASE WHEN kind='commit' THEN ref->>'repo' END AS repo,
+                CASE WHEN kind='commit' THEN ref->>'branch' END AS branch
+            FROM ({_EVIDENCE_SELECT}) projected),
+        effective AS MATERIALIZED (SELECT * FROM history
+            WHERE NOT corrected AND item_status IS DISTINCT FROM 'dropped'),
+        weights AS (
+            SELECT greatest(0,max(weight)) AS weight FROM effective WHERE kind<>'commit'
+            GROUP BY item_id,CASE WHEN item_id IS NULL THEN source_key END,
+                CASE WHEN kind IN ('review','receipt') THEN 'review' ELSE kind END
+            UNION ALL
+            SELECT least($4::float8,sum(weight)) FROM effective WHERE kind='commit'
+            GROUP BY repo,branch
+        )
+        SELECT coalesce((SELECT sum(weight) FROM weights),0)::float8 AS expertise_score,
+            ARRAY(SELECT title FROM history WHERE kind='report_done' AND occurred_at>$3
+                ORDER BY occurred_at DESC,source_key DESC LIMIT 3) AS report_focus""",
+        [member], list(reports_for), now-timedelta(days=7), COMMIT_REF_CAP)
+
+
+async def tag_verifications(conn, member, reports_for, tags):
+    """SQL prefilters a superset; Python owns lowercasing and word semantics.
+
+    Valid tag tokens are ASCII. Their substrings must occur in an accepted
+    ASCII title/path body. Any non-ASCII body is retained because Python
+    lowercasing can expand or change its characters differently from SQL.
+    Bound the source window before expanding paths, then inspect at most
+    TAG_VERIFICATION_ROW_LIMIT newest candidates per tag within that window.
+    This is deliberately conservative: an older match may remain unverified,
+    but exhausting the budget can never produce a false verification.
+    """
+    import re
+    results = {}
+    requested = []
+    for tag in tags:
+        if tag in results:
+            continue
+        results[tag] = "unverified"
+        tokens = sorted(set(re.findall(r"\w+", tag.lower())))
+        if tokens:
+            requested.append({"tag": tag, "tokens": tokens})
+    if not requested:
+        return results
+    # MATERIALIZED and the inner LIMIT keep path expansion inside one shared
+    # source window, even when the substring prefilter returns no candidates.
+    # Only ASCII bodies are folded in SQL. A NULL search body retains every
+    # non-ASCII row, so SQL case conversion never decides Unicode semantics.
+    query = f"""WITH source_window AS MATERIALIZED (
+            SELECT h.source_key,h.occurred_at,h.title,h.ref
+            FROM ({_EVIDENCE_SELECT} AND e.member_id=$5::text) h
+            WHERE h.weight>0 AND NOT h.corrected AND h.item_status IS DISTINCT FROM 'dropped'
+            ORDER BY h.occurred_at DESC,h.source_key DESC LIMIT $6
+        ), boundary AS MATERIALIZED (
+            SELECT occurred_at,source_key FROM source_window
+            ORDER BY occurred_at,source_key LIMIT 1
+        ), status AS MATERIALIZED (
+            SELECT CASE WHEN (SELECT count(*) FROM source_window)<$6 THEN false ELSE EXISTS (
+                SELECT 1 FROM ({_EVIDENCE_SELECT} AND e.member_id=$5::text) h, boundary b
+                WHERE h.weight>0 AND NOT h.corrected AND h.item_status IS DISTINCT FROM 'dropped'
+                    AND (h.occurred_at,h.source_key)<(b.occurred_at,b.source_key) LIMIT 1
+            ) END AS older_history
+        ), requested AS MATERIALIZED (
+            SELECT * FROM jsonb_to_recordset($3::jsonb) AS tags(tag text,tokens text[])
+        ), matches AS MATERIALIZED (
+            SELECT h.*,ARRAY(SELECT t.tag FROM requested t
+                WHERE folded.ascii_body IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM unnest(t.tokens) AS terms(token)
+                    WHERE strpos(folded.ascii_body,token)=0)) AS candidate_tags
+            FROM source_window h CROSS JOIN LATERAL (
+                SELECT h.title||' '||coalesce(
+                    (SELECT string_agg(path,' ') FROM jsonb_array_elements_text(
+                        CASE WHEN jsonb_typeof(h.ref->'paths')='array' THEN h.ref->'paths' ELSE '[]'::jsonb END
+                    ) AS paths(path)), '') AS body OFFSET 0
+            ) candidate
+            CROSS JOIN LATERAL (
+                SELECT CASE WHEN octet_length(candidate.body)<>char_length(candidate.body)
+                    THEN NULL ELSE lower(candidate.body COLLATE "C") END AS ascii_body OFFSET 0
+            ) folded
+        )
+        SELECT requested.tag,page.title,page.paths,page.is_candidate,status.older_history,
+            page.more_in_window
+        FROM requested CROSS JOIN status
+        LEFT JOIN LATERAL (
+            SELECT h.title,h.ref->'paths' AS paths,true AS is_candidate,
+                (h.occurred_at,h.source_key)>(b.occurred_at,b.source_key) AS more_in_window
+            FROM matches h CROSS JOIN boundary b
+            WHERE requested.tag=ANY(h.candidate_tags)
+            ORDER BY h.occurred_at DESC,h.source_key DESC LIMIT $4
+        ) page ON true"""
+    counts = defaultdict(int)
+    async for row in conn.cursor(query, [member], list(reports_for), requested,
+                                 TAG_VERIFICATION_ROW_LIMIT, member, TAG_VERIFICATION_SOURCE_LIMIT, prefetch=32):
+        tag = row["tag"]
+        if results[tag] == "verified":
+            continue
+        if row["older_history"]:
+            results[tag] = "budget_exceeded"
+        if not row["is_candidate"]:
+            continue
+        counts[tag] += 1
+        # Eligibility was checked in SQL; only title and paths cross the wire.
+        candidate = {"title": row["title"], "ref": {"paths": row["paths"]}, "weight": 1}
+        if tag_verified(tag, [candidate]):
+            results[tag] = "verified"
+        elif counts[tag] == TAG_VERIFICATION_ROW_LIMIT and row["more_in_window"]:
+            results[tag] = "budget_exceeded"
+    return results
 
 
 async def projection(conn, member, *, viewer_pid=None):
@@ -530,19 +729,6 @@ async def projection(conn, member, *, viewer_pid=None):
                   AND NOT EXISTS(SELECT 1 FROM incarnations i WHERE i.pid=f.pid AND i.ended_at IS NULL)""", viewer_pid, mid))
     rows = (await evidence_for(conn, [mid], reports_for=[mid] if can_read_reports else []))[mid]
     evidence = [evidence_row(r) for r in rows[:200]]
-    # Repeated closes, reopen loops and multiple receipts for one item do not
-    # multiply expertise. History remains visible, including every correction.
-    weights = {}
-    commit_weights = {}
-    for r in rows:
-        if not r["corrected"] and r["item_status"] != "dropped":
-            if r["kind"] == "commit":
-                key = (r["ref"]["repo"], r["ref"]["branch"])
-                commit_weights[key] = min(COMMIT_REF_CAP, commit_weights.get(key, 0) + r["weight"])
-                continue
-            category = "review" if r["kind"] in ("receipt", "review") else r["kind"]
-            key = (r["item_id"] or r["source_key"], category)
-            weights[key] = max(weights.get(key, 0), r["weight"])
     holds = await conn.fetch(
         """SELECT i.id, i.number, i.title, i.job, i.links, i.status, h.role, b.slug
              FROM item_holders h JOIN items i ON i.id=h.item_id JOIN boards b ON b.id=i.board_id
@@ -583,9 +769,13 @@ async def projection(conn, member, *, viewer_pid=None):
                 return None
         return entry.get("value")
 
+    tags = value("ask_me_about") or []
+    reports_for = [mid] if can_read_reports else []
+    summary = await history_summary(conn, mid, reports_for, now)
+    verifications = await tag_verifications(conn, mid, reports_for, tags)
     focus = value("focus_pinned") or [h["title"]["untrusted_text"] for h in owns[:3]]
     if not focus:
-        focus = [r["title"] for r in rows if r["kind"] == "report_done" and now-r["occurred_at"] < timedelta(days=7)][:3]
+        focus = list(summary["report_focus"])
     workspaces = await conn.fetch("SELECT id, purpose FROM member_workspaces WHERE member_id=$1 AND state='ready'", mid)
     if not focus:
         focus = [w["purpose"] for w in workspaces if w["purpose"]][:3]
@@ -596,28 +786,27 @@ async def projection(conn, member, *, viewer_pid=None):
         stale = bool(mandate)
     history = await conn.fetch("SELECT field, previous, authored, revision, created_at FROM profile_events WHERE member_id=$1 ORDER BY id DESC LIMIT 100", mid)
     # Tags only verify when actual evidence contains every token of the tag.
-    tags = value("ask_me_about") or []
     complete = await ingestion_complete(conn)
     return {"focus": untrusted(focus), "focus_note": untrusted(value("focus_note", 7)),
             "authored": {k: authored_field(v) for k, v in profile.items()},
             "profile_history": [{"field": h["field"], "previous": authored_field(h["previous"]),
                                  "authored": authored_field(h["authored"]), "revision": h["revision"],
                                  "at": h["created_at"].isoformat()} for h in history],
-            "mandate_stale": stale, "ask_me_about": [{"tag": untrusted(t), "verified": tag_verified(t, rows)} for t in tags],
+            "mandate_stale": stale, "ask_me_about": [
+                {"tag": untrusted(t), "verified": verifications[t] == "verified",
+                 **({"verification": "budget_exceeded"} if verifications[t] == "budget_exceeded" else {})}
+                for t in tags],
             "owns_now": owns, "doing_now": current,
             "worked_on": [r for r in evidence if r["kind"] not in ("review", "receipt")],
             "reviewed": [r for r in evidence if r["kind"] in ("review", "receipt")],
-            "may_decide": may_decide, "expertise_score": sum(weights.values()) + sum(commit_weights.values()),
+            "may_decide": may_decide, "expertise_score": summary["expertise_score"],
             "commit_cap_per_repo_ref": COMMIT_REF_CAP,
             "evidence": evidence, "evidence_complete": complete,
             "workspaces": [{"id": w["id"], "purpose": untrusted(w["purpose"])} for w in workspaces]}
 
 
 async def ingestion_complete(conn):
-    return not await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM item_events s WHERE NOT EXISTS(
-        SELECT 1 FROM org_evidence_ingested p WHERE p.producer='items' AND p.source_id=s.id)) OR
-        EXISTS(SELECT 1 FROM item_receipts s WHERE NOT EXISTS(
-        SELECT 1 FROM org_evidence_ingested p WHERE p.producer='receipts' AND p.source_id=s.id))""")
+    return not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM org_evidence_pending LIMIT 1)")
 
 
 def tag_verified(tag, rows):

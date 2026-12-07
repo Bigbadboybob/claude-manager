@@ -1957,6 +1957,7 @@ _ORG_ENUMS = {
     "dirty_state": {"clean", "dirty", "not tracked"},
     "field": {"title", "mandate", "focus_pinned", "focus_note", "ask_me_about"},
     "changed": {"title", "mandate", "focus_pinned", "focus_note", "ask_me_about"},
+    "verification": {"budget_exceeded"},
 }
 
 

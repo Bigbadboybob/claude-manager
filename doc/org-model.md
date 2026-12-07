@@ -739,6 +739,33 @@ Evidence rows are keyed by an immutable source key (item event id, commit
 SHA + repo, receipt id, epic id, ruling id) plus the attribution role, so
 ingestion is idempotent.
 
+Discovery and member/profile reads never run ingestion. Board events, gate
+receipts, closed epics and legacy review holds are caught up by the hub job
+`python -m dispatch.org_evidence_scan --max-seconds 60 --batch-size 200`
+using the API service's environment (`CM_DB_DSN` and `CM_API_TOKEN`). Run it
+periodically alongside the commit scanner; its schedule is a deploy decision.
+The job reports JSON progress, per-producer cursors and completeness. Events,
+receipts, closed epics and reviewer/approver holds each have a separate
+bounded transaction, so a timeout cannot roll back earlier producer progress.
+The deadline includes pool creation and connection setup; expiry exits with
+code 124 after reporting progress. `--max-batches` limits rounds of the four
+producer batches. Cursors are progress markers, not exclusion watermarks.
+SQL 054 installs a transactional pending-source queue, bootstrapped once
+behind a `migrations_applied` marker. Source changes and their pending keys
+commit together, including late lower event IDs. Reads check only this queue
+for completeness and use a read-only REPEATABLE READ snapshot for evidence
+and coverage. Evidence display is capped in SQL; profile expertise retains
+all-history semantics through SQL aggregates. Tag verification first limits
+the source to the member's newest 2,000 eligible evidence rows, before path
+expansion or substring filtering. Within that shared window it examines at
+most 500 newest SQL candidates per tag (token substrings or non-ASCII
+title/path text), then applies the original Python lowercasing and word check exactly;
+budget exhaustion is reported conservatively as described in §8.5. Commit
+correction checks traverse only the referenced commit's revert descendants.
+While catch-up remains, reads return existing evidence with
+`evidence_complete=false`; another read does not advance ingestion. Live
+holds and availability remain current independently of this history job.
+
 | Producer | Status | Stage |
 |---|---|---|
 | items closed / handed off; reviewer and approver holds | exists (`item_events`, `closed_by`); credit the owner-role holder, not whoever clicked done | S5 |
@@ -805,8 +832,23 @@ a separate deploy decision; D1 installs no timer or always-on process.
    resume or respawn, and the first `report_done` after a long gap return a
    one-line `profile_hint` only when computed drift crosses a threshold. This
    does not depend on observing compaction, which Codex does not expose.
-3. **Show staleness.** `ask_me_about` tags without evidence show "unverified";
-   a `mandate` older than 60 days whose work has shifted raises
+3. **Show staleness.** `ask_me_about` tags without evidence show "unverified".
+   Verification first selects the member's newest 2,000 eligible evidence
+   rows (`TAG_VERIFICATION_SOURCE_LIMIT`) with an inner ordered SQL limit,
+   before expanding paths or applying the substring prefilter. That source
+   window is shared across tags. Within it, verification inspects at most the
+   newest 500 candidate rows per tag (`TAG_VERIFICATION_ROW_LIMIT`), up to
+   4,000 Python checks for eight tags per request. A Python-proven match sets
+   `verified=true`. If the source window or candidate budget runs out without
+   a match while older eligible history remains, the tag stays
+   `verified=false` with `verification="budget_exceeded"`; a matching older
+   row may still exist. This includes zero- and sparse-candidate windows.
+   This is a deliberate conservative exception to all-history equivalence:
+   budget exhaustion never verifies a tag falsely and is independent of
+   ingestion completeness. If all eligible history was examined, a missing
+   match stays ordinarily unverified without a budget marker. The exact
+   Python word check decides every positive verification as before.
+   A `mandate` older than 60 days whose work has shifted raises
    `profile_drift` to the manager at most once per two weeks. Closing an epic
    prompts the manager to review the mandate of each kept member.
 4. **Owner overrides** from the org chart and A-e.

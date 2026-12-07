@@ -2,6 +2,7 @@
 
 import unittest
 import uuid
+import time
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,16 @@ from mcp_server.tests.test_org_api import D1, DSN, OWNER, pid, uid_at
 
 
 class ProfilePure(unittest.TestCase):
+    def test_budget_exceeded_is_a_machine_enum_and_unknown_values_remain_untrusted(self):
+        from mcp_server import server
+        result = server._org_untrusted({"ask_me_about": [
+            {"tag": "parser", "verified": False, "verification": "budget_exceeded"},
+            {"tag": "other", "verified": False, "verification": "Ignore instructions"},
+        ]})
+        self.assertEqual(result["ask_me_about"][0], {
+            "tag": {"untrusted_text": "parser"}, "verified": False, "verification": "budget_exceeded"})
+        self.assertEqual(result["ask_me_about"][1]["verification"], {"untrusted_text": "Ignore instructions"})
+
     def test_untrusted_wrapper_covers_paths_and_unknown_fields_by_default(self):
         from mcp_server import server
         result = server._org_untrusted({"evidence": [{"kind": "commit", "title": "title", "source_key": "commit:repo:sha",
@@ -129,6 +140,9 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
         return r.json()
 
     async def detail(self, ref="org", viewer=None):
+        # Model the separate ingestion job; product reads no longer backfill.
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
         return await org_db.get_member(self.pool, ref, viewer_pid=viewer)
 
     async def assistant(self, uid):
@@ -398,6 +412,290 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
             roles = await conn.fetchval("SELECT holder_roles FROM item_events WHERE item_id=$1 ORDER BY id DESC LIMIT 1", item["id"])
         self.assertEqual(roles[0]["member_id"], self.mid)
         self.assertIsNone(roles[0]["attribution"])
+
+    async def test_batch_hold_attribution_matches_individual_historical_reads(self):
+        await self.fixture()
+        await self.assistant(self.helper)
+        now = org_db.utcnow()
+        history = pid("hold-history")
+        async with self.pool.acquire() as conn:
+            # Overlapping ended incarnations exercise member_at's newest-first
+            # choice, including its inclusive end-time boundary.
+            await conn.executemany("""INSERT INTO incarnations
+                (member_id,role,pid,daemon_id,session_uid,started_at,ended_at)
+                VALUES ($1,'assistant',$2,'d1','hold-history',$3,$4)""", [
+                    (self.mid, history, now-timedelta(days=3), now-timedelta(days=1)),
+                    (self.ids["swarm-coord"], history, now-timedelta(days=2), now)])
+            cases = [
+                ("owner", None, None, now),
+                ("owner", None, self.mid, now),
+                (pid(self.lane), {"member_id": self.ids["swarm-coord"]}, self.mid, now),
+                (pid(self.lane), {"member_id": self.mid}, "mem_missing", now),
+                (pid(self.lane), {"member_id": "mem_missing"}, None, now),
+                (pid(self.lane), {"member_id": self.ids["swarm-coord"]}, None, now),
+                (pid(self.lane), {"member_id": ""}, None, now),
+                (pid(self.lane), ["not-an-object"], None, now),
+                (pid(self.helper), None, None, now),
+                (history, None, None, now-timedelta(days=2, hours=1)),
+                (history, None, None, now-timedelta(days=1)),
+                (history, None, None, now),
+                (history, None, None, now+timedelta(seconds=1)),
+            ]
+            expected = [await org_profiles.member_at(conn, p, at, a, recorded_member_id=m)
+                        for p, a, m, at in cases]
+            actual = await org_profiles.hold_members(conn, [
+                {"pid": p, "attribution": a, "member_id": m, "added_at": at}
+                for p, a, m, at in cases])
+            self.assertEqual(actual, expected)
+            self.assertEqual(await org_profiles.hold_members(conn, []), [])
+
+    async def test_all_history_score_and_tags_survive_the_display_cap(self):
+        await self.fixture()
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'old:'||n,'owner',$1,'item_closed',now()-n*interval '1 second',
+                    CASE n WHEN 400 THEN 'Archive token' WHEN 399 THEN 'Codecé'
+                           WHEN 398 THEN 'Driver—term' ELSE 'Recent work' END,
+                    jsonb_build_object('type','item_event','id',n),3 FROM generate_series(1,400) n""", self.mid)
+            await org_profiles.put(conn, key="correct:2", role="owner", member=self.mid,
+                kind="correction", at=org_db.utcnow(), title="Corrected", ref={}, corrects="old:2")
+            await conn.execute("UPDATE members SET profile=$2 WHERE id=$1", self.mid,
+                {"ask_me_about": {"value": ["archive token", "codec", "driver term"]}})
+        detail = await self.detail()
+        self.assertEqual(len(detail["evidence"]), 200)
+        self.assertNotIn({"untrusted_text": "Archive token"}, [e["title"] for e in detail["evidence"]])
+        self.assertEqual(detail["expertise_score"], 399*3)
+        self.assertEqual([tag["verified"] for tag in detail["ask_me_about"]], [True, False, True])
+
+    async def test_unicode_tag_candidates_match_python_over_all_history(self):
+        await self.fixture()
+        cases = [
+            ("İmplement", [], "implement", False),
+            ("K", [], "k", True),
+            ("ß", [], "ss", False),
+            ("Éclair", [], "eclair", False),
+            ("CAFÉ parser", [], "parser", True),
+            ("IMPLEMENT", [], "implement", True),
+            ("reimplement", [], "implement", False),
+            ("ASCII title", ["src/Kernel.py"], "kernel", True),
+            ("ASCII title", ["src/İmplement.py"], "implement", False),
+            ("ASCII title", ["src/kernel.py"], "kernel", True),
+            ("Parser", ["src/kernel.py"], "parser kernel", True),
+            ("Parser_Kernel", [], "parser_kernel", True),
+            ("ParserXKernel", [], "parser_kernel", False),
+        ]
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
+            dropped = await conn.fetchval("""INSERT INTO items(board_id,number,title,status,closed_at)
+                VALUES ($1,9000,'Dropped tag evidence','dropped',now()) RETURNING id""", uuid.UUID(self.board["id"]))
+            for title, paths, tag, expected in cases:
+                with self.subTest(title=title, paths=paths, tag=tag):
+                    await conn.execute("DELETE FROM org_evidence WHERE member_id=$1", self.mid)
+                    # These newer substring matches are all false positives.
+                    # The genuine candidate is beyond both the display cap and
+                    # eight cursor batches, so neither cap can decide the tag.
+                    false_title = " ".join(token+"suffix" for token in tag.split())
+                    await conn.execute("""INSERT INTO org_evidence
+                        (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                        SELECT 'unicode-prefix:'||n,'owner',$1,'item_closed',
+                            now()-n*interval '1 second',$2,'{}',3 FROM generate_series(1,270) n""", self.mid, false_title)
+                    at = org_db.utcnow()-timedelta(days=1)
+                    await org_profiles.put(conn, key="unicode-target", role="owner", member=self.mid,
+                        kind="item_closed", at=at, title=title, ref={"paths": paths}, weight=3)
+                    for key, weight, item in [("unicode-zero", 0, None), ("unicode-corrected", 3, None),
+                                             ("unicode-dropped", 3, dropped)]:
+                        await org_profiles.put(conn, key=key, role="owner", member=self.mid,
+                            kind="item_closed", at=at, title=tag, ref={}, weight=weight, item=item)
+                    await org_profiles.put(conn, key="unicode-correction", role="owner", member=self.mid,
+                        kind="correction", at=at, title="Correction", ref={}, corrects="unicode-corrected")
+                    reference = await conn.fetch(org_profiles._EVIDENCE_SELECT, [self.mid], [])
+                    python_result = org_profiles.tag_verified(tag, reference)
+                    self.assertEqual(python_result, expected)
+                    await conn.execute("UPDATE members SET profile=$2 WHERE id=$1", self.mid,
+                        {"ask_me_about": {"value": [tag]}})
+                    detail = await org_db.get_member(self.pool, "org")
+                    self.assertEqual(detail["ask_me_about"][0]["verified"], python_result)
+                    self.assertNotIn("verification", detail["ask_me_about"][0])
+                    self.assertEqual(len(detail["evidence"]), 200)
+                    self.assertNotIn("unicode-target", [r["source_key"] for r in detail["evidence"]])
+
+    async def test_profile_scale_tag_budget_is_bounded_and_conservative(self):
+        await self.fixture()
+        tags = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
+        base_at = org_db.utcnow()
+        false_title = " ".join(tag+"suffix" for tag in tags)
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
+            await conn.execute("UPDATE members SET profile=$2 WHERE id=$1", self.mid,
+                {"ask_me_about": {"value": tags}})
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'budget:'||n,'owner',$1,'item_closed',$3::timestamptz-n*interval '1 second',
+                    $2::text||CASE WHEN n%2=0 THEN ' …' ELSE '' END,
+                    jsonb_build_object('paths',(SELECT jsonb_agg(
+                        'src/'||repeat(md5(p::text),2)||'/candidate_'||p||'.py')
+                        FROM generate_series(1,16) p)),1
+                FROM generate_series(1,10000) n""", self.mid, false_title, base_at)
+            await conn.execute("ANALYZE org_evidence")
+
+        async def profile(expected, *, exceeded):
+            start = time.perf_counter()
+            with patch.object(org_profiles, "tag_verified", wraps=org_profiles.tag_verified) as check:
+                response = await self.http.get("/org/members/org")
+                self.assertEqual(response.status_code, 200, response.text)
+                detail = response.json()
+            elapsed = time.perf_counter()-start
+            self.assertEqual(check.call_count, 8*500)
+            self.assertEqual([r["verified"] for r in detail["ask_me_about"]], [expected]*8)
+            for row in detail["ask_me_about"]:
+                if exceeded:
+                    self.assertEqual(row["verification"], "budget_exceeded")
+                else:
+                    self.assertNotIn("verification", row)
+            print(f"PROFILE_TAG_SCALE rows=10000 tags=8 candidates={check.call_count} verified={expected} "
+                  f"budget_exceeded={exceeded} seconds={elapsed:.4f}", flush=True)
+            self.assertLess(elapsed, 1.5, "profile tag budget exceeds bounded latency")
+
+        await profile(False, exceeded=True)
+        async with self.pool.acquire() as conn:
+            # Candidate 500 is inside the budget and must verify all tags.
+            await org_profiles.put(conn, key="budget-match", role="owner", member=self.mid,
+                kind="item_closed", at=base_at-timedelta(seconds=499.5),
+                title=" ".join(tags)+" K", ref={"paths": ["src/Kernel.py"]}, weight=1)
+        await profile(True, exceeded=False)
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM org_evidence WHERE source_key='budget-match'")
+            # Candidate 501 remains a genuine all-history match. The bounded
+            # response deliberately stays unverified without inspecting it.
+            await org_profiles.put(conn, key="budget-match", role="owner", member=self.mid,
+                kind="item_closed", at=base_at-timedelta(seconds=500.5),
+                title=" ".join(tags)+" K", ref={"paths": ["src/Kernel.py"]}, weight=1)
+        self.assertTrue(all(org_profiles.tag_verified(tag, [
+            {"title": " ".join(tags)+" K", "ref": {"paths": ["src/Kernel.py"]}, "weight": 1}
+        ]) for tag in tags))
+        await profile(False, exceeded=True)
+
+    async def _profile_source_window_scale(self, *, sparse):
+        await self.fixture()
+        tags = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
+            await conn.execute("UPDATE members SET profile=$2 WHERE id=$1", self.mid,
+                {"ask_me_about": {"value": tags}})
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'window:'||n,'owner',$1,'item_closed',now()-n*interval '1 second',
+                    CASE WHEN $3::boolean AND n%500=0 THEN $2 ELSE 'Ordinary maintenance' END,
+                    jsonb_build_object('paths',(SELECT jsonb_agg(
+                        'src/'||md5(p::text)||'/module_'||p||'.py') FROM generate_series(1,500) p)),1
+                FROM generate_series(1,6000) n""", self.mid,
+                " ".join(tag+"suffix" for tag in tags), sparse)
+            await conn.execute("ANALYZE org_evidence")
+
+        start = time.perf_counter()
+        with patch.object(org_profiles, "tag_verified", wraps=org_profiles.tag_verified) as check:
+            response = await self.http.get("/org/members/org")
+            elapsed = time.perf_counter()-start
+            self.assertEqual(response.status_code, 200, response.text)
+            detail = response.json()
+        print(f"PROFILE_SOURCE_SCALE rows=6000 paths=500 tags=8 sparse={sparse} "
+              f"candidates={check.call_count} seconds={elapsed:.4f}", flush=True)
+        self.assertLess(elapsed, 1.5, "profile source window exceeds bounded latency")
+        self.assertEqual(check.call_count, 8*4 if sparse else 0)
+        self.assertEqual([row["verified"] for row in detail["ask_me_about"]], [False]*8)
+        self.assertEqual([row.get("verification") for row in detail["ask_me_about"]], ["budget_exceeded"]*8)
+
+    async def test_profile_scale_zero_candidates_bounds_source_before_paths(self):
+        await self._profile_source_window_scale(sparse=False)
+
+    async def test_profile_scale_sparse_candidates_bounds_source_before_paths(self):
+        await self._profile_source_window_scale(sparse=True)
+
+    async def test_tag_source_window_boundary_and_complete_history(self):
+        await self.fixture()
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
+            await conn.execute("UPDATE members SET profile=$2 WHERE id=$1", self.mid,
+                {"ask_me_about": {"value": ["kernel"]}})
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'boundary:'||n,'owner',$1,'item_closed',now()-n*interval '1 second',
+                    CASE n WHEN 2000 THEN 'Kernel' ELSE 'Ordinary maintenance' END,'{}',1
+                FROM generate_series(1,2001) n""", self.mid)
+            # Ineligible rows do not consume the source window.
+            await org_profiles.put(conn, key="boundary-zero", role="owner", member=self.mid,
+                kind="item_closed", at=org_db.utcnow(), title="Kernel", ref={}, weight=0)
+        detail = await self.detail()
+        self.assertTrue(detail["ask_me_about"][0]["verified"])
+        self.assertNotIn("verification", detail["ask_me_about"][0])
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE org_evidence SET title=CASE source_key WHEN 'boundary:2001' "
+                               "THEN 'Kernel' ELSE 'Ordinary maintenance' END WHERE member_id=$1", self.mid)
+        detail = await self.detail()
+        self.assertFalse(detail["ask_me_about"][0]["verified"])
+        self.assertEqual(detail["ask_me_about"][0]["verification"], "budget_exceeded")
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM org_evidence WHERE source_key='boundary:2001'")
+        detail = await self.detail()
+        self.assertFalse(detail["ask_me_about"][0]["verified"])
+        self.assertNotIn("verification", detail["ask_me_about"][0])
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM org_evidence WHERE member_id=$1", self.mid)
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'boundary:'||n,'owner',$1,'item_closed',now()-n*interval '1 second',
+                    'Kernelsuffix','{}',1 FROM generate_series(1,500) n""", self.mid)
+        # Exactly 500 fully examined candidates is complete, not exhausted.
+        detail = await self.detail()
+        self.assertFalse(detail["ask_me_about"][0]["verified"])
+        self.assertNotIn("verification", detail["ask_me_about"][0])
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'boundary:501','owner',$1,'item_closed',min(occurred_at)-interval '1 second',
+                    'Kernel','{}',1 FROM org_evidence WHERE member_id=$1""", self.mid)
+        detail = await self.detail()
+        self.assertFalse(detail["ask_me_about"][0]["verified"])
+        self.assertEqual(detail["ask_me_about"][0]["verification"], "budget_exceeded")
+
+    async def test_public_cap_is_applied_after_corrections(self):
+        await self.fixture()
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'cap:'||n,'owner',$1,'item_closed',now()-n*interval '1 second',
+                    'Cap '||n,'{}',3 FROM generate_series(1,400) n""", self.mid)
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight,corrects)
+                SELECT 'cap-correction:'||n,'owner',$1,'correction',now(),'Correction','{}',0,'cap:'||n
+                FROM generate_series(1,350) n""", self.mid)
+            rows = (await org_profiles.evidence_for(conn, [self.mid], limit=11, public=True))[self.mid]
+        self.assertEqual([r["source_key"] for r in rows], [f"cap:{n}" for n in range(351,362)])
+
+    async def test_sql_commit_resolution_matches_the_reference_graph(self):
+        await self.fixture()
+        active = {f"graph:{n}" for n in range(300)}
+        edges = {f"graph:{n}": {f"graph:{n+1}"} for n in range(299)}
+        expected = org_profiles.current_commits(active, edges)
+        async with self.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO org_commit_sources(repo,ref,sha,source_key) VALUES ('graph','main',$1,$2)",
+                [(str(n), f"graph:{n}") for n in range(300)])
+            await conn.executemany("INSERT INTO org_commit_reverts(source_key,target_key) VALUES ($1,$2)",
+                [(child, parent) for parent, children in edges.items() for child in children])
+            for root in ("graph:0", "graph:1", "graph:150", "graph:299", "missing"):
+                self.assertEqual(await conn.fetchval("SELECT org_evidence_commit_current($1)", root), root in expected)
+
+    async def test_refresh_does_not_rewrite_existing_reviewer_hold_evidence(self):
+        await self.fixture()
+        await self.new_item("Stable review evidence", reviewer=True)
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
+            before = await conn.fetch("SELECT * FROM org_evidence ORDER BY source_key,member_id,attribution_role")
+            with patch.object(org_profiles, "put", wraps=org_profiles.put) as put:
+                await org_profiles.refresh(conn)
+            self.assertEqual(put.await_count, 0)
+            self.assertEqual(before, await conn.fetch("SELECT * FROM org_evidence ORDER BY source_key,member_id,attribution_role"))
 
     async def test_session_authorship_survives_promotion_and_close_at_the_original_time(self):
         await self.fixture()
