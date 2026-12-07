@@ -1,9 +1,10 @@
 # TUI navigation and manifest persistence
 
 `tui-sessions.json` contains viewer metadata, not terminal buffers or
-transcript contents. The viewer snapshots it on a dirty mark, at most once per
-second, then canonicalizes and compares the JSON on a background thread before
-an atomic write. Object keys and set-derived arrays have stable ordering.
+transcript contents. During normal operation the viewer snapshots it on a
+dirty mark at most once per second, then canonicalizes and compares the JSON
+on a background thread before an atomic write. Normal shutdown flushes the
+latest dirty state. Object keys and set-derived arrays have stable ordering.
 
 The navigation paths are:
 
