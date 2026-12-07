@@ -207,7 +207,7 @@ class StartSessionSetup(unittest.IsolatedAsyncioTestCase):
     right after the spawn and returns its per-step result; a setup error never
     fails the spawn. org(action="setup") is the same call later."""
 
-    async def spawn(self, setup_reply, **kwargs):
+    async def spawn(self, setup_reply, engine="claude-code", **kwargs):
         from pathlib import Path as P
         from unittest.mock import patch
 
@@ -228,7 +228,7 @@ class StartSessionSetup(unittest.IsolatedAsyncioTestCase):
                          return_value=control_client.SocketRoute(path=P("/d.sock"), chose_daemon=True)),
             patch.object(control_client, "call", side_effect=call),
         ):
-            return await server.start_session("claude-code", "lead", **kwargs), calls
+            return await server.start_session(engine, "lead", **kwargs), calls
 
     async def test_each_setup_param_reaches_session_setup_and_the_steps_come_back(self):
         steps = {"name": "ok", "channels": [{"channel": "ct/team", "result": "ok"}], "board": "ok",
@@ -244,6 +244,16 @@ class StartSessionSetup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params, {"session_uid": "child-1", "name": "Lead-A", "channels": ["ct/team"],
                                   "board": "team", "group": "Latent", "epic": "g-1", "items": [4],
                                   "poc_of": "g-1", "hire": {"handle": "lead-a"}})
+
+    async def test_antigravity_spawn_passes_org_setup_to_the_daemon(self):
+        for spec in ({"hire": {"handle": "agy-lead"}}, {"poc_of": "g-1"}):
+            with self.subTest(spec=spec):
+                result, calls = await self.spawn({"setup": {"ok": True}}, engine="antigravity", **spec)
+                self.assertEqual(result["session_uid"], "child-1")
+                self.assertEqual(calls[-1], ("session.setup", {"session_uid": "child-1", **spec}))
+        refused, calls = await self.spawn({}, engine="antigravity", schema={"type": "object"})
+        self.assertEqual(refused["error"], "invalid_params")
+        self.assertEqual(calls, [])
 
     async def test_no_setup_params_means_no_setup_call_and_a_failed_setup_keeps_the_spawn(self):
         from mcp_server import control_client

@@ -637,6 +637,24 @@ pub fn prune_chat(s: &mut crate::state::DaemonState) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn recent_working_antigravity_receives_maintenance_notice() {
+        let mut st = crate::state::DaemonState::default();
+        for engine in ["antigravity", "codex", "bash"] {
+            let mut params = crate::session::SpawnParams::new(engine, "fixture", "/bin/sleep");
+            params.args = vec!["60".into()];
+            params.session_type = engine.into();
+            let session = crate::session::DaemonSession::spawn(params).unwrap();
+            session.agent_state.lock().unwrap().apply_agy_prompt(crate::agent_state::unix_now()).unwrap();
+            st.sessions.insert(engine.into(), session);
+            st.last_chat_at.insert(engine.into(), std::time::Instant::now());
+        }
+        let state = std::sync::Arc::new(std::sync::Mutex::new(st));
+        let targets = announce_targets(&state);
+        for session in state.lock().unwrap().sessions.values_mut() { let _ = session.kill(); }
+        assert_eq!(targets, ["antigravity", "codex"]);
+    }
+
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
