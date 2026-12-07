@@ -410,3 +410,27 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await conn.fetchval("SELECT occupancy_generation FROM members WHERE id='mem_subject'"), 1)
             self.assertEqual(await conn.fetchval('SELECT pid FROM item_holders WHERE item_id=$1', self.iid), actor()['pid'])
             self.assertIsNone(await conn.fetchval('SELECT superseded_by FROM item_pushes WHERE id=$1', self.push_id))
+
+    async def test_daemon_rollback_withdraws_capability_before_new_inheritance(self):
+        await self.seed()
+        r = await self.http.post('/hosts/d1/heartbeat', json={'sessions': [], 'capabilities': []})
+        self.assertEqual(r.status_code, 409, r.text)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT capabilities FROM org_daemons WHERE daemon_id='d1'"), [])
+            self.assertEqual(await conn.fetchval("SELECT state FROM session_states WHERE pid=$1", actor()['pid']), 'working')
+        await self.session()
+        with self.assertRaisesRegex(org_db.OrgError, 'occupancy_v1'):
+            await occupancy.claim(self.pool, OWNER, 'subject', daemon_id='d2', session_uid='next',
+                workspace_id='ws', expected_generation=1, replace=True, reason='replace', request_id='after-rollback')
+
+    async def test_push_retention_removes_superseded_chain_without_resurrecting_old_delivery(self):
+        from api import board_engine
+        await self.seed()
+        await self.session()
+        await self.claim()
+        async with self.pool.acquire() as conn:
+            route = await conn.fetchval('SELECT superseded_by FROM item_pushes WHERE id=$1', self.push_id)
+            await conn.execute("UPDATE item_pushes SET delivered_at=now()-interval '90 days' WHERE id=$1", route)
+        await board_engine.close_out(self.pool)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM item_pushes WHERE board_id=$1', self.bid), 0)

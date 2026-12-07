@@ -238,6 +238,14 @@ async def heartbeat(body: HeartbeatBody, request: Request,
                     daemon_id: str = Path(min_length=1, max_length=200)):
     from dispatch import member_consumers
     if member_consumers.enabled() and 'occupancy_v1' not in (body.capabilities or []):
+        # A rollback must withdraw its old advertisement even though the
+        # consumer heartbeat is refused. Future claims then fail closed.
+        async with _pool(request).acquire() as conn, conn.transaction():
+            await org_db._lock(conn)
+            await conn.execute("""INSERT INTO org_daemons(daemon_id,capabilities)
+                VALUES($1,$2) ON CONFLICT(daemon_id) DO UPDATE SET
+                    capabilities=EXCLUDED.capabilities,seen_at=now()""", daemon_id,
+                sorted({c[:64] for c in (body.capabilities or []) if isinstance(c, str)})[:64])
         raise HTTPException(409, detail={'code': 'member_consumers_unsupported',
                             'message': 'CM_MEMBER_CONSUMERS=on requires occupancy_v1 on this daemon'})
     reply = await _call(items_db.heartbeat(

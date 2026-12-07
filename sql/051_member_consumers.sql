@@ -5,7 +5,9 @@ SELECT pg_advisory_xact_lock(hashtext('cm_task_changes'));
 
 ALTER TABLE item_holders ADD COLUMN IF NOT EXISTS main_member_id TEXT;
 ALTER TABLE item_pushes ADD COLUMN IF NOT EXISTS main_member_id TEXT;
-ALTER TABLE item_pushes ADD COLUMN IF NOT EXISTS superseded_by BIGINT REFERENCES item_pushes(id);
+-- Removing an aged, acknowledged successor removes its superseded delivery
+-- chain too; it must never re-enable an obsolete route or block retention.
+ALTER TABLE item_pushes ADD COLUMN IF NOT EXISTS superseded_by BIGINT REFERENCES item_pushes(id) ON DELETE CASCADE;
 ALTER TABLE boards ADD COLUMN IF NOT EXISTS consumer_bindings JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE item_grants ADD COLUMN IF NOT EXISTS grantor_member_id TEXT;
 ALTER TABLE board_members ADD COLUMN IF NOT EXISTS main_member_id TEXT;
