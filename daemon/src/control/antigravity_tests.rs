@@ -87,7 +87,7 @@ impl AgyFixture {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if let Ok(bytes) = std::fs::read(path) {
-                return serde_json::from_slice(&bytes).unwrap();
+                if let Ok(reply) = serde_json::from_slice(&bytes) { return reply; }
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -583,6 +583,48 @@ fn antigravity_hook_turn_edges_use_authenticated_bound_conversation() {
         assert_eq!(after.state, crate::agent_state::State::Idle);
         assert_eq!(after.turn_seq, 1);
         assert!(after.last_turn.ended_at.is_some());
+    });
+}
+
+#[test]
+fn antigravity_interrupt_is_bound_and_idempotent_without_stop_hook() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let uid = fixture.launch("interrupt");
+        let id = fixture.id(&uid, "current-id");
+        assert_eq!(fixture.report(&uid, &agy_report(&uid, fixture.worktree.path(), &id))["ok"], true);
+        let request = json!({"session_uid":uid,"request_id":"agy-interrupt-once","note":"cancel current turn"});
+        let first = interrupt_session(&fixture.state, &request, Some("ts-aa-1")).unwrap();
+        assert_eq!(first["status"], "uncertain");
+        let bytes = std::fs::read(fixture.directory(&uid).join("input-bytes")).unwrap_or_default();
+        assert!(bytes.windows(1).any(|w| w == b"\x1b"));
+        let second = interrupt_session(&fixture.state, &request, Some("ts-aa-1")).unwrap();
+        assert_eq!(second, first);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(std::fs::read(fixture.directory(&uid).join("input-bytes")).unwrap_or_default(), bytes);
+    });
+}
+
+#[test]
+fn antigravity_osc_interrupt_fragmented_status_and_monitor_state() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let uid = fixture.launch("osc interrupt");
+        let id = fixture.id(&uid, "current-id");
+        assert_eq!(fixture.report(&uid, &agy_report(&uid, fixture.worktree.path(), &id))["ok"], true);
+        let fanout = fixture.state.lock().unwrap().sessions[&uid].fanout.clone();
+        fanout.push(b"\x1b]7501;state=working:app=antigravity\x07");
+        fanout.push(b"\x1b]7501;state=idle:app=antigravity\x07");
+        let a = crate::agent_state::current(&fixture.state.lock().unwrap().sessions[&uid]);
+        assert_eq!(a.state, crate::agent_state::State::Idle);
+        assert_eq!(a.last_turn.status, Some(crate::agent_state::TurnStatus::Interrupted));
+        fanout.push(b"\x1b]7501;state=blocked:kind=permission:app=antigravity\x1b");
+        fanout.push(b"\\");
+        let waiting = crate::agent_state::current(&fixture.state.lock().unwrap().sessions[&uid]);
+        assert_eq!(waiting.state, crate::agent_state::State::WaitingOnHuman);
+        fanout.push(b"\x1b]7501;state=error:app=antigravity:msg=NDI5\x07");
+        assert_eq!(crate::agent_state::current(&fixture.state.lock().unwrap().sessions[&uid]).state,
+            crate::agent_state::State::Errored);
     });
 }
 

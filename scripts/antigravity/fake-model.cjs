@@ -43,9 +43,10 @@ const server = http.createServer((req, res) => {
     const reply=()=>res.end('data: '+JSON.stringify(output)+'\r\n\r\n');
     const delay=path.join(evidence,'delay-next-model');
     if(fs.existsSync(delay)){
+      const requested=Number(fs.readFileSync(delay,'utf8'));
       fs.unlinkSync(delay);
       fs.writeFileSync(path.join(evidence,'model-delayed'),'yes');
-      setTimeout(reply,12000);
+      setTimeout(reply, Number.isFinite(requested) && requested > 0 ? Math.min(requested, 60000) : 12000);
     } else reply();
   });
 });

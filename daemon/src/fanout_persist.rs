@@ -88,6 +88,16 @@ pub fn save_rings(st: &DaemonState, dir: &Path) -> std::io::Result<usize> {
                 eprintln!("cm-daemon: keyboard mode for session '{uid}' not persisted ({e}) — send_key will assume it");
             }
         }
+        if sess.session_type == "antigravity" {
+            let path = dir.join(format!("{uid}.osc.json"));
+            let tmp = dir.join(format!("{uid}.osc.json.tmp"));
+            if let Ok(json) = serde_json::to_vec(&sess.fanout.agy_osc_snapshot()) {
+                if let Err(e) = write_private(&tmp, &json).and_then(|()| std::fs::rename(&tmp, &path)) {
+                    let _ = std::fs::remove_file(&tmp);
+                    eprintln!("cm-daemon: OSC state for '{uid}' not persisted ({e})");
+                }
+            }
+        }
         let bytes = sess.fanout.snapshot_since(None).bytes;
         if bytes.is_empty() {
             continue;
@@ -145,6 +155,13 @@ pub fn take_ring(dir: &Path, uid: &str) -> Option<Vec<u8>> {
 /// Read and unlink the persisted keyboard mode for `uid`, if any.
 pub fn take_keyboard(dir: &Path, uid: &str) -> Option<crate::keys::KeyboardSnapshot> {
     let path = keyboard_path(dir, uid);
+    let bytes = std::fs::read(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn take_agy_osc(dir: &Path, uid: &str) -> Option<crate::antigravity_osc::Tracker> {
+    let path = dir.join(format!("{uid}.osc.json"));
     let bytes = std::fs::read(&path).ok()?;
     let _ = std::fs::remove_file(&path);
     serde_json::from_slice(&bytes).ok()

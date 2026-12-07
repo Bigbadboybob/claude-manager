@@ -256,6 +256,8 @@ pub(super) fn agent_report(
             "stale antigravity hook sequence or launch incarnation".into(),
         ));
     }
+    let (overflow, events) = session.fanout.take_agy_osc();
+    cell.apply_agy_osc(overflow, events);
     let changed = session.transcript_path.as_deref() != Some(payload.transcript_path.as_str());
     if changed {
         session.generation = session.generation.saturating_add(1);
@@ -288,6 +290,7 @@ pub(super) fn agent_report(
         })
     } else { None };
     let applied = match hook_event {
+        Some(crate::agent_state::HookEvent::UserPromptSubmit) => Some(cell.apply_agy_prompt(crate::agent_state::unix_now()).map_err(|e| (ErrorCode::InvalidParams, e))?),
         Some(event) => Some(cell.apply(crate::agent_state::Report::Hook {
             event, payload: crate::agent_state::HookPayload { background, ..Default::default() },
         }, crate::agent_state::unix_now()).map_err(|e| (ErrorCode::InvalidParams, e))?),

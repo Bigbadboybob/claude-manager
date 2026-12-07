@@ -421,6 +421,14 @@ pub struct Inputs {
     // separately; if an older brain dropped it, observation starts it anew.
     #[serde(skip)]
     pub limit_account_switch: Option<LimitAccountSwitch>,
+    #[serde(default)]
+    pub agy_osc: Option<crate::antigravity_osc::Event>,
+    #[serde(default)]
+    pub agy_interrupted_at: Option<f64>,
+    #[serde(default)]
+    pub agy_osc_opened: bool,
+    #[serde(default)]
+    pub agy_osc_overflow: bool,
 }
 fn newer(edge: Option<f64>, than: Option<f64>) -> bool {
     edge.is_some_and(|at| than.is_none_or(|other| at > other))
@@ -485,6 +493,9 @@ pub fn derive(input: &Inputs, now: f64) -> AgentState {
             status: input.legacy.turn_ended_at.map(|_| TurnStatus::Completed),
         }
     };
+    if last_turn.ended_at.is_some() && last_turn.ended_at == input.agy_interrupted_at {
+        last_turn.status = Some(TurnStatus::Interrupted);
+    }
     if source == Source::Presence {
         if let Some(end) = presence.filter(|p| p.valid).and_then(|p| p.transcript_end.as_ref()) {
             if newer(end.ended_at, last_turn.ended_at) {
@@ -692,8 +703,37 @@ pub fn derive(input: &Inputs, now: f64) -> AgentState {
         State::Working
     };
     let mut state = state;
+    if !input.exited {
+        if let Some(osc) = input.agy_osc.as_ref() {
+            let hook_end = max_time(input.hooks.stop_at, input.hooks.failure_at);
+            if osc.state == "idle" && input.agy_interrupted_at == Some(osc.at)
+                && !newer(input.latest_start, Some(osc.at)) && !newer(hook_end, Some(osc.at)) {
+                state = State::Idle;
+                entered = osc.at;
+            } else if osc.state == "blocked" && !newer(input.latest_start, Some(osc.at)) {
+                state = State::WaitingOnHuman;
+                entered = osc.at;
+            } else if osc.state == "error" && !newer(input.latest_start, Some(osc.at)) {
+                state = State::Errored;
+                entered = osc.at;
+            }
+        }
+    }
+    if !input.exited && input.agy_osc_overflow {
+        state = State::Unknown;
+        detail.error_kind = Some("antigravity_osc_overflow".into());
+    } else if !input.exited {
+        if let Some(osc) = input.agy_osc.as_ref().filter(|o| !newer(input.hooks.stop_at, Some(o.at)) && !newer(input.hooks.failure_at, Some(o.at))) {
+            if osc.state == "blocked" && osc.kind.as_deref() == Some("auth") && now - osc.at >= 15.0 {
+                state = State::Errored;
+                entered = osc.at + 15.0;
+                detail.error_kind = Some("auth".into());
+            }
+        }
+    }
     if let Some(old) = &input.previous {
-        if state == State::Idle && old.state == State::Working && now - entered < 1.5 {
+        if state == State::Idle && old.state == State::Working && now - entered < 1.5
+            && input.agy_interrupted_at != Some(entered) {
             state = State::Working;
             entered = old.since;
         } else if old.state == state && old.source == source {
@@ -860,6 +900,7 @@ impl StateCell {
                 previous: None,
                 limit_menu: None,
                 limit_account_switch: None,
+                agy_osc: None, agy_interrupted_at: None, agy_osc_opened: false, agy_osc_overflow: false,
             },
             epoch: None,
             seq: 0,
@@ -899,6 +940,57 @@ impl StateCell {
         self.pending_starts -= covered;
         self.inputs.turn_seq = self.inputs.turn_seq.saturating_add(count - covered);
         self.inputs.latest_start = max_time(self.inputs.latest_start, Some(at));
+    }
+    /// OSC is observed only on this session's PTY; it never binds identity.
+    /// Hook reports remain authoritative for identity and can supersede it.
+    pub fn apply_agy_osc(&mut self, overflow: bool, events: Vec<crate::antigravity_osc::Event>) {
+        if overflow { self.inputs.agy_osc_overflow = true; }
+        for event in events {
+            let at = event.at;
+            if at < self.inputs.spawned_at || self.inputs.agy_osc.as_ref().is_some_and(|old| old.at >= at) { continue; }
+            let ended = max_time(self.inputs.hooks.stop_at, self.inputs.hooks.failure_at);
+            let open = newer(self.inputs.hooks.prompt_at, ended);
+            let report = match event.state.as_str() {
+                "working" => {
+                    self.inputs.hooks.waiting_at = None;
+                    if !open {
+                        self.inputs.agy_osc_opened = true;
+                        Some((HookEvent::UserPromptSubmit, HookPayload::default()))
+                    } else { None }
+                }
+                "done" | "idle" if open => {
+                    self.inputs.hooks.waiting_at = None;
+                    if event.state == "idle" { self.inputs.agy_interrupted_at = Some(at); }
+                    self.inputs.agy_osc_opened = false;
+                    Some((HookEvent::Stop, HookPayload::default()))
+                }
+                "idle" | "done" => { self.inputs.hooks.waiting_at = None; None },
+                "blocked" => Some((HookEvent::Notification, HookPayload {
+                    notification_type: Some("permission_prompt".into()),
+                    waiting_for: event.kind.clone().or_else(|| Some("permission".into())),
+                    ..Default::default()
+                })),
+                "error" => {
+                    self.inputs.hooks.waiting_at = None;
+                    self.inputs.agy_osc_opened = false;
+                    let message = event.message.clone().unwrap_or_else(|| "antigravity_error".into());
+                    Some((HookEvent::StopFailure, HookPayload { error_kind: Some(if message.contains("429") { "rate_limit".into() } else { message }), ..Default::default() }))
+                }
+                _ => None,
+            };
+            if let Some((event, payload)) = report { let _ = self.apply(Report::Hook { event, payload }, at); }
+            self.inputs.agy_osc = Some(event);
+        }
+    }
+    pub fn apply_agy_prompt(&mut self, now: f64) -> Result<Applied, String> {
+        let open = newer(self.inputs.hooks.prompt_at, max_time(self.inputs.hooks.stop_at, self.inputs.hooks.failure_at));
+        if self.inputs.agy_osc_opened && open {
+            self.inputs.agy_osc_opened = false;
+            self.inputs.hooks.prompt_at = Some(now);
+            self.inputs.latest_start = Some(now);
+            return Ok(Applied { accepted: true, ..Default::default() });
+        }
+        self.apply(Report::Hook { event: HookEvent::UserPromptSubmit, payload: HookPayload::default() }, now)
     }
     pub fn recompute(&mut self, now: f64) -> AgentState {
         let mut state = derive(&self.inputs, now);
@@ -1237,6 +1329,10 @@ pub fn current(session: &DaemonSession) -> AgentState {
         .agent_state
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    if session.session_type == "antigravity" {
+        let (overflow, events) = session.fanout.take_agy_osc();
+        cell.apply_agy_osc(overflow, events);
+    }
     cell.inputs.legacy = legacy;
     cell.inputs.exited = session.last_exit.kernel_set();
     if cell.codex_recovery_pending.as_ref().is_some_and(|p| !p.matches_transcript(session.transcript_path.as_deref())) {
@@ -1248,6 +1344,10 @@ pub fn current(session: &DaemonSession) -> AgentState {
 pub(crate) fn current_recovery_snapshot(session: &DaemonSession) -> (AgentState, Option<u64>) {
     let legacy = legacy(session);
     let mut cell = session.agent_state.lock().unwrap_or_else(|p| p.into_inner());
+    if session.session_type == "antigravity" {
+        let (overflow, events) = session.fanout.take_agy_osc();
+        cell.apply_agy_osc(overflow, events);
+    }
     cell.inputs.legacy = legacy;
     cell.inputs.exited = session.last_exit.kernel_set();
     check_presence_binding(&mut cell.inputs, session.transcript_path.as_deref());
@@ -1265,8 +1365,13 @@ pub(crate) fn check_presence_binding(inputs: &mut Inputs, transcript: Option<&st
 /// the publisher, or the persisted agent-state cache.
 pub fn read_only(session: &DaemonSession) -> AgentState {
     let (mut inputs, pending) = {
-        let cell = session.agent_state.lock().unwrap_or_else(|p| p.into_inner());
-        (cell.inputs.clone(), cell.codex_recovery_pending.clone()
+        let mut cell = session.agent_state.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if session.session_type == "antigravity" {
+            let mut tracker = session.fanout.agy_osc_snapshot();
+            let (overflow, events) = tracker.take();
+            cell.apply_agy_osc(overflow, events);
+        }
+        (cell.inputs, cell.codex_recovery_pending
             .filter(|p| p.matches_transcript(session.transcript_path.as_deref())))
     };
     inputs.legacy = legacy(session);
@@ -1428,6 +1533,10 @@ struct RestartRecord {
     pending_starts: u64,
     #[serde(default)]
     limit_menu: Option<LimitMenuRecord>,
+    #[serde(default)] agy_osc: Option<crate::antigravity_osc::Event>,
+    #[serde(default)] agy_interrupted_at: Option<f64>,
+    #[serde(default)] agy_osc_opened: bool,
+    #[serde(default)] agy_osc_overflow: bool,
 }
 impl RestartRecord {
     fn capture(session: &DaemonSession) -> Self {
@@ -1472,6 +1581,8 @@ impl RestartRecord {
             prompt_ids: c.prompt_ids.clone(),
             pending_starts: c.pending_starts,
             limit_menu: c.inputs.limit_menu.clone(),
+            agy_osc: c.inputs.agy_osc.clone(), agy_interrupted_at: c.inputs.agy_interrupted_at,
+            agy_osc_opened: c.inputs.agy_osc_opened, agy_osc_overflow: c.inputs.agy_osc_overflow,
         }
     }
     fn restore(self, cell: &mut StateCell, legacy: LegacyObs, now: f64) {
@@ -1492,6 +1603,8 @@ impl RestartRecord {
             previous: None,
             limit_menu: self.limit_menu,
             limit_account_switch: None,
+            agy_osc: self.agy_osc, agy_interrupted_at: self.agy_interrupted_at,
+            agy_osc_opened: self.agy_osc_opened, agy_osc_overflow: self.agy_osc_overflow,
         };
         let mut state = derive(&cell.inputs, now);
         if state.state == self.state && state.source == self.source {
@@ -1783,6 +1896,56 @@ pub fn start(state: &Arc<Mutex<DaemonState>>) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    fn osc(state: &str, kind: Option<&str>, message: Option<&str>, at: f64) -> crate::antigravity_osc::Event {
+        crate::antigravity_osc::Event { state: state.into(), kind: kind.map(str::to_owned), message: message.map(str::to_owned), at }
+    }
+    #[test]
+    fn agy_osc_interrupt_closes_hook_turn_without_duplicate_start() {
+        let mut cell = StateCell::new(0.0, Some(42));
+        cell.inputs.legacy.has_transcript = true;
+        cell.note_input(10.0);
+        cell.apply_agy_prompt(11.0).unwrap();
+        cell.apply_agy_osc(false, vec![osc("working", None, None, 12.0)]);
+        assert_eq!(cell.inputs.turn_seq, 1);
+        assert_eq!(cell.recompute(13.0).state, State::Working);
+        cell.apply_agy_osc(false, vec![osc("idle", None, None, 14.0)]);
+        let a = cell.recompute(16.0);
+        assert_eq!(a.state, State::Idle);
+        assert_eq!(a.last_turn.status, Some(TurnStatus::Interrupted));
+        assert_eq!(a.last_turn.ended_at, Some(14.0));
+        assert_eq!(a.turn_seq, 1);
+        // Replayed pre-restart OSC must not manufacture another turn.
+        cell.apply_agy_osc(false, vec![osc("working", None, None, 12.0), osc("idle", None, None, 14.0)]);
+        assert_eq!(cell.inputs.turn_seq, 1);
+    }
+    #[test]
+    fn agy_osc_early_working_and_later_hook_are_one_turn() {
+        let mut cell = StateCell::new(0.0, Some(42));
+        cell.note_input(1.0);
+        cell.apply_agy_osc(false, vec![osc("working", None, None, 2.0)]);
+        cell.apply_agy_prompt(3.0).unwrap();
+        assert_eq!(cell.inputs.turn_seq, 1);
+        cell.apply_agy_osc(false, vec![osc("done", None, None, 4.0), osc("idle", None, None, 5.0)]);
+        let a = cell.recompute(8.0);
+        assert_eq!(a.state, State::Idle);
+        assert_eq!(a.last_turn.status, Some(TurnStatus::Completed));
+    }
+    #[test]
+    fn agy_osc_blocked_auth_grace_error_and_overflow_fail_closed() {
+        let mut cell = StateCell::new(0.0, Some(42));
+        cell.apply_agy_osc(false, vec![osc("working", None, None, 1.0), osc("blocked", Some("permission"), None, 2.0)]);
+        assert_eq!(cell.recompute(3.0).state, State::WaitingOnHuman);
+        cell.apply_agy_osc(false, vec![osc("working", None, None, 4.0), osc("error", None, Some("HTTP 429"), 5.0)]);
+        let a = cell.recompute(7.0);
+        assert_eq!(a.state, State::Errored);
+        assert_eq!(a.detail.error_kind.as_deref(), Some("rate_limit"));
+        let mut startup = StateCell::new(0.0, Some(42));
+        startup.apply_agy_osc(false, vec![osc("blocked", Some("auth"), None, 1.0)]);
+        assert_eq!(startup.recompute(2.0).state, State::WaitingOnHuman);
+        assert_eq!(startup.recompute(17.0).state, State::Errored);
+        startup.apply_agy_osc(true, vec![]);
+        assert_eq!(startup.recompute(18.0).state, State::Unknown);
+    }
     fn inputs() -> Inputs {
         let mut i = StateCell::new(0.0, Some(42)).inputs;
         i.legacy.has_transcript = true;

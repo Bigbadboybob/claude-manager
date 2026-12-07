@@ -2219,8 +2219,7 @@ pub fn interrupt_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value, ca
         }
         if state.restarting { return Err((ErrorCode::Conflict, "daemon restart in progress; retry interrupt".into())); }
         let session = state.sessions.get(uid).ok_or((ErrorCode::NotFound, "session not found".into()))?;
-        if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("interrupt"))); }
-        if !matches!(session.session_type.as_str(), "codex" | "claude-code") || session.last_exit.kernel_set() {
+        if !matches!(session.session_type.as_str(), "codex" | "claude-code" | "antigravity") || session.last_exit.kernel_set() {
             return Err((ErrorCode::Conflict, "interrupt requires a live agent session".into()));
         }
         let thread = session.transcript_path.as_deref().and_then(crate::session::transcript_id_from_path);
@@ -2228,6 +2227,10 @@ pub fn interrupt_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value, ca
     };
     if let Some(prior) = interrupt_receipt(&root, uid, note, request_id)? {
         return Ok(prior);
+    }
+    if engine == "antigravity" {
+        return interrupt_antigravity(state_arc, uid, note, request_id, caller_uid, &root,
+            pid as i64, incarnation, lifecycle_guard);
     }
     if engine == "claude-code" {
         drop(lifecycle_guard);
@@ -2357,6 +2360,58 @@ mod interrupt_receipt_tests {
         assert_eq!(std::fs::read(&out).unwrap(), bytes, "retry must not send another key or prompt");
         state.lock().unwrap().sessions.get_mut("claude-target").unwrap().kill().unwrap();
     }
+}
+
+/// Reserve a durable request before pressing Escape; a lost response must not
+/// press it twice. The lifecycle gate covers target lookup through PTY write.
+fn interrupt_antigravity(
+    state: &Arc<Mutex<DaemonState>>, uid: &str, note: &str, request_id: &str,
+    caller_uid: Option<&str>, root: &std::path::Path, pid: i64, incarnation: Option<u64>,
+    lifecycle_guard: std::sync::RwLockWriteGuard<'_, ()>,
+) -> MethodResult {
+    use sha2::{Digest, Sha256};
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(prior) = interrupt_receipt(root, uid, note, request_id)? { return Ok(prior); }
+    if crate::claude_recovery::has_pending_input(uid) {
+        return Err((ErrorCode::Conflict, "session has accepted input still being delivered".into()));
+    }
+    let dir = crate::notifications::directory(root, uid);
+    std::fs::create_dir_all(&dir).map_err(|e| (ErrorCode::Internal, e.to_string()))?;
+    let path = dir.join(format!("interrupt-{:x}.receipt", Sha256::digest(request_id.as_bytes())));
+    let identity = json!({"session_uid":uid,"note":note,"request_id":request_id,"pid":pid,"incarnation":incarnation});
+    crate::messaging::atomic_replace(&path, &json!({"identity":identity,"result":null}))
+        .map_err(|e| (ErrorCode::Internal, e.to_string()))?;
+    let before = now_unix_f64();
+    let escape = super::send_key::send_bound_escape(state, &json!({"session_uid":uid,"pid":pid,"incarnation":incarnation}), Some(uid));
+    drop(lifecycle_guard);
+    let mut result = json!({"status":"uncertain","reason":"interrupt_unconfirmed"});
+    if escape.is_ok() {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < end {
+            let ready = {
+                let st = state.lock().unwrap_or_else(|p| p.into_inner());
+                st.sessions.get(uid).is_some_and(|s| {
+                    if s.pid as i64 != pid || s.holder_incarnation != incarnation || s.last_exit.kernel_set() { return false; }
+                    let a = crate::agent_state::current(s);
+                    a.state == crate::agent_state::State::Idle && a.last_turn.ended_at.is_some_and(|t| t >= before)
+                })
+            };
+            if ready {
+                let text = format!("[cm] Stop: {}. Do not resume the interrupted work; wait for new instructions.", note.trim());
+                let queued = send_input(state, &json!({"session_uid":uid,"text":text,
+                    "expected_pid":pid,"expected_incarnation":incarnation}), caller_uid);
+                result = if queued.is_ok() { json!({"status":"uncertain","reason":"stop_queued_unconfirmed"}) }
+                    else { json!({"status":"uncertain","reason":"stop_not_queued"}) };
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    if crate::messaging::atomic_replace(&path, &json!({"identity":identity,"result":result})).is_err() {
+        return Ok(json!({"status":"uncertain","reason":"receipt_write_failed"}));
+    }
+    Ok(result)
 }
 
 fn interrupt_claude(state: &Arc<Mutex<DaemonState>>, uid: &str, note: &str, request_id: &str,

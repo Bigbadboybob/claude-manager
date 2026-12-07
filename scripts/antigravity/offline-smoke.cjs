@@ -60,7 +60,7 @@ const socketPath=path.join(home,'.cm/daemon.sock');
 const operator={token_id:'offline-smoke-operator'};
 async function rpc(method,params,caller=operator){
   const c=client(socketPath);c.socket.write(frame({id:'smoke-'+(++serial),caller,method,params}));
-  try{return await c.next();}finally{c.socket.destroy();}
+  try{return await c.next(method === 'session.interrupt' ? 25000 : 10000);}finally{c.socket.destroy();}
 }
 async function ok(method,params,caller){const response=await rpc(method,params,caller);assert.equal(response.ok,true,JSON.stringify(response));return response.result;}
 function launch(program,args,env,log){
@@ -194,6 +194,40 @@ asyncio.run(main())`;
   check('monitor result wakes its agy caller once',()=>{
     assert.equal(monitorEvent.recipient,rows[1].session_uid);
     assert.equal(fs.readFileSync(rows[1].transcript_path,'utf8').split(monitorEvent.marker).length-1,1);
+  });
+  // Esc yields OSC idle without a Stop hook. A real turn monitor must observe
+  // that boundary; retrying the request must not deliver another Escape.
+  const delayFlag=path.join(evidence,'model-delayed');
+  try{fs.unlinkSync(delayFlag);}catch{}
+  fs.writeFileSync(path.join(evidence,'delay-next-model'),'30000');
+  const interrupted=rows[0];
+  const interruptWatch=spawn('python3',['-u','-c',monitorCode,interrupted.session_uid],{
+    env:{...base,CM_TUI_SESSION_ID:interrupted.session_uid,CM_DAEMON_SOCKET:socketPath,CM_TUI_SOCKET:socketPath},
+    stdio:['ignore','pipe','pipe'],detached:true});
+  children.push(interruptWatch);
+  let watchOutput='', watchError=''; interruptWatch.stdout.on('data',chunk=>watchOutput+=chunk);
+  interruptWatch.stderr.on('data',chunk=>watchError+=chunk);
+  interruptWatch.on('exit',code=>{if(code)console.error('interrupt monitor exit '+code+': '+watchError);});
+  const interruptMonitor=await until(()=>{try{return JSON.parse(watchOutput.trim());}catch{return false;}},'interrupt monitor registered',15);
+  await ok('send_input',{session_uid:interrupted.session_uid,text:'Delayed turn to interrupt'},caller);
+  await until(()=>fs.existsSync(delayFlag),'interrupt delayed model');
+  const interruptRequest={session_uid:interrupted.session_uid,note:'stop delayed work',request_id:'offline-interrupt-once'};
+  const interruptResult=await until(async()=>{
+    const response=await rpc('session.interrupt',interruptRequest,caller);
+    if(response.ok)return response.result;
+    if(response.error?.code==='conflict' && /accepted input still being delivered/.test(response.error.message))return false;
+    throw Error(JSON.stringify(response));
+  },'interrupt waits for accepted input delivery',20);
+  const repeatResult=await ok('session.interrupt',interruptRequest,caller);
+  check('interrupt retry returns durable receipt',()=>{
+    assert.equal(interruptResult.reason,'stop_queued_unconfirmed',JSON.stringify(interruptResult));
+    assert.deepEqual(repeatResult,interruptResult);
+  });
+  const interruptEventPath=path.join(home,'.cm/notifications',hash(interrupted.session_uid),hash('monitor:'+interruptMonitor.monitor_id)+'.json');
+  const interruptedEvent=await until(()=>{try{const e=JSON.parse(fs.readFileSync(interruptEventPath));return e.status==='observed'&&e;}catch{return false;}},'interrupted turn monitor observed',65);
+  check('Esc idle wakes turn monitor once',()=>{
+    assert.equal(interruptedEvent.recipient,interrupted.session_uid);
+    assert.equal(fs.readFileSync(interrupted.transcript_path,'utf8').split(interruptedEvent.marker).length-1,1);
   });
   const original=rows[0];
   const restartIdentity=await ok('session.antigravity_restart_preflight',{uid:original.session_uid});

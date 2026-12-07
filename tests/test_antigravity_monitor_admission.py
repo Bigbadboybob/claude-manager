@@ -44,6 +44,18 @@ class AntigravityMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["idle"])
         self.assertEqual(result["status"], "unknown")
 
+    def test_interrupted_turn_and_attention_states_complete_turn_watch(self):
+        base = {"engine": "antigravity", "state": "ready", "agent_state": {
+            "source": "hooks", "state": "idle", "turn_seq": 4,
+            "latest_start_at": 10, "last_turn": {"ended_at": 11, "status": "interrupted"}}}
+        self.assertTrue(monitor.engine_turn_complete(base))
+        base["agent_state"]["state"] = "waiting-on-human"
+        self.assertTrue(monitor.engine_turn_complete(base))
+        base["agent_state"]["state"] = "errored"
+        self.assertTrue(monitor.engine_turn_complete(base))
+        base["agent_state"]["state"] = "working"
+        self.assertFalse(monitor.engine_turn_complete(base))
+
     def test_transcript_renders_only_user_and_model_messages(self):
         rows = '\n'.join((
             '{"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>hello</USER_REQUEST>"}',
