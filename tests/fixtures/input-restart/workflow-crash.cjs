@@ -52,6 +52,7 @@ async function ok(method, params={}) { const r=await rpc(method,params);assert.e
   const receiptBefore=await ok('session.input_receipt', {session_uid:pa.input_delivery.uid, delivery_id:pa.input_delivery.id});
   assert.equal(receiptBefore.status,'submitting');
   const child=Number(fs.readFileSync(records+'.pid','utf8'));
+  assert.equal(receiptBefore.pid,child);
   const chunks=await until(()=>{
     const entries=fs.readFileSync(records+'.bytes.jsonl','utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
     return Buffer.concat(entries.map(x=>Buffer.from(x.hex,'hex'))).includes(Buffer.from('SPLIT-MID-SUBMISSION-NOTE')) && entries;
@@ -62,6 +63,12 @@ async function ok(method, params={}) { const r=await rpc(method,params);assert.e
   process.kill(before.brain_pid,'SIGKILL');
   const after=await until(async()=>{const r=await rpc('daemon.health');return r.ok && r.result.holder_epoch===before.holder_epoch+1 && r.result;}, 'replacement brain');
   assert.notEqual(after.brain_pid,before.brain_pid); process.kill(holder.pid,0); process.kill(child,0);
+  const sessions=await ok('list_sessions');
+  const adopted=sessions.find(s=>s.session_uid===pa.input_delivery.uid);
+  assert.ok(adopted, 'the replacement brain must adopt the workflow participant');
+  assert.equal(adopted.workflow_run_id,started.run_id);
+  assert.equal(adopted.workflow_role,'worker');
+  assert.equal(adopted.worktree_path,work, 'the workflow drainer must retain its worktree');
   const receipt=await ok('session.input_receipt', {session_uid:pa.input_delivery.uid, delivery_id:pa.input_delivery.id});
   assert.equal(receipt.status,'uncertain');
   await wait(5000);
@@ -69,8 +76,10 @@ async function ok(method, params={}) { const r=await rpc(method,params);assert.e
   assert.deepEqual(later, chunks, 'replacement brain must not write the prompt or Enter again');
   assert.equal(fs.existsSync(records),false, 'no submitted prompt');
   const resumed=JSON.parse(fs.readFileSync(runFile,'utf8'));
+  assert.equal(resumed.status,'Running'); assert.equal(resumed.paused,false);
+  assert.equal(resumed.role_sessions.worker.daemon_session_uid,pa.input_delivery.uid);
   assert.equal(resumed.pending_activation.input_delivery.id,receipt.id);
-  fs.writeFileSync(path.join(ev,'workflow-crash-receipt.json'), JSON.stringify({run_id:started.run_id, old_brain:before.brain_pid, new_brain:after.brain_pid, holder:holder.pid, child, receiptBefore, receipt, initial_chunks:chunks, later_chunks:later, resumed},null,2));
+  fs.writeFileSync(path.join(ev,'workflow-crash-receipt.json'), JSON.stringify({run_id:started.run_id, old_brain:before.brain_pid, new_brain:after.brain_pid, holder:holder.pid, child, adopted, receiptBefore, receipt, initial_chunks:chunks, later_chunks:later, resumed},null,2));
   console.log('PASS workflow activation: brain SIGKILL retains an uncertain receipt without another PTY write');
 })().catch(e=>{console.error(e.stack);process.exitCode=1;}).finally(async()=>{
   const roots=[holder], owned=ownedProcesses(roots);
