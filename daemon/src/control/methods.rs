@@ -29351,7 +29351,7 @@ while True:
             let uid = "ts-dddddddddddddddd-7";
             let response = start_session(&state, &json!({
                 "uid":uid,"workspace_id":"ws-raw-off","worktree_path":wt,"working_dir":wt,
-                "label":"raw off","session_type":"codex","model":"gpt-6.1-sol","argv":["/bin/sleep","60"],
+                "label":"raw off","session_type":"codex","model":"gpt-6.1-sol","effort":"xhigh","argv":["/bin/sleep","60"],
                 "org":{"member_id":"mem-existing","acting_as":"main"}
             })).expect("legacy raw spawn");
             assert_eq!(response["session_uid"], uid);
