@@ -1402,39 +1402,50 @@ def check_owner_dir_cap(path, cfg):
 ITERATION_MARKER = '.cm-lease-owner'
 
 
-def recorded_iteration_owner(path):
-    """Owner of the newest released iteration lease on `path`, from the
-    node's root-only release receipts (None when this box has none)."""
-    latest = None
-    for receipt in sorted(CLEANUP_STATE.glob('*.json')):
+def recorded_iteration_owners(path):
+    """Owners named by the node's root-only release receipts for `path`, and
+    whether every receipt on this box could be read and understood. Order is
+    never inferred: grant times are coarse wall-clock values."""
+    owners, complete = set(), True
+    try:
+        receipts = sorted(CLEANUP_STATE.glob('*.json'))
+    except OSError:
+        return owners, False
+    for receipt in receipts:
         try:
-            row = json.loads(receipt.read_text()).get('row') or {}
+            job = json.loads(receipt.read_text())
         except (OSError, ValueError):
+            complete = False
             continue
-        if not row.get('iteration') or row.get('workdir') != str(path):
+        row = job.get('row') if isinstance(job, dict) else None
+        if not isinstance(row, dict):
+            complete = False
             continue
-        key = (row.get('created') or 0, receipt.name)
-        if latest is None or key > latest[0]:
-            latest = (key, row.get('owner'))
-    return latest[1] if latest else None
+        if row.get('workdir') != str(path) or row.get('iteration') is not True:
+            continue
+        if not isinstance(row.get('owner'), str) or not row['owner']:
+            complete = False
+            continue
+        owners.add(row['owner'])
+    return owners, complete
 
 
 def prepare_iteration_workdir(path, owner, ident, user, holder=False):
     # The node's ownership marker is ITERATION_MARKER. OWNER.md belongs to the
     # owner: the house rule asks every agent to label its directories there, so
-    # the node never rewrites it. The marker sits in a directory the lease user
-    # can write, so the root-only release receipts are the stronger record:
-    # a workspace last released by another owner is refused outright.
-    # Workspaces created before the marker moved carry the node's marker in
-    # OWNER.md; it still counts while it keeps the node's own format. Any other
+    # the node never rewrites it. A marker that is present is authoritative, as
+    # before. Workspaces created before the marker moved carry it in OWNER.md;
+    # that still counts while it keeps the node's own format. Any other
     # OWNER.md without a new marker is ambiguous (its ownership line may have
-    # been overwritten) and is accepted only when the requester is known to be
-    # the owner: the active holder at release, or the owner of the newest
-    # release receipt for this path.
-    recorded = recorded_iteration_owner(path)
-    if recorded is not None and recorded != owner and not holder:
-        raise Refused('iteration workspace %s was last released by another owner (%s)' % (path, recorded))
-    trusted = '1' if holder or recorded == owner else ''
+    # been overwritten), so it is accepted only for the active holder at
+    # release, or when this box's release receipts are complete and every one
+    # for this path names the requester. Conflicting or unreadable history
+    # refuses; the receipts directory is ownership state and must be kept.
+    if holder:
+        trusted = '1'
+    else:
+        owners, complete = recorded_iteration_owners(path)
+        trusted = '1' if complete and owners == {owner} else ''
     code = r"""import os, pathlib, sys, time
 p = pathlib.Path(sys.argv[1]); p.mkdir(mode=0o700, exist_ok=True)
 marker = p / sys.argv[4]

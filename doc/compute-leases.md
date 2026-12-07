@@ -149,10 +149,21 @@ continues to see all processes. Namespace setup failure never falls back to
 host execution. See [process isolation](compute-lease-process-isolation.md)
 for the boundary, tests and future d7 activation requirements.
 
-The `OWNER.md` at the root of a lease workdir is the node's ownership marker.
-Do not overwrite or replace it: release then cannot verify the directory and
-skips its cleanup, leaving the checkout for an operator to remove by hand.
-Write your own receipts and notes under a subdirectory such as `runs/`.
+The `OWNER.md` at the root of a one-off lease workdir is the node's ownership
+marker. Do not overwrite or replace it: release then cannot verify the
+directory and skips its cleanup, leaving the checkout for an operator to
+remove by hand. Write your own receipts and notes under a subdirectory such as
+`runs/`.
+
+An iteration workspace (`/home/cmlease/owners/<slug>`) keeps the node's marker
+in `.cm-lease-owner`; leave that file alone. `OWNER.md` there is yours to
+label the directory. A workspace from before this change may still carry the
+node's marker in `OWNER.md`. If that was overwritten and no `.cm-lease-owner`
+exists, the next grant is accepted only when the box's release receipts all
+name you; otherwise it is refused as ambiguous, and the box operator restores
+the marker for the right owner. The receipts in
+`/var/lib/cm-lease/checkout-cleanup` are therefore ownership state: never
+prune them while retained iteration workspaces exist.
 
 ## Private PostgreSQL in a lease run
 
