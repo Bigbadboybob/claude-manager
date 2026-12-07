@@ -891,6 +891,18 @@ mod tests {
     }
 
     #[test]
+    fn fork_sends_the_source_settings_shown_in_the_form() {
+        let mut f = form();
+        f.model = super::super::model_field::ModelField::recorded("codex", Some("gpt-6-luna"), Some("low"));
+        let params = f.rpc_params("ts-new-1", 80, 24);
+        assert_eq!(params["model"], "gpt-6-luna");
+        assert_eq!(params["effort"], "low");
+        f.model = super::super::model_field::ModelField::recorded("codex", None, None);
+        let params = f.rpc_params("ts-new-1", 80, 24);
+        assert!(params.get("model").is_none() && params.get("effort").is_none());
+    }
+
+    #[test]
     fn rpc_params_for_each_target_and_parent() {
         let mut f = form();
         f.task_name = "  try B  ".into();

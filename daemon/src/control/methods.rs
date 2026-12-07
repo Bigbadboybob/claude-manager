@@ -29043,6 +29043,11 @@ while True:
                     crate::mcp_config::Launch::Fork("0b4f7c9e-1d2a-4c3b-8e5f-6a7b8c9d0e1f"),
                 ] {
                     let uid = fresh_test_uid();
+                    let (_, tail, _) = crate::mcp_config::build_launch_args(
+                        engine, &uid, None, None, launch, Some("pinned-model"), Some("medium"),
+                    ).unwrap();
+                    assert_eq!(crate::models::argv_model(engine, &tail), Some("pinned-model"), "{launch:?}");
+                    assert_eq!(crate::models::argv_effort(engine, &tail).as_deref(), Some("medium"), "{launch:?}");
                     let err = crate::mcp_config::build_launch_args(engine, &uid, None, None, launch, None, Some("high"))
                         .expect_err("an agent argv without a model");
                     assert!(err.to_string().contains("model"), "{err}");
