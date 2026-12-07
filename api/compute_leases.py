@@ -1020,6 +1020,14 @@ async def executor_complete(body: ActionReceipt, request: Request):
                     await _action(conn, lease['id'], 'release', {'box': lease['box']})
                 else:
                     await conn.execute("UPDATE compute_leases SET status='active', granted_at=now(), workdir=$2, error=NULL WHERE id=$1", lease['id'], body.result['workdir'])
+                    # A queued requester is otherwise silent until it polls
+                    # compute_status; tell it the slot is live (once per lease).
+                    expires = lease['expires_at'].strftime('%H:%M:%SZ') if lease['expires_at'] else 'unknown'
+                    await _owner_push(conn, lease,
+                                      f"[cm-lease] lease {lease['id']} granted on {lease['box']} (CPUs {lease['cpuset']}) "
+                                      f"until {expires}; run_prefix: ssh {lease['ssh_target']} sudo -n "
+                                      f"/usr/local/bin/cm-lease run --lease-id {lease['id']}",
+                                      f"compute-lease-granted:{lease['id']}")
                 if lease['iteration']:
                     await conn.execute('UPDATE compute_iteration_affinity SET workdir=$2 WHERE owner=$1', lease['owner'], body.result['workdir'])
             else:

@@ -1026,7 +1026,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed['status'], 'failed')
         self.assertIn('getpwnam: unknown user', failed['error'])
         async with self.pool.acquire() as conn:
-            push = await conn.fetchrow("SELECT pid,text FROM item_pushes WHERE kind='compute_lease'")
+            push = await conn.fetchrow("SELECT pid,text FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND kind='compute_lease'")
             self.assertEqual(push['pid'], owner.actor.pid)
             self.assertIn('getpwnam: unknown user', push['text'])
 
@@ -1128,7 +1128,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 'lease_id': str(lease['lease_id']), 'retryable': True, 'error': 'IAP unavailable'}), self.request)
         self.assertEqual(len(logs.output), 1)
         async with self.pool.acquire() as conn:
-            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE pid=$1 AND dedupe LIKE 'compute-lease-outage:%'", owner.actor.pid), 1)
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND pid=$1 AND dedupe LIKE 'compute-lease-outage:%'", owner.actor.pid), 1)
             evidence = api._json_object(await conn.fetchval("SELECT evidence FROM compute_boxes WHERE name='d6'"))
             self.assertEqual(len(evidence['quarantine_reasons']), 2)
 
@@ -1173,7 +1173,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             self.assertFalse(await conn.fetchval("SELECT enabled FROM compute_boxes WHERE name='d6'"))
             self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', lease['lease_id']), 'releasing')
-            self.assertEqual(await conn.fetchval('SELECT count(*) FROM item_pushes WHERE pid=$1', owner.actor.pid), 1)
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND pid=$1", owner.actor.pid), 1)
 
     async def test_three_short_outage_failures_do_not_quarantine_even_at_expiry(self):
         config = self.root / 'pool.json'
@@ -1253,7 +1253,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row['status'], 'active')
             self.assertIn('expiry outside configured window', row['error'])
             self.assertTrue(await conn.fetchval("SELECT enabled FROM compute_boxes WHERE name='d6'"))
-            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE pid=$1 AND dedupe LIKE 'compute-lease-extend-refused:%'", owner.actor.pid), 1)
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND pid=$1 AND dedupe LIKE 'compute-lease-extend-refused:%'", owner.actor.pid), 1)
 
     async def test_enable_rejects_node_duration_below_pool_limit(self):
         with self.assertRaises(api.HTTPException) as exc:
@@ -1294,6 +1294,35 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row['status'], 'active')
             self.assertIsNone(row['error'])
 
+    async def test_successful_grant_notifies_owner_once(self):
+        owner = self.body('owner')
+        lease = await api.request_lease(owner, self.request)
+        action = (await api.executor_poll(self.request))['action']
+        receipt = api.ActionReceipt(action_id=action['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'configured': True, 'workdir': '/work/id'})
+        await api.executor_complete(receipt, self.request)
+        await api.executor_complete(receipt, self.request)
+        async with self.pool.acquire() as conn:
+            pushes = await conn.fetch("SELECT pid,text,dedupe FROM item_pushes WHERE kind='compute_lease'")
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(pushes[0]['pid'], owner.actor.pid)
+        self.assertEqual(pushes[0]['dedupe'], f"compute-lease-granted:{lease['lease_id']}")
+        self.assertIn(str(lease['lease_id']), pushes[0]['text'])
+        self.assertIn('granted on d6', pushes[0]['text'])
+        self.assertIn('cm-lease run --lease-id', pushes[0]['text'])
+
+    async def test_grant_completed_after_release_request_does_not_notify(self):
+        owner = self.body('owner')
+        lease = await api.request_lease(owner, self.request)
+        action = (await api.executor_poll(self.request))['action']
+        async with self.pool.acquire() as conn:
+            await conn.execute('UPDATE compute_leases SET release_requested=true WHERE id=$1', lease['lease_id'])
+        await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'configured': True, 'workdir': '/work/id'}), self.request)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval(
+                "SELECT count(*) FROM item_pushes WHERE dedupe LIKE 'compute-lease-granted:%'"), 0)
+
     async def test_expired_retryable_grant_quarantines_and_notifies_once_without_freeing(self):
         owner = self.body('owner')
         lease = await api.request_lease(owner, self.request)
@@ -1312,7 +1341,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('invalid node config', row['error'])
             self.assertTrue(row['slot_ids'])
             self.assertEqual(await conn.fetchval('SELECT status FROM compute_lease_actions WHERE id=$1', action['action_id']), 'claimed')
-            pushes = await conn.fetch("SELECT pid,text FROM item_pushes WHERE kind='compute_lease'")
+            pushes = await conn.fetch("SELECT pid,text FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND kind='compute_lease'")
             self.assertEqual(len(pushes), 1)
             self.assertEqual(pushes[0]['pid'], owner.actor.pid)
             self.assertIn('invalid node config', pushes[0]['text'])
@@ -1341,7 +1370,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             evidence = api._json_object(await conn.fetchval("SELECT evidence FROM compute_boxes WHERE name='d6'"))
             self.assertEqual(evidence['quarantine_reason'], 'original capacity reason')
             self.assertEqual(evidence['quarantine_reasons'], ['original capacity reason', 'expired grant remains unconfirmed after retryable node error'])
-            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE kind='compute_lease'"), 1)
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND kind='compute_lease'"), 1)
 
     async def test_expiry_notices_deduplicate_legacy_and_new_jsonb_payloads(self):
         owner = self.body('owner')
@@ -1363,7 +1392,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             rows = await conn.fetch("SELECT payload, jsonb_typeof(payload) AS json_type FROM compute_lease_actions WHERE lease_id=$1 AND kind='expiry_notice' ORDER BY created_at", lease['lease_id'])
             self.assertEqual([row['json_type'] for row in rows], ['string', 'object'])
-            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE kind='compute_lease'"), 1)
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND kind='compute_lease'"), 1)
 
     async def test_recent_history_is_bounded_but_explicit_old_lease_is_available(self):
         import uuid
@@ -1529,7 +1558,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', granted['lease_id']), 'releasing')
             self.assertIn('invalid owner', await conn.fetchval('SELECT error FROM compute_leases WHERE id=$1', granted['lease_id']))
-            pushes = await conn.fetch("SELECT pid,text FROM item_pushes WHERE kind='compute_lease'")
+            pushes = await conn.fetch("SELECT pid,text FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND kind='compute_lease'")
             self.assertEqual(len(pushes), 1)
             self.assertEqual(pushes[0]['pid'], owner.actor.pid)
             self.assertIn('invalid owner', pushes[0]['text'])
@@ -1556,7 +1585,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(logs.output), 1)
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE text LIKE '%box d6 quarantined%'"), 1)
-            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE pid=$1", owner.actor.pid), 1)
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND pid=$1", owner.actor.pid), 1)
             box = await conn.fetchrow("SELECT enabled,evidence FROM compute_boxes WHERE name='d6'")
             self.assertFalse(box['enabled'])
             self.assertEqual(api._json_object(box['evidence'])['quarantine_reason'], 'node refused grant: box capacity exceeded')
@@ -1593,11 +1622,11 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             await api.executor_complete(receipt, self.request)
             await api.executor_complete(receipt, self.request)
             async with self.pool.acquire() as conn:
-                rows = await conn.fetch("SELECT pid,text FROM item_pushes WHERE kind='compute_lease'")
+                rows = await conn.fetch("SELECT pid,text FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND kind='compute_lease'")
                 self.assertEqual(len(rows), 2)
                 operator = next(row for row in rows if row['pid'] == cfg['policy']['quarantine_operator_pid'])
                 self.assertIn('box d6 quarantined', operator['text'])
-                self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE pid=$1", self.body('owner').actor.pid), 1)
+                self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND pid=$1", self.body('owner').actor.pid), 1)
         finally:
             config.write_text(original)
 
@@ -1625,7 +1654,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 'node refused grant: box capacity exceeded',
                 'expired release remains unconfirmed after retryable node error'])
             async with self.pool.acquire() as conn:
-                self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE pid='agent:ops:watcher'"), 2)
+                self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND pid='agent:ops:watcher'"), 2)
         finally:
             config.write_text(original)
 
@@ -1660,9 +1689,9 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*(api.executor_complete(receipt, self.request) for receipt in receipts))
             self.assertEqual(len(logs.output), 1)
             async with self.pool.acquire() as conn:
-                self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE pid='agent:ops:watcher'"), 1)
+                self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND pid='agent:ops:watcher'"), 1)
                 for name in ('one', 'two'):
-                    self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE pid=$1", self.body(name).actor.pid), 1)
+                    self.assertEqual(await conn.fetchval("SELECT count(*) FROM item_pushes WHERE dedupe NOT LIKE 'compute-lease-granted:%' AND pid=$1", self.body(name).actor.pid), 1)
                 self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_leases WHERE status='granting'"), 2)
         finally:
             config.write_text(original)
