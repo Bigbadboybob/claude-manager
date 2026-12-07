@@ -174,11 +174,11 @@ impl ModelField {
     }
 
     /// The explicit model to send, validated. `Ok(None)` for bash and for
-    /// an unavailable source stamp or an emptied field. All known prefills
-    /// are sent because the target host's defaults may differ.
+    /// an unavailable source stamp. All known prefills are sent because the
+    /// target host's defaults may differ; an empty agent field is invalid.
     pub(crate) fn value(&self) -> Result<Option<String>, String> {
         let text = self.text.trim();
-        if !self.takes_model() || self.origin == Some("source unknown") || text.is_empty() {
+        if !self.takes_model() || self.origin == Some("source unknown") {
             return Ok(None);
         }
         cm_daemon::models::validate_model(text)
@@ -464,7 +464,7 @@ mod tests {
         f.text = "bad model".into();
         assert!(f.value().is_err());
         f.text.clear();
-        assert_eq!(f.value(), Ok(None));
+        assert!(f.value().is_err(), "an empty displayed model cannot silently select a default");
     }
 
     #[test]
