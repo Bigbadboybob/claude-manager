@@ -113,7 +113,6 @@ fn navigation_app() -> App {
     let mut app = test_app();
     app.sidebar_view = SidebarView::Task;
     app.sessions_restored = true;
-    let host = cm_daemon::host_id::HostId::new("sessions");
     for i in 0..3 {
         app.sections.push(cm_daemon::manifest::SidebarSection {
             id: format!("sec-{i}"), name: format!("Section {i}"), ..Default::default()
@@ -121,25 +120,33 @@ fn navigation_app() -> App {
     }
     let mut members = vec![owner()];
     for i in 0..120 {
+        let host = cm_daemon::host_id::HostId::new(if i % 2 == 0 { "sessions" } else { "manager" });
+        let daemon = if i % 2 == 0 { "d1" } else { "d2" };
         let id = format!("ws-{i}");
         let tid = format!("task-{i}");
         let uid = format!("main-{i}");
         let mut ws = bare_ws(&id);
         ws.host_id = host.clone();
         ws.sessions.push(live_session(&uid, &tid, &host));
-        ws.sessions.push(live_session(&format!("assistant-{i}"), &tid, &host));
-        if i < 60 { ws.sessions.push(live_session(&format!("shell-{i}"), &tid, &host)); }
+        let mut assistant = live_session(&format!("assistant-{i}"), &tid, &host);
+        assistant.managed_by_uid = Some(uid.clone());
+        ws.sessions.push(assistant);
+        if i < 60 {
+            let mut shell = live_session(&format!("shell-{i}"), &tid, &host);
+            shell.session_type = "bash".into();
+            ws.sessions.push(shell);
+        }
         app.workspaces.push(ws);
         app.tasks.push(task(&tid, &id, None));
         let mid = format!("member-{i}");
         let mut m = member(&mid, &mid, Some("mem-owner"), Some("team"), Some(&uid));
-        m["main"]["daemon_id"] = serde_json::json!("d1");
-        m["assistants"] = serde_json::json!([{ "daemon_id": "d1", "session_uid": format!("assistant-{i}"), "acting_as": "assistant" }]);
+        m["main"]["daemon_id"] = serde_json::json!(daemon);
+        m["assistants"] = serde_json::json!([{ "daemon_id": daemon, "session_uid": format!("assistant-{i}"), "acting_as": "assistant" }]);
         members.push(m);
         app.member_sections.insert(mid, format!("sec-{}", i % 3));
     }
     let mut org = snapshot(1, members, vec![team("team", "Team", None, Some("member-0"), &[])]);
-    org["host_daemons"] = serde_json::json!({"sessions":"d1"});
+    org["host_daemons"] = serde_json::json!({"sessions":"d1", "manager":"d2"});
     app.org.accept(org);
     app.cursor = Cursor::Session(0, 0);
     app.member_section_migration_tick();
@@ -148,11 +155,11 @@ fn navigation_app() -> App {
 
 #[test]
 fn navigation_and_redraw_do_not_write_the_manifest() {
+    let mut app = navigation_app();
     let _lock = crate::test_support::home_lock();
     let dir = tempfile::tempdir().unwrap();
     let previous = std::env::var_os("HOME");
     unsafe { std::env::set_var("HOME", dir.path()); }
-    let mut app = navigation_app();
     app.save_session_manifest();
     app.flush_session_manifest().unwrap();
     let path = dir.path().join(".cm/tui-sessions.json");
@@ -165,6 +172,9 @@ fn navigation_and_redraw_do_not_write_the_manifest() {
         app.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)));
         app.handle_event(&Event::FocusLost);
         app.handle_event(&Event::FocusGained);
+        app.apply_manifest_diff_from_host(cm_daemon::host_id::HostId::new("manager"),
+            cm_daemon::manifest::ManifestDiff::Updated { uid: "main-1".into(),
+                entry: serde_json::json!({"agent_state": {"state": if i % 2 == 0 { "working" } else { "working-background" }}}) });
         app.member_section_migration_tick();
         app.tick_session_manifest();
         terminal.draw(|f| app.draw(f)).unwrap();
@@ -193,7 +203,38 @@ fn sidebar_navigation_key_to_frame_budget() {
         terminal.draw(|f| app.draw(f)).unwrap();
     });
     eprintln!("PERF key + full frame: {elapsed:.3} ms (120 workspaces, 300 sessions, org + sections)");
+    let mut iteration = 0;
+    let churn = mean_ms(100, || {
+        iteration += 1;
+        app.apply_manifest_diff_from_host(cm_daemon::host_id::HostId::new("manager"),
+            cm_daemon::manifest::ManifestDiff::Updated { uid: "main-1".into(),
+                entry: serde_json::json!({"agent_state": {"state": if iteration % 2 == 0 { "working" } else { "working-background" }}}) });
+        app.handle_event(&key);
+        terminal.draw(|f| app.draw(f)).unwrap();
+    });
+    eprintln!("PERF remote diff + key + full frame: {churn:.3} ms");
+    // Fold an actual multi-workspace member subtree: its aggregate badges
+    // must update on activity, so this exercises the invalidation path too.
+    for member in &mut app.org.snapshot.as_mut().unwrap().members {
+        if (1..6).any(|i| member.id == format!("member-{i}")) {
+            member.manager_member_id = Some("member-0".into());
+        }
+    }
+    app.folded_workspaces.insert("ws-0".into());
+    app.handle_event(&key);
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let folded_churn = mean_ms(100, || {
+        iteration += 1;
+        app.apply_manifest_diff_from_host(cm_daemon::host_id::HostId::new("manager"),
+            cm_daemon::manifest::ManifestDiff::Updated { uid: "main-1".into(),
+                entry: serde_json::json!({"agent_state": {"state": if iteration % 2 == 0 { "working" } else { "working-background" }}}) });
+        app.handle_event(&key);
+        terminal.draw(|f| app.draw(f)).unwrap();
+    });
+    eprintln!("PERF folded subtree + remote diff + key + full frame: {folded_churn:.3} ms");
     assert!(elapsed < 5.0, "navigation key + frame took {elapsed:.3} ms");
+    assert!(churn < 5.0, "remote diff + navigation + frame took {churn:.3} ms");
+    assert!(folded_churn < 5.0, "folded remote diff + navigation + frame took {folded_churn:.3} ms");
 }
 
 fn mean_ms(n: usize, mut f: impl FnMut()) -> f64 {

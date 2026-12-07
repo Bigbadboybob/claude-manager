@@ -104,12 +104,12 @@ pub(super) fn plan_sidebar(
         }
         None
     };
-    let by_daemon_session: HashMap<_, _> = by_session.iter().filter_map(|(&(host, uid), &(wi, _))| {
-        Some(((snap?.host_daemons.get(host)?.as_str(), uid), wi))
+    let by_daemon_session: HashMap<_, _> = by_session.iter().map(|(&(host, uid), &(wi, _))| {
+        ((snap.and_then(|s| s.host_daemons.get(host)).map(String::as_str), uid), wi)
     }).collect();
     let main_workspace = |member: &org_model::Member| {
         member.main.as_ref().and_then(|main| {
-            by_daemon_session.get(&(main.daemon_id.as_deref()?, main.session_uid.as_deref()?)).copied()
+            by_daemon_session.get(&(main.daemon_id.as_deref(), main.session_uid.as_deref()?)).copied()
         })
     };
     let workspace_ref = |wi: usize| {
@@ -556,7 +556,7 @@ impl App {
     }
 
     pub(super) fn sidebar_plan(&self) -> std::rc::Rc<SidebarPlan> {
-        let key = self.task_tree_cache_key(false);
+        let key = self.sidebar_plan_cache_key();
         if let Some((cached_key, plan)) = self.sidebar_plan_cache.borrow().as_ref() {
             if *cached_key == key { return std::rc::Rc::clone(plan); }
         }
@@ -778,6 +778,43 @@ mod tests {
         );
         a.member_sections.insert("ep-member".into(), "SEJD".into());
         a
+    }
+
+    #[test]
+    fn plan_cache_ignores_activity_and_folds_but_tracks_placement() {
+        let mut a = fill();
+        let first = a.sidebar_plan();
+        a.folded_workspaces.insert(a.workspaces[0].id.clone());
+        a.apply_agent_state(&HostId::new("h1"), "ep", &json!({"state":"working"}));
+        assert!(std::rc::Rc::ptr_eq(&first, &a.sidebar_plan()));
+        a.workspaces[1].sessions[0].managed_by_uid = None;
+        assert!(!std::rc::Rc::ptr_eq(&first, &a.sidebar_plan()));
+    }
+
+    #[test]
+    fn indexed_org_attribution_preserves_reports_and_ambiguity() {
+        let mut a = app(&["a", "b", "c"]);
+        for (wi, uid) in ["a", "b", "c"].iter().enumerate() {
+            session(&mut a, wi, uid, "codex", None);
+        }
+        let people = || vec![
+            member("m1", "One", Some("mem-owner"), None, Some("a")),
+            member("m2", "Two", Some("m1"), None, Some("b")),
+            member("m3", "Three", Some("m2"), None, Some("c")),
+        ];
+        accept(&mut a, people(), vec![]);
+        let tree = a.task_tree();
+        assert_eq!(tree.session_members.get(&(1, 0)).map(String::as_str), Some("m2"));
+        assert!(tree.org_marks.contains_key(&(0, 0)));
+        assert!(tree.org_marks.contains_key(&(1, 0)));
+        assert!(!tree.org_marks.contains_key(&(2, 0)));
+        let mut ambiguous = people();
+        ambiguous[2]["assistants"] = json!([{"daemon_id":"d1", "session_uid":"b"}]);
+        accept(&mut a, ambiguous, vec![]);
+        let tree = a.task_tree();
+        assert!(!tree.session_members.contains_key(&(1, 0)));
+        assert!(tree.org_marks.contains_key(&(0, 0)), "a live grandchild still confers a mark");
+        assert!(!tree.org_marks.contains_key(&(1, 0)), "an ambiguous main cannot carry a mark");
     }
 
     #[test]

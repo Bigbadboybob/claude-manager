@@ -221,6 +221,15 @@ impl App {
     /// Attribution for F6 and leadership badges, not sidebar placement.
     pub(super) fn org_placement(&self, snap: &super::org_model::OrgSnapshot) -> OrgPlacement {
         let mut result = OrgPlacement::default();
+        let mut member_by_session = HashMap::new();
+        for (index, member) in snap.members.iter().enumerate().filter(|(_, m)| !m.retired()) {
+            let main = member.main.as_ref().and_then(|m| Some((m.daemon_id.as_deref()?, m.session_uid.as_deref()?)));
+            for key in main.into_iter().chain(member.assistants.iter().map(|a| (a.daemon_id.as_str(), a.session_uid.as_str()))) {
+                member_by_session.entry(key).and_modify(|slot: &mut Option<usize>| {
+                    if *slot != Some(index) { *slot = None; }
+                }).or_insert(Some(index));
+            }
+        }
         let by_uid: HashMap<_, _> = self.workspaces.iter().flat_map(|ws| &ws.sessions)
             .filter(|s| is_agent_engine(&s.session_type))
             .map(|s| ((s.host_id.as_str(), s.uid.as_str()), s)).collect();
@@ -232,7 +241,9 @@ impl App {
                 let mut member = None;
                 if is_agent_engine(&ts.session_type) {
                     while let Some(s) = current.filter(|s| seen.insert((s.host_id.as_str(), s.uid.as_str()))) {
-                        member = snap.host_daemons.get(s.host_id.as_str()).and_then(|d| snap.member_by_session(d, &s.uid));
+                        member = snap.host_daemons.get(s.host_id.as_str())
+                            .and_then(|d| member_by_session.get(&(d.as_str(), s.uid.as_str())))
+                            .and_then(|index| index.and_then(|i| snap.members.get(i)));
                         if member.is_some() { break; }
                         current = s.managed_by_uid.as_deref().and_then(|uid| by_uid.get(&(s.host_id.as_str(), uid))).copied();
                     }
@@ -252,6 +263,23 @@ impl App {
         -> HashMap<(usize, usize), &'static str>
     {
         let mut marks = HashMap::new();
+        // Build the ancestor set once. Scanning every member subtree for every
+        // other member made each remote activity-driven rebuild quadratic.
+        let mut by_id = HashMap::new();
+        for member in &snap.members { by_id.entry(member.id.as_str()).or_insert(member); }
+        let mut reporting_ancestors = HashSet::new();
+        for (id, rows) in &placement.members {
+            if !rows.iter().any(|&(wi, si)| {
+                let ts = &self.workspaces[wi].sessions[si];
+                !ts.session.exited && is_agent_engine(&ts.session_type)
+            }) { continue; }
+            let mut seen = HashSet::from([id.as_str()]);
+            let mut parent = by_id.get(id.as_str()).and_then(|m| m.manager_member_id.as_deref());
+            while let Some(current) = parent.filter(|p| seen.insert(*p)) {
+                reporting_ancestors.insert(current);
+                parent = by_id.get(current).and_then(|m| m.manager_member_id.as_deref());
+            }
+        }
         for member in &snap.members {
             let Some(rows) = placement.members.get(&member.id) else { continue; };
             let main = rows.iter().copied().find(|(wi, si)| {
@@ -266,8 +294,7 @@ impl App {
                 !ts.session.exited && is_agent_engine(&ts.session_type)
             };
             let assistant = rows.iter().any(|&(wi, si)| (wi, si) != main && live(wi, si));
-            let report = placement.members.iter().any(|(other, rows)| other != &member.id
-                && snap.in_member_subtree(other, &member.id) && rows.iter().any(|&(wi, si)| live(wi, si)));
+            let report = reporting_ancestors.contains(member.id.as_str());
             if !assistant && !report { continue; }
             let mut depth = 1;
             let mut seen = HashSet::from([member.id.as_str()]);
@@ -347,6 +374,60 @@ impl App {
     /// access, so avoid cloning all row metadata on every frame.
     pub(super) fn task_tree_shared(&self) -> std::rc::Rc<TaskTree> {
         self.task_tree_shared_with(self.sidebar_filter.is_none() || self.sidebar_filter_dim)
+    }
+    /// Only placement inputs belong here: activity and fold changes affect
+    /// emitted rows, but cannot change the placement plan.
+    pub(super) fn sidebar_plan_cache_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for t in &self.tasks {
+            t.workspace_id.hash(&mut h);
+            matches!(t.api_status, TaskStatus::Done).hash(&mut h);
+        }
+        self.workspaces.len().hash(&mut h);
+        for (wi, ws) in self.workspaces.iter().enumerate() {
+            if ws.is_closed && ws.sessions.is_empty() { continue; }
+            wi.hash(&mut h);
+            ws.id.hash(&mut h);
+            ws.host_id.hash(&mut h);
+            ws.is_closed.hash(&mut h);
+            ws.is_cloud.hash(&mut h);
+            for ts in &ws.sessions {
+                ts.uid.hash(&mut h);
+                ts.host_id.hash(&mut h);
+                ts.session_type.hash(&mut h);
+                ts.managed_by_uid.hash(&mut h);
+            }
+        }
+        hash_unordered(self.workspace_display_anchors.borrow().iter(), &mut h);
+        hash_unordered(&self.workspace_sections, &mut h);
+        hash_unordered(&self.member_sections, &mut h);
+        for section in &self.sections { section.id.hash(&mut h); }
+        self.org_live().is_some().hash(&mut h);
+        if let Some(snap) = self.org_live() {
+            hash_unordered(&snap.host_daemons, &mut h);
+            for member in &snap.members {
+                member.id.hash(&mut h);
+                member.kind.hash(&mut h);
+                member.status.hash(&mut h);
+                member.manager_member_id.hash(&mut h);
+                member.primary_team_id.hash(&mut h);
+                if let Some(main) = &member.main {
+                    main.daemon_id.hash(&mut h);
+                    main.session_uid.hash(&mut h);
+                }
+                for assistant in &member.assistants {
+                    assistant.daemon_id.hash(&mut h);
+                    assistant.session_uid.hash(&mut h);
+                }
+            }
+            for team in &snap.teams {
+                team.id.hash(&mut h);
+                team.status.hash(&mut h);
+                team.continuous.as_ref().and_then(|c| c.lead_member_id.as_deref()).hash(&mut h);
+            }
+        }
+        h.finish()
     }
     /// Hash the inputs read by the forest/emitter. This keeps the cache
     /// correct across manifest refreshes and fold changes without requiring
@@ -453,6 +534,10 @@ impl App {
                 .hash(&mut h);
             }
         }
+        // Agent state and alert changes only affect cached fold rollups; row
+        // badges themselves are drawn from live state. Avoid rebuilding the
+        // forest on every remote heartbeat when no workspace is folded.
+        if folds && !self.folded_workspaces.is_empty() {
         let agent_states = self.agent_states.iter().map(|((host, uid), state)| {
             let activity = match state.activity {
                 super::agent_state::Activity::Working => 0u8,
@@ -469,6 +554,7 @@ impl App {
         hash_unordered(agent_states, &mut h);
         hash_unordered(self.owner_alert_rows.keys(), &mut h);
         hash_unordered(self.alerts.keys(), &mut h);
+        }
         hash_unordered(self.workflow_runs.iter().map(|run| (&run.run_id, &run.workflow_name)), &mut h);
         hash_unordered(self.workflows.iter().map(|(name, wf)| (name, &wf.role_order)), &mut h);
         for section in &self.sections {
@@ -1616,5 +1702,20 @@ mod task_command_tests {
         app.workspaces[0].is_closed = true;
         assert!(!std::rc::Rc::ptr_eq(&folded, &app.task_tree_shared()));
         assert!(!std::rc::Rc::ptr_eq(&unfolded, &app.task_tree_unfolded()));
+    }
+
+    #[test]
+    fn activity_rebuilds_only_when_a_fold_rollup_can_depend_on_it() {
+        let mut app = org_app();
+        app.folded_workspaces.clear();
+        let host = app.workspaces[0].sessions[0].host_id.clone();
+        let uid = app.workspaces[0].sessions[0].uid.clone();
+        let initial = app.task_tree_shared();
+        app.apply_agent_state(&host, &uid, &serde_json::json!({"state":"working"}));
+        assert!(std::rc::Rc::ptr_eq(&initial, &app.task_tree_shared()));
+        app.folded_workspaces.insert(app.workspaces[0].id.clone());
+        let folded = app.task_tree_shared();
+        app.apply_agent_state(&host, &uid, &serde_json::json!({"state":"working-background"}));
+        assert!(!std::rc::Rc::ptr_eq(&folded, &app.task_tree_shared()));
     }
 }

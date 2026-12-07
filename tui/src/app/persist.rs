@@ -151,6 +151,13 @@ impl App {
         let mut auto_close_workspaces: Vec<_> = self.auto_close_workspaces.iter()
             .filter(|id| self.workspaces.iter().any(|ws| &ws.id == *id)).cloned().collect();
         auto_close_workspaces.sort();
+        let mut workspace_display_anchors = self.sidebar_plan().anchors.clone();
+        // An absent workspace's implicit, empty anchor carries no placement
+        // information. Retain every explicit or meaningful anchor, including
+        // archived workspaces and continuous-team section fallback.
+        workspace_display_anchors.retain(|id, a| workspaces.contains_key(id) || a.explicit
+            || a.session.is_some() || a.member.is_some() || a.parent.is_some()
+            || a.team.is_some() || a.continuous.is_some() || a.section.is_some());
         let view = match self.sidebar_view {
             SidebarView::Status => "status",
             SidebarView::Task => "task",
@@ -175,7 +182,7 @@ impl App {
             folded_org: self.folded_org.iter().cloned().collect(),
             sections: self.sections.clone(),
             workspace_sections: self.workspace_sections.clone(),
-            workspace_display_anchors: self.sidebar_plan().anchors.clone(),
+            workspace_display_anchors,
             member_sections: self.member_sections.clone(),
             member_section_migration_done: self.member_section_migration_done,
             member_section_migration_issues: self.member_section_migration_issues.clone(),
@@ -1819,6 +1826,27 @@ mod adopt_daemon_session_tests {
     use super::TASKLESS_ADOPT_GRACE;
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
+
+    #[test]
+    fn only_information_free_orphan_anchors_are_pruned() {
+        use cm_daemon::manifest::WorkspaceDisplayAnchor;
+        let mut app = super::super::sections::layout_tests::test_app();
+        app.workspaces.push(super::super::sections::layout_tests::bare_ws("present"));
+        let empty = WorkspaceDisplayAnchor { host: "h".into(), ..Default::default() };
+        let explicit = WorkspaceDisplayAnchor { explicit: true, ..empty.clone() };
+        let archived = WorkspaceDisplayAnchor { session: Some("uid".into()), ..empty.clone() };
+        let continuous = WorkspaceDisplayAnchor { continuous: Some("team".into()), ..empty.clone() };
+        app.workspace_display_anchors.replace(HashMap::from([
+            ("gone".into(), empty.clone()), ("present".into(), empty),
+            ("explicit".into(), explicit), ("archived".into(), archived),
+            ("continuous".into(), continuous),
+        ]));
+        let manifest = app.session_manifest_snapshot();
+        assert!(!manifest.workspace_display_anchors.contains_key("gone"));
+        for id in ["present", "explicit", "archived", "continuous"] {
+            assert!(manifest.workspace_display_anchors.contains_key(id), "lost {id}");
+        }
+    }
 
     fn summary(uid: &str, managed_by_uid: Option<&str>) -> DaemonSessionSummary {
         DaemonSessionSummary {

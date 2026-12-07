@@ -2437,6 +2437,12 @@ impl App {
     /// so its engine mark, keys and A-R follow. Diffs without the fields
     /// leave them. Returns whether the row changed.
     pub(crate) fn apply_engine_from_diff(&mut self, uid: &str, entry: &serde_json::Value) -> bool {
+        // Activity heartbeats are common and carry no engine metadata. Avoid
+        // searching every session for fields the diff does not contain.
+        if !["session_type", "model", "effort", "starting_model", "capacity_downgrade_owner_locked"]
+            .iter().any(|key| entry.get(key).is_some()) {
+            return false;
+        }
         let Some((wi, si)) = crate::control::methods::find_live_session(&self.workspaces, uid) else {
             return false;
         };
