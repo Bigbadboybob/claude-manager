@@ -84,6 +84,7 @@ mod team_view;
 mod roster;
 pub(crate) mod symbols;
 mod owner_blocked;
+mod occupancy;
 mod maintenance;
 mod color_grid;
 mod unread;
