@@ -416,6 +416,38 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         finally:
             await pool.close()
 
+    async def test_startup_guard_contention_has_a_deadline_with_consumers_on_and_off(self):
+        async with self.pool.acquire() as holder:
+            await holder.execute("SELECT pg_advisory_lock(hashtext('cm_schema_init'))")
+            try:
+                for mode in ('off', 'on'):
+                    with self.subTest(mode=mode), mock.patch.dict(os.environ, {
+                            'CM_MEMBER_CONSUMERS': mode, 'CM_SCHEMA_INIT_TIMEOUT_S': '0.15'}):
+                        with self.assertLogs('dispatch.db', level='ERROR') as logs:
+                            with self.assertRaisesRegex(RuntimeError, 'cm_schema_init.*startup failed'):
+                                await asyncio.wait_for(db.init_db(self.pool), timeout=3)
+                        self.assertIn('CM_SCHEMA_INIT_TIMEOUT_S=0.15s', logs.output[0])
+                # A contender must never release another connection's guard.
+                async with self.pool.acquire() as other:
+                    self.assertFalse(await other.fetchval("SELECT pg_try_advisory_lock(hashtext('cm_schema_init'))"))
+            finally:
+                await holder.execute("SELECT pg_advisory_unlock(hashtext('cm_schema_init'))")
+        await asyncio.wait_for(db.init_db(self.pool), timeout=10)
+
+    async def test_startup_failure_rolls_back_before_releasing_the_session_guard(self):
+        async def broken_backfill(pool):
+            async with pool.acquire() as conn:
+                await conn.execute('BEGIN')
+                await conn.execute('SELECT 1/0')
+
+        with mock.patch.object(occupancy, 'backfill', side_effect=broken_backfill):
+            with self.assertRaisesRegex(Exception, 'division by zero'):
+                await db.init_db(self.pool)
+        async with self.pool.acquire() as conn:
+            self.assertTrue(await conn.fetchval("SELECT pg_try_advisory_lock(hashtext('cm_schema_init'))"))
+            await conn.execute("SELECT pg_advisory_unlock(hashtext('cm_schema_init'))")
+        await asyncio.wait_for(db.init_db(self.pool), timeout=10)
+
     async def test_claimed_main_push_waits_until_its_process_is_in_the_heartbeat(self):
         await self.seed()
         await self.claim('staging', 'd2')
