@@ -29188,6 +29188,38 @@ while True:
         });
     }
 
+    #[test]
+    fn restore_with_admission_off_keeps_legacy_spawn_without_claim_or_standby() {
+        with_temp_home(|| {
+            let wt = std::env::var_os("HOME").map(std::path::PathBuf::from)
+                .unwrap().join("restore-admission-off");
+            std::fs::create_dir_all(&wt).unwrap();
+            let stub = spawn_routed_stub(|_method, _path, _body| {
+                (404, r#"{"detail":"unexpected occupancy call"}"#.into())
+            });
+            set_api_env(stub.port);
+            let state = make_state_arc();
+            let uid = "ts-cccccccccccccccc-7";
+            let entry = me(uid, "bash");
+            let mut ws = crate::manifest::ManifestWorkspace::default();
+            ws.id = "ws-admission-off".into();
+            ws.worktree_path = Some(wt.clone());
+            state.lock().unwrap().workspaces.insert(ws.id.clone(), ws);
+            recovery_test_restore_program(true);
+            let result = restore_one_session_launch(&state, "ws-admission-off", &wt, &entry, None, false)
+                .expect("legacy restore");
+            recovery_test_restore_program(false);
+            assert_eq!(result["session_uid"], uid);
+            assert!(crate::occupancy::snapshot(&state.lock().unwrap(), None).is_empty());
+            let requests = stub.requests.lock().unwrap();
+            assert!(!requests.iter().any(|r| r.path.starts_with("/org/occupancy/")),
+                "admission off restore must make no occupancy call: {:?}", *requests);
+            drop(requests);
+            state.lock().unwrap().sessions.clear();
+            clear_api_env();
+        });
+    }
+
     /// DESIGN_SEAMLESS_RESTART phase 4g (audit gap 2):
     /// [`rehydrate_derived_state`] — the non-spawning half of restore,
     /// shared with `run()`'s re-exec **Adopted** arm — rebuilds every
@@ -32851,6 +32883,31 @@ while True:
                 *reqs,
             );
             drop(reqs);
+            kill_all_sessions(&state);
+        });
+    }
+
+    #[test]
+    fn mcp_member_spawn_with_admission_off_uses_legacy_spawn_without_claim() {
+        let _tmp = with_temp_home(|| {
+            let state = make_state_arc();
+            seed_mcp_spawn_fixture(&state, "ts-caller", None);
+            let stub = spawn_routed_stub(|_method, _path, _body| {
+                (404, r#"{"detail":"unexpected occupancy call"}"#.into())
+            });
+            set_api_env(stub.port);
+            set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["120".into()])));
+            let response = mcp_start_session(&state,
+                &json!({"type":"codex","label":"legacy member","member":"subject"}),
+                Some("ts-caller")).expect("admission-off spawn");
+            set_spawn_program_override_for_test(None);
+            assert!(response["session_uid"].as_str().is_some());
+            assert!(crate::occupancy::snapshot(&state.lock().unwrap(), None).is_empty());
+            let requests = stub.requests.lock().unwrap();
+            assert!(!requests.iter().any(|r| r.path == "/org/occupancy/claim"),
+                "admission off must make no member claim: {:?}", *requests);
+            drop(requests);
+            clear_api_env();
             kill_all_sessions(&state);
         });
     }
@@ -36708,6 +36765,39 @@ while True:
             assert_eq!(reloaded.run_count, 1);
             assert!(reloaded.in_flight.is_none());
             assert_eq!(reloaded.current_session_uid.as_deref(), Some(new_uid));
+        });
+    }
+
+    #[test]
+    fn trigger_with_admission_off_keeps_legacy_fire_and_makes_no_claim() {
+        with_continuous_home(|home| {
+            let wt = home.join("wt-off");
+            std::fs::create_dir_all(&wt).unwrap();
+            let task = continuous_task(
+                "ct-admission-off",
+                crate::continuous::task::Engine::Claude,
+                crate::continuous::task::RunMode::Fresh,
+                &wt,
+            );
+            crate::continuous::task::save(&task).expect("save");
+            let stub = spawn_routed_stub(|_method, _path, _body| {
+                (404, r#"{"detail":"unexpected occupancy call"}"#.into())
+            });
+            set_api_env(stub.port);
+            arm_continuous_spawn_spy_for_test();
+            let state = Arc::new(Mutex::new(DaemonState::new()));
+            assert_eq!(state.lock().unwrap().config.occupancy_admission,
+                crate::config::OccupancyAdmission::Off);
+            let response = trigger(&state, &Caller::operator("op-token"),
+                &json!({"task_id":"ct-admission-off"})).expect("legacy fire");
+            assert_eq!(response["fired"], json!(true));
+            assert!(crate::occupancy::snapshot(&state.lock().unwrap(), None).is_empty());
+            let requests = stub.requests.lock().unwrap();
+            assert!(!requests.iter().any(|r| r.path == "/org/occupancy/claim"),
+                "admission off must make no occupancy claim: {:?}", *requests);
+            drop(requests);
+            let _ = take_continuous_spawn_spy_for_test();
+            clear_api_env();
         });
     }
 
