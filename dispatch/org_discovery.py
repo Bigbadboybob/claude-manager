@@ -110,7 +110,7 @@ async def candidates(pool, actor, *, mode="who", intent="explain", scope="team",
         truncated = len(members) > MEMBER_LIMIT
         members = members[:MEMBER_LIMIT]
         ids = [m["id"] for m in members]
-        evidence = await org_profiles.evidence_for(conn, ids)
+        evidence = await org_profiles.evidence_for(conn, ids, limit=EVIDENCE_PER_MEMBER+1, public=True)
         profiles = {r["id"]: r["profile"] or {} for r in await conn.fetch("SELECT id,profile FROM members WHERE id=ANY($1::text[])", ids)}
         states = {r["pid"]: dict(r) for r in await conn.fetch("SELECT * FROM session_states WHERE pid=ANY($1::text[])", [m["main"]["pid"] for m in members if m["main"]])}
         epics = await conn.fetch("""SELECT g.*, b.slug FROM groups g JOIN boards b ON b.id=g.board_id

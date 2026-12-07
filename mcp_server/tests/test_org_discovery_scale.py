@@ -47,7 +47,7 @@ class TimedPool:
 
 
 async def seed_scale(conn, *, ingested=22000):
-    """100 members, 200 incarnations, 600 evidence, 1500 commit sources.
+    """100 members, 200 incarnations, 68k item evidence and 1500 commits.
 
     Each commit has the scanner's maximum 500 paths. Include holds, grants,
     teams and epics so joins and historical attribution are exercised too.
@@ -94,14 +94,24 @@ async def seed_scale(conn, *, ingested=22000):
                    'sha',lpad(n::text,40,'0'),'paths',
                    (SELECT jsonb_agg('dispatch/component_'||p||'/source_'||n||'.py')
                     FROM generate_series(1,500) p)),2
-        FROM generate_series(1,600) n;
+        FROM generate_series(1,1500) n;
         INSERT INTO org_commit_sources(repo,ref,sha,source_key)
-        SELECT 'scale-repo','ref-'||((n-1)/600),lpad(n::text,40,'0'),
-               'commit:scale:'||(((n-1)%600)+1) FROM generate_series(1,1500) n;
-        INSERT INTO item_events(board_id,item_id,item_number,actor_pid,type,new)
-        SELECT i.board_id,i.id,i.number,'owner','touched',
-               jsonb_build_object('note',repeat(md5(n::text),16))
+        SELECT 'scale-repo','origin/main',lpad(n::text,40,'0'),
+               'commit:scale:'||n FROM generate_series(1,1500) n;
+        INSERT INTO item_events(board_id,item_id,item_number,actor_pid,type,new,created_at)
+        SELECT i.board_id,i.id,i.number,'owner',CASE WHEN n%8=0 THEN 'updated' ELSE 'touched' END,
+               CASE WHEN n%8=0 THEN jsonb_build_object('status','done','owner',
+                   'agent:scale:main-'||(((n/8-1)%100)+1))
+               ELSE jsonb_build_object('note',repeat(md5(n::text),16)) END,
+               now()-interval '1 day'+n*interval '0.01 second'
         FROM generate_series(1,545000) n JOIN items i ON i.number=((n-1)%7400)+1;
+        INSERT INTO org_evidence(source_key,attribution_role,member_id,kind,occurred_at,
+            board_id,item_id,title,ref,weight)
+        SELECT 'item_event:'||e.id,'owner','mem_scale_'||(((e.id/8-1)%100)+1),
+               'item_closed',e.created_at,e.board_id,e.item_id,
+               CASE WHEN e.id=8 THEN 'Archive token' ELSE i.title END,
+               jsonb_build_object('type','item_event','id',e.id,'board','scale','n',e.item_number),3
+        FROM item_events e JOIN items i ON i.id=e.item_id WHERE e.id%8=0;
         INSERT INTO org_events(subject_type,subject_id,type,new)
         SELECT 'member','mem_scale_'||(((n-1)%100)+1),'assistant_joined',
                jsonb_build_object('pid','agent:scale:helper-'||(((n-1)%100)+1))

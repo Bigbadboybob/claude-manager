@@ -559,42 +559,66 @@ def current_commits(active, edges):
     return {key for key, value in valid.items() if value}
 
 
-async def evidence_for(conn, member_ids, *, reports_for=()):
+_EVIDENCE_SELECT = """SELECT e.*, i.status AS item_status,
+        CASE WHEN e.kind='commit' THEN NOT org_evidence_commit_current(e.source_key)
+             ELSE EXISTS(SELECT 1 FROM org_evidence c WHERE c.corrects=e.source_key
+                         AND c.member_id=e.member_id) END AS corrected
+    FROM org_evidence e LEFT JOIN items i ON i.id=e.item_id
+    WHERE e.member_id=ANY($1::text[]) AND (e.kind<>'report_done' OR e.member_id=ANY($2::text[]))
+      AND (e.kind<>'commit' OR EXISTS(SELECT 1 FROM org_commit_sources s WHERE s.source_key=e.source_key))
+      AND (coalesce(e.ref->>'type','') NOT IN ('commit_revert','commit_restore','commit_removed') OR EXISTS(
+          SELECT 1 FROM org_commit_scans s WHERE s.repo=e.ref->>'repo'
+              AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head'))"""
+
+
+async def evidence_for(conn, member_ids, *, reports_for=(), limit=200, public=False):
     """One public evidence projection shared by profiles and discovery.
 
     Discovery always leaves reports_for empty, including for Owner: private
     session summaries cannot influence its scores or derived output.
     """
-    rows = await conn.fetch(
-        """SELECT e.*, i.status AS item_status, CASE WHEN e.kind='commit' THEN
-               NOT EXISTS(SELECT 1 FROM org_commit_sources s WHERE s.source_key=e.source_key AND s.active)
-               ELSE EXISTS (SELECT 1 FROM org_evidence c WHERE c.corrects=e.source_key
-               AND c.member_id=e.member_id) END AS corrected
-           FROM org_evidence e LEFT JOIN items i ON i.id=e.item_id
-           WHERE e.member_id=ANY($1::text[]) AND (e.kind<>'report_done' OR e.member_id=ANY($2::text[]))
-             AND (e.kind<>'commit' OR EXISTS(SELECT 1 FROM org_commit_sources s WHERE s.source_key=e.source_key))
-             AND (coalesce(e.ref->>'type','') NOT IN ('commit_revert','commit_restore','commit_removed') OR EXISTS(
-                 SELECT 1 FROM org_commit_scans s WHERE s.repo=e.ref->>'repo'
-                   AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head'))
-           ORDER BY occurred_at DESC, source_key DESC""", list(member_ids), list(reports_for))
-    active = {r["source_key"] for r in await conn.fetch("SELECT DISTINCT source_key FROM org_commit_sources WHERE active")}
-    edges = {}
-    for correction in await conn.fetch("""SELECT e.corrects, e.ref FROM org_evidence e
-        WHERE e.ref->>'type'='commit_revert' AND e.ref->>'direct' IS DISTINCT FROM 'false'
-          AND EXISTS(SELECT 1 FROM org_commit_scans s
-          WHERE s.repo=e.ref->>'repo' AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head')"""):
-        edges.setdefault(correction["corrects"], set()).add(correction["ref"]["source_key"])
-    for edge in await conn.fetch("SELECT source_key,target_key FROM org_commit_reverts"):
-        edges.setdefault(edge["target_key"], set()).add(edge["source_key"])
-    valid_commits = current_commits(active, edges)
-    rows = [dict(r) for r in rows]
-    for r in rows:
-        if r["kind"] == "commit":
-            r["corrected"] = r["source_key"] not in valid_commits
+    # Filter before LIMIT so a long run of corrected/dropped evidence cannot
+    # hide older valid discovery documents. Fetch one sentinel for truncation.
+    rows = await conn.fetch(f"""SELECT page.* FROM unnest($1::text[]) AS wanted(mid)
+        CROSS JOIN LATERAL (
+            SELECT * FROM ({_EVIDENCE_SELECT} AND e.member_id=wanted.mid) projected
+            WHERE NOT $4::boolean OR (NOT corrected AND item_status IS DISTINCT FROM 'dropped' AND weight>0)
+            ORDER BY occurred_at DESC,source_key DESC LIMIT $3
+        ) page ORDER BY occurred_at DESC,source_key DESC""",
+        list(member_ids), list(reports_for), limit, public)
     result = {mid: [] for mid in member_ids}
     for r in rows:
-        result[r["member_id"]].append(r)
+        result[r["member_id"]].append(dict(r))
     return result
+
+
+async def history_summary(conn, member, reports_for, tags, now):
+    """Preserve all-history derived fields without returning historical refs."""
+    import re
+    tag_inputs = [{"tag": tag, "tokens": re.findall(r"\w+", tag.lower())} for tag in tags]
+    return await conn.fetchrow(f"""WITH history AS MATERIALIZED ({_EVIDENCE_SELECT}),
+        effective AS MATERIALIZED (SELECT * FROM history
+            WHERE NOT corrected AND item_status IS DISTINCT FROM 'dropped'),
+        weights AS (
+            SELECT greatest(0,max(weight)) AS weight FROM effective WHERE kind<>'commit'
+            GROUP BY item_id,CASE WHEN item_id IS NULL THEN source_key END,
+                CASE WHEN kind IN ('review','receipt') THEN 'review' ELSE kind END
+            UNION ALL
+            SELECT least($5::float8,sum(weight)) FROM effective WHERE kind='commit'
+            GROUP BY ref->>'repo',ref->>'branch'
+        )
+        SELECT coalesce((SELECT sum(weight) FROM weights),0)::float8 AS expertise_score,
+            ARRAY(SELECT tag FROM jsonb_to_recordset($3::jsonb) AS tags(tag text,tokens text[])
+                WHERE cardinality(tokens)>0 AND EXISTS (
+                    SELECT 1 FROM effective h WHERE h.weight>0 AND tokens <@ ARRAY(
+                        SELECT word[1] FROM regexp_matches(lower(h.title||' '||coalesce(
+                            (SELECT string_agg(path,' ') FROM jsonb_array_elements_text(
+                                CASE WHEN jsonb_typeof(h.ref->'paths')='array' THEN h.ref->'paths' ELSE '[]'::jsonb END
+                            ) AS paths(path)),'')) COLLATE "C.utf8", '\\w+', 'g') AS word
+                    ))) AS verified_tags,
+            ARRAY(SELECT title FROM history WHERE kind='report_done' AND occurred_at>$4
+                ORDER BY occurred_at DESC,source_key DESC LIMIT 3) AS report_focus""",
+        [member], list(reports_for), tag_inputs, now-timedelta(days=7), COMMIT_REF_CAP)
 
 
 async def projection(conn, member, *, viewer_pid=None):
@@ -617,19 +641,6 @@ async def projection(conn, member, *, viewer_pid=None):
                   AND NOT EXISTS(SELECT 1 FROM incarnations i WHERE i.pid=f.pid AND i.ended_at IS NULL)""", viewer_pid, mid))
     rows = (await evidence_for(conn, [mid], reports_for=[mid] if can_read_reports else []))[mid]
     evidence = [evidence_row(r) for r in rows[:200]]
-    # Repeated closes, reopen loops and multiple receipts for one item do not
-    # multiply expertise. History remains visible, including every correction.
-    weights = {}
-    commit_weights = {}
-    for r in rows:
-        if not r["corrected"] and r["item_status"] != "dropped":
-            if r["kind"] == "commit":
-                key = (r["ref"]["repo"], r["ref"]["branch"])
-                commit_weights[key] = min(COMMIT_REF_CAP, commit_weights.get(key, 0) + r["weight"])
-                continue
-            category = "review" if r["kind"] in ("receipt", "review") else r["kind"]
-            key = (r["item_id"] or r["source_key"], category)
-            weights[key] = max(weights.get(key, 0), r["weight"])
     holds = await conn.fetch(
         """SELECT i.id, i.number, i.title, i.job, i.links, i.status, h.role, b.slug
              FROM item_holders h JOIN items i ON i.id=h.item_id JOIN boards b ON b.id=i.board_id
@@ -670,9 +681,11 @@ async def projection(conn, member, *, viewer_pid=None):
                 return None
         return entry.get("value")
 
+    tags = value("ask_me_about") or []
+    summary = await history_summary(conn, mid, [mid] if can_read_reports else [], tags, now)
     focus = value("focus_pinned") or [h["title"]["untrusted_text"] for h in owns[:3]]
     if not focus:
-        focus = [r["title"] for r in rows if r["kind"] == "report_done" and now-r["occurred_at"] < timedelta(days=7)][:3]
+        focus = list(summary["report_focus"])
     workspaces = await conn.fetch("SELECT id, purpose FROM member_workspaces WHERE member_id=$1 AND state='ready'", mid)
     if not focus:
         focus = [w["purpose"] for w in workspaces if w["purpose"]][:3]
@@ -683,18 +696,17 @@ async def projection(conn, member, *, viewer_pid=None):
         stale = bool(mandate)
     history = await conn.fetch("SELECT field, previous, authored, revision, created_at FROM profile_events WHERE member_id=$1 ORDER BY id DESC LIMIT 100", mid)
     # Tags only verify when actual evidence contains every token of the tag.
-    tags = value("ask_me_about") or []
     complete = await ingestion_complete(conn)
     return {"focus": untrusted(focus), "focus_note": untrusted(value("focus_note", 7)),
             "authored": {k: authored_field(v) for k, v in profile.items()},
             "profile_history": [{"field": h["field"], "previous": authored_field(h["previous"]),
                                  "authored": authored_field(h["authored"]), "revision": h["revision"],
                                  "at": h["created_at"].isoformat()} for h in history],
-            "mandate_stale": stale, "ask_me_about": [{"tag": untrusted(t), "verified": tag_verified(t, rows)} for t in tags],
+            "mandate_stale": stale, "ask_me_about": [{"tag": untrusted(t), "verified": t in summary["verified_tags"]} for t in tags],
             "owns_now": owns, "doing_now": current,
             "worked_on": [r for r in evidence if r["kind"] not in ("review", "receipt")],
             "reviewed": [r for r in evidence if r["kind"] in ("review", "receipt")],
-            "may_decide": may_decide, "expertise_score": sum(weights.values()) + sum(commit_weights.values()),
+            "may_decide": may_decide, "expertise_score": summary["expertise_score"],
             "commit_cap_per_repo_ref": COMMIT_REF_CAP,
             "evidence": evidence, "evidence_complete": complete,
             "workspaces": [{"id": w["id"], "purpose": untrusted(w["purpose"])} for w in workspaces]}
