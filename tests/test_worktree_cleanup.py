@@ -435,7 +435,7 @@ class CleanupTests(unittest.TestCase):
             children[0].wait(timeout=10)
         result = cleanup.read_job(job['id'])
         self.assertEqual(result['phase'], 'error')
-        self.assertNotIn('worker_pid', result)
+        self.assertIsNone(result.get('worker_pid'))
         self.assertIn('exit code still running (timeout)', result['message'])
         self.assertIn('stderr tail:', result['message'])
 
@@ -443,7 +443,7 @@ class CleanupTests(unittest.TestCase):
         job = self.job()
         job['phase'] = 'scanning'
         cleanup.write_job(job)
-        with patch.object(cleanup.lineage, 'locked', side_effect=RuntimeError('startup failed')):
+        with patch.object(cleanup, 'load_project_modules', side_effect=RuntimeError('startup failed')):
             try:
                 cleanup.worker(job['id'])
             except RuntimeError:
@@ -452,7 +452,7 @@ class CleanupTests(unittest.TestCase):
 
     def test_round4_spawn_failure_marks_new_job_error(self):
         ident = str(uuid.uuid4())
-        with patch.object(cleanup, 'spawn', side_effect=RuntimeError('spawn failed')):
+        with patch.object(cleanup.subprocess, 'Popen', side_effect=RuntimeError('spawn failed')):
             with self.assertRaisesRegex(RuntimeError, 'spawn failed'):
                 cleanup.request({'action': 'preview', 'id': ident, 'task_id': 'task-1', 'confirmation_version': 2})
         self.assertEqual(cleanup.read_job(ident)['phase'], 'error')
@@ -461,7 +461,7 @@ class CleanupTests(unittest.TestCase):
         job = self.job()
         job['phase'] = 'scanning'
         cleanup.write_job(job)
-        with patch.object(cleanup.lineage, 'locked', side_effect=SystemExit('stopping')):
+        with patch.object(cleanup, 'load_project_modules', side_effect=SystemExit('stopping')):
             with self.assertRaises(SystemExit):
                 cleanup.worker(job['id'])
         self.assertEqual(cleanup.read_job(job['id'])['phase'], 'error')

@@ -212,7 +212,10 @@ waits briefly for closure; a failed status update retains a
 nonterminal task's checkout. Requests and per-path results are saved after every
 step under `~/.cm/worktree-cleanup/<id>.json`, with a sibling `.log`. The daemon
 resumes unfinished jobs at startup; a worker lock prevents duplicate execution.
-Cleanup shares the scheduled reaper's host lock.
+The lock holder owns the receipt; duplicate starts leave it unchanged. A start
+timeout can fail a job only if its launch token still owns an unlocked receipt.
+Cleanup shares the scheduled reaper's host lock and rechecks the receipt after
+acquiring it. An apply submitted while preview is finishing can be retried.
 
 **Upgrade order:** deploy the host helper/daemon first, then upgrade the laptop
 TUI. An old TUI's unversioned host apply is refused, but the old TUI can still
