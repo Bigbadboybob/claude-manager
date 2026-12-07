@@ -62,12 +62,23 @@ pub(super) fn plan_sidebar(
             )
         })
         .collect();
+    // Match member_by_session's ambiguity rule while indexing once per plan.
+    let mut member_by_session = HashMap::new();
+    if let Some(s) = snap {
+        for (index, member) in s.members.iter().enumerate().filter(|(_, m)| !m.retired()) {
+            let main = member.main.as_ref().and_then(|m| Some((m.daemon_id.as_deref()?, m.session_uid.as_deref()?)));
+            for key in main.into_iter().chain(member.assistants.iter().map(|a| (a.daemon_id.as_str(), a.session_uid.as_str()))) {
+                member_by_session.entry(key).and_modify(|slot: &mut Option<usize>| {
+                    if *slot != Some(index) { *slot = None; }
+                }).or_insert(Some(index));
+            }
+        }
+    }
     let actual_member = |ts: &TerminalSession| {
-        snap.and_then(|s| {
-            s.host_daemons
-                .get(ts.host_id.as_str())
-                .and_then(|d| s.member_by_session(d, &ts.uid))
-        })
+        let s = snap?;
+        let daemon = s.host_daemons.get(ts.host_id.as_str())?;
+        let index = member_by_session.get(&(daemon.as_str(), ts.uid.as_str()))?.as_ref()?;
+        s.members.get(*index)
     };
     let is_main = |member: &org_model::Member, ts: &TerminalSession| {
         member.main.as_ref().is_some_and(|main| {
@@ -93,16 +104,12 @@ pub(super) fn plan_sidebar(
         }
         None
     };
+    let by_daemon_session: HashMap<_, _> = by_session.iter().map(|(&(host, uid), &(wi, _))| {
+        ((snap.and_then(|s| s.host_daemons.get(host)).map(String::as_str), uid), wi)
+    }).collect();
     let main_workspace = |member: &org_model::Member| {
         member.main.as_ref().and_then(|main| {
-            by_session.iter().find_map(|(&(host, uid), &(wi, _))| {
-                (main.session_uid.as_deref() == Some(uid)
-                    && main.daemon_id.as_deref()
-                        == snap
-                            .and_then(|s| s.host_daemons.get(host))
-                            .map(String::as_str))
-                .then_some(wi)
-            })
+            by_daemon_session.get(&(main.daemon_id.as_deref(), main.session_uid.as_deref()?)).copied()
         })
     };
     let workspace_ref = |wi: usize| {
@@ -431,7 +438,7 @@ impl App {
             );
         }
         let plan = self.sidebar_plan();
-        self.workspace_display_anchors.replace(plan.anchors);
+        self.workspace_display_anchors.replace(plan.anchors.clone());
     }
 
     pub(super) fn emit_sidebar_plan(&self, plan: &SidebarPlan, folds: bool) -> tree::TaskTree {
@@ -585,7 +592,11 @@ impl App {
         out
     }
 
-    pub(super) fn sidebar_plan(&self) -> SidebarPlan {
+    pub(super) fn sidebar_plan(&self) -> std::rc::Rc<SidebarPlan> {
+        let key = self.sidebar_plan_cache_key();
+        if let Some((cached_key, plan)) = self.sidebar_plan_cache.borrow().as_ref() {
+            if *cached_key == key { return std::rc::Rc::clone(plan); }
+        }
         let order = self
             .workspaces
             .iter()
@@ -593,7 +604,7 @@ impl App {
             .filter(|(wi, ws)| !ws.is_closed && !self.is_past_workspace(*wi))
             .map(|(wi, _)| wi)
             .collect();
-        plan_sidebar(
+        let plan = std::rc::Rc::new(plan_sidebar(
             &self.workspaces,
             order,
             self.org_live(),
@@ -601,7 +612,9 @@ impl App {
             &self.workspace_sections,
             &self.member_sections,
             &self.workspace_display_anchors.borrow(),
-        )
+        ));
+        *self.sidebar_plan_cache.borrow_mut() = Some((key, std::rc::Rc::clone(&plan)));
+        plan
     }
 
     pub(super) fn display_anchor_choices(&self, wi: usize) -> Vec<(String, String)> {
@@ -805,6 +818,43 @@ mod tests {
     }
 
     #[test]
+    fn plan_cache_ignores_activity_and_folds_but_tracks_placement() {
+        let mut a = fill();
+        let first = a.sidebar_plan();
+        a.folded_workspaces.insert(a.workspaces[0].id.clone());
+        a.apply_agent_state(&HostId::new("h1"), "ep", &json!({"state":"working"}));
+        assert!(std::rc::Rc::ptr_eq(&first, &a.sidebar_plan()));
+        a.workspaces[1].sessions[0].managed_by_uid = None;
+        assert!(!std::rc::Rc::ptr_eq(&first, &a.sidebar_plan()));
+    }
+
+    #[test]
+    fn indexed_org_attribution_preserves_reports_and_ambiguity() {
+        let mut a = app(&["a", "b", "c"]);
+        for (wi, uid) in ["a", "b", "c"].iter().enumerate() {
+            session(&mut a, wi, uid, "codex", None);
+        }
+        let people = || vec![
+            member("m1", "One", Some("mem-owner"), None, Some("a")),
+            member("m2", "Two", Some("m1"), None, Some("b")),
+            member("m3", "Three", Some("m2"), None, Some("c")),
+        ];
+        accept(&mut a, people(), vec![]);
+        let tree = a.task_tree();
+        assert_eq!(tree.session_members.get(&(1, 0)).map(String::as_str), Some("m2"));
+        assert!(tree.org_marks.contains_key(&(0, 0)));
+        assert!(tree.org_marks.contains_key(&(1, 0)));
+        assert!(!tree.org_marks.contains_key(&(2, 0)));
+        let mut ambiguous = people();
+        ambiguous[2]["assistants"] = json!([{"daemon_id":"d1", "session_uid":"b"}]);
+        accept(&mut a, ambiguous, vec![]);
+        let tree = a.task_tree();
+        assert!(!tree.session_members.contains_key(&(1, 0)));
+        assert!(tree.org_marks.contains_key(&(0, 0)), "a live grandchild still confers a mark");
+        assert!(!tree.org_marks.contains_key(&(1, 0)), "an ambiguous main cannot carry a mark");
+    }
+
+    #[test]
     fn folded_workspace_team_header_matches_a_members_held_item() {
         let mut a = fill();
         a.org.filter_items.insert("swarm".into(), vec![json!({"n":7,"title":"Parser", "holders":[{"pid":"agent:d1:ep", "daemon_id":"d1", "session_uid":"ep"}]})]);
@@ -945,7 +995,7 @@ mod tests {
     fn empty_saved() -> App {
         let mut a = fill();
         a.workspace_display_anchors
-            .replace(a.sidebar_plan().anchors);
+            .replace(a.sidebar_plan().anchors.clone());
         a.workspaces[1].sessions.clear();
         a.workspaces[2].sessions.remove(0); // Shell retains its workspace's saved placement.
         a.org.error = "offline".into();
@@ -1465,7 +1515,7 @@ mod tests {
         a.member_sections.insert("lead".into(), "SEJD".into());
         a.workspace_sections.insert("two".into(), "other".into());
         a.workspace_display_anchors
-            .replace(a.sidebar_plan().anchors);
+            .replace(a.sidebar_plan().anchors.clone());
         a.workspaces[0].is_closed = true;
         a.org.snapshot = None;
         let tree = a.task_tree();
@@ -1501,7 +1551,7 @@ mod tests {
         );
         assert_eq!(a.sidebar_plan().workspaces[&1].parent, Some(0));
         a.workspace_display_anchors
-            .replace(a.sidebar_plan().anchors);
+            .replace(a.sidebar_plan().anchors.clone());
         a.org
             .snapshot
             .as_mut()
@@ -1550,6 +1600,13 @@ mod tests {
         let plan = a.sidebar_plan();
         assert_eq!(plan.anchors["report"].session.as_deref(), Some("report"));
         assert_eq!(plan.workspaces[&2].parent, Some(1));
+
+        // The saved assistant becomes the fallback while the main is down;
+        // when the main returns, the cached plan must be invalidated again.
+        a.workspaces[2].sessions[0].session.exited = true;
+        assert_eq!(a.sidebar_plan().anchors["report"].session.as_deref(), Some("assistant"));
+        a.workspaces[2].sessions[0].session.exited = false;
+        assert_eq!(a.sidebar_plan().anchors["report"].session.as_deref(), Some("report"));
 
         a.workspace_display_anchors
             .get_mut()

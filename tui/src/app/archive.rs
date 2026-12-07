@@ -451,6 +451,39 @@ mod tests {
     const NOW: f64 = 1_793_917_805.0;
 
     #[test]
+    fn synthetic_laptop_history_compacts_with_legacy_manifest_shape() {
+        let _guard = crate::test_support::home_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        let mut manifest = Manifest::default();
+        for i in 0..4_196 {
+            let closed = i < 3_942;
+            let tombstones = if closed && i % 20 < 11 {
+                vec![tomb(&format!("session-{i}"), NOW - 20.0 * DAY)]
+            } else { Vec::new() };
+            let id = if closed && tombstones.is_empty() {
+                // Creation time makes a quiet closed workspace eligible.
+                format!("ws-{:016x}", ((NOW - 20.0 * DAY) * 1e9) as u64 + i as u64)
+            } else { format!("workspace-{i:05}") };
+            let ws = mws(&id, closed, tombstones);
+            manifest.workspaces.insert(id, ws);
+        }
+        let before = serde_json::to_vec(&manifest).unwrap().len();
+        let workspace_bytes = serde_json::to_vec(&manifest.workspaces).unwrap().len();
+        let tombstone_bytes: usize = manifest.workspaces.values()
+            .map(|ws| serde_json::to_vec(&ws.tombstones).unwrap().len()).sum();
+        let count = app.compact_and_archive_manifest_at(&mut manifest, &HashSet::new(), &dir.path().join("archive.jsonl"), NOW);
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let after = bytes.len();
+        eprintln!("SIZE synthetic: {before} -> {after} bytes, {count} archived workspaces; workspaces={workspace_bytes}, tombstone values={tombstone_bytes}");
+        assert_eq!(count, 3_942);
+        assert!(after < before / 2);
+        // No schema migration: existing Manifest readers still parse it.
+        let decoded: Manifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.workspaces.len(), 254);
+    }
+
+    #[test]
     fn id_time_decodes_hex_nanos_and_ignores_uuids() {
         let t = id_created_at("ws-18caf17c13959413").unwrap();
         // 0x18caf17c13959413 ns = 1,786,505,717.4 s (2026-08-12).
