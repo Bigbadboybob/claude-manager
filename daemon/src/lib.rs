@@ -470,6 +470,11 @@ pub fn run() -> anyhow::Result<()> {
         );
     }
 
+    // The reexec attempt marker is one-shot process provenance, never a
+    // session environment variable. Consume it before any thread can spawn.
+    let reexec_attempt_id = std::env::var(reexec::ENV_ATTEMPT_ID).ok();
+    std::env::remove_var(reexec::ENV_ATTEMPT_ID);
+
     // Before the first thread: an arena cap does not merge arenas that
     // already exist (#105, `allocator_tuning`).
     let allocator = allocator_tuning::apply();
@@ -748,8 +753,9 @@ pub fn run() -> anyhow::Result<()> {
     // fields (sessions, etc.) as App-state migrates; 10a-types
     // already wires the read-only manifest snapshot below.
     let mut initial_state = state::DaemonState::new();
+    let handoff_attempt = if !holder_active && reexec_handoff.is_some() { reexec_attempt_id.as_deref() } else { None };
     if let Err(e) = writer_gate::finalize_force_report(
-        &initial_state.messaging_root, holder_mode::global().map(|client| client.epoch)) {
+        &initial_state.messaging_root, holder_mode::global().map(|client| client.epoch), handoff_attempt) {
         eprintln!("cm-daemon: cannot finalize force restart report: {e}");
     }
     // 12f: stash the loaded config so `start_session`'s

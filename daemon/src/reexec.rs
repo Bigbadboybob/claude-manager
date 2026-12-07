@@ -342,11 +342,12 @@ pub fn perform_reexec(
         Ok(g) => g,
         Err(busy) => return anyhow::anyhow!("{}", busy),
     };
+    let force_attempt_id = force.then(|| uuid::Uuid::new_v4().to_string());
     let mut force_report = if force {
         let root = state.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
         let old_sha = crate::writer_gate::executable_sha256(Path::new("/proc/self/exe")).ok();
         let target_sha = crate::writer_gate::executable_sha256(Path::new(&format!("/proc/self/fd/{}", target_fd.as_raw_fd()))).ok();
-        match crate::writer_gate::ForceAttemptReport::start(root, &uuid::Uuid::new_v4().to_string(), None, old_sha, target_sha) {
+        match crate::writer_gate::ForceAttemptReport::start(root, force_attempt_id.as_deref().expect("force attempt id"), None, old_sha, target_sha) {
             Ok(report) => Some(report),
             Err(e) => { guard.abort(); return anyhow::anyhow!("cannot persist force attempt: {e}"); }
         }
@@ -430,7 +431,7 @@ pub fn perform_reexec(
     // rewritten `daemon-sessions.json` — a valid, current snapshot,
     // the same file every lifecycle event rewrites; not a mutation to
     // undo.)
-    let err = exec_stage(state, target, &target_fd, &rollback_fd, dry_schema_version);
+    let err = exec_stage(state, target, &target_fd, &rollback_fd, dry_schema_version, force_attempt_id.as_deref());
     drop(reader_freeze);
     drop(reap_freeze);
     drop(writer_freeze);
@@ -456,6 +457,7 @@ fn exec_stage(
     target_fd: &OwnedFd,
     rollback_fd: &OwnedFd,
     dry_schema_version: Option<u32>,
+    force_attempt_id: Option<&str>,
 ) -> anyhow::Error {
     // ---- Step (c2): checked, durable persistence pass (4c, R15). ----
     // AFTER the freezes (quiescence means this snapshot is the frozen
@@ -563,7 +565,7 @@ fn exec_stage(
         manifest_fd.as_raw_fd(),
     );
 
-    let err = do_execveat(target_fd, target, manifest_fd.as_raw_fd());
+    let err = do_execveat(target_fd, target, manifest_fd.as_raw_fd(), force_attempt_id);
 
     // ---- Step (g): execveat returned — failure. Restore. ----
     eprintln!(
@@ -1553,14 +1555,17 @@ pub(crate) fn session_record_for(
 /// bootstrap pointer `CM_REEXEC_MANIFEST_FD=<fd>`. Note `CM_REEXEC`
 /// itself (the dev flag, no trailing underscore) deliberately
 /// survives: the new image needs it to keep serving the dev method.
+pub(crate) const ENV_ATTEMPT_ID: &str = "CM_REEXEC_ATTEMPT_ID";
+
 fn do_execveat(
     target_fd: &OwnedFd,
     target: &Path,
     manifest_fd_num: RawFd,
+    force_attempt_id: Option<&str>,
 ) -> anyhow::Error {
     let mut argv: Vec<std::ffi::OsString> = vec![target.as_os_str().to_owned()];
     argv.extend(std::env::args_os().skip(1));
-    do_execveat_with_argv(target_fd, &argv, manifest_fd_num)
+    do_execveat_with_argv_and_attempt(target_fd, &argv, manifest_fd_num, force_attempt_id)
 }
 
 /// [`do_execveat`] with an EXPLICIT argv (phase 7's migration exec:
@@ -1570,6 +1575,15 @@ pub(crate) fn do_execveat_with_argv(
     target_fd: &OwnedFd,
     argv: &[std::ffi::OsString],
     manifest_fd_num: RawFd,
+) -> anyhow::Error {
+    do_execveat_with_argv_and_attempt(target_fd, argv, manifest_fd_num, None)
+}
+
+fn do_execveat_with_argv_and_attempt(
+    target_fd: &OwnedFd,
+    argv: &[std::ffi::OsString],
+    manifest_fd_num: RawFd,
+    force_attempt_id: Option<&str>,
 ) -> anyhow::Error {
     let mut argv_c: Vec<CString> = Vec::new();
     for arg in argv {
@@ -1612,6 +1626,13 @@ pub(crate) fn do_execveat_with_argv(
         ))
         .expect("fd number formatting contains no NUL"),
     );
+
+    if let Some(id) = force_attempt_id {
+        let Ok(entry) = CString::new(format!("{ENV_ATTEMPT_ID}={id}")) else {
+            return anyhow::anyhow!("reexec attempt id contains NUL");
+        };
+        envp_c.push(entry);
+    }
 
     let mut argv_ptrs: Vec<*mut libc::c_char> = argv_c
         .iter()
@@ -3242,7 +3263,7 @@ fn rollback_exec(escrow: &HandoffEscrow, next_attempt: u8) -> anyhow::Error {
         new_manifest_fd.as_raw_fd(),
     );
 
-    let err = do_execveat(&escrow.rollback_fd, &argv0, new_manifest_fd.as_raw_fd());
+    let err = do_execveat(&escrow.rollback_fd, &argv0, new_manifest_fd.as_raw_fd(), None);
 
     // ---- execveat returned — failure. Restore for the terminal path. ----
     eprintln!(

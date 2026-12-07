@@ -249,6 +249,9 @@ impl ForceAttemptReport {
         let result = Self { root, report };
         let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         result.save()?;
+        if let Some(startup) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut().filter(|v| v.root == result.root) {
+            startup.superseded = true;
+        }
         Ok(result)
     }
     fn save_value(&self, report: &serde_json::Value) -> std::io::Result<()> {
@@ -325,39 +328,107 @@ pub(crate) fn executable_sha256(path: &std::path::Path) -> std::io::Result<Strin
 }
 struct StartupOutcome {
     root: std::path::PathBuf,
-    report: serde_json::Value,
+    report: Option<serde_json::Value>,
+    current: bool,
+    read_error: Option<String>,
     persist_error: Option<String>,
+    superseded: bool,
 }
 static STARTUP_OUTCOME: Mutex<Option<StartupOutcome>> = Mutex::new(None);
 
-/// Classify once at startup; a failed durable write never causes the same
-/// pending report to be reclassified against a later brain or epoch in health.
-pub(crate) fn finalize_force_report(root: &std::path::Path, epoch: Option<u64>) -> std::io::Result<()> {
-    let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(mut report) = last_force_report(root) else { return Ok(()); };
-    if report["outcome"] != "pending" { return Ok(()); }
-    let current = executable_sha256(std::path::Path::new("/proc/self/exe")).ok();
-    report["outcome"] = force_outcome(&report, epoch, current.as_deref()).into();
+fn read_startup_report(root: &std::path::Path) -> std::io::Result<Option<serde_json::Value>> {
+    let path = root.join("restart-writer-report.json");
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() > 1024 * 1024 => return Err(std::io::Error::other("force report exceeds size limit")),
+        Ok(_) => {},
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    #[cfg(feature = "restart-test-hooks")]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FAILURES: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
+        let failures = FAILURES.get_or_init(|| AtomicUsize::new(
+            std::env::var("CM_TEST_OUTCOME_READ_FAILURES").ok().and_then(|v| v.parse().ok()).unwrap_or(0)));
+        let released = std::env::var_os("CM_TEST_OUTCOME_READ_RELEASE").is_some_and(|p| std::path::Path::new(&p).exists());
+        if !released && failures.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)).is_ok() {
+            return Err(std::io::Error::other("injected outcome read failure"));
+        }
+    }
+    let bytes = std::fs::read(path)?;
+    serde_json::from_slice(&bytes).map(Some).map_err(std::io::Error::other)
+}
+
+fn classify_startup(mut report: serde_json::Value, epoch: Option<u64>, sha: Option<&str>, attempt: Option<&str>) -> (serde_json::Value, bool) {
+    let current = epoch.is_some() || (attempt.is_some() && report["attempt_id"].as_str() == attempt);
+    report["outcome"] = force_outcome(&report, epoch, sha, attempt).into();
     report["observed_holder_epoch"] = serde_json::json!(epoch);
-    report["observed_sha256"] = current.into();
+    report["observed_sha256"] = serde_json::json!(sha);
+    (report, current)
+}
+
+/// Capture process identity once, then retry unreadable report and outcome
+/// persistence with bounded backoff. Later attempts supersede this worker.
+pub(crate) fn finalize_force_report(root: &std::path::Path, epoch: Option<u64>, attempt: Option<&str>) -> std::io::Result<()> {
+    let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let initial = read_startup_report(root);
+    if matches!(&initial, Ok(None)) { return Ok(()); }
+    if matches!(&initial, Ok(Some(r)) if r["outcome"] != "pending") { return Ok(()); }
+    let sha = executable_sha256(std::path::Path::new("/proc/self/exe")).ok();
+    let attempt = attempt.map(str::to_owned);
     let root = root.to_path_buf();
+    let (initial_report, current, read_error) = match initial {
+        Ok(Some(report)) => { let (r, c) = classify_startup(report, epoch, sha.as_deref(), attempt.as_deref()); (Some(r), c, None) },
+        Err(e) => (None, false, Some(e.to_string())),
+        Ok(None) => unreachable!(),
+    };
     *STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()) = Some(StartupOutcome {
-        root: root.clone(), report: report.clone(), persist_error: None,
+        root: root.clone(), report: initial_report.clone(), current, read_error, persist_error: None, superseded: false,
     });
     let spawn = std::thread::Builder::new().name("cm-force-report-save".into()).spawn(move || {
+        let mut report = initial_report;
+        if report.is_none() {
+            for attempt_no in 1..5 {
+                std::thread::sleep(Duration::from_secs(1 << (attempt_no - 1)));
+                let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                if STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|v| v.superseded) { return; }
+                match read_startup_report(&root) {
+                    Ok(Some(value)) if value["outcome"] == "pending" => {
+                        let (value, current) = classify_startup(value, epoch, sha.as_deref(), attempt.as_deref());
+                        if let Some(slot) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                            slot.report = Some(value.clone()); slot.current = current; slot.read_error = None;
+                        }
+                        report = Some(value); break;
+                    }
+                    Ok(_) => {
+                        if let Some(slot) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { slot.read_error = None; }
+                        return;
+                    }
+                    Err(e) => {
+                        if let Some(slot) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { slot.read_error = Some(e.to_string()); }
+                    }
+                }
+            }
+            if report.is_none() {
+                let error = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|v| v.read_error.clone()).unwrap_or_else(|| "outcome read failed".into());
+                eprintln!("cm-daemon: force outcome read failed after retries: {error}");
+                return;
+            }
+        }
+        let report = report.expect("classified report");
         #[cfg(feature = "restart-test-hooks")]
         let mut injected_failures: usize = std::env::var("CM_TEST_OUTCOME_PERSIST_FAILURES").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut last_error = None;
-        for attempt in 0..5 {
-            if attempt > 0 { std::thread::sleep(Duration::from_secs(1 << (attempt - 1))); }
+        for attempt_no in 0..5 {
+            if attempt_no > 0 { std::thread::sleep(Duration::from_secs(1 << (attempt_no - 1))); }
             let result = {
                 let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                if STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|v| v.superseded) { return; }
                 let read_current = std::fs::read(root.join("restart-writer-report.json"))
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other));
                 match read_current {
                     Err(error) => Err(error),
                     Ok(current) => {
-                        // A later attempt supersedes this startup record; never overwrite it.
                         if current["attempt_id"] != report["attempt_id"] { return; }
                         if current["outcome"] != "pending" && current["outcome"] != report["outcome"] { return; }
                         #[cfg(feature = "restart-test-hooks")]
@@ -370,44 +441,45 @@ pub(crate) fn finalize_force_report(root: &std::path::Path, epoch: Option<u64>) 
                     }
                 }
             };
-            match result {
-                Ok(()) => return,
-                Err(e) => last_error = Some(e.to_string()),
-            }
+            match result { Ok(()) => return, Err(e) => last_error = Some(e.to_string()) }
         }
         let message = last_error.unwrap_or_else(|| "outcome persistence failed".into());
         eprintln!("cm-daemon: force outcome persistence failed after retries: {message}");
         let mut slot = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(current) = slot.as_mut().filter(|v| v.root == root && v.report["attempt_id"] == report["attempt_id"]) {
+        if let Some(current) = slot.as_mut().filter(|v| v.root == root && v.report.as_ref().is_some_and(|r| r["attempt_id"] == report["attempt_id"])) {
             current.persist_error = Some(message);
         }
     });
     if let Err(e) = spawn {
-        let message = format!("cannot spawn outcome persistence worker: {e}");
+        let message = format!("cannot spawn outcome recovery worker: {e}");
         eprintln!("cm-daemon: {message}");
         if let Some(slot) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { slot.persist_error = Some(message); }
     }
     Ok(())
 }
 
-/// Health uses the startup classification until it is durable, and labels only
-/// the attempt this brain classified at startup as current.
-pub(crate) fn force_report_health(root: &std::path::Path) -> (Option<serde_json::Value>, Option<String>) {
+/// Use only the classification captured by this startup; report read errors
+/// even if the disk record is temporarily unavailable.
+pub(crate) fn force_report_health(root: &std::path::Path) -> (Option<serde_json::Value>, Option<String>, Option<String>) {
     let disk = last_force_report(root);
     let slot = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner());
-    let startup = slot.as_ref().filter(|v| v.root == root);
-    let matches = startup.is_some_and(|v| disk.as_ref().map_or(true, |r| r["attempt_id"] == v.report["attempt_id"]));
-    let mut report = if matches { startup.map(|v| v.report.clone()) } else { disk };
-    if let Some(value) = report.as_mut() { value["current"] = matches.into(); }
-    let error = if matches { startup.and_then(|v| v.persist_error.clone()) } else { None };
-    (report, error)
+    let startup = slot.as_ref().filter(|v| v.root == root && !v.superseded);
+    let matches = startup.and_then(|v| v.report.as_ref()).is_some_and(|v| disk.as_ref().map_or(true, |r| r["attempt_id"] == v["attempt_id"]));
+    let mut report = if matches { startup.and_then(|v| v.report.clone()) } else { disk };
+    if let Some(value) = report.as_mut() { value["current"] = (matches && startup.is_some_and(|v| v.current)).into(); }
+    let read_error = startup.and_then(|v| v.read_error.clone());
+    let persist_error = if matches { startup.and_then(|v| v.persist_error.clone()) } else { None };
+    (report, read_error, persist_error)
 }
 
-fn force_outcome(report: &serde_json::Value, epoch: Option<u64>, current: Option<&str>) -> &'static str {
+fn force_outcome(report: &serde_json::Value, epoch: Option<u64>, current: Option<&str>, attempt: Option<&str>) -> &'static str {
     let target = report["target_sha256"].as_str();
     let old = report["old_sha256"].as_str();
-    if report["holder_epoch"].as_u64() == epoch && target.is_some() && old.is_some()
-        && target != old && current == target { "committed" } else { "uncertain" }
+    let identity_matches = match epoch {
+        Some(epoch) => report["holder_epoch"].as_u64() == Some(epoch),
+        None => report["holder_epoch"].is_null() && attempt.is_some() && report["attempt_id"].as_str() == attempt,
+    };
+    if identity_matches && target.is_some() && old.is_some() && target != old && current == target { "committed" } else { "uncertain" }
 }
 
 pub(crate) fn note_timeout() {
@@ -653,15 +725,15 @@ mod tests {
         crate::messaging::atomic_replace(&root.path().join("restart-writer-report.json"), &pending).unwrap();
         let mut classified = pending.clone(); classified["outcome"] = "committed".into();
         let previous = STARTUP_OUTCOME.lock().unwrap().replace(StartupOutcome {
-            root: root.path().to_owned(), report: classified, persist_error: Some("injected".into()),
+            root: root.path().to_owned(), report: Some(classified), current: true, read_error: None, persist_error: Some("injected".into()), superseded: false,
         });
-        let (shown, error) = force_report_health(root.path());
+        let (shown, _, error) = force_report_health(root.path());
         assert_eq!(shown.as_ref().unwrap()["outcome"], "committed");
         assert_eq!(shown.unwrap()["current"], true);
         assert_eq!(error.as_deref(), Some("injected"));
         let later = serde_json::json!({"attempt_id":"later", "outcome":"aborted"});
         crate::messaging::atomic_replace(&root.path().join("restart-writer-report.json"), &later).unwrap();
-        let (shown, error) = force_report_health(root.path());
+        let (shown, _, error) = force_report_health(root.path());
         assert_eq!(shown.as_ref().unwrap()["outcome"], "aborted");
         assert_eq!(shown.unwrap()["current"], false);
         assert!(error.is_none());
@@ -671,11 +743,29 @@ mod tests {
     #[test]
     fn force_outcome_requires_distinct_target_sha_and_matching_epoch() {
         let mut r = serde_json::json!({"holder_epoch": 2, "old_sha256":"old", "target_sha256":"new"});
-        assert_eq!(force_outcome(&r, Some(2), Some("new")), "committed");
-        assert_eq!(force_outcome(&r, Some(2), Some("old")), "uncertain");
-        assert_eq!(force_outcome(&r, Some(3), Some("new")), "uncertain");
+        assert_eq!(force_outcome(&r, Some(2), Some("new"), None), "committed");
+        assert_eq!(force_outcome(&r, Some(2), Some("old"), None), "uncertain");
+        assert_eq!(force_outcome(&r, Some(3), Some("new"), None), "uncertain");
         r["old_sha256"] = "new".into();
-        assert_eq!(force_outcome(&r, Some(2), Some("new")), "uncertain");
+        assert_eq!(force_outcome(&r, Some(2), Some("new"), None), "uncertain");
+    }
+
+    #[test]
+    fn startup_read_distinguishes_missing_from_malformed_report() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(read_startup_report(root.path()).unwrap().is_none());
+        std::fs::write(root.path().join("restart-writer-report.json"), b"not-json").unwrap();
+        assert!(read_startup_report(root.path()).is_err());
+    }
+
+    #[test]
+    fn monolith_outcome_requires_matching_one_shot_attempt() {
+        let r = serde_json::json!({"attempt_id":"attempt-a", "holder_epoch": null, "old_sha256":"old", "target_sha256":"new"});
+        assert_eq!(force_outcome(&r, None, Some("new"), Some("attempt-a")), "committed");
+        assert_eq!(force_outcome(&r, None, Some("new"), None), "uncertain");
+        assert_eq!(force_outcome(&r, None, Some("new"), Some("different")), "uncertain");
+        let (_, current) = classify_startup(r, None, Some("new"), None);
+        assert!(!current);
     }
 
     #[test]

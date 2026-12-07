@@ -13,6 +13,10 @@ if(scenario==='crash')env.CM_TEST_AFTER_CROSS_GATE=ev;
 if(scenario==='startrace')env.CM_TEST_START_DISPATCH_GATE=ev;
 if(scenario==='retry')env.CM_TEST_OUTCOME_PERSIST_FAILURES='4';
 if(scenario==='persistfail')env.CM_TEST_OUTCOME_PERSIST_FAILURES='5';
+if(scenario==='readretry'||scenario==='readfail'){
+ env.CM_TEST_OUTCOME_READ_FAILURES=scenario==='readretry'?'4':'5';
+ env.CM_TEST_OUTCOME_READ_RELEASE=path.join(ev,'read-release');
+}
 fs.writeFileSync(path.join(home,'.cm/daemon.toml'),`api_url = ""\napi_token = ""\nmcp_server_path = ${JSON.stringify(path.join(root,'mcp_server/server.py'))}\nmcp_proxy = false\n[scheduler]\nenabled = false\n`);
 const log=fs.openSync(path.join(ev,'daemon.log'),'w');
 const holder=spawn(process.env.CM_AGY_HOLDER_BINARY,['--brain',process.env.CM_AGY_INITIAL_BINARY],{env,stdio:['ignore',log,log],detached:true});fs.closeSync(log);
@@ -75,8 +79,10 @@ function attachOpen(){return new Promise((resolve,reject)=>{const s=net.connect(
  assert.equal(report.attempt_id,forced.attempt_id);assert.equal(report.holder_epoch,before.holder_epoch+1);assert.equal(report.crossed,true);
  assert.ok(report.mutations.some(m=>m.uid==='ts-face-1'&&m.method==='send_key'&&m.kind==='mutation'&&Number.isFinite(m.age_ms)),JSON.stringify(report));
  assert.ok(report.writers.some(w=>w.uid==='ts-face-1'&&w.path==='write_and_stamp_operator'&&Number.isFinite(w.age_ms)),JSON.stringify(report));
- assert.equal(report.outcome,['commit','retry','persistfail','startrace'].includes(scenario)?'committed':scenario==='abort'?'aborted':'uncertain',JSON.stringify(report));
- assert.equal(report.current,scenario!=='abort');
+ const expected=['readretry','readfail'].includes(scenario)?'pending':['commit','retry','persistfail','startrace'].includes(scenario)?'committed':scenario==='abort'?'aborted':'uncertain';
+ assert.equal(report.outcome,expected,JSON.stringify(report));
+ assert.equal(report.current,!['abort','readretry','readfail'].includes(scenario));
+ if(['readretry','readfail'].includes(scenario))assert.ok(after.restart_writer.outcome_read_error,JSON.stringify(after.restart_writer));
  if(scenario==='startrace'){
    assert.ok(report.admission_snapshot.some(m=>m.uid==='ts-babe-2'&&m.method==='start_session'),JSON.stringify(report));
    assert.ok(report.mutations.some(m=>m.uid==='ts-babe-2'&&m.method==='start_session'),JSON.stringify(report));
@@ -96,6 +102,23 @@ function attachOpen(){return new Promise((resolve,reject)=>{const s=net.connect(
      assert.equal(failed.restart_writer.last_forced.outcome,'committed');assert.equal(failed.restart_writer.last_forced.current,true);
      assert.equal(JSON.parse(fs.readFileSync(diskPath,'utf8')).outcome,'pending');
      persistence={initialDisk,failed};
+   }
+ }
+ if(scenario==='readretry'||scenario==='readfail'){
+   const initial=after;
+   if(scenario==='readretry'){
+     const recovered=await until(async()=>{const h=await ok('daemon.health');return h.restart_writer.last_forced?.outcome==='committed'&&!h.restart_writer.outcome_read_error&&h;},'startup report read recovered',45);
+     assert.equal(recovered.restart_writer.last_forced.current,true);
+     persistence={initial,recovered};
+   } else {
+     await until(()=>fs.readFileSync(path.join(ev,'daemon.log'),'utf8').includes('force outcome read failed after retries'),'startup read exhausted',40);
+     const failed=await ok('daemon.health');assert.ok(failed.restart_writer.outcome_read_error);
+     assert.equal(failed.restart_writer.last_forced.outcome,'pending');assert.equal(failed.restart_writer.last_forced.current,false);
+     fs.writeFileSync(path.join(ev,'read-release'),'release');
+     const later=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY});assert.equal(later.accepted,true);
+     historical=await until(async()=>{const h=await ok('daemon.health');return h.holder_epoch===after.holder_epoch+1&&h;},'later brain after read failure',90);
+     assert.equal(historical.restart_writer.last_forced.outcome,'uncertain');
+     persistence={initial,failed};
    }
  }
  if(['commit','retry','persistfail'].includes(scenario)){

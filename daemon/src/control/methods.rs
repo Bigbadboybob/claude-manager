@@ -4976,7 +4976,7 @@ pub fn register_agent_subtask(
 pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
     let occupancy_error=crate::occupancy::load(state_arc).err().map(|e|e.1);
     let input_root = state_arc.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
-    let (last_forced_writers, outcome_persist_error) = crate::writer_gate::force_report_health(&input_root);
+    let (last_forced_writers, outcome_read_error, outcome_persist_error) = crate::writer_gate::force_report_health(&input_root);
     // Read the already-open store without projecting names or touching disk.
     // Drop this lock before taking state again: delivery can hold the store
     // while it needs state, and health must not wait on that path.
@@ -5130,7 +5130,7 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         // operator-settable on its own via `daemon.drain`.
         "restarting": state.restarting,
         "restart_input": crate::claude_recovery::restart_input_health(),
-        "restart_writer": {"state":crate::writer_gate::health(),"last_forced":last_forced_writers,"outcome_persist_error":outcome_persist_error},
+        "restart_writer": {"state":crate::writer_gate::health(),"last_forced":last_forced_writers,"outcome_read_error":outcome_read_error,"outcome_persist_error":outcome_persist_error},
         "sessions_mid_turn": mid_turn,
         // DESIGN_SEAMLESS_RESTART phase 2e (R14): is the fail-closed
         // strong-operator gate satisfiable on this daemon? False when

@@ -50,12 +50,17 @@ persisted `daemon.health.restart_writer.last_forced` carries that attempt ID,
 the expected new holder epoch, and two separate facts: `crossed` records
 whether the old brain forced past work, while `outcome` is `pending`,
 `aborted`, `committed` or `uncertain`. At startup, the new brain marks
-`committed` only when its epoch and executable SHA match the expected target
-and target and old SHA differ; a same-image restart or mismatch is uncertain.
+`committed` only when its identity and executable SHA match the expected target
+and target and old SHA differ. Split mode uses the holder epoch; monolith
+requires the one-shot attempt ID carried through the verified re-exec and
+consumed at startup. A same-image restart or mismatch is uncertain. An orphaned
+monolith record without the matching attempt ID is historical and uncertain.
 `current` means this brain classified the attempt at its own startup; an older
-record is historical. Health serves that one-time classification while a
-bounded background retry persists it, and exposes `outcome_persist_error` if
-all writes fail. An orphaned pending record on a later epoch is uncertain.
+record is historical. Health exposes `outcome_read_error` while a bounded
+background worker retries an unreadable report. It serves the one-time startup
+classification while that worker retries persistence, and exposes
+`outcome_persist_error` if all writes fail. An orphaned pending record on a
+later epoch is uncertain.
 This report does not replace normal post-restart health and soak checks.
 Unfinished accepted deliveries can become uncertain; CM never automatically
 replays their bodies.
