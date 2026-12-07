@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import unittest
-from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -17,7 +15,7 @@ from dispatch import db, gate_db, items_db, member_consumers, occupancy, org_db,
 DSN = os.environ.get('CM_ITEMS_TEST_DSN')
 OWNER = {'pid': 'owner', 'name': 'Owner'}
 HEAD = 'a' * 40
-PROFILE = {'version': '1', 'steps': [{'name': 'test', 'kind': 'shell'}], 'waivable': ['test']}
+PROFILE = {'steps': [{'name': 'test', 'kind': 'rc'}], 'waivable': ['test']}
 
 
 def actor(uid='subject', daemon='d1'):
@@ -172,6 +170,7 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
             await conn.execute('UPDATE items SET task_id=$2 WHERE id=$1', self.iid, task)
             await conn.execute("INSERT INTO launch_grants(task_id,pid,daemon_id,session_uid,item_id,granted_by) VALUES($1,$2,'d1','subject',$3,'owner')", task, actor()['pid'], self.iid)
             await conn.execute("UPDATE session_states SET state='idle',state_since=now()-interval '2 hours',idle_since=now()-interval '2 hours' WHERE pid=$1", actor()['pid'])
+            await conn.execute("UPDATE items SET touched_at=now()-interval '2 hours',clock_reset_at=now()-interval '2 hours' WHERE id=$1", self.iid)
         await board_engine.tick_board(self.pool, str(self.bid))
         before = (await self.http.get('/boards/work')).json()
         self.assertIn('holder_idle', [f['kind'] for f in before['flags']])
