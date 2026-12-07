@@ -168,14 +168,6 @@ fn c1b_cancel_between_preparation_and_spawn_never_starts_a_process() {
         assert_eq!(c.claims.len(), 1);
         assert!(!c.releases.is_empty());
         assert!(c.live.is_none());
-        drop(c);
-        std::fs::remove_dir(fixture.state.lock().unwrap().messaging_root.join("occupancy-launches.json.tmp")).unwrap();
-        let old_uid = fixture.central.lock().unwrap().claims[0]["session_uid"].clone();
-        let retry = mcp_start_session(&fixture.state, &c1b_params("commit-failure"), Some("ts-caller")).unwrap();
-        assert_eq!(retry["session_uid"], old_uid);
-        assert_eq!(retry["member"]["occupancy_generation"], 3);
-        assert_eq!(fixture.central.lock().unwrap().claims.len(), 2);
-        assert_eq!(fixture.state.lock().unwrap().sessions.len(), 2);
     });
 }
 
@@ -248,6 +240,14 @@ fn c1b_commit_persist_failure_stops_the_real_process_before_compensation() {
         assert_eq!(c.claims.len(), 1);
         assert!(!c.releases.is_empty());
         assert!(c.live.is_none());
+        drop(c);
+        std::fs::remove_dir(fixture.state.lock().unwrap().messaging_root.join("occupancy-launches.json.tmp")).unwrap();
+        let old_uid = fixture.central.lock().unwrap().claims[0]["session_uid"].clone();
+        let retry = mcp_start_session(&fixture.state, &c1b_params("commit-failure"), Some("ts-caller")).unwrap();
+        assert_eq!(retry["session_uid"], old_uid);
+        assert_eq!(retry["member"]["occupancy_generation"], 3);
+        assert_eq!(fixture.central.lock().unwrap().claims.len(), 2);
+        assert_eq!(fixture.state.lock().unwrap().sessions.len(), 2);
     });
 }
 
