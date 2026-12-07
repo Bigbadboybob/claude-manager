@@ -416,6 +416,13 @@ mod tests {
         assert_eq!(sent["event"]["data"]["mentions"],json!([people[2].id]));
         store.publish_member_routes(&projection(&people,4,false)).unwrap();
         let sent = send(&mut store,&people,"disabled","@ep legacy");
+        assert_eq!(sent["event"]["data"]["mentions"],json!([]));
+        assert_eq!(sent["warnings"][0]["code"],"body_mention_not_member");
+        assert_eq!(sent["warnings"][0]["id"],json!(people[1].id));
+        // Disabling retains committed channel membership. A former main
+        // may join explicitly and its ordinary participant name still works.
+        store.channel_action(&people[1].id,&json!({"action":"join","path":"general","request_id":"old-rejoin"}),&people).unwrap();
+        let sent = send(&mut store,&people,"disabled-rejoined","@ep legacy");
         assert_eq!(sent["event"]["data"]["mentions"],json!([people[1].id]));
     }
 
