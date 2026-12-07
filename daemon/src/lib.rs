@@ -1454,8 +1454,9 @@ fn start_early_receipt_listener(
             match early.accept() {
                 Ok((mut stream, _)) => {
                     let state = state.clone();
+                    let startup_finished = stopped.clone();
                     let _ = std::thread::Builder::new().name("cm-early-receipt-conn".into()).spawn(move || {
-                        handle_connection_with_policy(&mut stream, state, CONNECTION_READ_TIMEOUT, CONNECTION_WRITE_TIMEOUT, true);
+                        handle_connection_with_policy(&mut stream, state, CONNECTION_READ_TIMEOUT, CONNECTION_WRITE_TIMEOUT, Some(&startup_finished));
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(20)),
@@ -1507,7 +1508,7 @@ fn handle_connection_with_timeouts(
     read_timeout: std::time::Duration,
     write_timeout: std::time::Duration,
 ) {
-    handle_connection_with_policy(stream, state, read_timeout, write_timeout, false);
+    handle_connection_with_policy(stream, state, read_timeout, write_timeout, None);
 }
 
 fn handle_connection_with_policy(
@@ -1515,7 +1516,7 @@ fn handle_connection_with_policy(
     state: std::sync::Arc<std::sync::Mutex<state::DaemonState>>,
     read_timeout: std::time::Duration,
     write_timeout: std::time::Duration,
-    receipt_only: bool,
+    startup_finished: Option<&std::sync::atomic::AtomicBool>,
 ) {
     // Best-effort: if setting the timeout fails (very unusual on
     // Unix sockets), proceed with the default-blocking behavior.
@@ -1546,7 +1547,10 @@ fn handle_connection_with_policy(
             return;
         }
     };
-    if receipt_only && req.method != "session.input_receipt" {
+    // A connection accepted during adoption can finish its frame after the
+    // handoff. Check readiness when the request is processed, not at accept.
+    if startup_finished.is_some_and(|ready| !ready.load(std::sync::atomic::Ordering::Acquire))
+        && req.method != "session.input_receipt" {
         let response = control::protocol::Response::err(req.id, control::protocol::ErrorCode::Conflict, "daemon startup in progress; retry");
         let _ = control::wire::write_response_or_error(stream, &response);
         return;
