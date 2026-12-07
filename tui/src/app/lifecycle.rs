@@ -1764,6 +1764,10 @@ impl App {
     /// updates) happens on the worker thread — keystroke handling
     /// no longer waits on network RTT.
     pub(crate) fn push_tui_sessions_to_daemon(&self) {
+        self.push_worker.push_tui_sessions(self.tui_sessions_to_push());
+    }
+
+    pub(super) fn tui_sessions_to_push(&self) -> HashMap<cm_daemon::host_id::HostId, Vec<crate::push_worker::TuiSessionRow>> {
         // Pre-seed each configured host with an empty vec so an
         // empty snapshot still produces a (host, []) entry and
         // clears the daemon's `tui_sessions` map on the
@@ -1775,8 +1779,9 @@ impl App {
         for host in &self.hosts.hosts {
             per_host.insert(host.id.clone(), Vec::new());
         }
-        // All rows carry display preferences. The worker excludes attached
-        // rows from the auth snapshot: the daemon already owns those sessions.
+        // Rows with unknown display preferences omit them until learned or
+        // explicitly edited. The worker excludes attached rows from the auth
+        // snapshot: the daemon already owns those sessions.
         // Bucket by pinned host so preferences never cross daemon identities.
         for w in &self.workspaces {
             // 5d: carry the workspace identity + checkout on every row.
@@ -1789,7 +1794,9 @@ impl App {
             for ts in &w.sessions {
                 if let Some(bucket) = per_host.get_mut(&ts.host_id) {
                     bucket.push(crate::push_worker::TuiSessionRow {
-                        preferences: Some(cm_daemon::resume_identity::Preferences::from_entry(&ts.to_manifest_entry())),
+                        preferences: (!self.unknown_session_preferences.contains(&(ts.host_id.clone(), ts.uid.clone()))
+                            && !self.conflicted_session_preferences.contains(&(ts.host_id.clone(), ts.uid.clone())))
+                            .then(|| cm_daemon::resume_identity::Preferences::from_entry(&ts.to_manifest_entry())),
                         daemon_attached: ts.session.daemon_session_uid.is_some(),
                         uid: ts.uid.clone(),
                         task_id: ts.task_id.clone(),
@@ -1814,7 +1821,9 @@ impl App {
                     .any(|ts| ts.uid == e.uid && ts.host_id == e.host_id) { continue; }
                 if let Some(bucket) = per_host.get_mut(&e.host_id) {
                     bucket.push(crate::push_worker::TuiSessionRow {
-                        preferences: Some(cm_daemon::resume_identity::Preferences::from_entry(e)),
+                        preferences: (!self.unknown_session_preferences.contains(&(e.host_id.clone(), e.uid.clone()))
+                            && !self.conflicted_session_preferences.contains(&(e.host_id.clone(), e.uid.clone())))
+                            .then(|| cm_daemon::resume_identity::Preferences::from_entry(e)),
                         daemon_attached: true, uid: e.uid.clone(), task_id: None,
                         label: None, session_type: None, hidden: e.hidden,
                         workflow_run_id: None, workflow_role: None, global_perms: false,
@@ -1823,7 +1832,7 @@ impl App {
                 }
             }
         }
-        self.push_worker.push_tui_sessions(per_host);
+        per_host
     }
 
     /// 10d-1: unified state-snapshot push. Sites that mutate
@@ -2027,7 +2036,7 @@ impl App {
         // Collected here so reconnect bookkeeping can be cleared AFTER the
         // `&mut self.workspaces` borrow ends (forget_reconnect_state needs
         // `&mut self`).
-        let mut removed_uids: Vec<String> = Vec::new();
+        let mut removed_uids: Vec<(cm_daemon::host_id::HostId, String)> = Vec::new();
         {
             let Some(ws) = self.workspaces.get_mut(ws_index) else {
                 return 0;
@@ -2044,7 +2053,7 @@ impl App {
                     }
                     Self::tombstone_session(ws, i);
                     ws.sessions[i].session.exited = true;
-                    removed_uids.push(ws.sessions[i].uid.clone());
+                    removed_uids.push((ws.sessions[i].host_id.clone(), ws.sessions[i].uid.clone()));
                     ws.sessions.remove(i);
                 } else {
                     i += 1;
@@ -2053,8 +2062,8 @@ impl App {
         }
         // Cancel reconnect/reattach for every removed session so a
         // closed-while-offline remote session isn't resurrected on reconnect.
-        for uid in &removed_uids {
-            self.forget_reconnect_state(uid);
+        for (host, uid) in &removed_uids {
+            self.forget_reconnect_state_for_host(host, uid);
         }
         let removed = removed_uids.len();
         if removed > 0 {
@@ -6292,6 +6301,8 @@ mod slice_12e_tests {
         };
         workspaces.insert(ws.id.clone(), ws);
         let manifest = Manifest {
+            unknown_session_preferences: Vec::new(),
+            conflicted_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -6499,6 +6510,8 @@ remote_socket = "/remote/manager.sock"
             );
         }
         let on_disk = Manifest {
+            unknown_session_preferences: Vec::new(),
+            conflicted_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -6703,7 +6716,7 @@ remote_socket = "/remote/manager.sock"
         // delivered to host X's daemon, never to the others
         // (12e-r8 F2 invariant preserved post-async).
         let src = crate::app::APP_SRC_FOR_SCAN;
-        let sig = "pub(crate) fn push_tui_sessions_to_daemon(";
+        let sig = "pub(super) fn tui_sessions_to_push(";
         let start = src.find(sig).expect("must find sig");
         let rest = &src[start..];
         let end = rest[1..]

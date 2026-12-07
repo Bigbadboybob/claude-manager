@@ -613,6 +613,14 @@ pub const TOMBSTONE_RETENTION_SECS: f64 = 30.0 * 24.0 * 60.0 * 60.0;
 /// Top-level on-disk shape of `~/.cm/tui-sessions.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Manifest {
+    /// Viewer rows whose display preferences have not been learned yet.
+    /// Persisted so a viewer restart does not turn defaults into a write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_session_preferences: Vec<(String, String)>,
+    /// Viewer rows whose saved copies disagreed. Only an explicit A-e edit
+    /// resolves these; a daemon poll cannot choose between local values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicted_session_preferences: Vec<(String, String)>,
     /// Messaging name revisions; canonical event history remains authoritative.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub messaging_names: std::collections::BTreeMap<String, crate::messaging::Name>,

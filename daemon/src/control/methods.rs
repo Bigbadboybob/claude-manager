@@ -1573,7 +1573,9 @@ fn start_session_with_origin(
     // session_type, and the workflow tags. Clone the watcher Arc out so the
     // broadcast runs after the state lock drops (matches `Exited`'s shape).
     let added_watcher = Arc::clone(&state.manifest_watcher);
-    let added_entry = json!({
+    let preferences = crate::resume_identity::try_entry(&state, &state.sessions[&session_uid])
+        .map(|e| crate::resume_identity::Preferences::from_entry(&e));
+    let mut added_entry = json!({
         "uid": session_uid,
         "workspace_id": p.workspace_id,
         "label": state.messaging_names.get(&session_uid).map(|n|n.name.as_str()).unwrap_or(&p.label),
@@ -1584,6 +1586,10 @@ fn start_session_with_origin(
         "continuous_task_id": p.continuous_task_id,
         "task_id": p.task_id,
     });
+    if let Ok(preferences) = preferences {
+        added_entry["color"] = json!(preferences.color.clone());
+        added_entry["viewer_preferences"] = json!(preferences);
+    }
     #[cfg(test)]
     let registered_pid=state.sessions[&session_uid].pid;
     drop(state);
@@ -3256,7 +3262,12 @@ pub fn list_sessions(
         // tell "delivered its final report" from "idle mid-workflow" without
         // reading the transcript and pattern-matching for a verdict line.
         let report = session.reported_done();
-        sessions.push(json!({
+        // The TUI's adoption poll requests this explicitly. Its viewer
+        // preferences are otherwise absent from the live session registry.
+        let preferences = params.get("fields").and_then(Value::as_array)
+            .filter(|fields| fields.iter().any(|field| matches!(field.as_str(), Some("color" | "viewer_preferences"))))
+            .and_then(|_| crate::resume_identity::try_entry(&state, session).ok());
+        let mut row = json!({
             "session_uid": uid,
             "label": session.title,
             "name_revision": state.messaging_names.get(uid).map(|n|n.revision),
@@ -3323,7 +3334,12 @@ pub fn list_sessions(
             // Additive — older TUIs ignore unknown fields.
             "cols": session.last_cols,
             "rows": session.last_rows,
-        }));
+        });
+        if let Some(entry) = preferences {
+            row["color"] = json!(entry.color.clone());
+            row["viewer_preferences"] = json!(crate::resume_identity::Preferences::from_entry(&entry));
+        }
+        sessions.push(row);
     }
     // TUI-owned sessions (post-Phase-1 unified view, fixes review
     // finding #2). Daemon-spawned agents need to see sibling
@@ -23980,6 +23996,19 @@ mod tests {
             s.manifest_watcher.subscribe()
         };
         let uid = fresh_test_uid();
+        {
+            let s = state.lock().unwrap();
+            let entry = serde_json::from_value(json!({"uid": uid, "label": "reviewer",
+                "session_type": "claude-code", "transcript_id": null})).unwrap();
+            crate::resume_identity::remember(&s, crate::resume_identity::Record {
+                workspace_id: "ws-add".into(), worktree_path: dir.path().to_path_buf(),
+                entry, transcript_ids: Default::default(),
+            }).unwrap();
+            crate::resume_identity::save_preferences(&s, vec![crate::resume_identity::Preferences {
+                uid: uid.clone(), color: Some("orange".into()),
+                seeded_from_snapshot: Some("seed-daemon".into()), ..Default::default()
+            }]).unwrap();
+        }
         let params = json!({
             "uid": uid,
             "workspace_id": "ws-add",
@@ -24001,6 +24030,8 @@ mod tests {
             crate::manifest::ManifestDiff::Added { uid: u, entry } => {
                 assert_eq!(u, uid);
                 assert_eq!(entry["workspace_id"], "ws-add");
+                assert_eq!(entry["color"], "orange");
+                assert_eq!(entry["viewer_preferences"]["seeded_from_snapshot"], "seed-daemon");
                 assert_eq!(entry["label"], "reviewer");
                 assert_eq!(entry["session_type"], "claude-code");
                 assert_eq!(entry["workflow_run_id"], "wf_add");

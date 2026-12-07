@@ -4686,6 +4686,7 @@ impl App {
                     Err(e) => { self.set_status_msg(&e); return; }
                 };
                 let mut perms_push: Option<(String, bool, bool)> = None;
+                let mut edited_session = None;
                 if let Some(ws) = self.workspaces.get_mut(ws_index) {
                     if let Some(ts) = ws.sessions.get_mut(session_index) {
                         if !messaging_enrolled && !name.trim().is_empty() {
@@ -4696,9 +4697,17 @@ impl App {
                         ts.hidden = hidden;
                         ts.notify_on_idle = notify_on_idle;
                         ts.color = color;
+                        // An explicit A-e save is the operator's decision,
+                        // even when the daemon could not report preferences.
+                        self.unknown_session_preferences.remove(&(ts.host_id.clone(), ts.uid.clone()));
+                        self.conflicted_session_preferences.remove(&(ts.host_id.clone(), ts.uid.clone()));
+                        edited_session = Some((ts.host_id.clone(), ts.uid.clone()));
                         let local_changed = ts.global_perms != global_perms;
                         perms_push = Some((ts.uid.clone(), global_perms, local_changed));
                     }
+                }
+                if let Some((host, uid)) = edited_session {
+                    self.remove_skipped_session(&host, &uid);
                 }
                 if let Some((member, choice)) = member_section {
                     match choice {
