@@ -9,5 +9,12 @@
   "checkout_cleanup_grace_hours": 0,
   "process_isolation": "pid",
   "workdir_root": "/home/cmlease/work",
-  "user": "cmlease"
+  "user": "cmlease",
+  "_unit_example_note": "Box-specific example only: rename _unit_example to unit after dedicated-user and security approval.",
+  "_unit_example": {
+    "user": "cmunit",
+    "credentials": {"replica_ro": "/etc/cm-lease/credentials/replica_ro.env"},
+    "output_roots": ["/var/lib/cm-lease-outputs"],
+    "max_units_per_lease": 4
+  }
 }
