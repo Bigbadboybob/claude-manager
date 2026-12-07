@@ -456,7 +456,9 @@ impl App {
                         slot.session = session;
                         slot.set_status(SessionStatus::Running);
                         self.reconnecting_sessions.remove(&result.entry.uid);
-                        self.remove_skipped_entry(&result.ws_id, &result.entry.uid);
+                        if !self.unknown_session_preferences.contains(&(result.entry.host_id.clone(), result.entry.uid.clone())) {
+                            self.remove_skipped_session(&result.entry.host_id, &result.entry.uid);
+                        }
                         self.history_fetch_bound(&result.entry.uid, full_ring);
                         changed = true;
                     } else if let Some(ws_idx) =
@@ -465,7 +467,9 @@ impl App {
                         let ts =
                             Self::build_remote_terminal_session(&result.entry, session);
                         self.workspaces[ws_idx].sessions.push(ts);
-                        self.remove_skipped_entry(&result.ws_id, &result.entry.uid);
+                        if !self.unknown_session_preferences.contains(&(result.entry.host_id.clone(), result.entry.uid.clone())) {
+                            self.remove_skipped_session(&result.entry.host_id, &result.entry.uid);
+                        }
                         changed = true;
                     }
                     // else: workspace vanished — drop the fresh session.
@@ -972,7 +976,9 @@ impl App {
                 // Case B — already surfaced by another path (e.g. the
                 // manifest.watch adoption). Don't double-add; just
                 // retire the preserved copy.
-                self.remove_skipped_entry(&p.ws_id, &p.entry.uid);
+                if !self.unknown_session_preferences.contains(&(p.entry.host_id.clone(), p.entry.uid.clone())) {
+                    self.remove_skipped_session(&p.entry.host_id, &p.entry.uid);
+                }
                 continue;
             }
             // Retry throttle (parity with Case A + the off-thread dispatcher):
@@ -1000,7 +1006,9 @@ impl App {
                 Ok(ts) => {
                     self.workspaces[ws_idx].sessions.push(ts);
                     self.note_reattached(&p.entry.uid);
-                    self.remove_skipped_entry(&p.ws_id, &p.entry.uid);
+                    if !self.unknown_session_preferences.contains(&(p.entry.host_id.clone(), p.entry.uid.clone())) {
+                        self.remove_skipped_session(&p.entry.host_id, &p.entry.uid);
+                    }
                     self.attached_tunnel_generation.insert(
                         p.entry.uid.clone(),
                         self.host_pool.tunnel_generation(&p.entry.host_id),
@@ -1204,6 +1212,15 @@ impl App {
                 self.skipped_manifest_entries.remove(ws_id);
             }
         }
+    }
+
+    /// An adoption may move a session to a different workspace. Remove the
+    /// original saved copy only after binding, and only on its own host.
+    pub(super) fn remove_skipped_session(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+        self.skipped_manifest_entries.retain(|_, entries| {
+            entries.retain(|e| e.uid != uid || &e.host_id != host);
+            !entries.is_empty()
+        });
     }
 
     /// Cancel queued/in-flight viewing requests when a session is removed.
@@ -1935,6 +1952,109 @@ mod remote_reconnect_tests {
             None => std::env::remove_var("HOME"),
         }
     }
+
+    #[test]
+    fn review_saved_preferences_follow_continuous_retarget() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, requests, results) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let host = manager_host();
+        let (mut previous, _, _) = session_with_injected_exit("previous", host.clone(), false);
+        previous.continuous_task_id = Some("ct-1".into());
+        let mut prior_ws = workspace_with(previous);
+        prior_ws.id = "ws-prior".into();
+        prior_ws.worktree_path = Some(home.path().to_path_buf());
+        let (lost, _, _) = session_with_injected_exit("lost", host.clone(), false);
+        let mut saved = lost.to_manifest_entry();
+        saved.color = Some("orange".into());
+        saved.seeded_from_snapshot = Some("seed".into());
+        saved.continuous_task_id = Some("ct-1".into());
+        let mut saved_ws = workspace_with(lost);
+        saved_ws.id = "ws-saved".into();
+        saved_ws.worktree_path = Some(home.path().to_path_buf());
+        saved_ws.sessions.clear();
+        app.skipped_manifest_entries.insert(saved_ws.id.clone(), vec![saved]);
+        app.workspaces.push(prior_ws);
+        app.workspaces.push(saved_ws);
+        app.sessions_restored = true;
+        let summary = crate::client_session::parse_daemon_session_summary(&serde_json::json!({
+            "session_uid":"lost", "workspace_id":"ws-saved", "type":"codex", "continuous_task_id":"ct-1"
+        })).unwrap();
+        app.remote_session_lists.insert(host.clone(), vec![summary]);
+        app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
+        assert_eq!(app.pending_remote_reattach.len(), 1);
+        assert_eq!(app.pending_remote_reattach[0].ws_id, "ws-prior");
+        assert!(!app.unknown_session_preferences.contains(&(host.clone(), "lost".into())));
+        app.dispatch_deferred_remote_attaches();
+        let request = requests.try_recv().unwrap();
+        let (attached, _, _) = session_with_injected_exit("lost", host.clone(), false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: request.request_id, ws_id: request.ws_id, entry: request.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        let push = app.tui_sessions_to_push();
+        let preferences = push[&host].iter().find(|r| r.uid == "lost").unwrap().preferences.as_ref().unwrap();
+        assert_eq!(preferences.color.as_deref(), Some("orange"), "push must not replace saved color with default");
+        assert_eq!(preferences.seeded_from_snapshot.as_deref(), Some("seed"));
+        assert!(!app.skipped_manifest_entries.contains_key("ws-saved"), "retargeted saved copy must not survive as a duplicate");
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn conflicting_saved_copies_suppress_writes_until_user_edit() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, requests, results) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let host = manager_host();
+        let (old, _, _) = session_with_injected_exit("conflict", host.clone(), false);
+        let mut ws = workspace_with(old);
+        ws.worktree_path = Some(home.path().to_path_buf());
+        let mut one = ws.sessions.remove(0).to_manifest_entry();
+        one.color = Some("orange".into());
+        let mut two = one.clone(); two.color = Some("green".into());
+        app.skipped_manifest_entries.insert("saved-a".into(), vec![one]);
+        app.skipped_manifest_entries.insert("saved-b".into(), vec![two]);
+        app.workspaces.push(ws);
+        app.sessions_restored = true;
+        let preferences = cm_daemon::resume_identity::Preferences {
+            uid: "conflict".into(), color: Some("orange".into()), ..Default::default()
+        };
+        let diff = || cm_daemon::manifest::ManifestDiff::Added {
+            uid: "conflict".into(), entry: serde_json::json!({"workspace_id":"ws-remote",
+                "session_type":"codex", "viewer_preferences":preferences.clone()}),
+        };
+        app.apply_manifest_diff_from_host(host.clone(), diff());
+        app.dispatch_deferred_remote_attaches();
+        let request = requests.try_recv().unwrap();
+        let (attached, _, _) = session_with_injected_exit("conflict", host.clone(), false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: request.request_id, ws_id: request.ws_id, entry: request.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        assert!(app.unknown_session_preferences.contains(&(host.clone(), "conflict".into())));
+        assert!(app.tui_sessions_to_push()[&host][0].preferences.is_none());
+        app.apply_manifest_diff_from_host(host.clone(), diff());
+        assert!(app.tui_sessions_to_push()[&host][0].preferences.is_none(), "a poll must not pick a local conflict");
+        app.apply_submit_action(SubmitAction::SaveSessionSettings {
+            ws_index: 0, session_index: 0, name: "conflict".into(), idle_timeout: 0,
+            burst_threshold: 0, hidden: false, notify_on_idle: false, global_perms: false,
+            color: Some("blue".into()), member_section: None,
+        });
+        assert_eq!(app.tui_sessions_to_push()[&host][0].preferences.as_ref().unwrap().color.as_deref(), Some("blue"));
+        assert!(app.skipped_manifest_entries.is_empty(), "explicit edit replaces stale saved copies");
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
 
     #[test]
     fn partial_watch_adopts_visible_row_without_writing_unknown_preferences() {

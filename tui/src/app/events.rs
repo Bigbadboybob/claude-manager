@@ -2675,8 +2675,7 @@ impl App {
         value["session_uid"] = serde_json::json!(uid);
         value["type"] = serde_json::json!(session_type);
         let Some(summary) = crate::client_session::parse_daemon_session_summary(&value) else { return; };
-        let known = self.adoption_preferences_known(&summary, host);
-        let manifest_entry = self.manifest_entry_for_adoption(&summary, host, &ws_id);
+        let (manifest_entry, known) = self.manifest_entry_for_adoption(&summary, host);
         if self.attach_worker.is_some() {
             if self.attaching.contains_key(uid)
                 || self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid)
@@ -2785,7 +2784,7 @@ impl App {
         // terminal and repaints — same rationale as the respawn-path kick.
         ts.session.resize(cols, rows);
         self.workspaces[ws_idx].sessions.push(ts);
-        self.remove_skipped_entry(&ws_id, uid);
+        if known { self.remove_skipped_session(host, uid); }
         self.needs_redraw = true;
     }
 
