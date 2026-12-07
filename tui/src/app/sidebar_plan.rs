@@ -256,6 +256,29 @@ pub(super) fn plan_sidebar(
                 anchor.section = anchor.section.or_else(|| previous.section.clone());
             }
         }
+        // Placement can be unresolved even when co-tenants agree on a
+        // section. Preserve that agreement without choosing a display owner.
+        if anchor.section.is_none()
+            && anchor.parent.is_none()
+            && !previous.is_some_and(|a| a.explicit)
+        {
+            let choices: HashSet<_> = agents
+                .iter()
+                .filter_map(|s| actual_member(s))
+                .filter_map(|m| member_sections.get(&m.id))
+                .filter(|choice| {
+                    choice.is_empty()
+                        || sections.iter().any(|section| section.id == choice.as_str())
+                })
+                .collect();
+            if choices.len() == 1 {
+                anchor.section = choices
+                    .into_iter()
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .cloned();
+            }
+        }
         if let Some(choice) = workspace_sections.get(&ws.id) {
             if choice.is_empty() {
                 anchor.section = None;
@@ -1572,5 +1595,63 @@ mod tests {
         let plan = a.sidebar_plan();
         assert_eq!(plan.workspaces[&1].parent, None);
         assert_eq!(plan.workspaces[&1].team.as_deref(), Some("team"));
+    }
+
+    #[test]
+    fn shared_member_section_survives_unresolved_anchor_after_revive() {
+        let mut a = app(&["shared", "report"]);
+        session(&mut a, 0, "ep", "claude-code", None);
+        session(&mut a, 0, "steward", "claude-code", Some("ep"));
+        session(&mut a, 0, "compute", "claude-code", Some("ep"));
+        session(&mut a, 0, "lease", "claude-code", Some("compute"));
+        session(&mut a, 1, "report", "claude-code", Some("ep"));
+        let mut ep = member("ep", "EP", Some("mem-owner"), None, Some("ep"));
+        ep["assistants"] = json!([
+            {"daemon_id":"d1","session_uid":"compute","acting_as":"assistant"},
+            {"daemon_id":"d1","session_uid":"lease","acting_as":"assistant"}]);
+        accept(
+            &mut a,
+            vec![
+                ep,
+                member("steward", "Steward", Some("ep"), None, Some("steward")),
+                member("report", "Report", Some("ep"), None, Some("report")),
+            ],
+            vec![],
+        );
+        a.member_sections.insert("ep".into(), "SEJD".into());
+        a.member_sections.insert("steward".into(), "SEJD".into());
+        // An unresolved automatic anchor can survive restore; revived
+        // sessions retain their UIDs.
+        a.workspace_display_anchors.get_mut().insert(
+            "shared".into(),
+            Anchor {
+                host: "h1".into(),
+                ..Default::default()
+            },
+        );
+        for si in [1, 2, 3] {
+            a.workspaces[0].sessions[si].session.exited = true;
+        }
+        let while_down = a.sidebar_plan();
+        a.workspace_display_anchors.replace(while_down.anchors);
+        for si in [1, 2, 3] {
+            a.workspaces[0].sessions[si].session.exited = false;
+        }
+        let plan = a.sidebar_plan();
+        assert!(plan.unresolved.contains(&0));
+        assert_eq!(plan.anchors["shared"].session, None);
+        assert_eq!(plan.workspaces[&0].section.as_deref(), Some("SEJD"));
+        assert_eq!(plan.workspaces[&1].parent, Some(0));
+        assert_eq!(plan.workspaces[&1].section.as_deref(), Some("SEJD"));
+
+        // Distinct explicit choices, including an explicit loose choice,
+        // must not be resolved arbitrarily.
+        for choice in ["other", ""] {
+            a.member_sections.insert("steward".into(), choice.into());
+            assert_eq!(a.sidebar_plan().workspaces[&0].section, None);
+        }
+        a.member_sections.insert("steward".into(), "SEJD".into());
+        a.workspace_sections.insert("shared".into(), String::new());
+        assert_eq!(a.sidebar_plan().workspaces[&0].section, None);
     }
 }
