@@ -4,6 +4,7 @@ const {ownedProcesses,stopProcesses,removeScratch}=require('../../../scripts/ant
 const engine=process.env.CM_PLAIN_ENGINE||'claude-code', mode=process.env.CM_PLAIN_MODE||'queued';
 const fault=process.env.CM_PLAIN_FAULT||'';
 const crash=process.env.CM_PLAIN_CRASH==='1';
+const monitorFault=process.env.CM_PLAIN_MONITOR_FAULT==='1';
 const forceTest=process.env.CM_PLAIN_FORCE_TEST==='1';
 const forceInside=process.env.CM_PLAIN_FORCE_INSIDE==='1';
 const quietTest=process.env.CM_PLAIN_QUIET==='1';
@@ -17,6 +18,7 @@ const home=path.join(tmp,'home'), work=path.join(tmp,'work');fs.mkdirSync(path.j
 const sock=path.join(home,'.cm/daemon.sock'), token='fake-operator', records=path.join(ev,'fake-submissions.jsonl');
 const base={HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',TERM:'xterm-256color',XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR,TMPDIR:process.env.TMPDIR,CM_DAEMON_SOCKET:sock,CM_TUI_SOCKET:sock,CM_OPERATOR_TOKEN:token};
 if(quietTest)base.CM_FAKE_QUIET='1';
+if(monitorFault)base.CM_PLAIN_MONITOR_FAULT='1';
 if((mode==='mid'||forceTest)&&!forceInside) { base.LD_PRELOAD=process.env.CM_PLAIN_GATE_SO; base.CM_AGY_TEST_PTY_GATE=ev; if(fault) base.CM_PLAIN_FAULT=fault; if(forceTest)base.CM_PLAIN_FORCE_TEST='1'; }
 if(forceInside)base.CM_TEST_INPUT_GATE=ev;
 const preflightServer=slowPreflight?path.join(tmp,'slow-selftest.py'):path.join(root,'mcp_server/server.py');
@@ -51,7 +53,7 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
    console.log('PASS unreceipted late PTY job blocks normal freeze; force reports and crosses it');return;
  }
  let accepted;
- if(crash){
+ if(crash||monitorFault){
    const out=fs.openSync(path.join(ev,'sender.log'),'w');
    sender=spawn(process.env.CM_AGY_PYTHON,[path.join(root,'tests/fixtures/input-restart/sender-monitor.py'),'ts-fade-1',note,ev],{cwd:root,env:{...base,CM_TUI_SESSION_ID:'ts-fade-1',PYTHONPATH:root},stdio:['ignore',out,out],detached:true});fs.closeSync(out);
    accepted=await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-accepted.json'),'utf8')),'sender auto-monitor registration',30);
@@ -153,7 +155,7 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
      resolution={refused,resolved};
    }
    let monitor=null;
-   if(crash){monitor=earlyMonitor||await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'sender monitor uncertainty',90);assert.equal(monitor.result.input_delivery.id,accepted.delivery_id);assert.equal(monitor.result.input_delivery.status,'uncertain');assert.equal(monitor.event.id,'monitor:'+accepted.monitor.monitor_id);console.log('uncertain wake publication latency_ms='+(monitor.observed_at_ms-t2));}
+   if(crash||monitorFault){monitor=earlyMonitor||await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'sender monitor uncertainty',90);assert.equal(monitor.result.input_delivery.id,accepted.delivery_id);assert.equal(monitor.result.input_delivery.status,'uncertain');assert.equal(monitor.event.id,'monitor:'+accepted.monitor.monitor_id);if(monitorFault){assert.equal(monitor.event.status,'observed');assert.deepEqual(monitor.native_events,['monitor:'+accepted.monitor.monitor_id]);}console.log('uncertain wake publication latency_ms='+(monitor.observed_at_ms-t2));}
    fs.writeFileSync(path.join(ev,'fault-receipt.json'),JSON.stringify({...initial,fault,crash,chunks,submissions:lines,receipt,secondRestart,listing:row,resolution,monitor,startupInput},null,2));
    if(crash&&maxWakeMs)assert.ok(monitor.observed_at_ms-t2<=maxWakeMs,`wake publication took ${monitor.observed_at_ms-t2}ms (limit ${maxWakeMs}ms)`);
    console.log('OBSERVED '+(crash?'brain crash':fault)+': uncertain receipt retained; no replay observed');return;
