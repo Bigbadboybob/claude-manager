@@ -1197,6 +1197,22 @@ impl PlanningView {
             .and_then(|t| t.parent_task_id.clone())
     }
 
+    /// Whether the snapshot contains this task and every ancestor through
+    /// the root. A missing link or a cycle means absence cannot be proved.
+    pub(crate) fn task_chain_complete(&self, task_id: &str) -> bool {
+        let find = |id: &str| self.project_data.iter().flat_map(|pd| &pd.tasks).find(|t| t.id == id);
+        let mut current = task_id;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if !seen.insert(current) { return false; }
+            let Some(task) = find(current) else { return false; };
+            match task.parent_task_id.as_deref() {
+                Some(parent) => current = parent,
+                None => return true,
+            }
+        }
+    }
+
     /// The task's default model or effort for `engine` (its own, else its
     /// nearest ancestor's), with the task that set it.
     pub fn task_default(&self, task_id: &str, engine: &str, setting: cm_daemon::models::Setting) -> Option<(String, String)> {
@@ -4823,6 +4839,20 @@ mod tests {
             models: Default::default(),
             efforts: Default::default(),
         }
+    }
+
+    #[test]
+    fn task_chain_completeness_distinguishes_missing_ancestor_and_cycle() {
+        let mut view = PlanningView::new();
+        let mut pd = make_project("p", "");
+        pd.tasks = vec![make_task("child", "child", Some("parent"))];
+        view.project_data.push(pd);
+        assert!(!view.task_chain_complete("missing"));
+        assert!(!view.task_chain_complete("child"));
+        view.project_data[0].tasks.push(make_task("parent", "parent", None));
+        assert!(view.task_chain_complete("child"));
+        view.project_data[0].tasks[1].parent_task_id = Some("child".into());
+        assert!(!view.task_chain_complete("child"));
     }
 
     #[test]

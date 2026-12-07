@@ -660,11 +660,13 @@ impl App {
     /// A Model field (with its Effort) prefilled from the task's defaults.
     pub(crate) fn model_field_for_task(&self, session_type: &str, task_id: Option<&str>) -> super::model_field::ModelField {
         use cm_daemon::models::Setting;
-        super::model_field::ModelField::for_task(
-            session_type,
-            task_id.map(|t| self.task_defaults(t, Setting::Model)).unwrap_or_default(),
-            task_id.map(|t| self.task_defaults(t, Setting::Effort)).unwrap_or_default(),
-        )
+        match task_id {
+            None => super::model_field::ModelField::new(session_type),
+            Some(task) => super::model_field::ModelField::for_task(
+                session_type, self.task_defaults(task, Setting::Model),
+                self.task_defaults(task, Setting::Effort), self.planning.task_chain_complete(task),
+            ),
+        }
     }
 
     /// Slice 10c-e-3: opt-in daemon spawn branch.
@@ -3198,10 +3200,11 @@ impl App {
         // from the TUI aren't supported yet (doc/remote-session-execution.md);
         // guard with a clear message rather than mistag/misroute.
         let spawn_host = self.workspaces[ws_index].sessions.first().map(|session| session.host_id.clone()).unwrap_or_else(|| self.workspaces[ws_index].host_id.clone());
-        // Phase 3 (remote-session-execution): a remote-hosted workspace routes
-        // Explicit local resumes use the same authoritative identity resolver.
-        // Fresh local launches retain their existing setup and memory policy.
-        if spawn_host != crate::hosts::HostId::local() || resume_from.is_some() {
+        // Let the owning daemon resolve any inherited task setting, even for
+        // a local workspace: the viewer's task snapshot may be incomplete.
+        if spawn_host != crate::hosts::HostId::local() || resume_from.is_some()
+            || (task_id.is_some() && (model.is_none() || effort.is_none()))
+        {
             self.add_remote_session(
                 &spawn_host,
                 ws_index,
@@ -4210,7 +4213,8 @@ impl App {
             workspace_id: workspace_id_pre.clone(), start_branch: start_branch.map(str::to_owned),
             model: model.map(str::to_owned), effort: effort.map(str::to_owned),
         };
-        if active_host != cm_daemon::host_id::HostId::local() {
+        if active_host != cm_daemon::host_id::HostId::local() || model.is_none() || effort.is_none() {
+            // The daemon, including the local daemon, owns task inheritance.
             self.start_remote_plan_launch(spec);
             return;
         }

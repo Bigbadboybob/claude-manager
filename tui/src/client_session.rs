@@ -3196,10 +3196,12 @@ time.sleep(60)
         let (socket, working_dir, state, stop, handle) = start_test_daemon("ws-spawner");
         let parent = test_uid();
         let child = test_uid();
-        // The shell ignores its trailing arguments, which model the real
-        // Codex argv so the daemon's spawn gate still verifies them.
-        let argv = vec!["/bin/sh", "-c", "sleep 60", "--", "-m", "gpt-6.1-terra", "-c", "model_reasoning_effort=\"xhigh\""]
-            .into_iter().map(str::to_string).collect::<Vec<_>>();
+        // A stand-in executable named for the engine receives the real flags.
+        use std::os::unix::fs::PermissionsExt;
+        let fake = working_dir.join("codex");
+        std::fs::write(&fake, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let argv = vec![fake.to_string_lossy().into_owned(), "-m".into(), "gpt-6.1-terra".into(), "-c".into(), "model_reasoning_effort=\"xhigh\"".into()];
         let mut parent_config = bash_config(&socket, &working_dir, "op", &parent,
             "ws-spawner", "parent", &argv, 80, 24);
         parent_config.session_type = "codex";

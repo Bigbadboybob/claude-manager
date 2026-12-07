@@ -4400,7 +4400,8 @@ impl App {
                 use cm_daemon::models::Setting;
                 let models = parent.as_deref().map(|p| self.task_defaults(p, Setting::Model)).unwrap_or_default();
                 let efforts = parent.as_deref().map(|p| self.task_defaults(p, Setting::Effort)).unwrap_or_default();
-                self.form_model.set_task_defaults(engine.as_session_type(), models, efforts);
+                let complete = parent.as_deref().map(|p| self.planning.task_chain_complete(p));
+                self.form_model.set_task_defaults(engine.as_session_type(), models, efforts, complete);
             }
         }
         self.apply_input_outcome(outcome)
@@ -5964,13 +5965,13 @@ mod input_handler_tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        model.set_task_defaults("codex", [("codex".into(), "gpt-6-luna".into())].into(), [("codex".into(), "low".into())].into());
+        model.set_task_defaults("codex", [("codex".into(), "gpt-6-luna".into())].into(), [("codex".into(), "low".into())].into(), Some(true));
         parent = ReportsTo::Task(TaskChoice { task_id: "parent".into(), name: "Parent".into() });
         match submit(&mut model, &mut parent) {
             InputOutcome::Submit(SubmitAction::CreateReportingWorkspace { parent, model, effort, .. }) => {
                 assert_eq!(parent.task_id, "parent");
-                assert_eq!(model.as_deref(), Some("gpt-6-luna"));
-                assert_eq!(effort.as_deref(), Some("low"));
+                assert_eq!(model, None);
+                assert_eq!(effort, None);
             }
             other => panic!("unexpected {other:?}"),
         }
