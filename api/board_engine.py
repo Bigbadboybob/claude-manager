@@ -611,7 +611,8 @@ async def _escalation_target(conn, board: dict, orch: dict | None) -> dict | Non
             WHERE task_id = $1 AND COALESCE(engine, '') <> 'bash'
             ORDER BY reported_at DESC LIMIT 1""",
         anchor)
-    return dict(row) if row else None
+    from dispatch import member_consumers
+    return await member_consumers.inferred_orchestrator(conn, row)
 
 
 def _dedupe(board_id: str, kind: str, text: str, now: datetime) -> str:

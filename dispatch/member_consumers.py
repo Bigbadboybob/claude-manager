@@ -65,10 +65,12 @@ async def resolve_reopened(conn, tx):
     if not enabled() or not tx.dirty:
         return
     candidates = {it.id: it for n, it in tx.items.items()
-                  if n in tx.dirty and it.id and it.closed_at is None}
+                  if n in tx.dirty and it.id and it.closed_at is None
+                  and it.archived_at is None and it.link_archived_at is None}
     if not candidates:
         return
-    closed = await conn.fetch('SELECT id FROM items WHERE id=ANY($1::bigint[]) AND closed_at IS NOT NULL', list(candidates))
+    closed = await conn.fetch("""SELECT id FROM items WHERE id=ANY($1::bigint[])
+        AND (closed_at IS NOT NULL OR archived_at IS NOT NULL OR link_archived_at IS NOT NULL)""", list(candidates))
     for row in closed:
         it = candidates[row['id']]
         merged = {}

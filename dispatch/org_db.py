@@ -1108,6 +1108,7 @@ async def _create_member(conn, actor, *, handle, kind, title, manager_ref, team_
             member_id, session["pid"], session["daemon_id"], session["session_uid"],
             session["workspace_id"])
         from dispatch import member_consumers
+        await member_consumers.lock_member(conn, member_id)
         await member_consumers.capture_existing_main_locked(conn, member_id, session['pid'])
     if continuous:
         await conn.execute(
