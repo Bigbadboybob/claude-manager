@@ -91,16 +91,17 @@ impl ModelField {
             return;
         };
         let (text, origin) = match self.task_defaults.get(engine) {
+            _ if self.task_chain_complete == Some(false) => (String::new(), "task/host default"),
             Some(m) => (m.clone(), "task default"),
-            None if self.task_chain_complete == Some(false) => (String::new(), "task/host default"),
             None => (cm_daemon::models::default_model(engine).unwrap_or_default(), "engine default"),
         };
         // A task effort this engine can't take (codex `max`) isn't what
         // the spawn will use, so it isn't offered as the prefill.
         let task_effort = self.task_efforts.get(engine).filter(|e| cm_daemon::models::validate_effort(engine, e).is_ok());
         let (effort, effort_origin) = match task_effort {
+            _ if self.task_chain_complete == Some(false) => (String::new(), "task/host default"),
             Some(e) => (e.clone(), "task default"),
-            None if self.task_chain_complete == Some(false) || self.task_efforts.contains_key(engine) => (String::new(), "task/host default"),
+            None if self.task_efforts.contains_key(engine) => (String::new(), "task/host default"),
             None => (cm_daemon::models::default_effort(engine).unwrap_or_default(), "default"),
         };
         self.engine = engine.to_string();
@@ -174,18 +175,18 @@ impl ModelField {
         self.effort_origin = None;
     }
 
-    /// Edited choices and a proven engine default are explicit. Task and
-    /// unknown defaults are resolved by the host.
+    /// Send every concrete choice the form displays. Unknown defaults are
+    /// resolved by the host.
     pub(crate) fn effort_value(&self) -> Option<String> {
-        (self.takes_model() && !matches!(self.effort_origin, Some("source unknown" | "task default" | "task/host default")) && !self.effort.is_empty()).then(|| self.effort.clone())
+        (self.takes_model() && !matches!(self.effort_origin, Some("source unknown" | "task/host default")) && !self.effort.is_empty()).then(|| self.effort.clone())
     }
 
     /// The explicit model to send, validated. `Ok(None)` for bash and for
-    /// an unavailable source or inherited task default. Edited choices and
-    /// proven engine defaults are sent; an empty edited agent field is invalid.
+    /// an unavailable source or task default. Every concrete choice is sent;
+    /// an empty edited agent field is invalid.
     pub(crate) fn value(&self) -> Result<Option<String>, String> {
         let text = self.text.trim();
-        if !self.takes_model() || matches!(self.origin, Some("source unknown" | "task default" | "task/host default")) {
+        if !self.takes_model() || matches!(self.origin, Some("source unknown" | "task/host default")) {
             return Ok(None);
         }
         cm_daemon::models::validate_model(text)
@@ -424,15 +425,15 @@ mod tests {
     }
 
     #[test]
-    fn inherited_values_and_missing_recorded_values_defer_to_host() {
+    fn inherited_values_are_sent_and_missing_recorded_values_defer_to_host() {
         let models = [("codex".into(), "gpt-6-luna".into())].into();
         let efforts = [("codex".into(), "low".into())].into();
         let mut field = ModelField::new("codex");
         field.set_task_defaults("codex", models, efforts, Some(true));
         assert_eq!(field.text, "gpt-6-luna");
         assert_eq!(field.effort, "low");
-        assert_eq!(field.value(), Ok(None));
-        assert_eq!(field.effort_value(), None);
+        assert_eq!(field.value(), Ok(Some("gpt-6-luna".into())));
+        assert_eq!(field.effort_value(), Some("low".into()));
         let source = ModelField::recorded("codex", None, None);
         assert_eq!(source.value(), Ok(None));
         assert_eq!(source.effort_value(), None);
@@ -447,6 +448,11 @@ mod tests {
         assert_eq!(f.value(), Ok(None));
         assert_eq!(f.effort_value(), None);
         assert!(f.line("Model: ", true).spans.iter().any(|s| s.content.contains("task/host default")));
+        let partial = ModelField::for_task("codex", [("codex".into(), "gpt-6-luna".into())].into(), [("codex".into(), "low".into())].into(), false);
+        assert!(partial.text.is_empty());
+        assert!(partial.effort.is_empty());
+        assert_eq!(partial.value(), Ok(None));
+        assert_eq!(partial.effort_value(), None);
         for c in "gpt-6-luna".chars() { f.key(k(KeyCode::Char(c))); }
         f.key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
         assert_eq!(f.value(), Ok(Some("gpt-6-luna".into())));

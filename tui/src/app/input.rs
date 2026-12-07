@@ -5970,8 +5970,8 @@ mod input_handler_tests {
         match submit(&mut model, &mut parent) {
             InputOutcome::Submit(SubmitAction::CreateReportingWorkspace { parent, model, effort, .. }) => {
                 assert_eq!(parent.task_id, "parent");
-                assert_eq!(model, None);
-                assert_eq!(effort, None);
+                assert_eq!(model.as_deref(), Some("gpt-6-luna"));
+                assert_eq!(effort.as_deref(), Some("low"));
             }
             other => panic!("unexpected {other:?}"),
         }
