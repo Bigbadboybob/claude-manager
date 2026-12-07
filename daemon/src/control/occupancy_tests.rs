@@ -133,6 +133,24 @@ fn c1b_member_replay_after_two_compensations_preserves_request_and_uid() {
 }
 
 #[test]
+fn c1b_successful_member_replay_keeps_one_process_and_launch_metadata() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["60".into()])));
+        let params = c1b_params("completed-replay");
+        let first = mcp_start_session(&fixture.state, &params, Some("ts-caller")).unwrap();
+        let replay = mcp_start_session(&fixture.state, &params, Some("ts-caller")).unwrap();
+        assert_eq!(replay["session_uid"], first["session_uid"]);
+        assert_eq!(replay["launched"], true);
+        assert_eq!(replay["request_id"], "completed-replay");
+        assert_eq!(replay["member"]["occupancy_generation"], 2);
+        assert_eq!(replay["worktree_path"], first["worktree_path"]);
+        assert_eq!(fixture.central.lock().unwrap().claims.len(), 1);
+        assert_eq!(fixture.state.lock().unwrap().sessions.len(), 2);
+    });
+}
+
+#[test]
 fn c1b_cancel_between_preparation_and_spawn_never_starts_a_process() {
     with_temp_home(|| {
         let fixture = c1b_fixture();
@@ -222,6 +240,34 @@ fn c1b_commit_persist_failure_stops_the_real_process_before_compensation() {
         assert_eq!(c.claims.len(), 1);
         assert!(!c.releases.is_empty());
         assert!(c.live.is_none());
+    });
+}
+
+#[test]
+fn c1b_failed_holder_stop_retains_the_claim_even_after_deadline() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        let state = Arc::clone(&fixture.state);
+        c1b_hook("after_spawn", move || {
+            let mut s = state.lock().unwrap();
+            let session = s.sessions.values_mut().find(|s| s.uid != "ts-caller").unwrap();
+            let uid = session.uid.clone();
+            // Exercise the real holder-unavailable error path without a CM
+            // holder on the lease. The underlying test child is a real sleep.
+            session.holder_incarnation = Some(77);
+            s.occupancy_launches.get_mut(&uid).unwrap().deadline = crate::agent_state::unix_now() - 1.0;
+        });
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["60".into()])));
+        let error = mcp_start_session(&fixture.state, &c1b_params("failed-holder-stop"), Some("ts-caller")).unwrap_err();
+        assert!(error.1.contains("holder unavailable"), "{error:?}");
+        crate::occupancy::tick(&fixture.state);
+        assert!(fixture.central.lock().unwrap().live.is_some());
+        assert!(fixture.central.lock().unwrap().releases.is_empty());
+        let s = fixture.state.lock().unwrap();
+        assert_eq!(s.sessions.len(), 2);
+        let record = s.occupancy_launches.values().find(|r| r.kind == "member").unwrap();
+        assert_eq!(record.state, "running");
+        assert!(!record.release_pending);
     });
 }
 

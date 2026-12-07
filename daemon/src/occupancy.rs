@@ -293,8 +293,9 @@ impl ClaimGuard {
             claim, reason: reason.into(), admission: None, committed: false }
     }
 
-    pub(crate) fn member(state: &Arc<Mutex<DaemonState>>, admission: Admission,
+    pub(crate) fn member(state: &Arc<Mutex<DaemonState>>, mut admission: Admission,
                          claim: Value) -> Self {
+        admission.record.claim = Some(claim.clone());
         let uid = admission.record.uid.clone();
         let request_id = admission.record.request_id.clone();
         Self { state: Arc::clone(state), uid, request_id, claim,
@@ -321,17 +322,37 @@ impl ClaimGuard {
     /// Mark the claim committed after the process/batch has succeeded.  For a
     /// queued launch this also transitions the durable record to `running` and
     /// refuses to overwrite a concurrent cancellation.
-    pub(crate) fn commit(&mut self, result: Value) -> Result<bool> {
+    pub(crate) fn commit(&mut self, mut result: Value) -> Result<bool> {
         if self.committed { return Ok(true); }
         if let Some(admission) = &self.admission {
+            // Completion happens in the raw funnel, before MCP decoration.
+            // Keep the replay response useful without re-running the spawn.
+            result["launched"] = json!(true);
+            result["request_id"] = json!(self.request_id);
+            result["member"] = self.claim.clone();
+            result["worktree_path"] = json!(self.state.lock().unwrap_or_else(|p| p.into_inner())
+                .occupancy_launches.get(&self.uid).and_then(|r|r.worktree_path.clone()));
             match admission.finish_spawned(&self.state, result) {
                 Ok(true) => (),
                 Ok(false) => return Ok(false),
                 Err(error) => {
                     // If stopping the process failed, retain its central row.
                     // Releasing it would leave an executing, seatless main.
-                    if self.state.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(&self.uid) {
+                    let retained = {
+                        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        let live = s.sessions.contains_key(&self.uid);
+                        if live {
+                            if let Some(r) = s.occupancy_launches.get_mut(&self.uid) {
+                                r.state = "running".into();
+                                r.reason = "process could not be stopped after completion failure; central claim retained".into();
+                                r.release_pending = false;
+                            }
+                        }
+                        live
+                    };
+                    if retained {
                         self.committed = true;
+                        let _ = persist(&self.state);
                     }
                     return Err(error);
                 }
