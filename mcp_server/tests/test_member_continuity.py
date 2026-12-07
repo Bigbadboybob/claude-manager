@@ -129,7 +129,7 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
         from .test_member_consumers import OWNER
         await self.seed(authorities=False)
         changed = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1],
-            'set': {'job': 'running a declared job', 'eta': '1h'}})
+            'set': {'status': 'active', 'job': 'running a declared job', 'eta': '1h'}})
         self.assertEqual(changed.status_code, 200, changed.text)
         async with self.pool.acquire() as conn:
             await conn.execute("UPDATE item_holders SET role='reviewer' WHERE item_id=$1", self.iid)
@@ -213,9 +213,11 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first, second)
         async with self.pool.acquire() as conn:
             before = await conn.fetchval("SELECT count(*) FROM org_events WHERE type='handover_decided'")
+            item_events = await conn.fetchval('SELECT count(*) FROM item_events WHERE item_id=$1', self.iid)
         await asyncio.gather(*(self.decide(actor('mgr'), handover['entries'][0], member='mgr', key=f'retry-{i}') for i in range(2)))
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval("SELECT count(*) FROM org_events WHERE type='handover_decided'"), before)
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM item_events WHERE item_id=$1', self.iid), item_events)
 
     async def test_off_handover_with_loaded_projection_and_current_main_preserves_board_and_outbox_bytes(self):
         from dispatch import member_handover, org_db

@@ -348,9 +348,9 @@ async def _apply(conn, tx: BoardTx, *, mirror: bool = False) -> None:
         it = tx.items[n]
         # Keep the server's binding for surviving or resolved revived holds.
         # Client holder parsing discards reserved internal metadata.
-        prior_bindings = {r['pid']: r['main_member_id'] for r in await conn.fetch(
-            'SELECT pid,main_member_id FROM item_holders WHERE item_id=$1', it.id)}
-        previous_holders[n] = [{'pid': pid} for pid in prior_bindings]
+        prior_holders = await conn.fetch('SELECT pid,main_member_id,role FROM item_holders WHERE item_id=$1', it.id)
+        prior_bindings = {r['pid']: r['main_member_id'] for r in prior_holders}
+        previous_holders[n] = [dict(r) for r in prior_holders]
         await conn.execute("DELETE FROM item_holders WHERE item_id = $1", it.id)
         for h in it.holders:
             await conn.execute(

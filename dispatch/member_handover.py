@@ -138,8 +138,12 @@ async def assignments_locked(conn, tx, previous):
             continue
         old_pids = {h['pid'] for h in old}
         new_pids = {h['pid'] for h in it.holders}
-        added = [h for h in it.holders if h['pid'] not in old_pids]
-        if not added or not old_pids-new_pids:
+        roles = {h['pid']: h.get('role') for h in old}
+        added = [h for h in it.holders if h['pid'] not in old_pids
+                 or h.get('role') == 'owner' and roles.get(h['pid']) != 'owner']
+        transferred = (old_pids-new_pids) | {h['pid'] for h in old if h.get('role') == 'owner'
+            and not any(nh['pid'] == h['pid'] and nh.get('role') == 'owner' for nh in it.holders)}
+        if not added or not transferred:
             continue
         added.sort(key=lambda h: h.get('role') != 'owner')
         incoming = [row for h in added if (row := await conn.fetchrow(
@@ -160,7 +164,7 @@ async def assignments_locked(conn, tx, previous):
             await _route_push(conn, push, incoming[0], key)
         for target in incoming:
             await begin_locked(conn, tx.actor, target['member_id'], target,
-                source_pid=next(iter(sorted(old_pids-new_pids))), kind='reassignment', key=f"{key}:{target['id']}", item_id=it.id)
+                source_pid=next(iter(sorted(transferred))), kind='reassignment', key=f"{key}:{target['id']}", item_id=it.id)
 
 
 async def alert_targets(conn, board_id, target, *, item_id=None):
@@ -270,9 +274,9 @@ async def get_or_decide(pool, actor, ref, *, decision='get', entry_id=None, reas
                 WHERE id=$1""", entry_id, disposition, actor['pid'], reason)
             await org_db._event(conn, 'member', member_id, 'handover_decided', actor,
                 new={'handover_id': entry['handover_id'], 'entry_id': entry_id, 'disposition': disposition}, reason=reason)
-        await conn.execute("""UPDATE member_handovers h SET phase='ready',ready_at=now() WHERE id=$1
-            AND NOT EXISTS(SELECT 1 FROM member_handover_entries e WHERE e.handover_id=h.id AND e.disposition='pending')""", entry['handover_id'])
-        await sync_flags_locked(conn, entry['handover_id'])
+            await conn.execute("""UPDATE member_handovers h SET phase='ready',ready_at=now() WHERE id=$1 AND phase<>'ready'
+                AND NOT EXISTS(SELECT 1 FROM member_handover_entries e WHERE e.handover_id=h.id AND e.disposition='pending')""", entry['handover_id'])
+            await sync_flags_locked(conn, entry['handover_id'])
         response = {**await _view(conn, member_id, target_pid=actor['pid'] if target_only else None), 'decision_digest': digest}
         await org_db._store_request(conn, request_id, actor, 'handover', response)
         return response
