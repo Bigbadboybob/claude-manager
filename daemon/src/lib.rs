@@ -2056,3 +2056,41 @@ mod tests {
 }
 
 pub mod agent_memory;
+#[cfg(test)]
+mod review_147_readiness_regression {
+    use super::*;
+    use std::sync::{Arc, Mutex, atomic::Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn startup_input_is_rejected_and_fresh_post_startup_connection_is_dispatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let state = Arc::new(Mutex::new(state::DaemonState::new()));
+        let request = control::protocol::Request {
+            id: "readiness".into(),
+            caller: control::protocol::Caller::operator("test"),
+            method: "send_input".into(),
+            params: serde_json::json!({"session_uid":"ts-absent", "text":"hello"}),
+        };
+        let (stop, worker) = start_early_receipt_listener(&listener, &state).unwrap();
+        let mut early = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        early.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        control::wire::write_request(&mut early, &request).unwrap();
+        let response = control::wire::read_response(&mut early).unwrap().unwrap();
+        assert_eq!(response.error.unwrap().message, "daemon startup in progress; retry");
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let mut ready = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        ready.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let handler = std::thread::spawn(move || handle_connection(server, state));
+        control::wire::write_request(&mut ready, &request).unwrap();
+        let response = control::wire::read_response(&mut ready).unwrap().unwrap();
+        handler.join().unwrap();
+        assert!(!response.ok);
+        assert!(!response.error.unwrap().message.contains("daemon startup in progress"));
+    }
+}
