@@ -9,8 +9,9 @@ team writes are Owner-only in S2; a member's manager chain may also move it.
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic_core import to_json
 
 from api.auth import verify_token
 from api.items_models import Actor, AttributedActor
@@ -362,9 +363,10 @@ async def discovery(body: DiscoveryBody, request: Request):
     from dispatch import org_discovery
     fields = body.model_dump()
     actor = fields.pop("actor")
-    # candidates already returns JSON-native values. Avoid a second recursive
-    # jsonable_encoder walk over large commit-path lists before rendering.
-    return JSONResponse(await _call(org_discovery.candidates(_pool(request), actor, **fields)))
+    # candidates returns JSON-native values. Encode once with Pydantic's
+    # existing native encoder, without FastAPI's additional recursive walk.
+    return Response(to_json(await _call(org_discovery.candidates(_pool(request), actor, **fields))),
+                    media_type="application/json")
 
 
 @router.get("/changes")

@@ -10,6 +10,7 @@ import json
 import os
 import time
 import unittest
+from pydantic_core import to_json
 from collections import defaultdict
 from contextlib import asynccontextmanager
 
@@ -171,7 +172,7 @@ class DiscoveryScale(unittest.IsolatedAsyncioTestCase):
                     start = time.perf_counter()
                     result = await org_discovery.candidates(measured, base.OWNER, mode=mode, scope="org")
                     # Include JSON encoding in the budget, as on the HTTP path.
-                    encoded = json.dumps(result, default=str).encode()
+                    encoded = to_json(result)
                     samples.append(time.perf_counter()-start)
                     self.assertEqual(result["coverage"]["evidence_complete"], complete)
                     current = hashlib.sha256(encoded).hexdigest()
@@ -182,6 +183,10 @@ class DiscoveryScale(unittest.IsolatedAsyncioTestCase):
                 print(f"DISCOVERY_SCALE complete={complete} {mode} seconds={samples} p95={p95:.4f} bytes={len(encoded)} sha256={digest}", flush=True)
                 if not os.environ.get("S8_DISCOVERY_PROFILE"):
                     self.assertLess(p95, 1.5, f"{mode} exceeds discovery p95 budget")
+                # The native HTTP encoder must retain the previous wire bytes
+                # for the production-shaped, JSON-native response.
+                self.assertEqual(encoded, json.dumps(result, ensure_ascii=False, allow_nan=False,
+                    separators=(",", ":")).encode())
         if os.environ.get("S8_DISCOVERY_PROFILE"):
             for query, times in sorted(measured.timings.items(), key=lambda pair: sum(pair[1]), reverse=True)[:15]:
                 print(f"SQL seconds={sum(times):.4f} calls={len(times)} max={max(times):.4f} {query[:300]}", flush=True)
