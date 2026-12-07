@@ -1,0 +1,360 @@
+"""C2 consumers through real API/PG paths, with admission independently off."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault('CM_DB_DSN', 'postgres://stub')
+os.environ.setdefault('CM_API_TOKEN', 'stub')
+
+from dispatch import db, gate_db, items_db, member_consumers, occupancy, org_db, task_object_scope  # noqa: E402
+
+DSN = os.environ.get('CM_ITEMS_TEST_DSN')
+OWNER = {'pid': 'owner', 'name': 'Owner'}
+HEAD = 'a' * 40
+PROFILE = {'version': '1', 'steps': [{'name': 'test', 'kind': 'shell'}], 'waivable': ['test']}
+
+
+def actor(uid='subject', daemon='d1'):
+    return {'pid': f'agent:{daemon}:{uid}', 'daemon_id': daemon, 'session_uid': uid, 'name': uid}
+
+
+class Schema(unittest.TestCase):
+    def test_default_is_off_and_schema_is_rerunnable_without_data_updates(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(member_consumers.enabled())
+        text = (Path(__file__).parents[2] / 'sql/051_member_consumers.sql').read_text()
+        self.assertNotRegex(text, r'\bUPDATE\s+\w+\s+SET')
+        self.assertNotRegex(text, r'ADD COLUMN (?!IF NOT EXISTS)')
+
+
+@unittest.skipUnless(DSN, 'requires private PostgreSQL')
+class ConsumersDb(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import asyncpg
+        import httpx
+        from fastapi import FastAPI
+        from api.items import router as items_router
+        from api.org import router as org_router
+
+        env = mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'on'})
+        env.start()
+        self.addCleanup(env.stop)
+        self.pool = await asyncpg.create_pool(DSN, min_size=1, max_size=5, init=db._init_connection)
+        async with self.pool.acquire() as conn:
+            await conn.execute('DROP SCHEMA public CASCADE; CREATE SCHEMA public;')
+        await db.init_db(self.pool)
+        await db.init_db(self.pool)
+        app = FastAPI()
+        app.state.pool = self.pool
+        app.include_router(items_router)
+        app.include_router(org_router)
+        self.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
+                                      headers={'Authorization': f"Bearer {os.environ['CM_API_TOKEN']}"})
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO org_daemons(daemon_id,capabilities) VALUES('d1',ARRAY['occupancy_v1']),('d2',ARRAY['occupancy_v1'])")
+            for uid, manager in [('mgr', 'owner'), ('subject', 'mgr')]:
+                await conn.execute("INSERT INTO members(id,handle,kind,manager_member_id,occupancy_generation) VALUES($1,$2,'agent',$3,1)",
+                                   f'mem_{uid}', uid, f'mem_{manager}')
+                await conn.execute("INSERT INTO member_aliases(org_id,alias,member_id) VALUES('main',$1,$2)", uid, f'mem_{uid}')
+                await conn.execute("INSERT INTO incarnations(member_id,role,occupancy_generation,pid,daemon_id,session_uid) VALUES($1,'main',1,$2,'d1',$3)",
+                                   f'mem_{uid}', actor(uid)['pid'], uid)
+                await conn.execute("INSERT INTO org_session_facts(pid,daemon_id,session_uid,member_id,acting_as,assignment_authoritative) VALUES($1,'d1',$2,$3,'main',true)",
+                                   actor(uid)['pid'], uid, f'mem_{uid}')
+                await conn.execute("INSERT INTO session_states(pid,daemon_id,session_uid,engine,state,name) VALUES($1,'d1',$2,'codex','working',$2)", actor(uid)['pid'], uid)
+
+    async def asyncTearDown(self):
+        await self.http.aclose()
+        await self.pool.close()
+
+    async def seed(self, *, authorities=True, grant=False):
+        async with self.pool.acquire() as conn:
+            self.bid = await conn.fetchval("INSERT INTO boards(slug,name,holder_idle_enabled) VALUES('work','Work',true) RETURNING id")
+        r = await self.http.post('/boards/work/items', json={'actor': OWNER, 'items': [
+            {'title': 'Work', 'status': 'active', 'holders': [{**actor(), 'role': 'owner'}]}]})
+        self.assertEqual(r.status_code, 200, r.text)
+        async with self.pool.acquire() as conn:
+            self.iid = await conn.fetchval('SELECT id FROM items WHERE board_id=$1 AND number=1', self.bid)
+            self.push_id = await conn.fetchval("SELECT id FROM item_pushes WHERE board_id=$1 AND kind='assigned'", self.bid)
+        if authorities:
+            r = await self.http.patch('/boards/work', json={'actor': OWNER,
+                'orchestrator_pid': actor()['pid'], 'steward_pid': actor()['pid'],
+                'gate_editors': [actor()['pid']], 'waiver_grantors': [actor()['pid']]})
+            self.assertEqual(r.status_code, 200, r.text)
+        if grant:
+            r = await self.http.put('/boards/work/gate-profiles/check', json={'actor': OWNER,
+                'profile': PROFILE, 'default': True, 'reason': 'test profile'})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.grant = await self.issue_grant(actor())
+
+    async def session(self, uid='next', daemon='d2', state='working'):
+        who = actor(uid, daemon)
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO session_states(pid,daemon_id,session_uid,engine,state,name) VALUES($1,$2,$3,'codex',$4,$3) ON CONFLICT(pid) DO UPDATE SET state=$4,exited_at=NULL,reported_at=now()",
+                               who['pid'], daemon, uid, state)
+        return who
+
+    async def claim(self, uid='next', daemon='d2', member='subject', generation=1, key=None, **extra):
+        r = await self.http.post('/org/occupancy/claim', json={'actor': OWNER, 'member': member,
+            'daemon_id': daemon, 'session_uid': uid, 'workspace_id': 'ws', 'expected_generation': generation,
+            'replace': True, 'reason': 'replacement', 'request_id': key or f'claim:{member}:{daemon}:{uid}', **extra})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    async def issue_grant(self, who, **extra):
+        r = await self.http.post('/boards/work/items/1/grants', json={'actor': who, 'head': HEAD,
+            'step': 'test', 'kind': 'waiver', 'reason': 'dependency unavailable', 'risk': 'test deferred',
+            'message_id': f"message:{who['pid']}", 'message_check': {'found': True, 'sender': who['pid'],
+            'contains_head': True, 'contains_step': True, 'contains_kind': True}, **extra})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()['grant']
+
+    async def beat(self, daemon, sessions=(), acked=(), capabilities=('occupancy_v1',)):
+        r = await self.http.post(f'/hosts/{daemon}/heartbeat', json={
+            'sessions': list(sessions), 'exited': [], 'acked_push_ids': list(acked), 'capabilities': list(capabilities)})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    async def test_off_board_response_is_byte_identical_across_a_capable_replacement(self):
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            await self.seed(grant=True)
+            await self.session()
+            async with self.pool.acquire() as conn:
+                await conn.execute("INSERT INTO board_members(board_id,pid,session_uid,daemon_id,added_by) VALUES($1,'agent:d2:next','next','d2','owner')", self.bid)
+            now = items_db.utcnow()
+            with mock.patch.object(items_db, 'utcnow', return_value=now):
+                before = await self.http.get('/boards/work')
+                await self.claim()
+                after = await self.http.get('/boards/work')
+            self.assertEqual(before.status_code, 200, before.text)
+            self.assertEqual(before.content, after.content)
+            self.assertEqual(after.json()['items'][0]['holders'][0]['pid'], actor()['pid'])
+
+    async def test_off_push_routing_and_ack_keep_the_legacy_delivery(self):
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            await self.seed()
+            await self.session()
+            await self.claim()
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow('SELECT * FROM item_pushes WHERE id=$1', self.push_id)
+                self.assertEqual((row['pid'], row['superseded_by'], row['attempts']), (actor()['pid'], None, 0))
+            beat = await self.beat('d1', [actor() | {'state': 'working', 'engine': 'codex'}])
+            self.assertIn(self.push_id, [p['id'] for p in beat['pushes']])
+            await self.beat('d1', [actor() | {'state': 'working', 'engine': 'codex'}], [self.push_id])
+            async with self.pool.acquire() as conn:
+                self.assertIsNotNone(await conn.fetchval('SELECT delivered_at FROM item_pushes WHERE id=$1', self.push_id))
+
+    async def test_off_grant_and_editor_authority_remain_with_the_original_pid(self):
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            await self.seed(grant=True)
+            who = await self.session()
+            await self.claim()
+            r = await self.http.put('/boards/work/gate-profiles/check', json={'actor': who,
+                'profile': PROFILE, 'reason': 'successor edit'})
+            self.assertEqual(r.status_code, 403, r.text)
+            label = self.grant['id']
+            r = await self.http.patch(f'/boards/work/items/1/grants/{label}', json={'actor': who, 'revoke': True})
+            self.assertEqual(r.status_code, 403, r.text)
+            r = await self.http.patch(f'/boards/work/items/1/grants/{label}', json={'actor': actor(), 'revoke': True})
+            self.assertEqual(r.status_code, 200, r.text)
+
+    async def test_replacement_moves_holds_flags_capacity_scope_and_existing_launch_grant(self):
+        from api import board_engine
+        await self.seed(authorities=False)
+        who = await self.session()
+        async with self.pool.acquire() as conn:
+            task = await conn.fetchval("INSERT INTO tasks(repo_url,prompt,name) VALUES('r','brief','task') RETURNING id")
+            await conn.execute('UPDATE items SET task_id=$2 WHERE id=$1', self.iid, task)
+            await conn.execute("INSERT INTO launch_grants(task_id,pid,daemon_id,session_uid,item_id,granted_by) VALUES($1,$2,'d1','subject',$3,'owner')", task, actor()['pid'], self.iid)
+            await conn.execute("UPDATE session_states SET state='idle',state_since=now()-interval '2 hours',idle_since=now()-interval '2 hours' WHERE pid=$1", actor()['pid'])
+        await board_engine.tick_board(self.pool, str(self.bid))
+        before = (await self.http.get('/boards/work')).json()
+        self.assertIn('holder_idle', [f['kind'] for f in before['flags']])
+        await self.claim()
+        await board_engine.tick_board(self.pool, str(self.bid))
+        after = (await self.http.get('/boards/work')).json()
+        self.assertEqual(after['items'][0]['holders'][0]['pid'], who['pid'])
+        self.assertEqual(after['items'][0]['holders'][0]['state']['state'], 'working')
+        self.assertNotIn('holder_idle', [f['kind'] for f in after['flags']])
+        self.assertNotIn(who['pid'], [p['pid'] for p in after['free_capacity']])
+        snapshot = await task_object_scope.snapshot(self.pool)
+        self.assertEqual(snapshot['items'][0]['holders'][0]['pid'], who['pid'])
+        grants = await self.beat('d2', [who | {'state': 'working', 'engine': 'codex'}])
+        self.assertEqual([g['pid'] for g in grants['launch_grants']], [who['pid']])
+        touched = await self.http.post('/boards/work/items/touch', json={'actor': who, 'ns': [1]})
+        self.assertEqual(touched.status_code, 200, touched.text)
+        self.assertEqual(touched.json()['touched'], [1])
+        stale = await self.http.post('/boards/work/items/touch', json={'actor': actor(), 'ns': [1]})
+        self.assertEqual(stale.json()['skipped'][0]['reason'], 'not_holder')
+
+    async def test_assistant_delegation_does_not_turn_into_a_main_hold(self):
+        await self.seed()
+        helper = await self.session('helper', 'd1')
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO incarnations(member_id,role,occupancy_generation,pid,daemon_id,session_uid) VALUES('mem_subject','assistant',1,$1,'d1','helper')", helper['pid'])
+            await conn.execute("INSERT INTO item_holders(item_id,pid,daemon_id,session_uid,role,member_id) VALUES($1,$2,'d1','helper','reviewer','mem_subject')", self.iid, helper['pid'])
+        await self.session()
+        await self.claim()
+        holders = (await self.http.get('/boards/work')).json()['items'][0]['holders']
+        self.assertEqual({(h['pid'], h['role']) for h in holders}, {(actor('next', 'd2')['pid'], 'owner'), (helper['pid'], 'reviewer')})
+
+    async def check_push_replacement(self, daemon):
+        await self.seed()
+        who = await self.session('next', daemon)
+        original_text = (await self.beat('d1', [actor() | {'state': 'working', 'engine': 'codex'}]))['pushes'][0]['text']
+        await self.claim(daemon=daemon)
+        # This ack was queued by the old process before replacement.
+        await self.beat('d1', [actor() | {'state': 'working', 'engine': 'codex'}], [self.push_id])
+        beat = await self.beat(daemon, [who | {'state': 'working', 'engine': 'codex'}])
+        routed = [p for p in beat['pushes'] if p['text'] == original_text]
+        self.assertEqual(len(routed), 1)
+        self.assertNotEqual(routed[0]['id'], self.push_id)
+        self.assertEqual(routed[0]['pid'], who['pid'])
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT superseded_by FROM item_pushes WHERE id=$1', self.push_id), routed[0]['id'])
+            self.assertIsNone(await conn.fetchval('SELECT delivered_at FROM item_pushes WHERE id=$1', routed[0]['id']))
+
+    async def test_pending_push_moves_across_hosts_without_a_late_ack_consuming_it(self):
+        await self.check_push_replacement('d2')
+
+    async def test_pending_push_moves_on_same_host_without_a_late_ack_consuming_it(self):
+        await self.check_push_replacement('d1')
+
+    async def test_pending_grant_keeps_content_and_successor_can_issue_edit_and_revoke(self):
+        await self.seed(grant=True)
+        who = await self.session()
+        async with self.pool.acquire() as conn:
+            original = dict(await conn.fetchrow('SELECT * FROM item_grants WHERE item_id=$1', self.iid))
+        await self.claim()
+        async with self.pool.acquire() as conn:
+            board = await items_db._board_by_ref(conn, 'work')
+            grants = await gate_db._grants(conn, board, [self.iid], {self.iid: PROFILE})
+        self.assertEqual(grants[self.iid][0]['problems'], [])
+        self.assertEqual(grants[self.iid][0]['grantor_pid'], actor()['pid'])
+        r = await self.http.put('/boards/work/gate-profiles/check', json={'actor': who,
+            'profile': PROFILE, 'reason': 'successor edit'})
+        self.assertEqual(r.status_code, 200, r.text)
+        second = await self.issue_grant(who)
+        self.assertNotEqual(second['id'], self.grant['id'])
+        stale = await self.http.patch(f"/boards/work/items/1/grants/{self.grant['id']}", json={'actor': actor(), 'revoke': True})
+        self.assertEqual(stale.status_code, 403, stale.text)
+        r = await self.http.patch(f"/boards/work/items/1/grants/{self.grant['id']}", json={'actor': who, 'revoke': True})
+        self.assertEqual(r.status_code, 200, r.text)
+        async with self.pool.acquire() as conn:
+            current = dict(await conn.fetchrow('SELECT * FROM item_grants WHERE id=$1', original['id']))
+        self.assertIsNotNone(current.pop('revoked_at'))
+        original.pop('revoked_at')
+        self.assertEqual(current, original)
+
+    async def test_vacant_seat_keeps_pending_pushes_until_a_real_fill(self):
+        await self.seed()
+        r = await self.http.post('/org/occupancy/release', json={'actor': OWNER, 'daemon_id': 'd1',
+            'session_uid': 'subject', 'reason': 'spawn_failed', 'request_id': 'compensate'})
+        self.assertEqual(r.status_code, 200, r.text)
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE item_pushes SET attempts=100 WHERE id=$1", self.push_id)
+        pending = await self.beat('d1')
+        self.assertEqual(pending['pushes'], [])
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow('SELECT * FROM item_pushes WHERE id=$1', self.push_id)
+            self.assertIsNone(row['delivered_at'])
+            self.assertIsNone(row['dropped_reason'])
+            self.assertEqual(await conn.fetchval('SELECT pid FROM item_holders WHERE item_id=$1', self.iid), 'member:mem_subject')
+        await self.session()
+        await self.claim()
+        beat = await self.beat('d2', [actor('next', 'd2') | {'state': 'working', 'engine': 'codex'}])
+        self.assertEqual(len(beat['pushes']), 1)
+        self.assertEqual(beat['pushes'][0]['attempts'], 1)
+
+    async def test_same_uid_revive_after_24_hour_vacancy_preserves_hold_and_incarnation(self):
+        await self.seed()
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM incarnations WHERE pid=$1 AND ended_at IS NULL", actor()['pid'])
+            await conn.execute("UPDATE members SET status='vacant' WHERE id='mem_subject'")
+            await conn.execute("UPDATE session_states SET state='exited',exited_at=now()-interval '25 hours' WHERE pid=$1", actor()['pid'])
+        await self.session('subject', 'd1')
+        revived = await self.http.post('/org/occupancy/observe', json={'daemon_id': 'd1', 'sessions': [
+            {'session_uid': 'subject', 'engine': 'codex', 'reviving': True}]})
+        self.assertEqual(revived.status_code, 200, revived.text)
+        self.assertEqual(revived.json()['occupancies']['subject']['occupancy_id'], row['id'])
+        self.assertEqual(revived.json()['occupancies']['subject']['occupancy_generation'], 1)
+        self.assertEqual((await self.http.get('/boards/work')).json()['items'][0]['holders'][0]['pid'], actor()['pid'])
+
+    async def test_persistent_and_fresh_continuous_fires_preserve_the_members_work(self):
+        await self.seed()
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE members SET kind='continuous' WHERE id='mem_subject'")
+            await conn.execute("INSERT INTO continuous_members(daemon_id,continuous_id,member_id) VALUES('d1','loop','mem_subject')")
+            row = await conn.fetchrow("SELECT * FROM incarnations WHERE pid=$1 AND ended_at IS NULL", actor()['pid'])
+        persistent = await occupancy.claim_continuous(self.pool, OWNER, daemon_id='d1', continuous_id='loop',
+            session_uid='subject', workspace_id='ws', request_id='persistent-fire', reason='Persistent')
+        self.assertEqual(persistent['occupancy_id'], row['id'])
+        await self.session('fresh', 'd1')
+        fresh = await occupancy.claim_continuous(self.pool, OWNER, daemon_id='d1', continuous_id='loop',
+            session_uid='fresh', workspace_id='ws', request_id='fresh-fire', reason='Fresh')
+        self.assertEqual(fresh['occupancy_generation'], 2)
+        self.assertEqual((await self.http.get('/boards/work')).json()['items'][0]['holders'][0]['pid'], actor('fresh')['pid'])
+        self.assertEqual(await occupancy.claim_continuous(self.pool, OWNER, daemon_id='d1', continuous_id='loop',
+            session_uid='retry', workspace_id='ws', request_id='fresh-fire', reason='Fresh'), fresh)
+
+    async def test_manager_after_brain_restart_retains_authority_over_reports(self):
+        await self.seed()
+        who = await self.session('manager-next', 'd2')
+        await self.claim('manager-next', 'd2', 'mgr')
+        # A brain restart replays the same UID through observation, not a new
+        # employee or main. The report is still live throughout.
+        r = await self.http.post('/org/occupancy/observe', json={'daemon_id': 'd2', 'sessions': [
+            {'session_uid': 'manager-next', 'engine': 'codex', 'reviving': True}]})
+        self.assertEqual(r.status_code, 200, r.text)
+        result = await org_db.authority(self.pool, who, 'subject', session=actor()['pid'])
+        self.assertTrue(result['allowed'])
+        self.assertEqual(result['acting_member'], 'mem_mgr')
+
+    async def test_old_daemon_is_unchanged_off_and_refused_before_mutation_on(self):
+        await self.seed()
+        before = (await self.http.get('/boards/work')).content
+        r = await self.http.post('/hosts/old/heartbeat', json={'sessions': [], 'capabilities': []})
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual((await self.http.get('/boards/work')).content, before)
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            r = await self.http.post('/hosts/old/heartbeat', json={'sessions': []})
+            self.assertEqual(r.status_code, 200, r.text)
+        await self.session()
+        r = await self.http.post('/org/occupancy/claim', json={'actor': OWNER, 'member': 'subject',
+            'daemon_id': 'd2', 'session_uid': 'next', 'workspace_id': 'ws', 'expected_generation': 1,
+            'replace': True, 'reason': 'replacement', 'request_id': 'incompatible'})
+        self.assertEqual(r.status_code, 409, r.text)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT pid FROM incarnations WHERE member_id='mem_subject' AND role='main' AND ended_at IS NULL"), actor()['pid'])
+
+    async def test_rebind_is_the_same_replacement_path_and_can_fill_a_vacancy(self):
+        await self.seed()
+        who = await self.session()
+        r = await self.http.post('/org/members/subject/rebind_main', json={'actor': OWNER,
+            'pid': who['pid'], 'reason': 'replace main', 'request_id': 'rebind'})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()['holds']['handed_back'][0]['to'], who['pid'])
+        await self.http.post('/org/occupancy/release', json={'actor': OWNER, 'daemon_id': 'd2',
+            'session_uid': 'next', 'reason': 'spawn_failed', 'request_id': 'release-next'})
+        revived = await self.session('revived', 'd1')
+        r = await self.http.post('/org/members/subject/rebind_main', json={'actor': OWNER,
+            'pid': revived['pid'], 'reason': 'fill vacancy', 'request_id': 'fill-vacancy'})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(r.json()['old_main'])
+        self.assertEqual((await self.http.get('/boards/work')).json()['items'][0]['holders'][0]['pid'], revived['pid'])
+
+    async def test_failed_consumer_update_rolls_back_the_whole_replacement(self):
+        await self.seed()
+        await self.session()
+        with mock.patch.object(member_consumers, '_retarget_pushes', side_effect=RuntimeError('storage failure')):
+            with self.assertRaisesRegex(RuntimeError, 'storage failure'):
+                await self.claim()
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT occupancy_generation FROM members WHERE id='mem_subject'"), 1)
+            self.assertEqual(await conn.fetchval('SELECT pid FROM item_holders WHERE item_id=$1', self.iid), actor()['pid'])
+            self.assertIsNone(await conn.fetchval('SELECT superseded_by FROM item_pushes WHERE id=$1', self.push_id))

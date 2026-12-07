@@ -579,7 +579,11 @@ async def update_grant(pool, ref: str, actor: dict, n: int, label: str, *,
                 raise ItemsError(404, "not_found", f"no grant {label} on #{n}")
             if revoke:
                 inherited = await member_consumers.actor_is_main(conn, actor['pid'], grant['grantor_member_id'])
-                if actor["pid"] not in (grant["grantor_pid"], OWNER_PID) and not inherited:
+                if member_consumers.enabled() and grant['grantor_member_id']:
+                    allowed = actor['pid'] == OWNER_PID or inherited
+                else:
+                    allowed = actor['pid'] in (grant['grantor_pid'], OWNER_PID)
+                if not allowed:
                     raise ItemsError(403, "forbidden", "only the grantor or Owner revokes a grant")
                 if grant["revoked_at"] is None:
                     await conn.execute("UPDATE item_grants SET revoked_at = $2 WHERE id = $1",
