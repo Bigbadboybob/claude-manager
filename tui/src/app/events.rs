@@ -2419,6 +2419,15 @@ impl App {
         self.apply_org_from_diff(&uid, &entry);
         self.apply_engine_from_diff(&uid, &entry);
         self.apply_transcript_from_diff(&host, &uid, &entry);
+        let mut preference_entry = entry.clone();
+        if preference_entry.is_object() {
+            preference_entry["session_uid"] = serde_json::json!(uid.clone());
+            if let Some(summary) = crate::client_session::parse_daemon_session_summary(&preference_entry) {
+                if let Some(prefs) = &summary.viewer_preferences {
+                    self.converge_unknown_preferences(&host, &uid, prefs);
+                }
+            }
+        }
         // Option B (criterion #4): adopt daemon-launched WORKFLOW
         // PARTICIPANTS into the sidebar from broadcasts. The helper is
         // deliberately scoped to entries carrying `workflow_run_id` —
@@ -2666,7 +2675,7 @@ impl App {
         value["session_uid"] = serde_json::json!(uid);
         value["type"] = serde_json::json!(session_type);
         let Some(summary) = crate::client_session::parse_daemon_session_summary(&value) else { return; };
-        if !self.adoption_preferences_known(&summary, host) { return; }
+        let known = self.adoption_preferences_known(&summary, host);
         let manifest_entry = self.manifest_entry_for_adoption(&summary, host, &ws_id);
         if self.attach_worker.is_some() {
             if self.attaching.contains_key(uid)
@@ -2674,6 +2683,7 @@ impl App {
             {
                 return;
             }
+            self.note_adoption_preferences(&summary, host, known);
             self.pending_remote_reattach.push(PendingRemoteReattach::new(ws_id, manifest_entry));
             self.needs_redraw = true;
             return;
@@ -2758,6 +2768,7 @@ impl App {
             session,
             None,
         );
+        self.note_adoption_preferences(&summary, host, known);
         ts.workflow_run_id = run_id;
         ts.workflow_role = role;
         ts.task_id = task_id;
@@ -7004,6 +7015,7 @@ pub(super) mod pending_workflow_events_tests {
         let mut workspaces = HashMap::new();
         workspaces.insert(mw.id.clone(), mw);
         let manifest = Manifest {
+            unknown_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -7244,6 +7256,7 @@ pub(super) mod pending_workflow_events_tests {
         let mut workspaces = HashMap::new();
         workspaces.insert("ws-r".to_string(), mw);
         let manifest = Manifest {
+            unknown_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -7481,6 +7494,7 @@ pub(super) mod pending_workflow_events_tests {
         let mut workspaces = HashMap::new();
         workspaces.insert("ws-r".to_string(), mw);
         let manifest = Manifest {
+            unknown_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -7651,6 +7665,7 @@ pub(super) mod pending_workflow_events_tests {
         let mut workspaces = HashMap::new();
         workspaces.insert("ws-g".to_string(), mw);
         let manifest = Manifest {
+            unknown_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -7811,6 +7826,7 @@ pub(super) mod pending_workflow_events_tests {
         let mut workspaces = HashMap::new();
         workspaces.insert("ws-ssh".to_string(), mw);
         let manifest = Manifest {
+            unknown_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),

@@ -4696,6 +4696,9 @@ impl App {
                         ts.hidden = hidden;
                         ts.notify_on_idle = notify_on_idle;
                         ts.color = color;
+                        // An explicit A-e save is the operator's decision,
+                        // even when the daemon could not report preferences.
+                        self.unknown_session_preferences.remove(&(ts.host_id.clone(), ts.uid.clone()));
                         let local_changed = ts.global_perms != global_perms;
                         perms_push = Some((ts.uid.clone(), global_perms, local_changed));
                     }

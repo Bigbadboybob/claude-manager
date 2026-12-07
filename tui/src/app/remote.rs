@@ -388,7 +388,7 @@ impl App {
             return;
         }
         let mut changed = false;
-        for result in results {
+        for mut result in results {
             // Closing/reopening a pane can leave an old worker finishing after
             // a NEW request for the same UID. Never remove or bind that request.
             if !self
@@ -399,6 +399,12 @@ impl App {
                 continue;
             }
             let queued = self.attaching.remove(&result.entry.uid);
+            // Preferences may have arrived while the worker was attaching.
+            // Keep its cleaned workflow tags, but bind the current preferences.
+            if let Some(queued) = &queued {
+                cm_daemon::resume_identity::Preferences::from_entry(&queued.entry)
+                    .apply(&mut result.entry);
+            }
             if !self
                 .workspaces
                 .iter()
@@ -1750,6 +1756,7 @@ mod remote_reconnect_tests {
         app.host_pool = std::sync::Arc::new(
             crate::host_pool::HostPool::from_config(&hosts).expect("pool"),
         );
+        app.hosts = hosts;
         app
     }
 
@@ -1930,7 +1937,7 @@ mod remote_reconnect_tests {
     }
 
     #[test]
-    fn partial_watch_waits_for_known_color_before_adopting() {
+    fn partial_watch_adopts_visible_row_without_writing_unknown_preferences() {
         let _guard = crate::test_support::home_lock();
         let home = tempfile::tempdir().unwrap();
         let old_home = std::env::var_os("HOME");
@@ -1952,7 +1959,33 @@ mod remote_reconnect_tests {
             cm_daemon::manifest::ManifestDiff::Added { uid: "accented".into(), entry: event.clone() },
             cm_daemon::manifest::ManifestDiff::Updated { uid: "accented".into(), entry: event.clone() },
         ] { app.apply_manifest_diff_from_host(host.clone(), diff); }
-        assert!(app.pending_remote_reattach.is_empty(), "partial watch data must not create an uncolored row");
+        assert_eq!(app.pending_remote_reattach.len(), 1);
+        assert!(app.unknown_session_preferences.contains(&(host.clone(), "accented".into())));
+        app.dispatch_deferred_remote_attaches();
+        let request = requests.try_recv().unwrap();
+        let (attached, _, _) = session_with_injected_exit("accented", host.clone(), false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: request.request_id, ws_id: request.ws_id, entry: request.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        assert_eq!(app.workspaces[0].sessions.len(), 1, "unknown preferences must not hide the row");
+        assert_eq!(app.workspaces[0].sessions[0].color, None);
+        let push = app.tui_sessions_to_push();
+        let row = push[&host].iter().find(|r| r.uid == "accented").unwrap();
+        assert!(row.preferences.is_none(), "unknown defaults must not be sent to the daemon");
+
+        // A restart must not make the stored defaults appear authoritative.
+        let manifest = app.session_manifest_snapshot();
+        assert!(manifest.unknown_session_preferences.contains(&(host.as_str().into(), "accented".into())));
+        std::fs::create_dir_all(home.path().join(".cm")).unwrap();
+        std::fs::write(home.path().join(".cm/tui-sessions.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let mut restarted = app_with_manager_host(&home.path().join("daemon.sock"));
+        assert!(restarted.unknown_session_preferences.contains(&(host.clone(), "accented".into())));
+        let (restored, _, _) = session_with_injected_exit("accented", host.clone(), false);
+        restarted.workspaces.push(workspace_with(restored));
+        assert!(restarted.tui_sessions_to_push()[&host][0].preferences.is_none(),
+            "a viewer restart must not write persisted defaults");
 
         let parse = |color: Option<&str>| {
             let mut row = serde_json::json!({"session_uid": "accented", "workspace_id": "ws-remote",
@@ -1968,30 +2001,39 @@ mod remote_reconnect_tests {
         };
         app.remote_session_lists.insert(host.clone(), vec![parse(None)]);
         app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
-        assert!(app.pending_remote_reattach.is_empty(), "an older daemon's unknown color cannot be pushed as a clear");
-        assert!(app.workspaces[0].sessions.is_empty());
+        assert!(app.pending_remote_reattach.is_empty(), "already attached, no duplicate");
+        assert!(app.tui_sessions_to_push()[&host][0].preferences.is_none());
+
+        let poll_only = crate::client_session::parse_daemon_session_summary(&serde_json::json!({
+            "session_uid":"poll-only", "workspace_id":"ws-remote", "task_id":"task-2", "type":"codex"
+        })).unwrap();
+        app.remote_session_lists.insert(host.clone(), vec![poll_only]);
+        app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
+        app.dispatch_deferred_remote_attaches();
+        let request = requests.try_recv().unwrap();
+        let (attached, _, _) = session_with_injected_exit("poll-only", host.clone(), false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: request.request_id, ws_id: request.ws_id, entry: request.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        assert!(app.workspaces[0].sessions.iter().any(|s| s.uid == "poll-only"));
+        assert!(app.tui_sessions_to_push()[&host].iter().find(|r| r.uid == "poll-only").unwrap().preferences.is_none());
 
         let partial = serde_json::json!({"session_uid":"accented", "task_id":"task-1", "workspace_id":"ws-remote",
             "viewer_preferences":{"uid":"accented", "hidden":false, "idle_timeout_secs":0,
                 "burst_threshold":0, "notify_on_idle":false, "color":"orange"}});
         app.remote_session_lists.insert(host.clone(), vec![crate::client_session::parse_daemon_session_summary(&partial).unwrap()]);
         app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
-        assert!(app.pending_remote_reattach.is_empty(), "a missing seed remains unknown");
+        assert!(app.tui_sessions_to_push()[&host][0].preferences.is_none(), "a missing seed remains unknown");
 
         app.remote_session_lists.insert(host.clone(), vec![parse(Some("orange"))]);
         app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
-        app.dispatch_deferred_remote_attaches();
-        let request = requests.try_recv().unwrap();
-        assert_eq!(request.entry.color.as_deref(), Some("orange"));
-        let (attached, _, _) = session_with_injected_exit("accented", host, false);
-        results.send(crate::attach_worker::AttachResult {
-            request_id: request.request_id, ws_id: request.ws_id, entry: request.entry,
-            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
-        }).unwrap();
-        app.drain_attach_results();
+        assert!(!app.unknown_session_preferences.contains(&(host.clone(), "accented".into())));
         assert_eq!(app.workspaces[0].sessions[0].to_manifest_entry().color.as_deref(), Some("orange"));
         assert!(app.workspaces[0].sessions[0].hidden);
         assert_eq!(app.workspaces[0].sessions[0].seeded_from_snapshot.as_deref(), Some("seed-daemon"));
+        assert_eq!(app.tui_sessions_to_push()[&host][0].preferences.as_ref().unwrap().color.as_deref(), Some("orange"));
 
         // A complete new-daemon Added may attach immediately, with all of its
         // saved preferences rather than defaults that a later push could save.
@@ -2033,6 +2075,84 @@ mod remote_reconnect_tests {
                 "viewer_preferences":cm_daemon::resume_identity::Preferences { uid:"early".into(), ..Default::default() }}),
         });
         assert!(app.pending_remote_reattach.is_empty(), "restore the local manifest before adopting watch events");
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    #[test]
+    fn unknown_preferences_reconcile_in_flight_and_user_edit_wins() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, requests, results) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let host = manager_host();
+        let (old, _, _) = session_with_injected_exit("other", host.clone(), false);
+        let mut ws = workspace_with(old);
+        ws.sessions.clear();
+        ws.worktree_path = Some(home.path().to_path_buf());
+        app.workspaces.push(ws);
+        app.sessions_restored = true;
+        let diff = |uid: &str, prefs: Option<cm_daemon::resume_identity::Preferences>| {
+            let mut entry = serde_json::json!({"workspace_id":"ws-remote", "session_type":"codex", "label":uid});
+            if let Some(prefs) = prefs { entry["viewer_preferences"] = serde_json::to_value(prefs).unwrap(); }
+            cm_daemon::manifest::ManifestDiff::Updated { uid: uid.into(), entry }
+        };
+        let daemon_prefs = |uid: &str| cm_daemon::resume_identity::Preferences {
+            uid: uid.into(), color: Some("orange".into()), seeded_from_snapshot: Some("seed".into()),
+            ..Default::default()
+        };
+
+        app.apply_manifest_diff_from_host(host.clone(), diff("inflight", None));
+        app.dispatch_deferred_remote_attaches();
+        let req = requests.try_recv().unwrap();
+        app.apply_manifest_diff_from_host(host.clone(), diff("inflight", Some(daemon_prefs("inflight"))));
+        let (attached, _, _) = session_with_injected_exit("inflight", host.clone(), false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: req.request_id, ws_id: req.ws_id, entry: req.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        assert_eq!(app.workspaces[0].sessions[0].color.as_deref(), Some("orange"));
+        assert_eq!(app.workspaces[0].sessions[0].seeded_from_snapshot.as_deref(), Some("seed"));
+
+        app.apply_manifest_diff_from_host(host.clone(), diff("edited", None));
+        app.dispatch_deferred_remote_attaches();
+        let req = requests.try_recv().unwrap();
+        let (attached, _, _) = session_with_injected_exit("edited", host.clone(), false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: req.request_id, ws_id: req.ws_id, entry: req.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        assert!(app.tui_sessions_to_push()[&host].iter().find(|r| r.uid == "edited").unwrap().preferences.is_none());
+        app.apply_submit_action(SubmitAction::SaveSessionSettings {
+            ws_index: 0, session_index: 1, name: "edited".into(), idle_timeout: 0,
+            burst_threshold: 0, hidden: false, notify_on_idle: false, global_perms: false,
+            color: Some("blue".into()), member_section: None,
+        });
+        assert!(!app.unknown_session_preferences.contains(&(host.clone(), "edited".into())));
+        assert_eq!(app.tui_sessions_to_push()[&host].iter().find(|r| r.uid == "edited").unwrap()
+            .preferences.as_ref().unwrap().color.as_deref(), Some("blue"));
+        app.apply_manifest_diff_from_host(host.clone(), diff("edited", Some(daemon_prefs("edited"))));
+        assert_eq!(app.workspaces[0].sessions[1].color.as_deref(), Some("blue"), "explicit edit wins");
+
+        app.apply_manifest_diff_from_host(host.clone(), diff("closed", None));
+        app.dispatch_deferred_remote_attaches();
+        let req = requests.try_recv().unwrap();
+        let (attached, _, _) = session_with_injected_exit("closed", host.clone(), false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: req.request_id, ws_id: req.ws_id, entry: req.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        app.tombstone_and_remove(0, |s| s.uid == "closed");
+        assert!(app.tui_sessions_to_push()[&host].iter().find(|r| r.uid == "closed").unwrap()
+            .preferences.is_none(), "closing an unknown row must not push its defaults");
         match old_home {
             Some(h) => std::env::set_var("HOME", h),
             None => std::env::remove_var("HOME"),

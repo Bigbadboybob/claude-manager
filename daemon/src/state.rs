@@ -1299,6 +1299,7 @@ impl DaemonState {
             });
         }
         Manifest {
+            unknown_session_preferences: Vec::new(),
             messaging_names: self.messaging_names.clone(),
             workspaces,
             bindings: self.bindings.clone(),

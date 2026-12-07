@@ -101,7 +101,7 @@ impl App {
         true
     }
 
-    fn session_manifest_snapshot(&self) -> Manifest {
+    pub(super) fn session_manifest_snapshot(&self) -> Manifest {
         let mut workspaces: HashMap<String, ManifestWorkspace> = HashMap::new();
         for ws in &self.workspaces {
             if ws.standby_launch().is_some(){continue;}
@@ -165,6 +165,12 @@ impl App {
             SidebarView::Team => "team",
         };
         let manifest = Manifest {
+            unknown_session_preferences: {
+                let mut entries: Vec<_> = self.unknown_session_preferences.iter()
+                    .map(|(host, uid)| (host.as_str().to_string(), uid.clone())).collect();
+                entries.sort();
+                entries
+            },
             messaging_names: self.messaging_manifest_names(),
             workspaces,
             bindings,
@@ -823,6 +829,11 @@ impl App {
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
         for (host, summaries) in drained {
+            for summary in &summaries {
+                if let Some(prefs) = &summary.viewer_preferences {
+                    self.converge_unknown_preferences(&host, &summary.session_uid, prefs);
+                }
+            }
             self.remote_session_lists.insert(host, summaries);
         }
         // Drain the dispatch-pending pollers likewise (cheap, non-blocking).
@@ -953,6 +964,11 @@ impl App {
                 &socket,
                 crate::daemon_launch::operator_token(),
             ) {
+                for summary in &summaries {
+                    if let Some(prefs) = &summary.viewer_preferences {
+                        self.converge_unknown_preferences(&local, &summary.session_uid, prefs);
+                    }
+                }
                 // Self-healing size reconcile (local only): re-assert this
                 // terminal's pane size on any LOCAL session whose daemon PTY
                 // drifted. Closes the "skinny session" gap that the best-effort
@@ -1001,7 +1017,7 @@ impl App {
                 let adoptees = Self::select_daemon_adoptees(summaries, &tracked, &settled);
                 drop(tracked);
                 for s in adoptees {
-                    if !self.adoption_preferences_known(&s, &local) { continue; }
+                    let known = self.adoption_preferences_known(&s, &local);
                     let (target_ws_id, worktree) = self
                         .resolve_adopt_workspace(&s, &cm_daemon::host_id::HostId::local());
                     // Attach to the existing daemon session (uid-only; the
@@ -1027,6 +1043,7 @@ impl App {
                         Err(_) => continue,
                     };
                     let saved = self.manifest_entry_for_adoption(&s, &local, &target_ws_id);
+                    self.note_adoption_preferences(&s, &local, known);
                     let mut ts = self.build_adopted_terminal_session(&s, session, &local);
                     ts.color = saved.color;
                     ts.hidden = saved.hidden;
@@ -1108,12 +1125,16 @@ impl App {
         );
         for (host, summaries) in remote {
             for s in summaries {
+                if let Some(prefs) = &s.viewer_preferences {
+                    self.converge_unknown_preferences(&host, &s.session_uid, prefs);
+                }
                 if !Self::is_remote_adoptee(&s, &tracked, &pending, &attaching, &settled) {
                     continue;
                 }
-                if !self.adoption_preferences_known(&s, &host) { continue; }
+                let known = self.adoption_preferences_known(&s, &host);
                 let (target_ws_id, _worktree) = self.resolve_adopt_workspace(&s, &host);
                 let entry = self.manifest_entry_for_adoption(&s, &host, &target_ws_id);
+                self.note_adoption_preferences(&s, &host, known);
                 self.pending_remote_reattach
                     .push(PendingRemoteReattach::new(target_ws_id, entry));
             }
@@ -1248,7 +1269,7 @@ impl App {
             capacity_downgrade_owner_locked: s.capacity_downgrade_owner_locked,
             effort: s.effort.clone().or_else(|| session.spawn_effort.clone()),
             effort_source: s.effort_source.clone().or_else(|| session.spawn_effort_source.clone()),
-            color: s.color.clone(),
+            color: None,
             uid: s.session_uid.clone(),
             label: s.label.clone(),
             session_type: normalize_session_type_to_internal(&s.session_type).to_string(),
@@ -1301,7 +1322,9 @@ impl App {
             transcript_path: None,
             reported_done_at: None,
             report_reason: None,
-            color: s.color.clone(),
+            // A color-only legacy response is not a complete preference
+            // record and must not turn other unknown fields into defaults.
+            color: None,
             memory_cap_soft_bytes: None,
             memory_cap_hard_bytes: None,
             cgroup_prefix: None,
@@ -1342,7 +1365,7 @@ impl App {
         let mut entry = Self::manifest_entry_from_summary(s, host);
         if let Some(saved) = self.skipped_manifest_entries.get(ws_id).and_then(|entries| {
             entries.iter().find(|e| e.uid == s.session_uid && &e.host_id == host)
-        }) {
+        }).filter(|_| !self.unknown_session_preferences.contains(&(host.clone(), s.session_uid.clone()))) {
             entry.color = saved.color.clone();
             entry.hidden = saved.hidden;
             entry.idle_timeout_secs = saved.idle_timeout_secs;
@@ -1353,18 +1376,84 @@ impl App {
         entry
     }
 
-    /// Unknown is not the same as an explicit clear. Do not adopt a row that
-    /// could push a guessed empty preference back to the daemon. A saved
-    /// viewer entry is authoritative even when its color was cleared.
+    /// Unknown is not the same as an explicit clear. A saved viewer entry
+    /// is authoritative only when it was not itself saved as unknown.
     pub(super) fn adoption_preferences_known(
         &self,
         s: &crate::client_session::DaemonSessionSummary,
         host: &cm_daemon::host_id::HostId,
     ) -> bool {
         s.viewer_preferences.as_ref().is_some_and(|p| p.uid == s.session_uid)
-            || s.workspace_id.as_deref()
+            || (!self.unknown_session_preferences.contains(&(host.clone(), s.session_uid.clone()))
+            && s.workspace_id.as_deref()
             .and_then(|ws| self.skipped_manifest_entries.get(ws))
-            .is_some_and(|entries| entries.iter().any(|e| e.uid == s.session_uid && &e.host_id == host))
+            .is_some_and(|entries| entries.iter().any(|e| e.uid == s.session_uid && &e.host_id == host)))
+    }
+
+    pub(super) fn mark_preferences_unknown(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+        if self.unknown_session_preferences.insert((host.clone(), uid.to_string())) {
+            self.save_session_manifest();
+        }
+    }
+
+    pub(super) fn note_adoption_preferences(
+        &mut self, s: &crate::client_session::DaemonSessionSummary,
+        host: &cm_daemon::host_id::HostId, known: bool,
+    ) {
+        if !known {
+            self.mark_preferences_unknown(host, &s.session_uid);
+        } else if s.viewer_preferences.as_ref().is_some_and(|p| p.uid == s.session_uid)
+            && self.unknown_session_preferences.remove(&(host.clone(), s.session_uid.clone()))
+        {
+            self.save_session_manifest();
+        }
+    }
+
+    /// Apply only to rows whose defaults have never been approved by the user.
+    pub(super) fn converge_unknown_preferences(
+        &mut self, host: &cm_daemon::host_id::HostId, uid: &str,
+        prefs: &cm_daemon::resume_identity::Preferences,
+    ) {
+        let key = (host.clone(), uid.to_string());
+        if prefs.uid != uid || !self.unknown_session_preferences.contains(&key) { return; }
+        let mut found = false;
+        for ws in &mut self.workspaces {
+            for ts in &mut ws.sessions {
+                if ts.uid == uid && &ts.host_id == host {
+                    ts.color = prefs.color.clone(); ts.hidden = prefs.hidden;
+                    ts.idle_timeout_secs = prefs.idle_timeout_secs;
+                    ts.burst_threshold = prefs.burst_threshold;
+                    ts.notify_on_idle = prefs.notify_on_idle;
+                    ts.seeded_from_snapshot = prefs.seeded_from_snapshot.clone();
+                    found = true;
+                }
+            }
+            for tomb in &mut ws.tombstones {
+                if let Some(entry) = &mut tomb.entry {
+                    if entry.uid == uid && &entry.host_id == host {
+                        prefs.apply(entry); found = true;
+                    }
+                }
+            }
+        }
+        for pending in &mut self.pending_remote_reattach {
+            if pending.entry.uid == uid && &pending.entry.host_id == host {
+                prefs.apply(&mut pending.entry); found = true;
+            }
+        }
+        if let Some(pending) = self.attaching.get_mut(uid) {
+            if &pending.entry.host_id == host { prefs.apply(&mut pending.entry); found = true; }
+        }
+        for entries in self.skipped_manifest_entries.values_mut() {
+            for entry in entries.iter_mut().filter(|e| e.uid == uid && &e.host_id == host) {
+                prefs.apply(entry); found = true;
+            }
+        }
+        if found {
+            self.unknown_session_preferences.remove(&key);
+            self.save_session_manifest();
+            self.needs_redraw = true;
+        }
     }
 
     /// Gate for the REMOTE deferred-adopt path: a summary is adopted iff it's
