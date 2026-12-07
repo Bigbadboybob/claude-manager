@@ -155,6 +155,7 @@ struct Inner {
     next_alert: Option<u64>,
     alert_id: Option<String>,
     initialized: bool,
+    projection_error: Option<String>,
 }
 pub struct Health {
     started: Instant,
@@ -169,6 +170,11 @@ impl Default for Health {
     }
 }
 impl Health {
+    /// Projection failures do not make the durable store read-only, but must
+    /// be visible until a later complete repair succeeds.
+    pub(crate) fn set_projection_error(&self, error: Option<String>) {
+        self.lock().projection_error = error;
+    }
     fn seconds(&self) -> u64 {
         self.started.elapsed().as_secs()
     }
@@ -324,7 +330,8 @@ impl Health {
             .max()
             .unwrap_or(0);
         let mut value = stats.value();
-        value["state"] = json!(if inner.degraded { "degraded" } else { "ok" });
+        value["state"] = json!(if inner.degraded || inner.projection_error.is_some() { "degraded" } else { "ok" });
+        value["projection_error"] = json!(inner.projection_error);
         value["window_minutes"] = json!(c.window_minutes);
         value["in_flight_waits"] = json!(inner
             .pending

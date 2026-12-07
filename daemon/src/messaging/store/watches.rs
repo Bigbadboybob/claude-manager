@@ -270,7 +270,12 @@ impl Store {
     }
 
     pub fn advance_monitors_at(&mut self, clock: DateTime<Utc>) -> Result<()> {
+        // Bound open temporary files and staged memory even on hosts with
+        // thousands of active monitor owners.
+        const MONITOR_BATCH_SIZE: usize = 16;
         let owners: Vec<_> = self.personal.keys().cloned().collect();
+        let mut staged = Vec::new();
+        let mut failure = None;
         for actor in owners {
             let mut updates = BTreeMap::new();
             for (id, monitor) in &self.personal[&actor].monitors {
@@ -278,13 +283,31 @@ impl Store {
                     continue;
                 }
                 let mut candidate = monitor.clone();
-                if self.scan_monitor(&actor, &mut candidate, clock)? {
-                    updates.insert(id.clone(), candidate);
+                match self.scan_monitor(&actor, &mut candidate, clock) {
+                    Ok(true) => { updates.insert(id.clone(), candidate); }
+                    Ok(false) => {}
+                    Err(error) => { failure = Some(error); break; }
                 }
             }
+            if failure.is_some() { break; }
             if !updates.is_empty() {
-                self.save_monitor_updates(&actor, updates)?;
+                match self.stage_monitor_updates(&actor, updates) {
+                    Ok(item) => staged.push(item),
+                    Err(error) => { failure = Some(error); break; }
+                }
+                if staged.len() == MONITOR_BATCH_SIZE {
+                    self.commit_monitor_updates_batch(std::mem::take(&mut staged))?;
+                }
             }
+        }
+        // Preserve the committed actor prefix even when a later scan or
+        // preparation fails. The batch stops at the first sync/rename error.
+        self.commit_monitor_updates_batch(staged)?;
+        if let Some(error) = failure {
+            if error.code == "outcome_unknown" {
+                self.degraded = Some(error.message.clone());
+            }
+            return Err(error);
         }
         Ok(())
     }

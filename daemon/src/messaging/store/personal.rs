@@ -25,6 +25,22 @@ pub(super) struct Personal {
     pub member_private_follow_binding: Option<String>,
 }
 
+/// A monitor checkpoint whose bytes are written but not yet installed.
+/// Dropping a staged file also cleans up on an error or unwind.
+pub(super) struct StagedMonitorUpdates {
+    actor: String,
+    updates: BTreeMap<String, super::watches::Monitor>,
+    revision: u64,
+    path: PathBuf,
+    temp: PathBuf,
+    file: File,
+}
+impl Drop for StagedMonitorUpdates {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temp);
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct NormPage {
     #[serde(default = "global_scope")]
@@ -107,37 +123,85 @@ impl Store {
         Ok(())
     }
 
-    /// Monitor scans stage only changed monitors. Borrow the other potentially
-    /// large histories for encoding; never mutate committed state before the
-    /// durable write, including when rename succeeds but directory fsync fails.
-    pub(super) fn save_monitor_updates(
-        &mut self,
+    /// Stage without installing the file. The caller finalizes prior staged
+    /// owners even when a later scan or stage fails, matching the old ordered
+    /// per-owner commit behavior.
+    pub(super) fn stage_monitor_updates(
+        &self,
         actor: &str,
         updates: BTreeMap<String, super::watches::Monitor>,
-    ) -> Result<()> {
+    ) -> Result<StagedMonitorUpdates> {
         self.ensure_messaging_writable()?;
         if let Some(reason) = &self.degraded {
             return Err(err("store_read_only", reason.clone()));
         }
         let state = &self.personal[actor];
-        let revision = state
-            .revision
-            .checked_add(1)
+        let revision = state.revision.checked_add(1)
             .ok_or_else(|| err("counter_overflow", "Personal state revision exhausted"))?;
         let bytes = serde_json::to_vec_pretty(&state.monitor_checkpoint(revision, &updates))?;
-        if let Err(e) = write_file(&self.personal_path(actor), &bytes, true) {
-            self.degraded = Some(format!(
-                "Personal-state outcome requires reconciliation: {e}"
-            ));
-            return Err(err("outcome_unknown", self.degraded.clone().unwrap()));
+        let path = self.personal_path(actor);
+        let parent = path.parent().ok_or_else(|| err("storage_error", "Missing personal directory"))?;
+        let temp = parent.join(format!(".tmp-{}", uuid()));
+        let prepared = (|| -> io::Result<File> {
+            mkdir(parent)?;
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+            file.write_all(&bytes)?;
+            Ok(file)
+        })();
+        match prepared {
+            Ok(file) => Ok(StagedMonitorUpdates { actor: actor.into(), updates, revision, path, temp, file }),
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                Err(err("outcome_unknown", format!("Personal-state outcome requires reconciliation: {error}")))
+            }
         }
-        let state = self
-            .personal
-            .get_mut(actor)
-            .expect("monitor owner remains present");
-        state.revision = revision;
-        state.monitors.extend(updates);
-        self.replication.signal.signal();
+    }
+
+    /// Sync independent temporary files concurrently, but install and fsync
+    /// each directory entry in actor order. The visible prefix and crash
+    /// recovery protocol are the same as the individual atomic replacements.
+    pub(super) fn commit_monitor_updates_batch(&mut self, staged: Vec<StagedMonitorUpdates>) -> Result<()> {
+        if staged.is_empty() { return Ok(()); }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(staged.len());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let tx = tx.clone();
+                let staged = &staged;
+                // If a worker cannot be started, its files are synced on
+                // this thread below; no checkpoint may be skipped.
+                if std::thread::Builder::new().name("cm-monitor-sync".into()).spawn_scoped(scope, move || {
+                    for i in (worker..staged.len()).step_by(workers) {
+                        let _ = tx.send((i, staged[i].file.sync_all()));
+                    }
+                }).is_err() { break; }
+            }
+        });
+        drop(tx);
+        let mut synced: Vec<Option<io::Result<()>>> = std::iter::repeat_with(|| None).take(staged.len()).collect();
+        for (i, result) in rx { synced[i] = Some(result); }
+        for (i, result) in synced.iter_mut().enumerate() {
+            if result.is_none() { *result = Some(staged[i].file.sync_all()); }
+        }
+        for (i, mut item) in staged.into_iter().enumerate() {
+            let result = (|| -> io::Result<()> {
+                synced[i].take().ok_or_else(|| io::Error::other("Monitor sync worker did not report"))??;
+                #[cfg(test)]
+                tests_alloc56::write_fault(&item.path, "before_rename")?;
+                fs::rename(&item.temp, &item.path)?;
+                #[cfg(test)]
+                tests_alloc56::write_fault(&item.path, "after_rename")?;
+                File::open(item.path.parent().unwrap())?.sync_all()
+            })();
+            if let Err(error) = result {
+                self.degraded = Some(format!("Personal-state outcome requires reconciliation: {error}"));
+                return Err(err("outcome_unknown", self.degraded.clone().unwrap()));
+            }
+            let state = self.personal.get_mut(&item.actor).expect("monitor owner remains present");
+            state.revision = item.revision;
+            state.monitors.extend(std::mem::take(&mut item.updates));
+            self.replication.signal.signal();
+        }
         Ok(())
     }
 

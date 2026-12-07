@@ -23,6 +23,7 @@ mod private_sync;
 mod replication;
 mod rebuild;
 mod checkpoint;
+mod projection;
 mod read_model;
 mod search;
 pub(crate) use search::evidence_overlap;
@@ -1069,6 +1070,53 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Repair the derived paths touched by this publication. Full recovery
+    /// still runs at startup and the background sweep checks unrelated paths.
+    fn project_send(&self, event: &Value) -> Result<()> {
+        let cid = strv(event, "conversation_id");
+        if let Some(paths) = self.channel_paths.get(cid) {
+            for path in paths {
+                self.project_channel(path, cid)?;
+            }
+        }
+        if self.conversations.contains_key(cid) {
+            self.project_dm(cid)?;
+        }
+        let mut participants = BTreeSet::new();
+        participants.insert(strv(&event["actor"], "id"));
+        if let Some(members) = self.conversations.get(cid) {
+            participants.extend(members.iter().map(String::as_str));
+        }
+        for actor in participants {
+            self.project_participant(actor)?;
+        }
+        Ok(())
+    }
+
+    fn project_channel(&self, path: &str, id: &str) -> Result<()> {
+        if let Some(doc) = self.channel_norms.get(&format!("channel:{id}")) {
+            project_file(&self.root.join("channels").join(path).join("NORMS.md"), strv(doc, "text").as_bytes())?;
+        }
+        project_json(&self.root.join("channels").join(path).join("CHANNEL.json"), &self.channel_info(path, id))?;
+        Ok(())
+    }
+
+    fn project_dm(&self, id: &str) -> Result<()> {
+        if let Some(members) = self.conversations.get(id) {
+            project_json(&self.root.join("direct").join(id).join("CONVERSATION.json"),
+                &json!({"id":id,"kind":"dm","members":members}))?;
+        }
+        Ok(())
+    }
+
+    fn project_participant(&self, actor: &str) -> Result<()> {
+        if let Some(name) = self.names.get(actor) {
+            project_json(&self.root.join("participants").join(format!("{}.json", hash(actor.as_bytes()))),
+                &serde_json::to_value(name)?)?;
+        }
+        Ok(())
+    }
     fn repair_attestations(&mut self) -> Result<()> {
         if let Some(error) = &self.attestations.invalid {
             return Err(err("invalid_record", error.clone()));
@@ -1876,7 +1924,12 @@ impl Store {
             if let Some(data) = e["data"].as_object_mut() { data.remove("actor_attribution"); }
         }
         let e = self.commit(e)?;
-        let repair = self.repair_attestations().and_then(|_| self.project());
+        // A retained legacy attestation can itself change other projections.
+        // Keep the full repair for that exceptional path.
+        let pending_attestations = !self.attestations.pending.is_empty();
+        let repair = self.repair_attestations().and_then(|_| {
+            if pending_attestations { self.project() } else { self.project_send(&e) }
+        });
         let mut result = self.send_response(&e);
         if let Err(e) = repair {
             result["projection_status"] = json!(e.to_string());
