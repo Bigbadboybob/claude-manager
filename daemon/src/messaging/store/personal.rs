@@ -231,6 +231,8 @@ impl Personal {
             monitors: MonitorUpdates<'a>,
             preferences: &'a super::preferences::Preferences,
             channel_wake_reminder_at: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            member_follow_binding: &'a Option<String>,
         }
         // Exhaustive destructuring makes any new Personal field a compile-time
         // obligation here, rather than silently dropping it from checkpoints.
@@ -249,6 +251,7 @@ impl Personal {
             monitors,
             preferences,
             channel_wake_reminder_at,
+            member_follow_binding,
         } = self;
         Checkpoint {
             actor,
@@ -265,6 +268,7 @@ impl Personal {
             monitors: MonitorUpdates { monitors, updates },
             preferences,
             channel_wake_reminder_at: *channel_wake_reminder_at,
+            member_follow_binding,
         }
     }
 

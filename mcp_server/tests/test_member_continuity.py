@@ -1,6 +1,7 @@
 """C3 API/PG acceptance and OFF parity; messaging has replicated Rust tests."""
 from __future__ import annotations
 
+import asyncio
 import os
 import unittest
 from pathlib import Path
@@ -50,6 +51,31 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
     async def claim(self, *args, **kwargs):
         return await self.base.claim(self, *args, **kwargs)
 
+    async def beat(self, daemon, sessions=(), acked=()):
+        return await self.base.beat(self, daemon, sessions, acked,
+            capabilities=('occupancy_v1', 'member_continuity_v1'))
+
+    async def checklist(self, who, member='subject'):
+        response = await self.http.post(f'/org/members/{member}/handover', json={'actor': who})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()['handovers']
+
+    async def decide(self, who, entry, decision='accept', member='subject', key=None):
+        response = await self.http.post(f'/org/members/{member}/handover', json={'actor': who,
+            'decision': decision, 'entry_id': entry['id'], 'reason': 'explicit responsibility decision',
+            'request_id': key or f"{decision}:{entry['id']}"})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    async def source_resources(self):
+        from .test_member_consumers import actor
+        projection = await member_continuity.projection(self.pool)
+        source = next(r for r in projection['members'] if r['id'] == 'mem_subject')
+        await member_continuity.projection(self.pool, daemon_id='d1', facts=[{'pid': actor()['pid'],
+            'occupancy_id': source['occupancy_id'], 'resources': {
+                'monitors': [{'id': 'watch-main', 'scope': {'channel': 'work'}, 'mode': 'continuous'}],
+                'workspaces': [{'id': 'stream', 'daemon_id': 'd1', 'path': '/tracked/checkout', 'dirty_state': 'dirty'}]}}])
+
     async def test_projection_is_api_owned_stable_across_restart_and_moves_only_on_replacement(self):
         from dispatch import db
         first = await member_continuity.projection(self.pool)
@@ -98,3 +124,115 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, 'member_continuity_unsupported')
         with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
             self.assertIsNone(await member_continuity.projection(self.pool))
+
+    async def test_replacement_checklist_requires_each_entry_and_acceptance_unpauses_pushes(self):
+        from .test_member_consumers import OWNER
+        await self.seed(authorities=False)
+        changed = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1],
+            'set': {'job': 'running a declared job', 'eta': '1h'}})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE item_holders SET role='reviewer' WHERE item_id=$1", self.iid)
+        await self.source_resources()
+        who = await self.session()
+        await self.claim()
+        handover = (await self.checklist(who))[-1]
+        self.assertEqual(handover['phase'], 'reconciling')
+        self.assertTrue({'item', 'push', 'job', 'review', 'monitor', 'workspace', 'untracked'} <= {e['kind'] for e in handover['entries']})
+        self.assertEqual(next(e['detail']['dirty_state'] for e in handover['entries'] if e['kind'] == 'workspace'), 'dirty')
+        paused = await self.beat('d2', [who | {'state': 'working', 'engine': 'codex'}])
+        self.assertEqual(paused['pushes'], [])
+        board = (await self.http.get('/boards/work')).json()
+        self.assertIn('handover', [f['kind'] for f in board['flags']])
+        for entry in handover['entries']:
+            await self.decide(who, entry)
+        self.assertEqual((await self.checklist(who))[-1]['phase'], 'ready')
+        self.assertNotIn('handover', [f['kind'] for f in (await self.http.get('/boards/work')).json()['flags']])
+        delivered = await self.beat('d2', [who | {'state': 'working', 'engine': 'codex'}])
+        self.assertTrue(delivered['pushes'])
+
+    async def test_release_hands_item_and_pending_push_to_manager_without_destroying_observed_resources(self):
+        from .test_member_consumers import actor
+        await self.seed(authorities=False)
+        await self.source_resources()
+        who = await self.session()
+        await self.claim()
+        handover = (await self.checklist(who))[-1]
+        for entry in handover['entries']:
+            await self.decide(who, entry, 'release')
+        self.assertEqual((await self.checklist(who))[-1]['phase'], 'ready')
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT pid FROM item_holders WHERE item_id=$1', self.iid), actor('mgr')['pid'])
+            pending = await conn.fetch('SELECT pid,text FROM item_pushes WHERE board_id=$1 AND delivered_at IS NULL AND superseded_by IS NULL', self.bid)
+            self.assertTrue(pending)
+            self.assertEqual({p['pid'] for p in pending}, {actor('mgr')['pid']})
+            resources = await conn.fetchval('SELECT resources FROM member_continuity_facts WHERE pid=$1', actor()['pid'])
+            self.assertEqual(resources['workspaces'][0]['dirty_state'], 'dirty')
+            self.assertEqual(resources['monitors'][0]['id'], 'watch-main')
+
+    async def test_replacement_during_handover_survives_api_restart_and_same_uid_brain_recovery(self):
+        from dispatch import db
+
+        from .test_member_consumers import actor
+        await self.seed(authorities=False)
+        await self.source_resources()
+        b = await self.session('b', 'd2')
+        await self.claim('b', 'd2')
+        first = (await self.checklist(b))[-1]
+        await self.decide(b, next(e for e in first['entries'] if e['kind'] == 'item'))
+        c = await self.session('c', 'd2')
+        await self.claim('c', 'd2', generation=2)
+        continued = (await self.checklist(c))[-1]
+        self.assertEqual(len([e for e in continued['entries'] if e['kind'] == 'push']), 1)
+        self.assertIn('monitor', [e['kind'] for e in continued['entries']])
+        self.assertEqual(next(e for e in continued['entries'] if e['kind'] == 'item')['disposition'], 'pending')
+        await db.init_db(self.pool)
+        await self.claim('c', 'd2', generation=3, key='brain-recovery-same-uid')
+        self.assertEqual((await self.checklist(c))[-1], continued)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM member_handovers'), 2)
+        stale = await self.http.post('/org/members/subject/handover', json={'actor': b,
+            'decision': 'accept', 'entry_id': continued['entries'][0]['id'], 'request_id': 'stale-b'})
+        self.assertEqual(stale.status_code, 403, stale.text)
+        old = await self.http.post('/org/members/subject/handover', json={'actor': actor()})
+        self.assertEqual(old.status_code, 403, old.text)
+        for entry in continued['entries']:
+            await self.decide(c, entry)
+        self.assertEqual((await self.checklist(c))[-1]['phase'], 'ready')
+
+    async def test_reassignment_uses_the_same_checklist_and_decision_retries_are_idempotent(self):
+        from .test_member_consumers import OWNER, actor
+        await self.seed(authorities=False)
+        response = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1], 'owner': actor('mgr'), 'reason': 'reassign responsibility'})
+        self.assertEqual(response.status_code, 200, response.text)
+        handover = (await self.checklist(actor('mgr'), 'mgr'))[-1]
+        self.assertEqual(handover['kind'], 'reassignment')
+        for entry in handover['entries']:
+            first = await self.decide(actor('mgr'), entry, member='mgr')
+            second = await self.decide(actor('mgr'), entry, member='mgr')
+            self.assertEqual(first, second)
+        async with self.pool.acquire() as conn:
+            before = await conn.fetchval("SELECT count(*) FROM org_events WHERE type='handover_decided'")
+        await asyncio.gather(*(self.decide(actor('mgr'), handover['entries'][0], member='mgr', key=f'retry-{i}') for i in range(2)))
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM org_events WHERE type='handover_decided'"), before)
+
+    async def test_off_handover_with_loaded_projection_and_current_main_preserves_board_and_outbox_bytes(self):
+        from dispatch import member_handover, org_db
+
+        from .test_member_consumers import OWNER
+        await self.seed(authorities=False)
+        await member_continuity.projection(self.pool)
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
+            await self.session()
+            await self.claim()
+            before = (await self.http.get('/boards/work')).content
+            async with self.pool.acquire() as conn, conn.transaction():
+                await org_db._lock(conn)
+                main = await conn.fetchrow("SELECT * FROM incarnations WHERE member_id='mem_subject' AND role='main' AND ended_at IS NULL")
+                pushes = await conn.fetch('SELECT * FROM item_pushes ORDER BY id')
+                self.assertIsNone(await member_handover.begin_locked(conn, OWNER, 'mem_subject', main,
+                    source_pid='agent:d1:subject', kind='replacement', key='off-parity'))
+                self.assertEqual(await conn.fetch('SELECT * FROM item_pushes ORDER BY id'), pushes)
+                self.assertEqual(await conn.fetchval('SELECT count(*) FROM member_handovers'), 0)
+            self.assertEqual((await self.http.get('/boards/work')).content, before)

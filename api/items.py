@@ -236,8 +236,9 @@ async def held_items(request: Request, holder_pid: str = Query(..., min_length=1
 @router.post("/hosts/{daemon_id}/heartbeat")
 async def heartbeat(body: HeartbeatBody, request: Request,
                     daemon_id: str = Path(min_length=1, max_length=200)):
-    from dispatch import member_consumers
-    if member_consumers.enabled() and 'occupancy_v1' not in (body.capabilities or []):
+    from dispatch import member_consumers, member_continuity
+    missing_continuity = member_continuity.enabled() and member_continuity.CAPABILITY not in (body.capabilities or [])
+    if (member_consumers.enabled() and 'occupancy_v1' not in (body.capabilities or [])) or missing_continuity:
         # A rollback must withdraw its old advertisement even though the
         # consumer heartbeat is refused. Future claims then fail closed.
         async with _pool(request).acquire() as conn, conn.transaction():
@@ -246,8 +247,9 @@ async def heartbeat(body: HeartbeatBody, request: Request,
                 VALUES($1,$2) ON CONFLICT(daemon_id) DO UPDATE SET
                     capabilities=EXCLUDED.capabilities,seen_at=now()""", daemon_id,
                 sorted({c[:64] for c in (body.capabilities or []) if isinstance(c, str)})[:64])
-        raise HTTPException(409, detail={'code': 'member_consumers_unsupported',
-                            'message': 'CM_MEMBER_CONSUMERS=on requires occupancy_v1 on this daemon'})
+        raise HTTPException(409, detail={'code': 'member_continuity_unsupported' if missing_continuity else 'member_consumers_unsupported',
+                            'message': ('CM_MEMBER_CONTINUITY=on requires member_continuity_v1 on this daemon'
+                                        if missing_continuity else 'CM_MEMBER_CONSUMERS=on requires occupancy_v1 on this daemon')})
     reply = await _call(items_db.heartbeat(
         _pool(request), daemon_id, host_label=body.host_label,
         sessions=body.sessions, exited=body.exited,
