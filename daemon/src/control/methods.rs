@@ -37454,6 +37454,10 @@ while True:
             assert_eq!(captured.len(), 1, "one bootstrap spawn");
             assert_eq!(captured[0]["continuous_task_id"], json!("ct-persistent"));
             assert_eq!(captured[0]["uid"].as_str().unwrap(), new_uid);
+            let argv: Vec<String> = captured[0]["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+            assert_eq!(crate::models::argv_model("claude-code", &argv), captured[0]["model"].as_str());
+            assert_eq!(crate::models::argv_effort("claude-code", &argv).as_deref(), captured[0]["effort"].as_str());
+            assert!(captured[0]["model"].is_string() && captured[0]["effort"].is_string());
 
             let reloaded = crate::continuous::task::load_one("ct-persistent").unwrap();
             assert_eq!(reloaded.run_count, 1);
@@ -41335,6 +41339,12 @@ while True:
             std::fs::write(repo.join("dirty.txt"), "uncommitted").unwrap();
             let state = make_state_arc();
             seed_fork_source(&state, &repo, name);
+            {
+                let mut state = state.lock().unwrap();
+                let source = state.sessions.get_mut("ts-src").unwrap();
+                source.model = Some("claude-sonnet-5-5".into());
+                source.effort = Some("low".into());
+            }
             let source_path_before =
                 state.lock().unwrap().sessions["ts-src"].transcript_path.clone();
 
@@ -41461,6 +41471,8 @@ while True:
                 "engine-native fork argv: {}",
                 argv
             );
+            assert!(argv.contains("--model claude-sonnet-5-5"), "source model: {}", argv);
+            assert!(argv.contains("--effort low"), "source effort: {}", argv);
             assert!(argv.contains("--mcp-config"), "MCP injected: {}", argv);
             assert!(
                 !home.join(".cm/agent-memories").exists(),
