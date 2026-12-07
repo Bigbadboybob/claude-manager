@@ -10,7 +10,7 @@ from unittest import mock
 os.environ.setdefault("CM_DB_DSN", "postgres://stub")
 os.environ.setdefault("CM_API_TOKEN", "stub")
 
-from dispatch import db, occupancy  # noqa: E402
+from dispatch import db, occupancy, org_db  # noqa: E402
 
 DSN = os.environ.get("CM_ITEMS_TEST_DSN")
 OWNER = {"pid": "owner", "name": "Owner"}
@@ -309,3 +309,22 @@ class OccupancyDb(unittest.IsolatedAsyncioTestCase):
             occupancy.missing_checkout_message("lane", "sessions"),
             "member 'lane' has no home or stream checkout on host 'sessions'; create its checkout on that host before filling the seat",
         )
+
+    async def test_observed_assistant_can_be_promoted_with_consumers_off(self):
+        with mock.patch.dict(os.environ, {"CM_MEMBER_CONSUMERS": "off"}):
+            async with self.pool.acquire() as conn:
+                await conn.execute("""INSERT INTO session_states(pid,daemon_id,session_uid,engine,state)
+                    VALUES('agent:d1:helper','d1','helper','codex','working')""")
+                await conn.execute("""INSERT INTO org_session_facts(pid,daemon_id,session_uid,
+                    member_id,acting_as,assignment_authoritative)
+                    VALUES('agent:d1:helper','d1','helper','mem_subject','assistant',true)""")
+            observed = await self.observe("helper", member_id="mem_subject", acting_as="assistant")
+            self.assertEqual(observed["acting_as"], "assistant")
+            promoted = await org_db.promote(self.pool, OWNER, pid="agent:d1:helper", handle="helper-main",
+                                            reason="independent work", with_subtree=False)
+            self.assertEqual(promoted["member"]["handle"], "helper-main")
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval("""SELECT role FROM incarnations
+                    WHERE pid='agent:d1:helper' AND ended_at IS NULL"""), "main")
+                self.assertEqual(await conn.fetchval("""SELECT count(*) FROM incarnations
+                    WHERE pid='agent:d1:helper' AND role='assistant' AND ended_at IS NOT NULL"""), 1)
