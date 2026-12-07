@@ -45,6 +45,8 @@ async def claim_locked(conn, actor, member, target, *, expected_generation, reas
     await member_consumers.lock_member(conn, member_id)
     await member_consumers.require_compatible(conn)
     old = await current(conn, member_id)
+    if old:
+        await member_consumers.capture_inferred_locked(conn, old['pid'])
     if old and old["pid"] == target["pid"]:
         if member["status"] == "vacant":
             await conn.execute("UPDATE members SET status='active',revision=revision+1,updated_at=now() WHERE id=$1", member_id)
@@ -194,6 +196,7 @@ async def release(pool, actor, *, daemon_id, session_uid, reason, request_id,
             from dispatch import member_consumers
             await member_consumers.lock_member(conn, row['member_id'])
             await member_consumers.require_compatible(conn)
+            await member_consumers.capture_inferred_locked(conn, pid)
             await conn.execute("UPDATE incarnations SET ended_at=now(),end_reason=$2 WHERE id=$1", row["id"], f"occupancy:{reason[:180]}")
             await conn.execute("UPDATE org_session_facts SET acting_as='closed' WHERE pid=$1", pid)
             await member_consumers.reconcile_member_locked(conn, row['member_id'])
