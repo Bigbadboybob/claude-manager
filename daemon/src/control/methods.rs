@@ -29306,10 +29306,26 @@ while True:
     #[test]
     fn occupancy_admission_off_real_claim_and_member_boundaries() {
         with_temp_home(|| {
-            let stub = spawn_routed_stub(|_, _, _| (500, r#"{"detail":"unexpected admission"}"#.into()));
-            set_api_env(stub.port);
             let state = make_state_arc();
+            seed_mcp_spawn_fixture(&state, "ts-caller", None);
             let _host = seed_occupancy_test_host(&state);
+            let (handle, wt) = {
+                let s = state.lock().unwrap();
+                (s.messaging.clone(), s.workspaces["ws-1"].worktree_path.clone().unwrap())
+            };
+            let daemon = handle.lock().unwrap().as_ref().unwrap().daemon_id.clone();
+            let member = json!({"member":{"id":"mem-existing","occupancy_generation":1,
+                "home_workspace":{"daemon_id":daemon,"workspace_id":"ws-1","path":wt}}});
+            let stub = spawn_routed_stub(move |method, path, _| match (method, path) {
+                ("GET", "/org/members/subject") => (200, member.to_string()),
+                _ => (500, r#"{"detail":"unexpected admission"}"#.into()),
+            });
+            set_api_env(stub.port);
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "test-token".into();
+            }
             assert!(!crate::occupancy::admission_enabled(&state));
             assert!(crate::occupancy::claim_continuous(&state, "ct-off", "ts-off", "ws-off", "fire-off", "off").unwrap().is_none());
             match crate::occupancy::member_plan(&state, &json!({"member":"subject"}), "ts-caller") {
@@ -29318,6 +29334,7 @@ while True:
             }
             assert!(state.lock().unwrap().occupancy_launches.is_empty());
             assert!(stub.requests.lock().unwrap().is_empty());
+            kill_all_sessions(&state);
             clear_api_env();
         });
     }
