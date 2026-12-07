@@ -838,6 +838,7 @@ impl Store {
         Ok(())
     }
     fn preflight_projection(&self, e: &Value) -> Result<()> {
+        self.validate_member_event(e)?;
         if let Some(channels) = e["data"]["channels"].as_array() {
             for c in channels {
                 channel_path(&required(c, "path")?)?;
@@ -2285,6 +2286,29 @@ mod tests {
         let mut forged = p.hub.events.iter().find(|e| e.event["type"] == "owner.availability").unwrap().event.clone();
         forged["actor"]["id"] = json!(agent);
         assert!(p.replica.preflight_projection(&forged).is_err());
+    }
+
+    #[test]
+    fn api_member_routes_replicate_but_participants_and_replica_system_cannot_forge_them() {
+        let mut p = pair();
+        let projection = json!({"revision":1,"enabled":true,"members":[{
+            "id":"mem_ep","org_id":"main","handle":"ep","aliases":["ep"],
+            "pid":p.people[1].id,"occupancy_id":2,"occupancy_generation":2,
+            "main_history":[p.people[0].id,p.people[1].id],"participants":[p.people[0].id,p.people[1].id]
+        }]});
+        assert_eq!(p.replica.publish_member_routes(&projection).unwrap_err().code,"coordinator_required");
+        p.hub.publish_member_routes(&projection).unwrap();
+        catch_up(&mut p);
+        assert_eq!(p.replica.member_routes, projection);
+        let mut forged = p.hub.events.iter().find(|v| v.event["type"]=="member.routes").unwrap().event.clone();
+        forged["actor"]["id"] = json!(p.people[0].id);
+        assert!(p.replica.preflight_projection(&forged).is_err());
+        forged["actor"]["id"] = json!("system");
+        forged["origin_daemon_id"] = json!(p.replica.daemon_id);
+        assert!(p.replica.preflight_projection(&forged).is_err());
+        drop(p.replica);
+        p.replica = Store::open(&p._tmp.path().join("replica")).unwrap();
+        assert_eq!(p.replica.member_routes,projection);
     }
     #[test]
     fn outbox_counts_own_pending_messages_until_the_hub_accepts_them() {

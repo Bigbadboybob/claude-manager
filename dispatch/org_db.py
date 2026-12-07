@@ -2579,7 +2579,7 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
     async with pool.acquire() as conn:
         async with conn.transaction():
             reports_acked = await org_profiles.ingest_reports(conn, daemon_id, reports)
-    return {
+    result = {
         "profiles_v1": True,
         "reports_acked": reports_acked,
         "members": {r["main_session_uid"]: {**member_summary(_shape_member(r)), "acting_as": "main"}
@@ -2590,6 +2590,11 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
         "capable": bool(capable),
         "occupancies": occupancy_rows,
     }
+    from dispatch import member_continuity
+    continuity = await member_continuity.projection(pool)
+    if continuity is not None:
+        result['member_continuity'] = continuity
+    return result
 
 
 async def list_events(pool, *, subject_type=None, subject_id=None, limit=100) -> list[dict]:

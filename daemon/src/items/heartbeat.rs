@@ -436,6 +436,7 @@ impl Beat {
             }
         }
         super::org::absorb_reply(&reply, crate::agent_state::unix_now());
+        crate::messaging::members::absorb_api_reply(state, &reply);
         if reply["org"]["members"].is_object() {
             super::org::save_cache(&snap.root);
         }

@@ -28,15 +28,17 @@ pub const ORG_MARKS_V1: &str = "org_marks_v1";
 /// ([`crate::assistants`]). The API's status mirror needs it beside
 /// `lifecycle_guard_v1`.
 pub const ASSISTANT_GUARD_V1: &str = crate::assistants::CAPABILITY;
+pub const MEMBER_CONTINUITY_V1: &str = "member_continuity_v1";
 
 /// Every capability name the org model defines.
-pub const KNOWN: [&str; 6] = [
+pub const KNOWN: [&str; 7] = [
     ORG_PRESERVE_V1,
     LIFECYCLE_GUARD_V1,
     ORG_STAMP_V1,
     OCCUPANCY_V1,
     ORG_MARKS_V1,
     ASSISTANT_GUARD_V1,
+    MEMBER_CONTINUITY_V1,
 ];
 
 /// Brain-only capabilities: implemented entirely in the brain, so the holder
@@ -49,7 +51,7 @@ pub const KNOWN: [&str; 6] = [
 /// that build. `assistant_guard_v1` likewise lights up only once the
 /// rollback pin has it, so a rollback never reaches a brain that would close
 /// an assistant this one keeps.
-pub const BRAIN_ONLY: &[&str] = &[ORG_MARKS_V1, LIFECYCLE_GUARD_V1, ASSISTANT_GUARD_V1, OCCUPANCY_V1];
+pub const BRAIN_ONLY: &[&str] = &[ORG_MARKS_V1, LIFECYCLE_GUARD_V1, ASSISTANT_GUARD_V1, OCCUPANCY_V1, MEMBER_CONTINUITY_V1];
 
 /// What this brain build implements: the record capabilities it shares with
 /// the holder (holder-proto) plus [`BRAIN_ONLY`].

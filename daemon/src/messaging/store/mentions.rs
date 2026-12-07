@@ -33,6 +33,10 @@ pub(super) struct MentionPlan {
 /// path/URL segments (`a@b.c`, `https://x/@y`): an `@` only starts a token
 /// when the character before it is not part of a word, path or address.
 pub(super) fn body_mention_tokens(body: &str) -> Vec<String> {
+    body_mention_tokens_with_members(body, false)
+}
+
+fn body_mention_tokens_with_members(body: &str, member_routes: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut in_fence = false;
     for line in body.split('\n') {
@@ -65,7 +69,8 @@ pub(super) fn body_mention_tokens(body: &str) -> Vec<String> {
             let start = i + 1;
             let mut end = start;
             while end < chars.len()
-                && (chars[end].is_alphanumeric() || "-_.".contains(chars[end]))
+                && (chars[end].is_alphanumeric() || "-_.".contains(chars[end])
+                    || member_routes && "/:".contains(chars[end]))
             {
                 end += 1;
             }
@@ -150,7 +155,7 @@ impl Store {
         let mut warnings = Vec::new();
         for raw in p["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             let reference = raw.strip_prefix('@').unwrap_or(raw);
-            let id = match self.resolve_participant_ref(reference, people) {
+            let id = match self.resolve_member_participant_ref(actor, reference, people) {
                 ParticipantRef::Found(id) => id,
                 ParticipantRef::NotFound => {
                     return Err(err("not_found", "Mention participant not found"))
@@ -179,7 +184,7 @@ impl Store {
             Some(m) => Some(m.iter().cloned().collect()),
             None => self.memberships.get(conv).cloned(),
         };
-        for token in body_mention_tokens(body) {
+        for token in body_mention_tokens_with_members(body, self.member_continuity_enabled()) {
             let at = format!("@{token}");
             if BROADCAST_TOKENS.iter().any(|b| b.eq_ignore_ascii_case(&token)) {
                 warnings.push(json!({"code":"body_broadcast_not_promoted","token":at,
@@ -191,7 +196,7 @@ impl Store {
                     "hint":"Body text never notifies Owner; use notify_user when Owner action is needed"}));
                 continue;
             }
-            let id = match self.resolve_participant_ref(&token, people) {
+            let id = match self.resolve_member_participant_ref(actor, &token, people) {
                 ParticipantRef::Found(id) => id,
                 ParticipantRef::NotFound => {
                     warnings.push(json!({"code":"unresolved_body_mention","token":at,

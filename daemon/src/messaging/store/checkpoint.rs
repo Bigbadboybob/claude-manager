@@ -8,7 +8,7 @@ use std::time::Instant;
 const FILE: &str = "_replication/startup-checkpoint.bin";
 const MAGIC: &[u8; 8] = b"CMCHATCP";
 // Bump when any serialized model changes meaning or representation.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const EVENT_SECTIONS: usize = 8;
 const HEADER: u64 = 200;
 const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -46,6 +46,7 @@ snapshot_fields! {
     read_model: ReadModel,
     norms: Value,
     owner_availability: Value,
+    member_routes: Value,
     channel_norms: BTreeMap<String, Value>,
     enrollment_revision: String,
     owner_identity_revision: String,

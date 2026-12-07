@@ -41,9 +41,10 @@ async def claim_locked(conn, actor, member, target, *, expected_generation, reas
     Same-UID recovery returns the existing row before checking stale retries.
     """
     member_id = member["id"]
-    from dispatch import member_consumers
+    from dispatch import member_consumers, member_continuity
     await member_consumers.lock_member(conn, member_id)
     await member_consumers.require_compatible(conn)
+    await member_continuity.require_compatible(conn)
     old = await current(conn, member_id)
     if old:
         await member_consumers.capture_inferred_locked(conn, old['pid'])
