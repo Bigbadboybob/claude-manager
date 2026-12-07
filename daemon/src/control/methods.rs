@@ -660,7 +660,14 @@ pub(crate) fn start_session_with_spawn_fn(
     params: &Value,
     watcher_spawn_fn: crate::session_watch::WatcherSpawnFn,
 ) -> MethodResult {
-    start_session_with_origin(state_arc, params, watcher_spawn_fn, false, false)
+    start_session_with_origin(state_arc, params, watcher_spawn_fn, false, OccupancySpawn::Observe)
+}
+
+enum OccupancySpawn<'a> {
+    Observe,
+    Bypass,
+    Claimed(&'a mut crate::occupancy::ClaimGuard),
+    Queued(&'a crate::occupancy::Admission),
 }
 
 fn start_session_with_origin(
@@ -668,7 +675,7 @@ fn start_session_with_origin(
     params: &Value,
     watcher_spawn_fn: crate::session_watch::WatcherSpawnFn,
     local_mcp_spawn: bool,
-    occupancy_admitted: bool,
+    mut occupancy: OccupancySpawn<'_>,
 ) -> MethodResult {
     let mut p: StartSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("params: {}", e)))?;
@@ -786,7 +793,7 @@ fn start_session_with_origin(
         && !existing_uid && crate::occupancy::admission_needed(
         params.get("member").is_some(), crate::items::org::cache_loaded(),
         incoming_org.as_ref().is_some_and(|o|o.get("member_id").is_some()));
-    let standby_guard=if occupancy_admitted || !use_occupancy {p.org=incoming_org;None} else {
+    let standby_guard=if !matches!(occupancy, OccupancySpawn::Observe) || !use_occupancy {p.org=incoming_org;None} else {
         match crate::occupancy::observe_or_defer(state_arc,&p.uid,&p.session_type,&p.workspace_id,
             incoming_org,"raw",params)? {
             crate::occupancy::Observation::Ready(org,guard)=>{p.org=org;guard},
@@ -1111,6 +1118,22 @@ fn start_session_with_origin(
     // path reads from — taking the value here ensures they agree.
     let kills_dir_for_watcher: Option<std::path::PathBuf> =
         spawn_params.kills_dir.clone();
+
+    // All lifecycle gates and store/spawn slots are already held. Serialize
+    // the last admission check, process spawn, insertion and completion with
+    // cancellation/expiry using a separate lock; never hold state over spawn.
+    let launch_lock = (standby_guard.is_some()
+        || matches!(occupancy, OccupancySpawn::Claimed(_) | OccupancySpawn::Queued(_)))
+        .then(|| crate::occupancy::launch_lock(state_arc, &session_uid));
+    let _launch = launch_lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+    match &occupancy {
+        OccupancySpawn::Claimed(guard) if !guard.before_spawn()? => return Ok(guard.deferred()),
+        OccupancySpawn::Queued(guard) if !guard.before_spawn(state_arc)? => return Ok(guard.deferred(state_arc)),
+        _ => (),
+    }
+    if let Some(guard) = &standby_guard {
+        if !guard.before_spawn(state_arc)? { return Ok(guard.deferred(state_arc)); }
+    }
 
     // === Phase 1: spawn child, no reaper yet. ===
     //
@@ -1607,8 +1630,17 @@ fn start_session_with_origin(
     if let Some(cg) = verified_cgroup_path {
         response["cgroup_path"] = Value::String(cg);
     }
-    if let Some(guard)=standby_guard {
-        if let Err((_,warning))=guard.finish(state_arc,response.clone()) {response["occupancy_warning"]=json!(warning);}
+    let completed = match &mut occupancy {
+        OccupancySpawn::Claimed(guard) => guard.commit(response.clone())?,
+        OccupancySpawn::Queued(guard) => guard.finish_spawned(state_arc, response.clone())?,
+        _ => match &standby_guard {
+            Some(guard) => guard.finish_spawned(state_arc, response.clone())?,
+            None => true,
+        },
+    };
+    if !completed {
+        response["launched"] = json!(false);
+        response["occupancy_warning"] = json!("admission expired or was cancelled; spawned process was stopped");
     }
     Ok(response)
 }
@@ -11338,11 +11370,12 @@ fn start_agent_with_context(
     }
 
     if let Some(ws) = item_workspace.as_mut() { ws.validate()?; }
-    if let Some(plan)=member_plan.as_ref() {
-        if !plan.claim_guard.before_spawn()? { return Ok(plan.claim_guard.deferred()); }
-    }
+    let occupancy = match member_plan.as_mut() {
+        Some(plan) => OccupancySpawn::Claimed(&mut plan.claim_guard),
+        None => OccupancySpawn::Observe,
+    };
     let mut start_result = match start_session_with_origin(state_arc, &Value::Object(full_params),
-        crate::session_watch::default_watcher_spawn_fn(), s4_supported_caller, member_plan.is_some()) {
+        crate::session_watch::default_watcher_spawn_fn(), s4_supported_caller, occupancy) {
         Ok(result)=>result,
         Err(error)=>{
             if let Some(plan)=member_plan.as_mut() { plan.claim_guard.set_reason("spawn_failed"); }
@@ -11583,15 +11616,10 @@ fn start_agent_with_context(
     if let (Some(grant), Some(uid)) = (&launch_grant, caller_uid) {
         crate::items::grants::log_use(grant, uid);
     }
-    if let Some(mut plan)=member_plan {
+    if let Some(plan)=member_plan {
         response["member"]=Value::Object(plan.org.clone());response["launched"]=json!(true);
         response["request_id"]=json!(plan.claim_guard.request_id());
-        if !plan.claim_guard.commit(response.clone())? {
-            let mut state=state_arc.lock().unwrap_or_else(|p|p.into_inner());
-            let _=state.sessions.remove(&session_uid);
-            response["launched"]=json!(false);
-            response["occupancy_warning"]=json!("admission was cancelled before commit; spawned process was stopped");
-        }
+        // The raw spawn boundary committed while holding its launch lock.
     }
     Ok(response)
 }
@@ -13141,7 +13169,12 @@ pub(crate) fn restore_one_session_launch(
             entry: e.clone(), transcript_ids: Default::default(),
         }) { eprintln!("cm-daemon: restore identity archive: {err}"); }
     }
-    let mut result = start_session_with_origin(state_arc,&params,crate::session_watch::default_watcher_spawn_fn(),false,true)?;
+    let occupancy = match &standby_guard {
+        Some(guard) => OccupancySpawn::Queued(guard),
+        None => OccupancySpawn::Bypass,
+    };
+    let mut result = start_session_with_origin(state_arc,&params,crate::session_watch::default_watcher_spawn_fn(),false,occupancy)?;
+    if result["launched"] == false { return Ok(result); }
     if let Some(obj) = result.as_object_mut() {
         worktree_report.decorate(obj);
     }
@@ -13213,9 +13246,6 @@ pub(crate) fn restore_one_session_launch(
         let _ = crate::continuous::task::modify(ct, |t| {
             t.in_flight = None;
         });
-    }
-    if let Some(guard)=standby_guard {
-        if let Err((_,warning))=guard.finish(state_arc,result.clone()) {result["occupancy_warning"]=json!(warning);}
     }
     Ok(result)
 }
@@ -13768,6 +13798,13 @@ fn continuous_fresh_spawn(state_arc: &Arc<Mutex<DaemonState>>, full: &Value) -> 
     };
 
     let result = start_session(state_arc, full)?;
+    if result["launched"] == false {
+        // A process-free raw standby is not a successful continuous fire.
+        // Cancel it before the trigger's guard compensates the accepted CAS;
+        // otherwise tick could launch it later without owning that claim.
+        crate::occupancy::cancel(state_arc, &uid, None)?;
+        return Err((ErrorCode::Conflict, "continuous main was deferred before spawn; its queued launch was cancelled and the occupancy claim will be compensated".into()));
+    }
 
     // Arm the detector so the session binds + persists its transcript_id —
     // which makes it `ready` (readable) AND, crucially for S5, resumable: the

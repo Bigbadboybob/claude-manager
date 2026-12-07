@@ -9,9 +9,9 @@ use crate::state::DaemonState;
 use cm_holder_proto::org::OrgObject;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 type Result<T> = std::result::Result<T, (ErrorCode, String)>;
 pub const REASON: &str = "waiting for the API to admit the main session";
@@ -160,6 +160,46 @@ pub(crate) fn load(state: &Arc<Mutex<DaemonState>>) -> Result<()> {
 
 fn io_lock() -> &'static Mutex<()> { static LOCK: OnceLock<Mutex<()>>=OnceLock::new(); LOCK.get_or_init(||Mutex::new(())) }
 
+/// Order: lifecycle gate -> store slot -> launch lock -> state. Never obtain
+/// this lock with state held. A launch holds it through process insertion and
+/// durable completion; cancel and deadline expiry therefore cannot release a
+/// main while it is spawning. No state mutex spans spawn, API or persist.
+pub(crate) fn launch_lock(state: &Arc<Mutex<DaemonState>>, uid: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    let root = state.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+    let key = format!("{}:{uid}", root.display());
+    let mut locks = LOCKS.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) { return lock; }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+/// Stop a failed admitted process before compensating its central claim.
+/// Both the holder signal and pidfd signal run outside the state mutex.
+fn stop_spawned(state: &Arc<Mutex<DaemonState>>, uid: &str) -> Result<()> {
+    let signal = {
+        let s = state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = s.sessions.get(uid) else { return Ok(()); };
+        session.last_exit.mark_operator_kill_requested();
+        (session.holder_incarnation, session.s4_pidfd())
+    };
+    if let Some(incarnation) = signal.0 {
+        let holder = crate::holder_mode::global().ok_or((ErrorCode::Internal, "cannot stop admitted holder process: holder unavailable".into()))?;
+        holder.signal(uid, incarnation, libc::SIGKILL, "occupancy admission failed")
+            .map_err(|e| (ErrorCode::Internal, format!("stop admitted holder process: {e}")))?;
+    } else {
+        let pidfd = signal.1.ok_or((ErrorCode::Internal, "cannot stop admitted process: pidfd unavailable".into()))?;
+        crate::session::send_sigkill_via_pidfd(&pidfd)
+            .map_err(|e| (ErrorCode::Internal, format!("stop admitted process: {e}")))?;
+    }
+    let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
+    s.record_kill_request(uid, "occupancy admission failed", crate::agent_state::unix_now());
+    crate::control::methods::handle_session_exit(&mut s, uid);
+    Ok(())
+}
+
 fn persist(state: &Arc<Mutex<DaemonState>>) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -196,6 +236,8 @@ pub(crate) fn snapshot(state: &DaemonState, caller: Option<&str>) -> Vec<Value> 
 }
 
 pub(crate) fn cancel(state: &Arc<Mutex<DaemonState>>, uid: &str, caller: Option<&str>) -> Result<Option<Value>> {
+    let lock = launch_lock(state, uid);
+    let _launch = lock.lock().unwrap_or_else(|p| p.into_inner());
     load(state)?;
     {
         let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
@@ -206,7 +248,7 @@ pub(crate) fn cancel(state: &Arc<Mutex<DaemonState>>, uid: &str, caller: Option<
         }
         record.state="cancelled".into();
         record.reason="cancelled by Owner or the launcher".into();
-        record.release_pending=true;
+        record.release_pending=record.claim.as_ref().is_some_and(|c| c["occupancy_id"].is_number());
     }
     persist(state)?;
     let record=state.lock().unwrap_or_else(|p|p.into_inner()).occupancy_launches.get(uid).cloned();
@@ -259,19 +301,10 @@ impl ClaimGuard {
             reason: "spawn_failed".into(), admission: Some(admission), committed: false }
     }
 
-    /// Re-check a queued admission immediately before the spawn boundary.
-    /// Cancellation and deadline are serialized by the same daemon-state lock
-    /// used by [`cancel`], so a cancelled `admitting` record can never spawn.
+    /// Called at the raw spawn boundary while holding the per-UID launch lock.
     pub(crate) fn before_spawn(&self) -> Result<bool> {
         let Some(admission) = &self.admission else { return Ok(true); };
-        let expired = {
-            let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(r) = s.occupancy_launches.get(&admission.record.uid) else { return Ok(false); };
-            r.state == "cancelled" || crate::agent_state::unix_now() >= r.deadline
-        };
-        if !expired { return Ok(true); }
-        let _ = admission.fail(&self.state, "cancelled before spawn or admission deadline elapsed");
-        Ok(false)
+        admission.before_spawn(&self.state)
     }
 
     pub(crate) fn uid(&self) -> &str { &self.uid }
@@ -291,7 +324,18 @@ impl ClaimGuard {
     pub(crate) fn commit(&mut self, result: Value) -> Result<bool> {
         if self.committed { return Ok(true); }
         if let Some(admission) = &self.admission {
-            if !admission.finish(&self.state, result)? { return Ok(false); }
+            match admission.finish_spawned(&self.state, result) {
+                Ok(true) => (),
+                Ok(false) => return Ok(false),
+                Err(error) => {
+                    // If stopping the process failed, retain its central row.
+                    // Releasing it would leave an executing, seatless main.
+                    if self.state.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(&self.uid) {
+                        self.committed = true;
+                    }
+                    return Err(error);
+                }
+            }
         }
         self.committed = true;
         Ok(true)
@@ -366,6 +410,32 @@ impl Drop for ClaimGuard {
 }
 
 impl Admission {
+    pub(crate) fn before_spawn(&self, state: &Arc<Mutex<DaemonState>>) -> Result<bool> {
+        let allowed = {
+            let s = state.lock().unwrap_or_else(|p| p.into_inner());
+            s.occupancy_launches.get(&self.record.uid).is_some_and(|r|
+                r.state == "admitting" && crate::agent_state::unix_now() < r.deadline)
+        };
+        if !allowed { self.fail(state, "cancelled before spawn or admission deadline elapsed")?; }
+        Ok(allowed)
+    }
+
+    pub(crate) fn deferred(&self, state: &Arc<Mutex<DaemonState>>) -> Value {
+        state.lock().unwrap_or_else(|p| p.into_inner()).occupancy_launches.get(&self.record.uid)
+            .unwrap_or(&self.record).public(crate::agent_state::unix_now())
+    }
+
+    /// The caller holds launch_lock from before_spawn through this method.
+    /// Finish failures stop the actual process before any release is attempted.
+    pub(crate) fn finish_spawned(&self, state: &Arc<Mutex<DaemonState>>, result: Value) -> Result<bool> {
+        let finished = self.finish(state, result);
+        if !matches!(finished, Ok(true)) {
+            stop_spawned(state, &self.record.uid)?;
+            let _ = self.fail(state, "spawn completion was cancelled, expired or could not be persisted");
+        }
+        finished
+    }
+
     pub fn finish(&self,state:&Arc<Mutex<DaemonState>>, result:Value) -> Result<bool> {
         let expired;
         {
@@ -375,13 +445,12 @@ impl Admission {
             expired = crate::agent_state::unix_now()>=r.deadline;
             if expired {
                 r.state="failed".into(); r.reason="cancelled: admission deadline elapsed".into();
-                r.release_pending=true;
+                r.release_pending=r.claim.as_ref().is_some_and(|c| c["occupancy_id"].is_number());
             } else {
                 r.state="running".into(); r.result=Some(result); r.reason="admitted and launched".into();
             }
         }
         persist(state)?;
-        if expired { let _ = self.release(state); }
         Ok(!expired)
     }
     pub fn fail(&self,state:&Arc<Mutex<DaemonState>>, reason:&str) -> Result<()> {
@@ -390,7 +459,8 @@ impl Admission {
             let r=s.occupancy_launches.get_mut(&self.record.uid).unwrap();
             if r.state=="cancelled" { return Ok(()); }
             r.state="failed".into();r.reason=reason.into();
-            r.release_pending=true;
+            r.result=None;
+            r.release_pending=r.claim.as_ref().is_some_and(|c| c["occupancy_id"].is_number());
         }
         persist(state)?;
         let _ = self.release(state);
@@ -398,8 +468,10 @@ impl Admission {
     }
 
     pub fn release(&self,state:&Arc<Mutex<DaemonState>>) -> Result<bool> {
-        let (api,daemon)=api(state)?;
         let claim=self.record.claim.clone().unwrap_or_default();
+        // Observation-only standby launches never own a central claim.
+        if !claim["occupancy_id"].is_number() { return Ok(false); }
+        let (api,daemon)=api(state)?;
         let body=json!({"actor":{"pid":"owner","name":"Owner"},"daemon_id":daemon,
             "session_uid":self.record.uid,"occupancy_id":claim["occupancy_id"],
             "occupancy_generation":claim["occupancy_generation"],
@@ -667,9 +739,12 @@ pub(crate) fn member_plan(state:&Arc<Mutex<DaemonState>>, params:&Value, caller_
                 let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
                 if let Some(r)=s.occupancy_launches.get_mut(uid) { r.claim=Some(claimed.clone()); }
             }
+            // Own compensation immediately after CAS, including persistence
+            // failure and cancellation while the API request was in flight.
+            let claim_guard=ClaimGuard::member(state,admission,claimed.clone());
             persist(state)?;
-            if !admission.admitting(state,Some(claimed.clone()))? {
-                return Ok(MemberAdmission::Deferred(state.lock().unwrap_or_else(|p|p.into_inner()).occupancy_launches[uid].public(crate::agent_state::unix_now())));
+            if !claim_guard.admission.as_ref().unwrap().admitting(state,Some(claimed.clone()))? {
+                return Ok(MemberAdmission::Deferred(claim_guard.deferred()));
             }
             let mut org=OrgObject::new();
             for key in ["member_id","acting_as","occupancy_id","occupancy_generation"] {org.insert(key.into(),claimed[key].clone());}
@@ -679,7 +754,6 @@ pub(crate) fn member_plan(state:&Arc<Mutex<DaemonState>>, params:&Value, caller_
                     id:workspace_id.clone(),worktree_path:Some(worktree_path.clone()),..Default::default()
                 });
             }
-            let claim_guard=ClaimGuard::member(state,admission,claimed);
             Ok(MemberAdmission::Ready(MemberPlan{claim_guard,org,workspace_id,worktree_path}))
         }
         Err((ErrorCode::Internal,message))=>{
@@ -697,21 +771,28 @@ pub(crate) fn member_plan(state:&Arc<Mutex<DaemonState>>, params:&Value, caller_
 pub(crate) fn tick(state:&Arc<Mutex<DaemonState>>) {
     if let Err((_,message))=load(state){eprintln!("cm occupancy queue: {message}");return;}
     let now=crate::agent_state::unix_now();
-    let (pending,expired)={
-        let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
-        let mut pending=Vec::new();let mut expired=false;
-        for r in s.occupancy_launches.values_mut().filter(|r|matches!(r.state.as_str(),"standby"|"admitting")) {
+    let candidates:Vec<String>={let s=state.lock().unwrap_or_else(|p|p.into_inner());
+        s.occupancy_launches.values().filter(|r|matches!(r.state.as_str(),"standby"|"admitting"))
+            .map(|r|r.uid.clone()).collect()};
+    let mut pending=Vec::new();
+    for uid in candidates {
+        let lock=launch_lock(state,&uid);
+        // A spawn owns completion/expiry until it has either persisted or
+        // stopped its process. Do not stall the heartbeat behind that work.
+        let Ok(_launch)=lock.try_lock() else {continue};
+        let expired={
+            let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
+            let Some(r)=s.occupancy_launches.get_mut(&uid) else {continue};
+            if !matches!(r.state.as_str(),"standby"|"admitting") {continue;}
             if now>=r.deadline {
                 r.state="failed".into();
                 r.reason="cancelled: timed out waiting for the API to admit the main session".into();
-                r.release_pending = r.claim.is_some();
-                expired=true;
-            }
-            else {pending.push(r.clone());}
-        }
-        (pending,expired)
-    };
-    if expired {let _=persist(state);}
+                r.release_pending=r.claim.as_ref().is_some_and(|c|c["occupancy_id"].is_number());
+                true
+            } else {pending.push(r.clone());false}
+        };
+        if expired {let _=persist(state);}
+    }
     for record in pending {
         let _scope=caller_scope(record.caller_uid.as_deref());
         if let Err((code,message))=crate::control::methods::retry_occupancy_launch(state,&record) {
@@ -724,7 +805,11 @@ pub(crate) fn tick(state:&Arc<Mutex<DaemonState>>) {
         }
     }
     let releases:Vec<Launch>={let s=state.lock().unwrap_or_else(|p|p.into_inner());s.occupancy_launches.values().filter(|r|r.release_pending).cloned().collect()};
-    for record in releases {let admission=Admission{record,key:"release-retry".into()};let _=admission.release(state);}
+    for record in releases {
+        let lock=launch_lock(state,&record.uid);
+        let Ok(_launch)=lock.try_lock() else {continue};
+        let admission=Admission{record,key:"release-retry".into()};let _=admission.release(state);
+    }
     // Refresh age/reason for connected viewers even while the hub stays down.
     let _=persist(state);
 }
