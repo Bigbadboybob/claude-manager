@@ -352,6 +352,10 @@ pub fn perform_reexec(
         guard.abort();
         return err;
     }
+    let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(Duration::from_secs(15)) {
+        Ok(fence) => fence,
+        Err(pending) => { guard.abort(); return anyhow::anyhow!("accepted input failed or still delivering for {pending:?}; restart aborted; inspect the composer before retrying"); }
+    };
     let _audit_drain = crate::items::task_object_audit::checkpoint(state);
     crate::messaging::startup::checkpoint_for_restart(state);
 

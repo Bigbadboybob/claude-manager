@@ -707,6 +707,14 @@ pub fn dispatch_request_with_peer_pid(
         // results. `send_key` is the MCP tool's name for it (TUI-routed on
         // a laptop, like send_input; a headless host's daemon serves it).
         "session.send_key" | "send_key" => DispatchOutcome::Done(dispatch_send_key(state, req)),
+        "session.input_receipt" => {
+            let caller = match &req.caller { Caller::Session(s) => Some(s.session_uid.as_str()), Caller::Operator(_) => None };
+            match methods::input_receipt(state, &req.params, caller) {
+                Ok(value) => DispatchOutcome::Done(Response::ok(req.id.clone(), value)),
+                Err((code, message)) => DispatchOutcome::Done(Response::err(req.id.clone(), code, message)),
+            }
+        },
+
         "session.resume_many" => DispatchOutcome::Done(dispatch_session_resume_many(state, req)),
         "session.resume_status" => DispatchOutcome::Done(dispatch_session_resume_status(state, req)),
         "session.send_bound_escape" => DispatchOutcome::Done(dispatch_send_bound_escape(state, req)),

@@ -1453,6 +1453,14 @@ fn spawn_deploy_thread(
                 guard.abort();
                 return;
             }
+            let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(Duration::from_secs(15)) {
+                Ok(fence) => fence,
+                Err(pending) => {
+                    eprintln!("cm-daemon: brain deploy ABORTED: accepted input failed or still delivering for {pending:?}; inspect the composer before retrying");
+                    guard.abort();
+                    return;
+                }
+            };
             let _audit_drain = crate::items::task_object_audit::checkpoint(&state);
             crate::messaging::startup::checkpoint_for_restart(&state);
             // Byte + prompt quiescence (the doc's planned-restart

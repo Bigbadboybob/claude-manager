@@ -2186,6 +2186,7 @@ pub fn interrupt_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value, ca
             let decision = crate::control::auth::check_session_caller(&state, caller, uid);
             return_auth_error_if_denied_with_state(decision, caller, uid, Some(&state))?;
         }
+        if state.restarting { return Err((ErrorCode::Conflict, "daemon restart in progress; retry interrupt".into())); }
         let session = state.sessions.get(uid).ok_or((ErrorCode::NotFound, "session not found".into()))?;
         if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("interrupt"))); }
         if !matches!(session.session_type.as_str(), "codex" | "claude-code") || session.last_exit.kernel_set() {
@@ -2449,8 +2450,11 @@ pub fn send_input(
     // invariant in one place so future input paths can't skip
     // it. Also read the session_type so we can pick the right
     // SUBMIT encoding below (see the agent/bash branch).
-    let (handle, fanout, is_agent, accepted_pid, accepted_incarnation, pending) = {
+    let (handle, fanout, is_agent, accepted_pid, accepted_incarnation, pending, input_root) = {
         let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        if state.restarting {
+            return Err((ErrorCode::Conflict, "daemon restart in progress; retry input".into()));
+        }
         // Session-caller auth: under the same lock that does
         // the target lookup. Operator callers (`caller_uid:
         // None`) bypass.
@@ -2487,8 +2491,11 @@ pub fn send_input(
         }
         // claude-code / codex run a kitty-keyboard TUI; bash is a raw shell.
         let is_agent = session.session_type != "bash";
-        let pending = is_agent.then(|| crate::claude_recovery::reserve_pending_input(&p.session_uid));
-        (session.input_handle(), session.fanout.clone(), is_agent, session.pid, session.holder_incarnation, pending)
+        let pending = if is_agent {
+            Some(crate::claude_recovery::reserve_pending_input(&p.session_uid)
+                .map_err(|message| (ErrorCode::Conflict, message.into()))?)
+        } else { None };
+        (session.input_handle(), session.fanout.clone(), is_agent, session.pid, session.holder_incarnation, pending, state.messaging_root.clone())
     };
     // The target's checkout vanished (an agent removed its own worktree):
     // re-create it before delivering, so the turn's tools have a cwd again.
@@ -2514,6 +2521,11 @@ pub fn send_input(
     //   - BASH: `\n` IS the submit (a raw shell line). Keep the original
     //     synchronous single write so the echo-back contract (and tests) hold.
     if is_agent {
+        let receipt = super::input_receipt::create(&input_root, &p.session_uid, caller_uid, accepted_pid as i64, accepted_incarnation)
+            .map_err(|e| (ErrorCode::Internal, format!("cannot persist input receipt; input not queued: {e}")))?;
+        let receipt_id = receipt["id"].as_str().unwrap().to_owned();
+        let mut spawn_failure_receipt = receipt.clone();
+        let failure_root = input_root.clone();
         // Input was delivered NOW — flip idle false synchronously even though
         // the PTY write is deferred to the delivery thread (which stamps too).
         let handle = handle.prepare_agent_input(&p.text);
@@ -2523,14 +2535,26 @@ pub fn send_input(
         std::thread::Builder::new().name(format!("cm-daemon-agent-prompt-{uid}"))
             .spawn(move || {
                 let _pending = pending;
+                let mut receipt = receipt;
+                if let Err(e) = super::input_receipt::update(&input_root, &uid, &mut receipt, "submitting") {
+                    eprintln!("cm-daemon: cannot persist input submission for {uid}: {e}; not writing");
+                    return;
+                }
                 #[cfg(test)]
                 test_pause_queued_input(&uid);
                 let current = state.lock().unwrap_or_else(|p| p.into_inner()).sessions.get(&uid)
                     .is_some_and(|s| s.pid == accepted_pid && s.holder_incarnation == accepted_incarnation && !s.last_exit.kernel_set());
-                if !current { return; }
-                deliver_agent_body_confirmed(&state, &handle, &fanout, &uid, &text, false, "prompt");
-            }).map_err(|e| (ErrorCode::Internal, format!("could not queue agent prompt: {e}")))?;
-        Ok(with_heal(json!({ "ok": true, "delivery": "agent-kitty-async" })))
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| current &&
+                    deliver_agent_body_confirmed(&state, &handle, &fanout, &uid, &text, false, "prompt")));
+                let status = if matches!(outcome, Ok(true)) { "written" } else { "uncertain" };
+                if let Err(e) = super::input_receipt::update(&input_root, &uid, &mut receipt, status) {
+                    eprintln!("cm-daemon: cannot persist final input receipt for {uid}: {e}; status remains uncertain");
+                }
+            }).map_err(|e| {
+                let _ = super::input_receipt::update(&failure_root, &p.session_uid, &mut spawn_failure_receipt, "not_sent");
+                (ErrorCode::Internal, format!("could not queue agent prompt: {e}"))
+            })?;
+        Ok(with_heal(json!({ "ok": true, "delivery": "agent-kitty-async", "delivery_id":receipt_id, "delivery_status":"queued" })))
     } else {
         let mut payload = p.text.into_bytes();
         payload.push(b'\n');
@@ -2542,6 +2566,19 @@ pub fn send_input(
         })?;
         Ok(with_heal(json!({ "ok": true, "kind": "shell", "submitted": p.submit })))
     }
+}
+
+pub fn input_receipt(state: &Arc<Mutex<DaemonState>>, params: &Value, caller_uid: Option<&str>) -> MethodResult {
+    let uid = params["session_uid"].as_str().filter(|s| !s.is_empty())
+        .ok_or((ErrorCode::InvalidParams, "session_uid is required".into()))?;
+    let id = params["delivery_id"].as_str().ok_or((ErrorCode::InvalidParams, "delivery_id is required".into()))?;
+    let state = state.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(caller) = caller_uid {
+        let decision = crate::control::auth::check_session_caller(&state, caller, uid);
+        return_auth_error_if_denied_with_state(decision, caller, uid, Some(&state))?;
+    }
+    super::input_receipt::read(&state.messaging_root, uid, id)
+        .map_err(|e| (ErrorCode::NotFound, format!("input receipt unavailable: {e}")))
 }
 
 #[cfg(test)]
@@ -3274,6 +3311,7 @@ pub fn list_sessions(
             "idle": idle,
             "pty_idle": pty_idle,
             "agent_state": agent_state,
+            "uncertain_inputs": super::input_receipt::uncertain(&state.messaging_root, uid),
             "reported_done": report.is_some(),
             "reported_done_at": report.as_ref().map(|r| r.at_unix),
             "report_reason": report.as_ref().and_then(|r| r.reason.clone()),
@@ -3670,6 +3708,7 @@ pub fn resolve_authorized_session(
             "agent_state": agent_state,
             "prompt_delivery": session.prompt_delivery.as_ref().map(|ticket|
                 ticket.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+            "uncertain_inputs": super::input_receipt::uncertain(&state.messaging_root, &p.session_uid),
             // Hook-derived turn-boundary signal (S3): null = no hook
             // data, true = last turn-end postdates last input (at the
             // prompt regardless of PTY spinner noise), false = a turn
@@ -9051,7 +9090,7 @@ fn reserve_detached_delivery(
     if !handle.belongs_to(session) || session.last_exit.kernel_set() {
         return Err("session was replaced or exited".into());
     }
-    Ok(crate::claude_recovery::reserve_pending_input(uid))
+    crate::claude_recovery::reserve_pending_input(uid).map_err(str::to_string)
 }
 
 /// Deliver a prompt to a kitty-TUI agent (codex or claude-code) on a
@@ -9238,6 +9277,10 @@ fn spawn_initial_prompt_delivery(
                 let check = || {
                     {
                         let state = state.lock().unwrap_or_else(|p| p.into_inner());
+                        // The body and Enter have already been written. Do not
+                        // retry Enter across a brain handoff when observation
+                        // is still uncertain; retain the uncertain receipt.
+                        if state.restarting { return Check::Stop("restart_before_confirmation"); }
                         let Some(s) = state.sessions.get(&uid) else {
                             return Check::Stop("session_gone");
                         };
@@ -9387,6 +9430,7 @@ fn confirm_codex_prompt_delivery(
         // Any human input after our paste ends recovery, even if they have
         // since gone quiet. Never submit an Owner's draft or answer a modal.
         if crate::writer_gate::pause_requested()
+            || state.lock().unwrap_or_else(|p| p.into_inner()).restarting
             || handle.operator_quiet_for().is_some_and(|q| q < evidence.started.elapsed()) {
             return;
         }
@@ -9658,12 +9702,9 @@ fn deliver_agent_body_inner_with(
     // DESIGN_SEAMLESS_RESTART phase 4h (R10): everything below —
     // body → gap → Enter (→ verify) — is ONE indivisible delivery unit
     // under the process-wide writer gate. The permit is taken here, at
-    // the last instant before the first byte, so all the settle/quiet
-    // waiting above never delays a restart: a delivery still waiting has
-    // written nothing and simply parks at the gate (post-abort it
-    // delivers; at exec it dies never-started — the caller's
-    // monitor/notify contract covers retry, and workflow activations
-    // re-drive from their durable phase record).
+    // the last instant before the first byte. Accepted detached deliveries
+    // are also counted by the restart input fence, which drains them before
+    // this gate freezes or aborts the restart if they cannot finish in time.
     //
     // While the unit is held the delivery is RESTART-AWARE: it polls
     // `pause_requested` at each step boundary and finishes promptly —
@@ -22944,6 +22985,19 @@ mod tests {
     use super::*;
     use crate::manifest::ManifestWorkspace;
     use tempfile::TempDir;
+
+    #[test]
+    fn input_and_interrupt_refuse_while_restart_is_active() {
+        let state = Arc::new(Mutex::new(DaemonState::new()));
+        state.lock().unwrap().restarting = true;
+        let input = send_input(&state, &json!({"session_uid":"ts-fade-1","text":"note"}), None).unwrap_err();
+        assert_eq!(input.0, ErrorCode::Conflict);
+        assert!(input.1.contains("retry input"));
+        let interrupt = interrupt_session(&state, &json!({"session_uid":"ts-fade-1","request_id":"id","note":"stop"}), None).unwrap_err();
+        assert_eq!(interrupt.0, ErrorCode::Conflict);
+        assert!(interrupt.1.contains("retry interrupt"));
+        assert!(!crate::claude_recovery::has_pending_input("ts-fade-1"));
+    }
 
     /// Multi-line agent prompt bodies must be wrapped in bracketed-paste
     /// markers — otherwise the agent (codex / claude-code) submits at the

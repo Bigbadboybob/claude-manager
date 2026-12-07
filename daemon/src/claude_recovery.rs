@@ -224,26 +224,57 @@ fn active() -> &'static Mutex<HashSet<String>> {
     ACTIVE.get_or_init(Default::default)
 }
 
-fn pending_inputs() -> &'static Mutex<std::collections::HashMap<String, usize>> {
-    static PENDING: OnceLock<Mutex<std::collections::HashMap<String, usize>>> = OnceLock::new();
-    PENDING.get_or_init(Default::default)
+#[derive(Default)]
+struct PendingInputs {
+    entries: std::collections::HashMap<String, usize>,
+    sealed: bool,
+}
+fn pending_inputs() -> &'static Mutex<PendingInputs> {
+    static PENDING: OnceLock<Mutex<PendingInputs>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(PendingInputs::default()))
 }
 pub(crate) struct PendingInput(String);
 impl Drop for PendingInput {
     fn drop(&mut self) {
         let mut pending = pending_inputs().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(count) = pending.get_mut(&self.0) {
+        if let Some(count) = pending.entries.get_mut(&self.0) {
             *count -= 1;
-            if *count == 0 { pending.remove(&self.0); }
+            if *count == 0 { pending.entries.remove(&self.0); }
         }
     }
 }
-pub(crate) fn reserve_pending_input(uid: &str) -> PendingInput {
-    *pending_inputs().lock().unwrap_or_else(|p| p.into_inner()).entry(uid.to_string()).or_default() += 1;
-    PendingInput(uid.to_string())
+pub(crate) fn reserve_pending_input(uid: &str) -> Result<PendingInput, &'static str> {
+    let mut pending = pending_inputs().lock().unwrap_or_else(|p| p.into_inner());
+    if pending.sealed { return Err("daemon restart in progress; retry input"); }
+    *pending.entries.entry(uid.to_string()).or_default() += 1;
+    Ok(PendingInput(uid.to_string()))
 }
 pub(crate) fn has_pending_input(uid: &str) -> bool {
-    pending_inputs().lock().unwrap_or_else(|p| p.into_inner()).contains_key(uid)
+    pending_inputs().lock().unwrap_or_else(|p| p.into_inner()).entries.contains_key(uid)
+}
+/// Once the dispatch/subsystem barrier is quiet, seal detached input
+/// admission and wait for every previously accepted worker to finish. The
+/// fence stays sealed through the writer freeze and is released on abort.
+pub(crate) struct PendingInputFence;
+impl Drop for PendingInputFence {
+    fn drop(&mut self) { pending_inputs().lock().unwrap_or_else(|p| p.into_inner()).sealed = false; }
+}
+pub(crate) fn drain_pending_inputs(timeout: Duration) -> Result<PendingInputFence, Vec<String>> {
+    {
+        let mut pending = pending_inputs().lock().unwrap_or_else(|p| p.into_inner());
+        if pending.sealed { return Err(vec!["input admission already sealed".into()]); }
+        pending.sealed = true;
+    }
+    let fence = PendingInputFence;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let registry = pending_inputs().lock().unwrap_or_else(|p| p.into_inner());
+        let mut pending: Vec<String> = registry.entries.keys().cloned().collect();
+        drop(registry);
+        if pending.is_empty() { return Ok(fence); }
+        if Instant::now() >= deadline { pending.sort(); return Err(pending); }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn gates() -> &'static Mutex<std::collections::HashMap<String, std::sync::Weak<RwLock<()>>>> {
@@ -1413,6 +1444,23 @@ pub(crate) fn status(uid: &str) -> Result<Value, (ErrorCode, String)> {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn pending_input_fence_drains_or_aborts_without_losing_admission() {
+        let pending = reserve_pending_input("restart-fence-fixture").unwrap();
+        let timed_out = drain_pending_inputs(Duration::from_millis(20));
+        assert!(matches!(timed_out, Err(ref ids) if ids.iter().any(|id| id == "restart-fence-fixture")));
+        // Timeout aborted the fence, so new work can be accepted again.
+        let other = reserve_pending_input("restart-fence-other").unwrap();
+        drop(other);
+        let release = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(80)); drop(pending); });
+        let fence = drain_pending_inputs(Duration::from_secs(3)).unwrap();
+        assert!(reserve_pending_input("late-input").is_err());
+        drop(fence);
+        assert!(reserve_pending_input("after-abort").is_ok());
+        release.join().unwrap();
+
+    }
 
     #[test]
     fn an_unreadable_unrelated_argv_does_not_block_the_host_scan() {

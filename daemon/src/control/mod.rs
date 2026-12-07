@@ -20,6 +20,7 @@
 pub mod auth;
 mod board_token;
 mod codex_delivery;
+mod input_receipt;
 pub mod prompt_delivery;
 pub mod continuous_drain;
 pub mod dispatch;
