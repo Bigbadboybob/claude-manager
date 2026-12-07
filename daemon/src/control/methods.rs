@@ -18570,6 +18570,14 @@ fn fake_spawn_with_settings(
     model: Option<&str>, effort: Option<&str>,
 ) -> (String, Vec<String>) {
     if !crate::models::takes_model(engine) { return (program, args); }
+    if !std::path::Path::new(&program).exists() {
+        // Preserve tests that inject a missing executable to exercise spawn
+        // failure; a shell wrapper would otherwise start successfully.
+        let mut args = args;
+        if let Some(model) = model { args.extend(crate::models::model_args(engine, model)); }
+        if let Some(effort) = effort { args.extend(crate::models::effort_args(engine, effort)); }
+        return (program, args);
+    }
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let command = std::iter::once(program.as_str()).chain(args.iter().map(String::as_str))
         .map(quote).collect::<Vec<_>>().join(" ");
