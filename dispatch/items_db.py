@@ -85,6 +85,16 @@ async def _board_by_ref(conn, ref: str, *, lock: bool = False) -> dict:
 
 async def _insert_board(conn, *, slug: str, name: str, initiative_id=None,
                         root_task_id=None) -> dict:
+    from dispatch import member_consumers
+    if member_consumers.enabled():
+        async with conn.transaction():
+            await conn.execute(TASK_WRITE_LOCK_SQL)
+            return await _insert_board_row(conn, slug=slug, name=name, initiative_id=initiative_id, root_task_id=root_task_id)
+    return await _insert_board_row(conn, slug=slug, name=name, initiative_id=initiative_id, root_task_id=root_task_id)
+
+
+async def _insert_board_row(conn, *, slug: str, name: str, initiative_id=None,
+                            root_task_id=None) -> dict:
     anchor_col = "initiative_id" if initiative_id else "root_task_id"
     anchor = initiative_id or root_task_id
     for candidate in (slug, f"{slug}-{str(anchor)[:8]}"):
@@ -230,6 +240,8 @@ async def _load_items(conn, board_id: str, extra_ns=(), *, archived: bool = Fals
         for key in ("member_id", "via_member_id", "attribution"):
             if h.get(key) is not None:
                 holder[key] = h[key]
+        if h.get('main_member_id') is not None:
+            holder['_main_member_id'] = h['main_member_id']
         by_id[h["item_id"]].holders.append(holder)
     for d in await conn.fetch(
         "SELECT item_id, blocker_id FROM item_deps WHERE item_id = ANY($1::bigint[])", ids
@@ -277,6 +289,8 @@ def _strict(board: dict) -> bool:
 
 
 async def _apply(conn, tx: BoardTx, *, mirror: bool = False) -> None:
+    from dispatch import member_consumers
+    await member_consumers.resolve_reopened(conn, tx)
     holders = sorted({h["pid"] for n in tx.holders_changed for h in tx.items[n].holders})
     if holders:
         shells = await conn.fetch(
@@ -329,15 +343,19 @@ async def _apply(conn, tx: BoardTx, *, mirror: bool = False) -> None:
         )
     for n in sorted(tx.holders_changed):
         it = tx.items[n]
+        # Keep the server's binding for surviving or resolved revived holds.
+        # Client holder parsing discards reserved internal metadata.
+        prior_bindings = {r['pid']: r['main_member_id'] for r in await conn.fetch(
+            'SELECT pid,main_member_id FROM item_holders WHERE item_id=$1', it.id)}
         await conn.execute("DELETE FROM item_holders WHERE item_id = $1", it.id)
         for h in it.holders:
             await conn.execute(
                 """INSERT INTO item_holders (item_id, pid, session_uid, daemon_id, name, added_at,
-                                             role, member_id, via_member_id, attribution)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)""",
+                                             role, member_id, via_member_id, attribution, main_member_id)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)""",
                 it.id, h["pid"], h.get("session_uid"), h.get("daemon_id"), h.get("name"),
                 h.get("added_at") or now, h.get("role"), h.get("member_id"),
-                h.get("via_member_id"), h.get("attribution"),
+                h.get("via_member_id"), h.get("attribution"), h.get('_main_member_id') or prior_bindings.get(h['pid']),
             )
     for n in sorted(tx.deps_changed):
         it = tx.items[n]
@@ -382,10 +400,10 @@ async def _apply(conn, tx: BoardTx, *, mirror: bool = False) -> None:
     for p in tx.pushes:
         await conn.execute(
             """INSERT INTO item_pushes (board_id, daemon_id, session_uid, pid, kind, text,
-                                        dedupe, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (dedupe) DO NOTHING""",
+                                        dedupe, created_at, main_member_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (dedupe) DO NOTHING""",
             board_id, p["daemon_id"], p["session_uid"], p["pid"], p["kind"], p["text"],
-            p["dedupe"], now,
+            p["dedupe"], now, p.get('main_member_id'),
         )
     if mirror:
         from dispatch import placement
@@ -421,7 +439,8 @@ async def _orchestrator_row(conn, board: dict, now: datetime) -> dict | None:
         return None
     row = await conn.fetchrow(ORCHESTRATOR_CANDIDATES_SQL, anchor,
                               now - timedelta(seconds=STATE_FRESH_S))
-    return dict(row) if row else None
+    from dispatch import member_consumers
+    return await member_consumers.inferred_orchestrator(conn, row)
 
 
 async def _anchor_task(conn, board: dict):
@@ -850,6 +869,8 @@ async def _orchestrator(conn, board: dict, now: datetime) -> dict | None:
         ORCHESTRATOR_CANDIDATES_SQL,
         anchor, fresh,
     )
+    from dispatch import member_consumers
+    row = await member_consumers.inferred_orchestrator(conn, row)
     if row is None:
         return None
     return {"pid": row["pid"], "name": row["name"], "state": holder_state(row, now)["state"],
@@ -1238,10 +1259,12 @@ async def _record_engine_switch(conn, daemon_id: str, pid: str, old: str, new: s
 
 async def _ack_pushes(conn, daemon_id, acked_push_ids, observed_lease_push_ids, now):
     if acked_push_ids:
+        from dispatch import member_consumers
+        bound = await member_consumers.ack_filter(conn, daemon_id, acked_push_ids)
         await conn.execute(
-            """UPDATE item_pushes SET delivered_at = $3
+            f"""UPDATE item_pushes SET delivered_at = $3
                 WHERE daemon_id = $1 AND id = ANY($2::bigint[]) AND delivered_at IS NULL
-                  AND kind <> 'compute_lease'""", daemon_id, list(acked_push_ids), now)
+                  AND kind <> 'compute_lease' AND {bound}""", daemon_id, list(acked_push_ids), now)
     if observed_lease_push_ids:
         await conn.execute(
             """UPDATE item_pushes SET delivered_at = $3
@@ -1278,6 +1301,12 @@ async def heartbeat(pool, daemon_id: str, *, host_label: str | None, sessions: l
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # A delivery receipt precedes this snapshot's exit observations.
+            # ON receipts are fenced by incarnation identity, not liveness.
+            # OFF retains the legacy ordering and SQL behavior.
+            from dispatch import member_consumers
+            if member_consumers.enabled():
+                await _ack_pushes(conn, daemon_id, acked_push_ids, observed_lease_push_ids, now)
             # #25: an engine change on a live pid is a handoff at the same CM
             # identity. Members keep their seat (incarnations are keyed by
             # pid); the switch is recorded in org_events.
@@ -1339,19 +1368,22 @@ async def heartbeat(pool, daemon_id: str, *, host_label: str | None, sessions: l
             # free capacity and edit rights never accumulate.
             from dispatch import board_members
             await board_members.end_exited(conn, daemon_id)
-            await _ack_pushes(conn, daemon_id, acked_push_ids, observed_lease_push_ids, now)
+            if not member_consumers.enabled():
+                await _ack_pushes(conn, daemon_id, acked_push_ids, observed_lease_push_ids, now)
             # Give up on pushes handed out too often without an ack.
             await conn.execute(
-                """UPDATE item_pushes
+                f"""UPDATE item_pushes
                       SET delivered_at = $3,
                           dropped_reason = 'not acked after ' || attempts || ' attempts'
-                    WHERE daemon_id = $1 AND delivered_at IS NULL AND attempts >= $2""",
+                    WHERE daemon_id = $1 AND delivered_at IS NULL AND attempts >= $2
+                      AND superseded_by IS NULL AND {member_consumers.delivery_filter('item_pushes')}""",
                 daemon_id, MAX_PUSH_ATTEMPTS, now,
             )
             rows = await conn.fetch(
-                """UPDATE item_pushes p SET attempts = p.attempts + 1
+                f"""UPDATE item_pushes p SET attempts = p.attempts + 1
                      FROM (SELECT id FROM item_pushes
-                            WHERE daemon_id = $1 AND delivered_at IS NULL
+                            WHERE daemon_id = $1 AND delivered_at IS NULL AND superseded_by IS NULL
+                              AND {member_consumers.delivery_filter('item_pushes')}
                             ORDER BY id LIMIT $2) pending
                     WHERE p.id = pending.id
                 RETURNING p.id, p.session_uid, p.pid, p.kind, p.text, p.owner_alert,

@@ -1,7 +1,8 @@
 """S6 occupancy identity. Central claims serialize on the org/task write lock.
 
-This module never moves holds or gate authorities. Those consumers migrate
-together in C2; the existing explicit rebind keeps its manual handoff.
+Consumer inheritance is delegated to member_consumers under its single API
+switch. With it off, claims retain the C1 behavior and explicit rebind keeps
+its manual handoff.
 """
 from __future__ import annotations
 
@@ -36,14 +37,20 @@ async def claim_locked(conn, actor, member, target, *, expected_generation, reas
                        replace=False, request_id=None):
     """Shared atomic claim. Caller holds the org/task lock and has authorized it.
 
-    No filesystem, process or inherited-holder side effects occur here.
+    No filesystem or process side effects occur here.
     Same-UID recovery returns the existing row before checking stale retries.
     """
     member_id = member["id"]
+    from dispatch import member_consumers
+    await member_consumers.lock_member(conn, member_id)
+    await member_consumers.require_compatible(conn)
     old = await current(conn, member_id)
+    if old:
+        await member_consumers.capture_inferred_locked(conn, old['pid'])
     if old and old["pid"] == target["pid"]:
         if member["status"] == "vacant":
             await conn.execute("UPDATE members SET status='active',revision=revision+1,updated_at=now() WHERE id=$1", member_id)
+        await member_consumers.reconcile_member_locked(conn, member_id)
         return wire(old, member)
     if member["status"] not in ("active", "vacant"):
         raise org_db._err(409, "member_unavailable", "only an active or vacant member can receive a new main")
@@ -82,6 +89,9 @@ async def claim_locked(conn, actor, member, target, *, expected_generation, reas
             member_id=EXCLUDED.member_id,acting_as='main',assignment_authoritative=true""",
         target["pid"], target["daemon_id"], target["session_uid"], target.get("workspace_id"), member_id)
     result = wire(row, member)
+    handoff = await member_consumers.reconcile_member_locked(conn, member_id)
+    if member_consumers.enabled():
+        result['consumer_handoff'] = handoff
     await org_db._event(conn, "member", member_id, "main_replaced" if old else "main_claimed", actor,
                         prev=wire(old, member) if old else None, new=result,
                         reason=reason, request_id=request_id)
@@ -183,8 +193,13 @@ async def release(pool, actor, *, daemon_id, session_uid, reason, request_id,
         if row and occupancy_generation is not None and row["occupancy_generation"] != occupancy_generation:
             row = None
         if row:
+            from dispatch import member_consumers
+            await member_consumers.lock_member(conn, row['member_id'])
+            await member_consumers.require_compatible(conn)
+            await member_consumers.capture_inferred_locked(conn, pid)
             await conn.execute("UPDATE incarnations SET ended_at=now(),end_reason=$2 WHERE id=$1", row["id"], f"occupancy:{reason[:180]}")
             await conn.execute("UPDATE org_session_facts SET acting_as='closed' WHERE pid=$1", pid)
+            await member_consumers.reconcile_member_locked(conn, row['member_id'])
         response={"released":bool(row),"session_uid":session_uid,"member_id":row["member_id"] if row else None,
                   "reason":reason}
         await org_db._store_request(conn, request_id, actor, "occupancy.release", response)

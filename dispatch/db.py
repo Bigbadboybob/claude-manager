@@ -1,7 +1,11 @@
 import asyncio
 import json
+import logging
+import math
+import os
 import uuid
 import asyncpg
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from dispatch.config import DB_DSN
 
@@ -70,15 +74,61 @@ async def get_pool() -> asyncpg.Pool:
     )
 
 
+class _StartupPool:
+    """Reuse the guarded startup connection, including with a one-slot pool."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self.conn
+
+
 async def init_db(pool: asyncpg.Pool):
-    """Run all schema migrations."""
+    """Serialize every API startup, failing rather than waiting indefinitely.
+
+    CM_SCHEMA_INIT_TIMEOUT_S bounds pool checkout, guard acquisition, schema
+    statements and backfills together, regardless of the consumer setting.
+    """
     from pathlib import Path
     sql_dir = Path(__file__).parent.parent / "sql"
-    async with pool.acquire() as conn:
-        for sql_file in sorted(sql_dir.glob("*.sql")):
-            await conn.execute(sql_file.read_text())
-    from dispatch import occupancy
-    await occupancy.backfill(pool)
+    timeout = float(os.environ.get("CM_SCHEMA_INIT_TIMEOUT_S", "120"))
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("CM_SCHEMA_INIT_TIMEOUT_S must be a positive finite number")
+    try:
+        async with asyncio.timeout(timeout):
+            async with pool.acquire() as conn:
+                # A nonblocking probe avoids an acquisition/cancellation race
+                # leaving an unaccounted session lock. Unlock even if the
+                # acquisition response was cancelled after PostgreSQL ran it.
+                try:
+                    while not await conn.fetchval("SELECT pg_try_advisory_lock(hashtext('cm_schema_init'))"):
+                        await asyncio.sleep(0.1)
+                    for sql_file in sorted(sql_dir.glob("*.sql")):
+                        await conn.execute(sql_file.read_text())
+                    from dispatch import member_consumers, occupancy
+                    startup = _StartupPool(conn)
+                    await occupancy.backfill(startup)
+                    await member_consumers.backfill(startup)
+                    await member_consumers.reconcile(startup)
+                finally:
+                    try:
+                        # A failed/cancelled migration may leave its explicit
+                        # transaction aborted, where unlock itself would fail.
+                        if conn.is_in_transaction():
+                            await conn.execute("ROLLBACK", timeout=5)
+                        await conn.execute("SELECT pg_advisory_unlock(hashtext('cm_schema_init'))", timeout=5)
+                    except BaseException:
+                        # Closing the PostgreSQL session releases its locks
+                        # even when rollback/unlock cannot complete.
+                        conn.terminate()
+                        raise
+    except TimeoutError as exc:
+        message = (f"Database startup exceeded CM_SCHEMA_INIT_TIMEOUT_S={timeout:g}s "
+                   "while acquiring cm_schema_init or initializing schema/backfills; startup failed")
+        logging.getLogger(__name__).error(message)
+        raise RuntimeError(message) from exc
 
 
 async def add_task(pool: asyncpg.Pool, repo_url: str, repo_branch: str,

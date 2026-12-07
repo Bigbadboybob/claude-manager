@@ -91,7 +91,11 @@ def _spawn_vm_deletion(vm_name: str, project: str | None = None,
 async def lifespan(app: FastAPI):
     # Startup
     app.state.pool = await db.get_pool()
-    await db.init_db(app.state.pool)
+    try:
+        await db.init_db(app.state.pool)
+    except BaseException:
+        await app.state.pool.close()
+        raise
     # A previous API version may have written samples without interval-level
     # activity tracking. Re-establish a fresh window after every API start.
     async with app.state.pool.acquire() as conn:
