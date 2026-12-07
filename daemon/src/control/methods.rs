@@ -29270,6 +29270,9 @@ while True:
                 });
                 set_api_env(stub.port);
                 let state = make_state_arc();
+                // Transcript detectors can retain the first restored state;
+                // each API-error case needs its own messaging writer root.
+                state.lock().unwrap().messaging_root = wt.join("messaging");
                 let _host = seed_occupancy_test_host(&state);
                 let uid = "ts-cccccccccccccccc-7";
                 let mut entry = me(uid, "codex");
