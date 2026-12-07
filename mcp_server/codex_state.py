@@ -218,16 +218,18 @@ class CodexState:
             thread.flags = [short(f) for f in status.get("activeFlags", [])[:16]]
             thread.status_seen |= notification
 
-    def turn(self, uid, turn, now, *, completed=False):
+    def turn(self, uid, turn, now, *, completed=False, newer_from_history=False):
         thread = self.thread(uid)
         if thread is None or not isinstance(turn, dict) or not turn.get("id"):
             return
         active = turn.get("status") == "inProgress"
         if active and thread.completed_id == turn["id"]:
             return
-        if (completed and thread.turn_id is not None
-                and thread.turn_id != thread.completed_id and thread.turn_id != turn["id"]):
-            return  # A completion for another turn cannot replace an active turn.
+        if (completed and thread.turn_id is not None and thread.turn_id != turn["id"]
+                and not (newer_from_history and thread.turn_id == thread.completed_id)):
+            # A different completion cannot replace a known turn. A thread
+            # history can establish a newer completed turn by ordering both IDs.
+            return
         if active and thread.turn_id != turn["id"]:
             thread.turn_id = turn["id"]
             thread.started_at = timestamp(turn.get("startedAt"), now)
@@ -268,7 +270,8 @@ class CodexState:
         turns = value.get("turns") or []
         if turns:
             latest = turns[-1]
-            self.turn(uid, latest, now, completed=latest.get("status") != "inProgress")
+            newer = bool(thread.turn_id and any(isinstance(t, dict) and t.get("id") == thread.turn_id for t in turns[:-1]))
+            self.turn(uid, latest, now, completed=latest.get("status") != "inProgress", newer_from_history=newer)
         self.status(thread, value.get("status"))
 
     def observe(self, message, now, *, method=None, params=None, select=False):
