@@ -675,6 +675,30 @@ pub(crate) mod layout_tests {
         assert!(app.orgchart.boards.items.is_empty(), "independent of F6's cache");
     }
 
+    #[test]
+    fn jumping_to_matching_holder_unfolds_without_clearing_dim_filter() {
+        use crate::app::org_model::fixtures::{member, owner, snapshot};
+        use serde_json::json;
+        let mut app = sectioned_app();
+        add_task_session(&mut app, 1, "tb");
+        let uid = app.workspaces[1].sessions[0].uid.clone();
+        let mut snap = snapshot(1, vec![owner(), member("m", "holder", Some("mem-owner"), None, Some(&uid))], vec![]);
+        snap["host_daemons"] = json!({"local":"d1"});
+        app.org.accept(snap);
+        app.org.filter_items.insert("swarm".into(), vec![json!({"n":7,"title":"Parser","holders":[{"pid":format!("agent:d1:{uid}")}]})]);
+        app.sidebar_filter = Some("Parser".into());
+        app.sidebar_filter_dim = true;
+        app.sections[0].folded = true;
+        app.cursor = Cursor::Session(1, 0);
+        assert!(app.visual_item_matches(&VisualItem::Session(1, 0), "parser"));
+        assert!(!app.visual_items().contains(&VisualItem::Session(1, 0)));
+        assert!(app.reveal_cursor());
+        assert!(app.visual_items().contains(&VisualItem::Session(1, 0)));
+        assert_eq!(app.sidebar_filter.as_deref(), Some("Parser"));
+        assert!(app.sidebar_filter_dim);
+        assert!(app.org.filter_items.contains_key("swarm"));
+    }
+
     pub(crate) fn sidebar_buffer(app: &mut App, height: u16) -> ratatui::buffer::Buffer {
         use ratatui::{backend::TestBackend, Terminal};
         app.keybinding_helper_visible = false;

@@ -756,7 +756,9 @@ impl App {
     }
 
     /// Refresh board holders independently of F6, only while the sidebar
-    /// filter is active. All network work stays off the UI thread.
+    /// filter is active. Each matched board read uses two API requests
+    /// (resolve + GET), or 2M every 30 seconds for M matched boards. All
+    /// network work stays off the UI thread.
     pub(super) fn sidebar_filter_tick(&mut self) {
         let query = self.sidebar_filter.as_ref().filter(|_| self.sidebar_filter_dim).map(|s| s.to_lowercase());
         let now = Instant::now();

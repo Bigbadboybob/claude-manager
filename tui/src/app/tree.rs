@@ -570,11 +570,14 @@ impl App {
             return false;
         }
         let mut changed = false;
-        // Filtering ignores folds, so a filter that hides the row is the
-        // reason: drop it.
-        if self.sidebar_filter.is_some() {
+        // A dim filter never hides a row. A hide filter is dropped only when
+        // it excludes this row; a fold alone must not discard either filter.
+        let filter_hides_row = self.sidebar_filter.is_some() && !self.sidebar_filter_dim
+            && !self.filter_visual_items(vec![row.clone()]).contains(&row);
+        if filter_hides_row {
             self.sidebar_filter = None;
             self.sidebar_filter_dim = false;
+            self.sidebar_filter_tick();
             changed = true;
             if shown(self) {
                 self.needs_redraw = true;
