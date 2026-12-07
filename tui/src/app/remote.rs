@@ -305,7 +305,10 @@ impl App {
             *in_flight.entry(p.entry.host_id.clone()).or_insert(0usize) += 1;
         }
         for p in pending {
-            if self.attaching.contains_key(&p.entry.uid) {
+            if let Some(attaching) = self.attaching.get(&p.entry.uid) {
+                // A different host may legitimately use the same uid. Keep
+                // its saved attach queued until the first request finishes.
+                if attaching.entry.host_id != p.entry.host_id { still_pending.push(p); }
                 continue;
             }
             // NOTE: no `live_socket_path` gate here (removed in
@@ -436,7 +439,7 @@ impl App {
                         self.workspaces.iter().enumerate().find_map(|(wi, w)| {
                             w.sessions
                                 .iter()
-                                .position(|s| s.uid == result.entry.uid)
+                                .position(|s| s.uid == result.entry.uid && s.host_id == result.entry.host_id)
                                 .map(|si| (wi, si))
                         });
                     if session.resumed && existing.is_none() {
@@ -841,7 +844,7 @@ impl App {
             if let Some(existing_idx) = self.workspaces[ws_idx]
                 .sessions
                 .iter()
-                .position(|s| s.uid == p.entry.uid)
+                .position(|s| s.uid == p.entry.uid && s.host_id == p.entry.host_id)
             {
                 // Case A — RECONNECTING slot: its attach stream died
                 // and `drain_pty_events` kept the slot + requeued it.
@@ -1078,7 +1081,7 @@ impl App {
         }
     }
 
-    /// Drop the preserved copy of a manifest entry (matched by uid) from
+    /// Drop the preserved copy of a manifest entry (matched by host and uid) from
     /// `skipped_manifest_entries[ws_id]`, removing the workspace bucket if it
     /// empties. Used by `drain_deferred_remote_reattach` once an entry is
     /// reattached into live state, so the save path doesn't double-write it
@@ -1105,7 +1108,8 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        ws.tombstones.retain(|t| t.uid != entry.uid);
+        ws.tombstones.retain(|t| t.uid != entry.uid || t.entry.as_ref()
+            .is_none_or(|saved| saved.host_id != entry.host_id));
         ws.tombstones.push(cm_daemon::manifest::SessionTombstone {
             entry: Some(entry.clone()),
             uid: entry.uid.clone(),
@@ -1138,11 +1142,11 @@ impl App {
         let Some(ws_idx) = self.workspaces.iter().position(|w| w.id == ws_id) else {
             return false;
         };
-        if self.workspaces[ws_idx].sessions.iter().any(|s| s.uid == entry.uid) {
+        if self.workspaces[ws_idx].sessions.iter().any(|s| s.uid == entry.uid && s.host_id == entry.host_id) {
             return false;
         }
         Self::push_entry_tombstone(&mut self.workspaces[ws_idx], entry);
-        self.remove_skipped_entry(ws_id, &entry.uid);
+        self.remove_skipped_entry(ws_id, &entry.host_id, &entry.uid);
         eprintln!(
             "cm-tui: session {} ({}) on host {} is gone on the daemon — retired to a \
              closed session (A-O restores it)",
@@ -1174,17 +1178,17 @@ impl App {
         let had_slot = self.workspaces[ws_idx]
             .sessions
             .iter()
-            .any(|s| s.uid == uid);
+            .any(|s| s.uid == uid && s.host_id == entry.host_id);
         if had_slot {
             // Live (reconnecting) slot: the shared removal helper tombstones
             // from the slot itself and clears reconnect state.
             let target = uid.clone();
-            self.tombstone_and_remove(ws_idx, |ts| ts.uid == target);
+            self.tombstone_and_remove(ws_idx, |ts| ts.uid == target && ts.host_id == entry.host_id);
         } else {
             Self::push_entry_tombstone(&mut self.workspaces[ws_idx], entry);
         }
-        self.remove_skipped_entry(ws_id, &uid);
-        self.reconnecting_sessions.remove(&uid);
+        self.remove_skipped_entry(ws_id, &entry.host_id, &uid);
+        self.forget_reconnect_state_for_host(&entry.host_id, &uid);
         eprintln!(
             "cm-tui: session {} ({}) on host {} is gone on the \
              daemon — tombstoned",
@@ -1205,9 +1209,9 @@ impl App {
         true
     }
 
-    pub(super) fn remove_skipped_entry(&mut self, ws_id: &str, uid: &str) {
+    pub(super) fn remove_skipped_entry(&mut self, ws_id: &str, host: &cm_daemon::host_id::HostId, uid: &str) {
         if let Some(v) = self.skipped_manifest_entries.get_mut(ws_id) {
-            v.retain(|e| e.uid != uid);
+            v.retain(|e| e.uid != uid || &e.host_id != host);
             if v.is_empty() {
                 self.skipped_manifest_entries.remove(ws_id);
             }
@@ -1234,6 +1238,27 @@ impl App {
         self.reattach_backoff.remove(uid);
         self.history_fetches.remove(uid);
         self.scroll_after_load.remove(uid);
+    }
+
+    /// Closing one host's row must not discard another host's pending attach
+    /// for an equal uid. The remaining reconnect caches are uid-keyed, so keep
+    /// them whenever another host still has a row or request for that uid.
+    pub(super) fn forget_reconnect_state_for_host(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+        self.pending_remote_reattach.retain(|p| p.entry.uid != uid || &p.entry.host_id != host);
+        if self.attaching.get(uid).is_some_and(|p| &p.entry.host_id == host) {
+            self.attaching.remove(uid);
+        }
+        let other = self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid)
+            || self.attaching.contains_key(uid)
+            || self.workspaces.iter().flat_map(|w| &w.sessions)
+                .any(|s| s.uid == uid && &s.host_id != host);
+        if !other {
+            self.reconnecting_sessions.remove(uid);
+            self.attached_tunnel_generation.remove(uid);
+            self.reattach_backoff.remove(uid);
+            self.history_fetches.remove(uid);
+            self.scroll_after_load.remove(uid);
+        }
     }
 
     /// Owner scrolled up in a pane that attached screen-first, which holds no
@@ -1560,7 +1585,7 @@ impl App {
                 let already = self
                     .pending_remote_reattach
                     .iter()
-                    .any(|p| p.entry.uid == entry.uid);
+                    .any(|p| p.entry.uid == entry.uid && p.entry.host_id == entry.host_id);
                 if !already {
                     self.pending_remote_reattach
                         .push(PendingRemoteReattach::new(ws_id.to_string(), entry));
@@ -1952,6 +1977,137 @@ mod remote_reconnect_tests {
             None => std::env::remove_var("HOME"),
         }
     }
+
+    #[test]
+    fn review_gone_cleanup_retains_other_host_same_uid() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let host = manager_host();
+        let (old, _, _) = session_with_injected_exit("same", host.clone(), false);
+        let mut ws = workspace_with(old);
+        let entry = ws.sessions.remove(0).to_manifest_entry();
+        let mut other = entry.clone();
+        other.host_id = cm_daemon::host_id::HostId::new("other");
+        let ws_id = ws.id.clone();
+        app.skipped_manifest_entries.insert(ws_id.clone(), vec![entry.clone(), other]);
+        app.workspaces.push(ws);
+        assert!(app.retire_gone_skipped_entry(&ws_id, &entry));
+        assert!(app.skipped_manifest_entries.get(&ws_id).is_some_and(|items|
+            items.iter().any(|e| e.uid == "same" && e.host_id.as_str() == "other")),
+            "a NotFound from one daemon must not delete the other host's saved row");
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn same_uid_on_two_hosts_attaches_without_discarding_either_saved_entry() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, requests, results) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let first_host = manager_host();
+        let second_host = cm_daemon::host_id::HostId::new("other");
+        let (first, _, _) = session_with_injected_exit("same", first_host.clone(), false);
+        let mut ws = workspace_with(first);
+        ws.worktree_path = Some(home.path().to_path_buf());
+        let first_entry = ws.sessions.remove(0).to_manifest_entry();
+        let mut second_entry = first_entry.clone(); second_entry.host_id = second_host.clone();
+        app.skipped_manifest_entries.insert(ws.id.clone(), vec![first_entry.clone(), second_entry.clone()]);
+        app.pending_remote_reattach.push(PendingRemoteReattach::new(ws.id.clone(), first_entry));
+        app.pending_remote_reattach.push(PendingRemoteReattach::new(ws.id.clone(), second_entry));
+        app.workspaces.push(ws);
+        app.sessions_restored = true;
+        app.dispatch_deferred_remote_attaches();
+        let first_request = requests.try_recv().unwrap();
+        assert_eq!(app.pending_remote_reattach.len(), 1, "other host must remain queued");
+        let (attached, _, _) = session_with_injected_exit("same", first_host.clone(), false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: first_request.request_id, ws_id: first_request.ws_id, entry: first_request.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        assert_eq!(app.skipped_manifest_entries["ws-remote"][0].host_id, second_host);
+        app.dispatch_deferred_remote_attaches();
+        let second_request = requests.try_recv().unwrap();
+        let (attached, _, _) = session_with_injected_exit("same", second_host.clone(), false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: second_request.request_id, ws_id: second_request.ws_id, entry: second_request.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        let hosts: HashSet<_> = app.workspaces[0].sessions.iter().map(|s| s.host_id.clone()).collect();
+        assert_eq!(hosts, HashSet::from([first_host, second_host]));
+        assert!(!app.skipped_manifest_entries.contains_key("ws-remote"));
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn restore_conflicting_saved_preferences_cannot_write_until_edited() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        std::fs::create_dir_all(home.path().join(".cm")).unwrap();
+        let entry = |color: &str| serde_json::json!({
+            "uid":"conflict", "label":"conflict", "session_type":"codex", "host_id":"manager", "color":color
+        });
+        let manifest: cm_daemon::manifest::Manifest = serde_json::from_value(serde_json::json!({
+            "workspaces": {
+                "a":{"id":"a", "name":"a", "worktree_path":home.path(), "sessions":[entry("orange")]},
+                "b":{"id":"b", "name":"b", "worktree_path":home.path(), "sessions":[entry("green")]}
+            }, "bindings":{}
+        })).unwrap();
+        std::fs::write(home.path().join(".cm/tui-sessions.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, requests, results) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        app.maybe_restore_sessions();
+        let host = manager_host();
+        let key = (host.clone(), "conflict".to_string());
+        assert!(app.unknown_session_preferences.contains(&key));
+        assert!(app.conflicted_session_preferences.contains(&key));
+        assert_eq!(app.pending_remote_reattach.len(), 1);
+        app.dispatch_deferred_remote_attaches();
+        let request = requests.try_recv().unwrap();
+        let prefs = cm_daemon::resume_identity::Preferences {
+            uid: "conflict".into(), color: Some("orange".into()), ..Default::default()
+        };
+        let update = || cm_daemon::manifest::ManifestDiff::Updated {
+            uid: "conflict".into(), entry: serde_json::json!({"viewer_preferences":prefs.clone()}),
+        };
+        app.apply_manifest_diff_from_host(host.clone(), update());
+        assert!(app.conflicted_session_preferences.contains(&key), "a daemon poll cannot decide a local conflict");
+        let (attached, _, _) = session_with_injected_exit("conflict", host.clone(), false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: request.request_id, ws_id: request.ws_id, entry: request.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        assert!(app.tui_sessions_to_push()[&host].iter().find(|r| r.uid == "conflict").unwrap().preferences.is_none());
+        let snapshot = app.session_manifest_snapshot();
+        assert!(snapshot.conflicted_session_preferences.contains(&("manager".into(), "conflict".into())));
+        std::fs::write(home.path().join(".cm/tui-sessions.json"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let restarted = app_with_manager_host(&home.path().join("daemon.sock"));
+        assert!(restarted.conflicted_session_preferences.contains(&key), "conflict must survive another restart");
+        let wi = app.workspaces.iter().position(|w| w.sessions.iter().any(|s| s.uid == "conflict")).unwrap();
+        app.apply_submit_action(SubmitAction::SaveSessionSettings {
+            ws_index: wi, session_index: 0, name: "conflict".into(), idle_timeout: 0,
+            burst_threshold: 0, hidden: false, notify_on_idle: false, global_perms: false,
+            color: Some("blue".into()), member_section: None,
+        });
+        assert!(!app.conflicted_session_preferences.contains(&key));
+        assert_eq!(app.tui_sessions_to_push()[&host].iter().find(|r| r.uid == "conflict").unwrap()
+            .preferences.as_ref().unwrap().color.as_deref(), Some("blue"));
+        app.apply_manifest_diff_from_host(host.clone(), update());
+        assert_eq!(app.workspaces[wi].sessions[0].color.as_deref(), Some("blue"));
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
 
     #[test]
     fn review_saved_preferences_follow_continuous_retarget() {

@@ -171,6 +171,12 @@ impl App {
                 entries.sort();
                 entries
             },
+            conflicted_session_preferences: {
+                let mut entries: Vec<_> = self.conflicted_session_preferences.iter()
+                    .map(|(host, uid)| (host.as_str().to_string(), uid.clone())).collect();
+                entries.sort();
+                entries
+            },
             messaging_names: self.messaging_manifest_names(),
             workspaces,
             bindings,
@@ -286,28 +292,42 @@ impl App {
         }
     }
 
-    /// Collapse duplicate-uid slots in a freshly-loaded manifest. A daemon
-    /// session is unique by `uid`, but a pre-fix adopt race (the off-thread
+    /// Collapse duplicate host/uid slots in a freshly-loaded manifest. An
+    /// adopt race (the off-thread
     /// attach in-flight window, before the `attaching` dedup gate) could persist
     /// the SAME uid across multiple synthetic workspaces — surfacing as phantom
     /// duplicate sidebar entries (and, for a continuous orchestrator, a
-    /// duplicate orchestrator). Keep each uid in exactly ONE workspace (first by
-    /// sorted id, for determinism) and strip it from the rest; drop a workspace
+    /// duplicate orchestrator). Keep each host/uid in ONE workspace (first by
+    /// sorted id, for determinism); conflicting preferences stay untrusted until
+    /// an explicit A-e edit. Drop a workspace
     /// that DEDUP emptied when it's open + unbound (pure adopt debris). Closed
     /// (explicit user action) and bound workspaces are preserved even if
     /// emptied; pre-existing empty workspaces are left untouched. Self-healing —
     /// the duplicates evaporate on the next restart with no manual file edit.
     fn dedup_manifest_uids(manifest: &mut cm_daemon::manifest::Manifest) {
         let bound: HashSet<String> = manifest.bindings.values().cloned().collect();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashMap<(cm_daemon::host_id::HostId, String), cm_daemon::resume_identity::Preferences> = HashMap::new();
+        let mut conflicts: HashSet<(String, String)> = HashSet::new();
         let mut emptied: HashSet<String> = HashSet::new();
-        // Deterministic keeper: the lowest workspace id wins each uid.
+        // Deterministic keeper: the lowest workspace id wins each host/uid.
         let mut ids: Vec<String> = manifest.workspaces.keys().cloned().collect();
         ids.sort();
         for id in ids {
             if let Some(w) = manifest.workspaces.get_mut(&id) {
                 let had_sessions = !w.sessions.is_empty();
-                w.sessions.retain(|e| seen.insert(e.uid.clone()));
+                w.sessions.retain(|e| {
+                    let key = (e.host_id.clone(), e.uid.clone());
+                    let prefs = cm_daemon::resume_identity::Preferences::from_entry(e);
+                    match seen.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(prefs); true }
+                        std::collections::hash_map::Entry::Occupied(slot) => {
+                            if slot.get() != &prefs {
+                                conflicts.insert((e.host_id.as_str().to_string(), e.uid.clone()));
+                            }
+                            false
+                        }
+                    }
+                });
                 if had_sessions
                     && w.sessions.is_empty()
                     && !w.is_closed
@@ -318,6 +338,12 @@ impl App {
             }
         }
         manifest.workspaces.retain(|id, _| !emptied.contains(id));
+        manifest.unknown_session_preferences.extend(conflicts.iter().cloned());
+        manifest.unknown_session_preferences.sort();
+        manifest.unknown_session_preferences.dedup();
+        manifest.conflicted_session_preferences.extend(conflicts);
+        manifest.conflicted_session_preferences.sort();
+        manifest.conflicted_session_preferences.dedup();
     }
 
     /// Hydrate `self.workspaces` from the on-disk manifest exactly once,
@@ -360,6 +386,13 @@ impl App {
         // manifest carrying pre-fix phantom duplicates collapses to one slot per
         // daemon session on this restart.
         Self::dedup_manifest_uids(&mut manifest);
+        // App::new read the pre-dedup manifest. Include the conflicts just
+        // discovered before any row can attach or publish its defaults.
+        self.unknown_session_preferences.extend(manifest.unknown_session_preferences.iter()
+            .chain(manifest.conflicted_session_preferences.iter())
+            .map(|(host, uid)| (cm_daemon::host_id::HostId::new(host), uid.clone())));
+        self.conflicted_session_preferences.extend(manifest.conflicted_session_preferences.iter()
+            .map(|(host, uid)| (cm_daemon::host_id::HostId::new(host), uid.clone())));
         if manifest.workspaces.is_empty() && manifest.bindings.is_empty() {
             return;
         }
@@ -1362,9 +1395,10 @@ impl App {
     ) -> (cm_daemon::manifest::ManifestEntry, bool) {
         let mut entry = Self::manifest_entry_from_summary(s, host);
         let unknown = self.unknown_session_preferences.contains(&(host.clone(), s.session_uid.clone()));
-        let preferences = match self.saved_adoption_preferences(host, &s.session_uid) {
-            Err(()) => None, // conflicting local copies: do not guess or push
-            Ok(Some(saved)) if !unknown => Some(saved),
+        let conflict = self.conflicted_session_preferences.contains(&(host.clone(), s.session_uid.clone()));
+        let preferences = match (conflict, self.saved_adoption_preferences(host, &s.session_uid)) {
+            (true, _) | (_, Err(())) => None, // never guess conflicting local copies
+            (false, Ok(Some(saved))) if !unknown => Some(saved),
             _ => s.viewer_preferences.as_ref().filter(|p| p.uid == s.session_uid).cloned(),
         };
         if let Some(prefs) = &preferences {
@@ -1397,13 +1431,25 @@ impl App {
         }
     }
 
+    fn mark_preferences_conflicted(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+        let key = (host.clone(), uid.to_string());
+        let changed = self.unknown_session_preferences.insert(key.clone())
+            | self.conflicted_session_preferences.insert(key);
+        if changed { self.save_session_manifest(); }
+    }
+
     pub(super) fn note_adoption_preferences(
         &mut self, s: &crate::client_session::DaemonSessionSummary,
         host: &cm_daemon::host_id::HostId, known: bool,
     ) {
         if !known {
-            self.mark_preferences_unknown(host, &s.session_uid);
-        } else if s.viewer_preferences.as_ref().is_some_and(|p| p.uid == s.session_uid)
+            if self.saved_adoption_preferences(host, &s.session_uid).is_err() {
+                self.mark_preferences_conflicted(host, &s.session_uid);
+            } else {
+                self.mark_preferences_unknown(host, &s.session_uid);
+            }
+        } else if !self.conflicted_session_preferences.contains(&(host.clone(), s.session_uid.clone()))
+            && s.viewer_preferences.as_ref().is_some_and(|p| p.uid == s.session_uid)
             && self.unknown_session_preferences.remove(&(host.clone(), s.session_uid.clone()))
         {
             self.save_session_manifest();
@@ -1417,7 +1463,11 @@ impl App {
     ) {
         let key = (host.clone(), uid.to_string());
         if prefs.uid != uid || !self.unknown_session_preferences.contains(&key) { return; }
-        if self.saved_adoption_preferences(host, uid).is_err() { return; }
+        if self.conflicted_session_preferences.contains(&key) { return; }
+        if self.saved_adoption_preferences(host, uid).is_err() {
+            self.mark_preferences_conflicted(host, uid);
+            return;
+        }
         let mut found = false;
         let mut bound = false;
         for ws in &mut self.workspaces {
@@ -2265,6 +2315,44 @@ mod adopt_daemon_session_tests {
         let picked = App::select_daemon_adoptees(vec![s], &tracked, &HashSet::new());
         assert!(picked.is_empty(), "tracked continuous session must not double-adopt");
     }
+
+    #[test]
+    fn review_manifest_dedup_preserves_unknown_conflicting_copies() {
+        let entry = |color: &str| serde_json::json!({
+            "uid":"same", "label":"x", "session_type":"codex", "host_id":"remote", "color":color
+        });
+        let mut m: cm_daemon::manifest::Manifest = serde_json::from_value(serde_json::json!({
+            "unknown_session_preferences":[["remote","same"]],
+            "workspaces":{
+                "a":{"id":"a","name":"a","sessions":[entry("orange")]},
+                "b":{"id":"b","name":"b","sessions":[entry("blue")]}
+            }, "bindings":{}
+        })).unwrap();
+        App::dedup_manifest_uids(&mut m);
+        let count = m.workspaces.values().flat_map(|w| &w.sessions).filter(|e| e.uid == "same").count();
+        assert!(count == 2 || (count == 1
+            && m.unknown_session_preferences.contains(&("remote".into(), "same".into()))
+            && m.conflicted_session_preferences.contains(&("remote".into(), "same".into()))),
+            "restart must retain both conflicting copies or persist a conflict marker");
+    }
+
+    #[test]
+    fn review_manifest_dedup_keeps_other_host_with_same_uid() {
+        let entry = |host: &str| serde_json::json!({
+            "uid":"same", "label":"x", "session_type":"codex", "host_id":host
+        });
+        let mut m: cm_daemon::manifest::Manifest = serde_json::from_value(serde_json::json!({
+            "workspaces":{
+                "a":{"id":"a","name":"a","sessions":[entry("host-a")]},
+                "b":{"id":"b","name":"b","sessions":[entry("host-b")]}
+            }, "bindings":{}
+        })).unwrap();
+        App::dedup_manifest_uids(&mut m);
+        let hosts: std::collections::HashSet<_> = m.workspaces.values().flat_map(|w| &w.sessions)
+            .map(|e| e.host_id.as_str()).collect();
+        assert_eq!(hosts.len(), 2, "restart must preserve sessions on both hosts");
+    }
+
 
     #[test]
     fn dedup_manifest_uids_collapses_duplicate_uid_workspaces() {

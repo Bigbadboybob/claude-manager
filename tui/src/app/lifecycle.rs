@@ -1794,7 +1794,8 @@ impl App {
             for ts in &w.sessions {
                 if let Some(bucket) = per_host.get_mut(&ts.host_id) {
                     bucket.push(crate::push_worker::TuiSessionRow {
-                        preferences: (!self.unknown_session_preferences.contains(&(ts.host_id.clone(), ts.uid.clone())))
+                        preferences: (!self.unknown_session_preferences.contains(&(ts.host_id.clone(), ts.uid.clone()))
+                            && !self.conflicted_session_preferences.contains(&(ts.host_id.clone(), ts.uid.clone())))
                             .then(|| cm_daemon::resume_identity::Preferences::from_entry(&ts.to_manifest_entry())),
                         daemon_attached: ts.session.daemon_session_uid.is_some(),
                         uid: ts.uid.clone(),
@@ -1820,7 +1821,8 @@ impl App {
                     .any(|ts| ts.uid == e.uid && ts.host_id == e.host_id) { continue; }
                 if let Some(bucket) = per_host.get_mut(&e.host_id) {
                     bucket.push(crate::push_worker::TuiSessionRow {
-                        preferences: (!self.unknown_session_preferences.contains(&(e.host_id.clone(), e.uid.clone())))
+                        preferences: (!self.unknown_session_preferences.contains(&(e.host_id.clone(), e.uid.clone()))
+                            && !self.conflicted_session_preferences.contains(&(e.host_id.clone(), e.uid.clone())))
                             .then(|| cm_daemon::resume_identity::Preferences::from_entry(e)),
                         daemon_attached: true, uid: e.uid.clone(), task_id: None,
                         label: None, session_type: None, hidden: e.hidden,
@@ -2034,7 +2036,7 @@ impl App {
         // Collected here so reconnect bookkeeping can be cleared AFTER the
         // `&mut self.workspaces` borrow ends (forget_reconnect_state needs
         // `&mut self`).
-        let mut removed_uids: Vec<String> = Vec::new();
+        let mut removed_uids: Vec<(cm_daemon::host_id::HostId, String)> = Vec::new();
         {
             let Some(ws) = self.workspaces.get_mut(ws_index) else {
                 return 0;
@@ -2051,7 +2053,7 @@ impl App {
                     }
                     Self::tombstone_session(ws, i);
                     ws.sessions[i].session.exited = true;
-                    removed_uids.push(ws.sessions[i].uid.clone());
+                    removed_uids.push((ws.sessions[i].host_id.clone(), ws.sessions[i].uid.clone()));
                     ws.sessions.remove(i);
                 } else {
                     i += 1;
@@ -2060,8 +2062,8 @@ impl App {
         }
         // Cancel reconnect/reattach for every removed session so a
         // closed-while-offline remote session isn't resurrected on reconnect.
-        for uid in &removed_uids {
-            self.forget_reconnect_state(uid);
+        for (host, uid) in &removed_uids {
+            self.forget_reconnect_state_for_host(host, uid);
         }
         let removed = removed_uids.len();
         if removed > 0 {
@@ -6300,6 +6302,7 @@ mod slice_12e_tests {
         workspaces.insert(ws.id.clone(), ws);
         let manifest = Manifest {
             unknown_session_preferences: Vec::new(),
+            conflicted_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -6508,6 +6511,7 @@ remote_socket = "/remote/manager.sock"
         }
         let on_disk = Manifest {
             unknown_session_preferences: Vec::new(),
+            conflicted_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),

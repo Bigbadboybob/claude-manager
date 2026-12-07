@@ -2001,7 +2001,7 @@ impl App {
             let cap_kill = snap.memory_cap_kill;
             for ws in &mut self.workspaces {
                 for ts in &mut ws.sessions {
-                    if ts.uid == uid {
+                    if ts.uid == uid && ts.host_id == snapshot.host {
                         if ts.preserved_last_exit.is_none() {
                             ts.preserved_last_exit = Some(snap.clone());
                             self.needs_redraw = true;
@@ -2250,7 +2250,7 @@ impl App {
                 let mut prune_ws: Option<usize> = None;
                 'outer: for (wi, ws) in self.workspaces.iter_mut().enumerate() {
                     for ts in &mut ws.sessions {
-                        if ts.uid == uid {
+                        if ts.uid == uid && ts.host_id == host {
                             ts.preserved_last_exit = Some(last_exit);
                             // Status may visibly change (cap-kill
                             // toast surfacing in 10e-d below reads
@@ -2327,7 +2327,7 @@ impl App {
                     // persists the manifest. Re-clamp the cursor in case it
                     // sat on the removed row (the bulk helper doesn't).
                     let target = uid.clone();
-                    self.tombstone_exited_and_remove(wi, |ts| ts.uid == target);
+                    self.tombstone_exited_and_remove(wi, |ts| ts.uid == target && ts.host_id == host);
                     self.clamp_cursor();
                     // Kill-time close of an adoption-minted `agent:` marker
                     // that just lost its last session (user workspaces are
@@ -2341,15 +2341,15 @@ impl App {
                     // workspace.
                     let wi = self.workspaces.iter().position(|ws| {
                         !ws.is_closed
-                            && (ws.sessions.iter().any(|ts| ts.uid == uid)
-                                || ws.tombstones.iter().any(|t| t.uid == uid))
+                            && (ws.sessions.iter().any(|ts| ts.uid == uid && ts.host_id == host)
+                                || ws.tombstones.iter().any(|t| t.uid == uid && t.entry.as_ref().is_some_and(|e| e.host_id == host)))
                     });
                     if let Some(wi) = wi {
                         self.after_agent_gone(wi, super::lifecycle::LastAgentClose::AgentKill);
                     }
                 }
                 if not_back && found {
-                    self.pending_remote_reattach.retain(|p| p.entry.uid != uid);
+                    self.pending_remote_reattach.retain(|p| p.entry.uid != uid || p.entry.host_id != host);
                     self.reconnecting_sessions.remove(&uid);
                 }
                 if respawning && found {
@@ -7015,6 +7015,7 @@ pub(super) mod pending_workflow_events_tests {
         workspaces.insert(mw.id.clone(), mw);
         let manifest = Manifest {
             unknown_session_preferences: Vec::new(),
+            conflicted_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -7256,6 +7257,7 @@ pub(super) mod pending_workflow_events_tests {
         workspaces.insert("ws-r".to_string(), mw);
         let manifest = Manifest {
             unknown_session_preferences: Vec::new(),
+            conflicted_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -7494,6 +7496,7 @@ pub(super) mod pending_workflow_events_tests {
         workspaces.insert("ws-r".to_string(), mw);
         let manifest = Manifest {
             unknown_session_preferences: Vec::new(),
+            conflicted_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -7665,6 +7668,7 @@ pub(super) mod pending_workflow_events_tests {
         workspaces.insert("ws-g".to_string(), mw);
         let manifest = Manifest {
             unknown_session_preferences: Vec::new(),
+            conflicted_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),
@@ -7826,6 +7830,7 @@ pub(super) mod pending_workflow_events_tests {
         workspaces.insert("ws-ssh".to_string(), mw);
         let manifest = Manifest {
             unknown_session_preferences: Vec::new(),
+            conflicted_session_preferences: Vec::new(),
             messaging_names: Default::default(),
             task_colors: Default::default(),
             folded_tasks: Default::default(),

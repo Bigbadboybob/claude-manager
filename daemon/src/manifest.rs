@@ -617,6 +617,10 @@ pub struct Manifest {
     /// Persisted so a viewer restart does not turn defaults into a write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown_session_preferences: Vec<(String, String)>,
+    /// Viewer rows whose saved copies disagreed. Only an explicit A-e edit
+    /// resolves these; a daemon poll cannot choose between local values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicted_session_preferences: Vec<(String, String)>,
     /// Messaging name revisions; canonical event history remains authoritative.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub messaging_names: std::collections::BTreeMap<String, crate::messaging::Name>,

@@ -554,6 +554,8 @@ pub struct App {
     >,
     /// Host/uid pairs adopted without authoritative display preferences.
     pub(crate) unknown_session_preferences: HashSet<(cm_daemon::host_id::HostId, String)>,
+    /// Conflicting local preferences require an explicit user edit.
+    pub(crate) conflicted_session_preferences: HashSet<(cm_daemon::host_id::HostId, String)>,
     /// Background per-host `continuous.dispatch_pending` poller channel
     /// (`spawn_dispatch_pending_pollers`; every host incl. local, 30s).
     /// Drained per tick into `continuous_dispatch_pending`. `None` in tests.
@@ -1155,6 +1157,9 @@ impl App {
             _session_poll_threads,
             remote_session_lists: std::collections::HashMap::new(),
             unknown_session_preferences: manifest.unknown_session_preferences.iter()
+                .chain(manifest.conflicted_session_preferences.iter())
+                .map(|(host, uid)| (cm_daemon::host_id::HostId::new(host), uid.clone())).collect(),
+            conflicted_session_preferences: manifest.conflicted_session_preferences.iter()
                 .map(|(host, uid)| (cm_daemon::host_id::HostId::new(host), uid.clone())).collect(),
             dispatch_pending_rx,
             _dispatch_pending_threads,
