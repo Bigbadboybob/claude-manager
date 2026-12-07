@@ -1690,7 +1690,7 @@ mod tests {
             a.workspaces[0].sessions[si].session.exited = true;
         }
         let while_down = a.sidebar_plan();
-        a.workspace_display_anchors.replace(while_down.anchors);
+        a.workspace_display_anchors.replace(while_down.anchors.clone());
         for si in [1, 2, 3] {
             a.workspaces[0].sessions[si].session.exited = false;
         }
