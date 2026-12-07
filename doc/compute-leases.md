@@ -260,7 +260,7 @@ export (`uv export --frozen --no-dev --no-emit-project --format
 requirements-txt`).
 
 Go is on every pool box without a PATH change: `/usr/local/bin/go` and
-`gofmt` are wrappers for `/opt/cm-toolchains/go1.26.10` (d6, d7 and d8; regen2b
+`gofmt` are wrappers for `/opt/cm-toolchains/go1.26.10` (d6, d7, d8 and jd; regen2b
 at its next pool start). They default `GOTOOLCHAIN` to `local`, so a `go.mod`
 `toolchain` line never downloads another Go into the lease. A leg that sets
 `GOTOOLCHAIN` itself or puts another toolchain first on `PATH` still wins.
