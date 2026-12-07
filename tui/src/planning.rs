@@ -1203,7 +1203,9 @@ impl PlanningView {
         let find = |id: &str| self.project_data.iter().flat_map(|pd| &pd.tasks).find(|t| t.id == id);
         let mut current = task_id;
         let mut seen = std::collections::HashSet::new();
-        loop {
+        // Match task_default's traversal bound: a longer chain cannot prove
+        // that the defaults beyond that bound are empty.
+        for _ in 0..64 {
             if !seen.insert(current) { return false; }
             let Some(task) = find(current) else { return false; };
             match task.parent_task_id.as_deref() {
@@ -1211,6 +1213,7 @@ impl PlanningView {
                 None => return true,
             }
         }
+        false
     }
 
     /// The task's default model or effort for `engine` (its own, else its
@@ -4853,6 +4856,13 @@ mod tests {
         assert!(view.task_chain_complete("child"));
         view.project_data[0].tasks[1].parent_task_id = Some("child".into());
         assert!(!view.task_chain_complete("child"));
+        view.project_data[0].tasks = (0..65).map(|i| {
+            let id = i.to_string();
+            let parent = (i < 64).then(|| (i + 1).to_string());
+            make_task(&id, &id, parent.as_deref())
+        }).collect();
+        assert!(!view.task_chain_complete("0"));
+        assert!(view.task_chain_complete("1"));
     }
 
     #[test]
