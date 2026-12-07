@@ -1649,6 +1649,47 @@ mod tests {
     use std::io::ErrorKind;
     use tempfile::TempDir;
 
+    // A connection accepted during startup may complete its request only after
+    // the main listener is ready. The gate must follow readiness, not accept time.
+    #[test]
+    fn review_147_input_after_listener_handoff() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex, atomic::Ordering};
+        use std::time::{Duration, Instant};
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let state = Arc::new(Mutex::new(state::DaemonState::new()));
+        let (stop, worker) = start_early_receipt_listener(&listener, &state).unwrap();
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id":"late-input", "caller":{"token_id":"test"}, "method":"send_input",
+            "params":{"session_uid":"ts-absent", "text":"hello"}
+        })).unwrap();
+        client.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+        // Both threads share the truncated Linux comm name. Waiting for two
+        // proves the early accept worker has spawned this connection handler.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let n = std::fs::read_dir("/proc/self/task").unwrap().filter_map(Result::ok)
+                .filter(|e| std::fs::read_to_string(e.path().join("comm"))
+                    .map(|s| s.trim() == "cm-early-receip").unwrap_or(false)).count();
+            if n >= 2 { break; }
+            assert!(Instant::now() < deadline, "early connection was not accepted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        listener.set_nonblocking(false).unwrap();
+        // Normal startup has completed before the client sends the request.
+        client.write_all(&body).unwrap();
+        let response = control::wire::read_response(&mut client).unwrap().unwrap();
+        let message = response.error.map(|e| e.message).unwrap_or_default();
+        assert!(!message.contains("daemon startup in progress"),
+            "post-handoff input was incorrectly rejected: {message}");
+    }
+
     /// The doc's acceptance criterion: "running it twice fails fast on
     /// the stale-socket probe."
     ///
