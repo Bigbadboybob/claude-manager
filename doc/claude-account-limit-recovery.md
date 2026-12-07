@@ -29,13 +29,14 @@ Independently of recovery, CM observes account switches and Claude's currently
 rendered usage-limit menu. If the menu is visible at least 30 minutes after an
 observed account switch, `agent_state` becomes `waiting-on-human` with
 `waiting_for=rate_limit_after_account_switch` (`list_sessions` reports
-`needs_human`). The deadline clears when the menu disappears or input starts a
-new turn. A switch retains its unevaluated session candidates through delayed
-screen observations. The timer starts when CM observes the account switch,
+`needs_human`). A fresh non-menu screen resolves the candidate, including
+when it has not previously shown a menu; a later limit is a new event. A new
+turn also clears it. Unavailable screen observations keep the candidate pending.
+The timer starts when CM observes the account switch,
 including the first observation after downtime, and survives a normal brain
 restart. A fresh screen observation is still required to surface the state.
-If an older version dropped the switch time, the timer starts anew at the next
-valid screen observation. If the old account or the session's profile cannot be
+If an older version dropped the switch time, the timer starts anew when a menu
+is next observed. If the old account or the session's profile cannot be
 established, CM does not infer a switch. This observation does not submit input
 or enable recovery.
 
