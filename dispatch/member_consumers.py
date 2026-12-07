@@ -45,6 +45,32 @@ async def inferred_orchestrator(conn, row):
             'exited_at': None, 'reported_at': items_db.utcnow()-timedelta(seconds=items_db.STATE_FRESH_S+1)}
 
 
+async def capture_inferred_locked(conn, pid: str):
+    """Bind the inferred seat before closing its main, while task/member locks hold."""
+    if not enabled():
+        return
+    from dispatch import items_db
+    member_id = await conn.fetchval("SELECT member_id FROM incarnations WHERE pid=$1 AND role='main' AND ended_at IS NULL", pid)
+    if not member_id:
+        return
+    boards = await conn.fetch("""SELECT b.*,coalesce(t.coordinator_task_id,b.root_task_id) AS consumer_anchor
+        FROM boards b LEFT JOIN initiatives t ON t.id=b.initiative_id
+        WHERE b.orchestrator_pid IS NULL AND EXISTS(
+            SELECT 1 FROM session_states s JOIN incarnations i ON i.pid=s.pid
+             WHERE i.role='main' AND i.member_id=$1
+               AND s.task_id=coalesce(t.coordinator_task_id,b.root_task_id))
+        ORDER BY b.id FOR UPDATE OF b""", member_id)
+    for board in boards:
+        selected = await conn.fetchrow(items_db.ORCHESTRATOR_CANDIDATES_SQL, board['consumer_anchor'],
+                                      items_db.utcnow()-timedelta(seconds=items_db.STATE_FRESH_S))
+        selected_member = await conn.fetchval("""SELECT member_id FROM incarnations
+            WHERE pid=$1 AND role='main' ORDER BY id DESC LIMIT 1""", selected['pid']) if selected else None
+        if selected_member == member_id:
+            await conn.execute('UPDATE boards SET orchestrator_pid=$2 WHERE id=$1', board['id'], pid)
+            await conn.execute("""INSERT INTO item_events(board_id,actor_pid,type,new,reason)
+                VALUES($1,'owner','authority_bound',$2,'inferred member orchestration')""", board['id'], {'orchestrator_pid': pid})
+
+
 async def join_identity(conn, pid: str) -> tuple[str, str | None]:
     """Under task lock, bind a requested main and re-read it under member lock."""
     if not enabled():
@@ -209,6 +235,7 @@ async def reconcile_member_locked(conn, member_id: str) -> dict:
         WHERE i.member_id=$1 AND i.role='main' AND i.ended_at IS NULL""", member_id)
     if main:
         await capture_existing_main_locked(conn, member_id, main['pid'])
+        await capture_inferred_locked(conn, main['pid'])
     pid = main['pid'] if main else f'member:{member_id}'
     daemon = main['daemon_id'] if main else None
     uid = main['session_uid'] if main else None

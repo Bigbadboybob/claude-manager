@@ -85,6 +85,16 @@ async def _board_by_ref(conn, ref: str, *, lock: bool = False) -> dict:
 
 async def _insert_board(conn, *, slug: str, name: str, initiative_id=None,
                         root_task_id=None) -> dict:
+    from dispatch import member_consumers
+    if member_consumers.enabled():
+        async with conn.transaction():
+            await conn.execute(TASK_WRITE_LOCK_SQL)
+            return await _insert_board_row(conn, slug=slug, name=name, initiative_id=initiative_id, root_task_id=root_task_id)
+    return await _insert_board_row(conn, slug=slug, name=name, initiative_id=initiative_id, root_task_id=root_task_id)
+
+
+async def _insert_board_row(conn, *, slug: str, name: str, initiative_id=None,
+                            root_task_id=None) -> dict:
     anchor_col = "initiative_id" if initiative_id else "root_task_id"
     anchor = initiative_id or root_task_id
     for candidate in (slug, f"{slug}-{str(anchor)[:8]}"):
