@@ -4,6 +4,7 @@ Set CM_ORG_TEST_DSN as for test_org_api. S8_DISCOVERY_PROFILE=1 prints the
 slowest database statements and permits collecting a pre-fix baseline.
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -12,21 +13,23 @@ import unittest
 from collections import defaultdict
 from contextlib import asynccontextmanager
 
-from dispatch import org_db, org_discovery
+from dispatch import org_db, org_discovery, org_profiles
 from mcp_server.tests import test_org_api as base
 
 
 class TimedConnection:
-    def __init__(self, conn, timings):
-        self.conn, self.timings = conn, timings
+    def __init__(self, conn, timings, round_trip):
+        self.conn, self.timings, self.round_trip = conn, timings, round_trip
 
     def __getattr__(self, name):
-        if name not in ("fetch", "fetchrow", "fetchval", "execute"):
+        if name not in ("fetch", "fetchrow", "fetchval", "execute", "executemany"):
             return getattr(self.conn, name)
 
         async def timed(query, *args, **kwargs):
             start = time.perf_counter()
             try:
+                if self.round_trip:
+                    await asyncio.sleep(self.round_trip)
                 return await getattr(self.conn, name)(query, *args, **kwargs)
             finally:
                 self.timings[" ".join(query.split())].append(time.perf_counter() - start)
@@ -34,16 +37,16 @@ class TimedConnection:
 
 
 class TimedPool:
-    def __init__(self, pool):
-        self.pool, self.timings = pool, defaultdict(list)
+    def __init__(self, pool, *, round_trip=0):
+        self.pool, self.timings, self.round_trip = pool, defaultdict(list), round_trip
 
     @asynccontextmanager
     async def acquire(self):
         async with self.pool.acquire() as conn:
-            yield TimedConnection(conn, self.timings)
+            yield TimedConnection(conn, self.timings, self.round_trip)
 
 
-async def seed_scale(conn):
+async def seed_scale(conn, *, ingested=22000):
     """100 members, 200 incarnations, 600 evidence, 1500 commit sources.
 
     Each commit has the scanner's maximum 500 paths. Include holds, grants,
@@ -70,16 +73,17 @@ async def seed_scale(conn):
         SELECT pid,daemon_id,session_uid,'idle' FROM incarnations;
         INSERT INTO boards(slug,name) VALUES ('scale','Scale');
         INSERT INTO items(board_id,number,title,status,job,links)
-        SELECT b.id,n,'Discovery parser '||n,'active','dispatch/org_discovery.py',
+        SELECT b.id,n,'Discovery parser '||n,CASE WHEN n<=537 THEN 'active' ELSE 'done' END,'dispatch/org_discovery.py',
                '["dispatch/org_profiles.py"]'::jsonb
-        FROM boards b CROSS JOIN generate_series(1,100) n WHERE b.slug='scale';
+        FROM boards b CROSS JOIN generate_series(1,7400) n WHERE b.slug='scale';
         INSERT INTO item_holders(item_id,pid,role,member_id)
-        SELECT id,'agent:scale:main-'||number,'owner','mem_scale_'||number FROM items;
+        SELECT id,'agent:scale:main-'||(((number-1)%100)+1),'owner','mem_scale_'||(((number-1)%100)+1)
+        FROM items WHERE number<=6950;
         INSERT INTO item_holders(item_id,pid,role,member_id)
-        SELECT id,'agent:scale:helper-'||number,'reviewer','mem_scale_'||number FROM items;
+        SELECT id,'agent:scale:helper-'||number,'reviewer','mem_scale_'||number FROM items WHERE number<=8;
         INSERT INTO item_grants(board_id,item_id,seq,kind,grantor_pid,head_sha,step,reason,risk,message_id,message_check)
         SELECT board_id,id,1,'selection','agent:scale:main-'||number,'abc','test','Scale grant','none','msg','{}'
-        FROM items;
+        FROM items WHERE number<=100;
         INSERT INTO groups(board_id,name,kind,epic_status,team_id)
         SELECT b.id,t.name,'epic','active',t.id FROM boards b CROSS JOIN initiatives t
         WHERE b.slug='scale';
@@ -94,8 +98,18 @@ async def seed_scale(conn):
         INSERT INTO org_commit_sources(repo,ref,sha,source_key)
         SELECT 'scale-repo','ref-'||((n-1)/600),lpad(n::text,40,'0'),
                'commit:scale:'||(((n-1)%600)+1) FROM generate_series(1,1500) n;
+        INSERT INTO item_events(board_id,item_id,item_number,actor_pid,type,new)
+        SELECT i.board_id,i.id,i.number,'owner','touched',
+               jsonb_build_object('note',repeat(md5(n::text),16))
+        FROM generate_series(1,545000) n JOIN items i ON i.number=((n-1)%7400)+1;
+        INSERT INTO org_events(subject_type,subject_id,type,new)
+        SELECT 'member','mem_scale_'||(((n-1)%100)+1),'assistant_joined',
+               jsonb_build_object('pid','agent:scale:helper-'||(((n-1)%100)+1))
+        FROM generate_series(1,3855) n;
         """
     )
+    await conn.execute("""INSERT INTO org_evidence_ingested(producer,source_id)
+        SELECT 'items',id FROM item_events WHERE id<=$1""", ingested)
     await conn.execute("ANALYZE")
 
 
@@ -107,7 +121,27 @@ class DiscoveryScale(unittest.IsolatedAsyncioTestCase):
     async def test_prod_scale_discovery_p95(self):
         async with self.pool.acquire() as conn:
             await seed_scale(conn)
-        measured = TimedPool(self.pool)
+        await self.measure_discovery(complete=False)
+        # A discovery call cannot consume the backlog or take the ingestion
+        # lock. A read-only transaction also forbids hidden writes.
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM org_evidence_ingested WHERE producer='items'"), 22000)
+            async with conn.transaction(readonly=True):
+                from dispatch.db import _StartupPool
+                await org_discovery.candidates(_StartupPool(conn), base.OWNER, scope="org")
+            # Model the job having caught up, then measure the no-backlog
+            # branch too: the completeness anti-join must scan all receipts.
+            await conn.execute("""INSERT INTO org_evidence_ingested(producer,source_id)
+                SELECT 'items',id FROM item_events ON CONFLICT DO NOTHING"""
+            )
+            await org_profiles.refresh(conn)
+            await conn.execute("VACUUM ANALYZE")
+        await self.measure_discovery(complete=True)
+
+    async def measure_discovery(self, *, complete):
+        # A local socket hides N+1 regressions. Model a modest 10ms database
+        # round trip, independently of CPU speed, for every awaited statement.
+        measured = TimedPool(self.pool, round_trip=0.01)
         # Freeze only the display clock so byte comparisons include availability.
         from unittest.mock import patch
         with patch.object(org_db, "utcnow", return_value=org_db.utcnow()):
@@ -119,12 +153,13 @@ class DiscoveryScale(unittest.IsolatedAsyncioTestCase):
                     # Include JSON encoding in the budget, as on the HTTP path.
                     encoded = json.dumps(result, default=str).encode()
                     samples.append(time.perf_counter()-start)
+                    self.assertEqual(result["coverage"]["evidence_complete"], complete)
                     current = hashlib.sha256(encoded).hexdigest()
                     if digest is not None:
                         self.assertEqual(current, digest, "read-only discovery changed its output")
                     digest = current
                 p95 = max(samples)  # nearest-rank p95 for five samples
-                print(f"DISCOVERY_SCALE {mode} seconds={samples} p95={p95:.4f} bytes={len(encoded)} sha256={digest}", flush=True)
+                print(f"DISCOVERY_SCALE complete={complete} {mode} seconds={samples} p95={p95:.4f} bytes={len(encoded)} sha256={digest}", flush=True)
                 if not os.environ.get("S8_DISCOVERY_PROFILE"):
                     self.assertLess(p95, 1.5, f"{mode} exceeds discovery p95 budget")
         if os.environ.get("S8_DISCOVERY_PROFILE"):

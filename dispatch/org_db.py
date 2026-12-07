@@ -497,8 +497,6 @@ async def _detail(conn, member_id: str, *, viewer_pid=None) -> dict:
 
 async def get_member(pool, ref: str, *, viewer_pid=None) -> dict:
     async with pool.acquire() as conn:
-        from dispatch import org_profiles
-        await org_profiles.refresh(conn)
         member_id = await _resolve_member_id(conn, ref)
         if not member_id:
             raise _err(404, "not_found", f"no member {ref!r}")
@@ -510,8 +508,6 @@ async def member_for_pid(pool, pid: str, *, viewer_pid=None) -> dict:
     (`acting_as: main`), else the member whose assistant its daemon reports
     it to be (`acting_as: assistant`, O5), else none."""
     async with pool.acquire() as conn:
-        from dispatch import org_profiles
-        await org_profiles.refresh(conn)
         member_id = await conn.fetchval(
             """SELECT member_id FROM incarnations
                 WHERE pid = $1 AND role = 'main' AND ended_at IS NULL""", pid)

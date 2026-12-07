@@ -5,7 +5,7 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from dispatch import org_db
+from dispatch import org_db, org_profiles
 from mcp_server.tests import test_org_profiles as profiles
 from mcp_server.tests.test_org_api import D1, DSN, OWNER, pid
 
@@ -50,6 +50,8 @@ class DiscoveryDb(unittest.IsolatedAsyncioTestCase):
     set_item = profiles.ProfilesDb.set_item
 
     async def discover(self, **fields):
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
         r = await self.http.post("/org/discovery", json={"actor": self.actor, "scope": "org", **fields})
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()

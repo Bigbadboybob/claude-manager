@@ -32,7 +32,6 @@ async def candidates(pool, actor, *, mode="who", intent="explain", scope="team",
     if mode not in ("who", "directory", "owner_of") or intent not in ("explain", "owner", "approve") or scope not in ("team", "org"):
         raise org_db._err(422, "invalid_discovery", "invalid discovery mode, intent or scope")
     async with pool.acquire() as conn:
-        await org_profiles.refresh(conn)
         teams = await org_db._teams(conn, "WHERE i.team_status <> 'archived'", limit=TEAM_SCAN_LIMIT)
         team_map = {t["id"]: t for t in teams}
         selected_team = None

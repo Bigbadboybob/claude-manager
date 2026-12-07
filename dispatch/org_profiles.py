@@ -38,6 +38,51 @@ async def member_at(conn, pid, at, attribution=None, *, recorded_member_id=None)
              AND (ended_at IS NULL OR ended_at >= $2) ORDER BY started_at DESC LIMIT 1""", pid, at)
 
 
+async def hold_members(conn, holds):
+    """Batch member_at's exact precedence for legacy reviewer/approver holds.
+
+    Unlike members_at_times, current assistant facts do not establish historical
+    attribution here. A recorded but missing member must not fall back to a pid.
+    """
+    claims, pids = set(), set()
+    choices = []
+    for h in holds:
+        recorded = h["member_id"]
+        attribution = h["attribution"]
+        attributed = attribution.get("member_id") if isinstance(attribution, dict) else None
+        if recorded:
+            choices.append(("claim", recorded))
+            claims.add(recorded)
+        elif h["pid"] == "owner":
+            choices.append(("owner", "mem_owner"))
+        elif attributed:
+            choices.append(("claim", attributed))
+            claims.add(attributed)
+        else:
+            choices.append(("pid", h["pid"]))
+            pids.add(h["pid"])
+    known = {r["id"] for r in await conn.fetch(
+        "SELECT id FROM members WHERE id=ANY($1::text[])", sorted(claims))} if claims else set()
+    incarnations = defaultdict(list)
+    if pids:
+        for r in await conn.fetch(
+                """SELECT pid,member_id,started_at,ended_at FROM incarnations
+                   WHERE pid=ANY($1::text[]) ORDER BY started_at DESC""", sorted(pids)):
+            incarnations[r["pid"]].append(r)
+    result = []
+    for h, (kind, value) in zip(holds, choices):
+        if kind == "owner":
+            member = value
+        elif kind == "claim":
+            member = value if value in known else None
+        else:
+            member = next((r["member_id"] for r in incarnations[value]
+                           if r["started_at"] <= h["added_at"] and
+                           (r["ended_at"] is None or r["ended_at"] >= h["added_at"])), None)
+        result.append(member)
+    return result
+
+
 async def member_at_time(conn, pid, at):
     """Resolve a pid's historical member assignment, including assistants.
 
@@ -287,6 +332,12 @@ async def ingest_commits(pool, *, repo, ref, head, expected_head=None, commits=(
 
 async def ingest_event(conn, event):
     e = dict(event)
+    after = e["new"] or {}
+    # Touches, notes and other unrelated edits cannot emit evidence. Avoid
+    # fetching item/title/owner history for the bulk of a catch-up backlog.
+    if not (after.get("status") in ("done", "dropped") or after.get("reopened")
+            or "owner" in after or "holder_roles" in after):
+        return
     item = await conn.fetchrow(
         "SELECT i.*, b.slug FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=$1", e["item_id"])
     if not item:
@@ -350,7 +401,7 @@ async def ingest_event(conn, event):
                       board=item["board_id"], item=item["id"], corrects=original["source_key"])
 
 
-async def refresh(conn):
+async def refresh(conn, *, batch_size=2000):
     """Incremental backfill, serialized per transaction; immutable keys dedupe retries.
 
     Per-source receipts are atomic with inserts. Numeric sequence ids alone
@@ -358,13 +409,18 @@ async def refresh(conn):
     order. A bounded anti-join also catches a lower id that becomes visible
     after a higher id has already been processed.
     """
+    if not 1 <= batch_size <= 2000:
+        raise ValueError("batch_size must be 1..2000")
+    processed = {}
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext('cm_org_evidence'))")
         for producer, table in (("items", "item_events"), ("receipts", "item_receipts")):
             rows = await conn.fetch(
-                f"""SELECT s.* FROM {table} s WHERE NOT EXISTS (
-                    SELECT 1 FROM org_evidence_ingested p WHERE p.producer=$1 AND p.source_id=s.id)
-                    ORDER BY s.id LIMIT 2000""", producer)
+                f"""WITH pending AS MATERIALIZED (
+                    SELECT s.id FROM {table} s WHERE NOT EXISTS (
+                        SELECT 1 FROM org_evidence_ingested p WHERE p.producer=$1 AND p.source_id=s.id)
+                    ORDER BY s.id LIMIT $2)
+                    SELECT s.* FROM pending JOIN {table} s USING (id) ORDER BY s.id""", producer, batch_size)
             for row in rows:
                 if producer == "items":
                     await ingest_event(conn, row)
@@ -381,8 +437,10 @@ async def refresh(conn):
                                   kind="receipt", at=row["posted_at"], title=item["title"],
                                   ref={"type": "receipt", "id": row["id"], "board": item["slug"], "n": item["number"]},
                                   weight=2, board=row["board_id"], item=row["item_id"])
-                await conn.execute("INSERT INTO org_evidence_ingested VALUES ($1,$2) ON CONFLICT DO NOTHING", producer, row["id"])
+            processed[producer] = len(rows)
             if rows:
+                await conn.executemany("INSERT INTO org_evidence_ingested VALUES ($1,$2) ON CONFLICT DO NOTHING",
+                                       [(producer, row["id"]) for row in rows])
                 await conn.execute(
                     """INSERT INTO org_evidence_cursors VALUES ($1,$2)
                        ON CONFLICT (producer) DO UPDATE SET last_id=greatest(org_evidence_cursors.last_id, EXCLUDED.last_id)""", producer, rows[-1]["id"])
@@ -407,12 +465,17 @@ async def refresh(conn):
             """SELECT h.*, i.title, i.number, i.board_id, b.slug FROM item_holders h
                JOIN items i ON i.id=h.item_id JOIN boards b ON b.id=i.board_id
                WHERE h.role IN ('reviewer','approver')""")
-        for h in holds:
-            member = await member_at(conn, h["pid"], h["added_at"], h["attribution"], recorded_member_id=h["member_id"])
-            await put(conn, key=f"hold:{h['item_id']}:{h['pid']}:{h['added_at'].isoformat()}",
+        keys = [f"hold:{h['item_id']}:{h['pid']}:{h['added_at'].isoformat()}" for h in holds]
+        existing = {(r["source_key"], r["attribution_role"], r["member_id"]) for r in await conn.fetch(
+            "SELECT source_key,attribution_role,member_id FROM org_evidence WHERE source_key=ANY($1::text[])", keys)} if keys else set()
+        for h, key, member in zip(holds, keys, await hold_members(conn, holds)):
+            if (key, h["role"], member) in existing:
+                continue
+            await put(conn, key=key,
                       role=h["role"], member=member, kind="review", at=h["added_at"],
                       title=h["title"], board=h["board_id"], item=h["item_id"], weight=2,
                       ref={"type": "review_hold", "board": h["slug"], "n": h["number"], "pid": h["pid"]})
+    return processed
 
 
 async def ingest_reports(conn, daemon_id, reports):

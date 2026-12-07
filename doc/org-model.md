@@ -721,6 +721,20 @@ Evidence rows are keyed by an immutable source key (item event id, commit
 SHA + repo, receipt id, epic id, ruling id) plus the attribution role, so
 ingestion is idempotent.
 
+Discovery and member/profile reads never run ingestion. Board events, gate
+receipts, closed epics and legacy review holds are caught up by the hub job
+`python -m dispatch.org_evidence_scan --max-seconds 60 --batch-size 200`
+using the API service's environment (`CM_DB_DSN` and `CM_API_TOKEN`). Run it
+periodically alongside the commit scanner; its schedule is a deploy decision.
+The job reports JSON progress, per-producer cursors and completeness; each
+batch commits evidence and source receipts atomically. Deadlines roll back
+the in-flight batch, and reruns resume safely. Cursors are progress markers,
+not lower bounds: the receipt anti-join still catches lower event IDs that
+commit late. `--max-batches` optionally bounds each invocation further.
+While catch-up remains, reads return existing evidence with
+`evidence_complete=false`; another read does not advance ingestion. Live
+holds and availability remain current independently of this history job.
+
 | Producer | Status | Stage |
 |---|---|---|
 | items closed / handed off; reviewer and approver holds | exists (`item_events`, `closed_by`); credit the owner-role holder, not whoever clicked done | S5 |

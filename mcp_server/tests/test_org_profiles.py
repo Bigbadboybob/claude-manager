@@ -129,6 +129,9 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
         return r.json()
 
     async def detail(self, ref="org", viewer=None):
+        # Model the separate ingestion job; product reads no longer backfill.
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
         return await org_db.get_member(self.pool, ref, viewer_pid=viewer)
 
     async def assistant(self, uid):
@@ -398,6 +401,53 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
             roles = await conn.fetchval("SELECT holder_roles FROM item_events WHERE item_id=$1 ORDER BY id DESC LIMIT 1", item["id"])
         self.assertEqual(roles[0]["member_id"], self.mid)
         self.assertIsNone(roles[0]["attribution"])
+
+    async def test_batch_hold_attribution_matches_individual_historical_reads(self):
+        await self.fixture()
+        await self.assistant(self.helper)
+        now = org_db.utcnow()
+        history = pid("hold-history")
+        async with self.pool.acquire() as conn:
+            # Overlapping ended incarnations exercise member_at's newest-first
+            # choice, including its inclusive end-time boundary.
+            await conn.executemany("""INSERT INTO incarnations
+                (member_id,role,pid,daemon_id,session_uid,started_at,ended_at)
+                VALUES ($1,'assistant',$2,'d1','hold-history',$3,$4)""", [
+                    (self.mid, history, now-timedelta(days=3), now-timedelta(days=1)),
+                    (self.ids["swarm-coord"], history, now-timedelta(days=2), now)])
+            cases = [
+                ("owner", None, None, now),
+                ("owner", None, self.mid, now),
+                (pid(self.lane), {"member_id": self.ids["swarm-coord"]}, self.mid, now),
+                (pid(self.lane), {"member_id": self.mid}, "mem_missing", now),
+                (pid(self.lane), {"member_id": "mem_missing"}, None, now),
+                (pid(self.lane), {"member_id": self.ids["swarm-coord"]}, None, now),
+                (pid(self.lane), {"member_id": ""}, None, now),
+                (pid(self.lane), ["not-an-object"], None, now),
+                (pid(self.helper), None, None, now),
+                (history, None, None, now-timedelta(days=2, hours=1)),
+                (history, None, None, now-timedelta(days=1)),
+                (history, None, None, now),
+                (history, None, None, now+timedelta(seconds=1)),
+            ]
+            expected = [await org_profiles.member_at(conn, p, at, a, recorded_member_id=m)
+                        for p, a, m, at in cases]
+            actual = await org_profiles.hold_members(conn, [
+                {"pid": p, "attribution": a, "member_id": m, "added_at": at}
+                for p, a, m, at in cases])
+            self.assertEqual(actual, expected)
+            self.assertEqual(await org_profiles.hold_members(conn, []), [])
+
+    async def test_refresh_does_not_rewrite_existing_reviewer_hold_evidence(self):
+        await self.fixture()
+        await self.new_item("Stable review evidence", reviewer=True)
+        async with self.pool.acquire() as conn:
+            await org_profiles.refresh(conn)
+            before = await conn.fetch("SELECT * FROM org_evidence ORDER BY source_key,member_id,attribution_role")
+            with patch.object(org_profiles, "put", wraps=org_profiles.put) as put:
+                await org_profiles.refresh(conn)
+            self.assertEqual(put.await_count, 0)
+            self.assertEqual(before, await conn.fetch("SELECT * FROM org_evidence ORDER BY source_key,member_id,attribution_role"))
 
     async def test_session_authorship_survives_promotion_and_close_at_the_original_time(self):
         await self.fixture()
