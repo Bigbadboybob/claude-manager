@@ -244,9 +244,18 @@ Each lease may record up to `max_units_per_lease` units (4), including failed
 starts; use a fresh name for every start. `unit-read` returns at most 4 MiB
 (64 MiB with `--tar`), and at most 2 readers per lease and 8 per box run at
 once. Releasing the lease stops its units; `unit-read` works only while the
-lease is held, so copy results out first. The output directories
-(`/var/lib/cm-lease-outputs/<lease id>/`) currently stay on the box after
-release and are not yet swept automatically.
+lease is held, so copy results out first. The box sweep deletes a released
+lease's output directory (`/var/lib/cm-lease-outputs/<lease id>/`) six hours
+after release, unless it contains a `KEEP` file.
+
+### Cloud credentials
+
+Plain lease jobs and units can both reach the VM metadata server, so they act
+with the box's service account: `lane-archive-reader` (read-only storage) on
+d6 and d8, `rental-noroles` plus its conditioned bucket grants on regen2b, and
+none on d7. Any IAM grant to a box's service account is therefore a grant to
+every lease on that box; ask the lease owner before adding one. A unit holding
+`replica_ro` holds that account as well as the replica login.
 
 ## Node installation
 
