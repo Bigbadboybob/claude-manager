@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 pub(crate) fn heartbeat_facts(state: &Arc<Mutex<DaemonState>>) -> Vec<Value> {
     let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
     let mut facts = {
-        let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+        // Resource observations are best effort. A busy messaging store must
+        // never delay the existing holder heartbeat, including with C3 off.
+        let Ok(mut slot) = handle.try_lock() else { return Vec::new(); };
         let Some(store) = slot.as_mut() else { return Vec::new(); };
         store.continuity_resource_facts().unwrap_or_else(|error| {
             eprintln!("cm messaging: member resource facts: {error}");
@@ -121,6 +123,15 @@ mod tests {
         let handle = state.lock().unwrap().messaging.clone();
         let _held = handle.lock().unwrap();
         absorb_api_reply(&state,&json!({"org":{"members":{}}}));
+        assert!(state.try_lock().is_ok());
+    }
+
+    #[test]
+    fn resource_facts_do_not_wait_for_a_busy_messaging_slot() {
+        let state = Arc::new(Mutex::new(DaemonState::default()));
+        let handle = state.lock().unwrap().messaging.clone();
+        let _held = handle.lock().unwrap();
+        assert!(heartbeat_facts(&state).is_empty());
         assert!(state.try_lock().is_ok());
     }
 }
