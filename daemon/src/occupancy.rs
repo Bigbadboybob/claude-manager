@@ -61,7 +61,7 @@ mod tests {
             reason: "cancelled".into(), claim: Some(json!({"occupancy_id": 9, "occupancy_generation": 2})),
             result: None, claim_request: None, worktree_path: None, release_pending: true,
         });
-        let admission = Admission { key: "cancel-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone() };
+        let admission = Admission { key: "cancel-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone(), api_context: None };
         assert!(!admission.finish(&state, json!({"session_uid": uid})).unwrap());
         assert_eq!(state.lock().unwrap().occupancy_launches[uid].state, "cancelled");
     }
@@ -77,7 +77,7 @@ mod tests {
             reason: "expired".into(), claim: Some(json!({"occupancy_id": 10, "occupancy_generation": 3})),
             result: None, claim_request: None, worktree_path: None, release_pending: true,
         });
-        let admission = Admission { key: "deadline-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone() };
+        let admission = Admission { key: "deadline-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone(), api_context: None };
         assert!(!admission.finish(&state, json!({"session_uid": uid})).unwrap());
         assert_eq!(state.lock().unwrap().occupancy_launches[uid].state, "failed");
     }
@@ -245,6 +245,7 @@ pub(crate) fn snapshot(state: &DaemonState, caller: Option<&str>) -> Vec<Value> 
 }
 
 pub(crate) fn cancel(state: &Arc<Mutex<DaemonState>>, uid: &str, caller: Option<&str>) -> Result<Option<Value>> {
+    let api_context = api(state).ok(); // store slot before launch lock
     let lock = launch_lock(state, uid);
     let _launch = lock.lock().unwrap_or_else(|p| p.into_inner());
     load(state)?;
@@ -261,7 +262,7 @@ pub(crate) fn cancel(state: &Arc<Mutex<DaemonState>>, uid: &str, caller: Option<
     }
     persist(state)?;
     let record=state.lock().unwrap_or_else(|p|p.into_inner()).occupancy_launches.get(uid).cloned();
-    if let Some(record)=record {let admission=Admission{record,key:"cancel-release".into()};let _=admission.release(state);}
+    if let Some(record)=record {let admission=Admission{record,key:"cancel-release".into(),api_context};let _=admission.release(state);}
     Ok(Some(json!({"ok":true,"cancelled":true,"session_uid":uid,"launched":false})))
 }
 
@@ -277,7 +278,13 @@ fn release_request_id(request_id: &str, claim: &Value) -> String {
 fn release_key(request_id: &str, claim: &Value) -> String {
     format!("release:{}", release_request_id(request_id, claim))
 }
-pub(crate) struct Admission { key:String, pub record:Launch }
+pub(crate) struct Admission {
+    key:String,
+    pub record:Launch,
+    // Captured before launch_lock. Releases must never reacquire the
+    // messaging store slot while holding that later lock.
+    api_context: Option<(Api, String)>,
+}
 impl Drop for Admission { fn drop(&mut self) { flights().lock().unwrap_or_else(|p|p.into_inner()).remove(&self.key); } }
 
 /// Owns a successful occupancy CAS until the process it admitted has been
@@ -293,13 +300,14 @@ pub(crate) struct ClaimGuard {
     reason: String,
     admission: Option<Admission>,
     committed: bool,
+    api_context: Option<(Api, String)>,
 }
 
 impl ClaimGuard {
     pub(crate) fn continuous(state: &Arc<Mutex<DaemonState>>, claim: Value,
                              uid: &str, request_id: &str, reason: &str) -> Self {
         Self { state: Arc::clone(state), uid: uid.into(), request_id: request_id.into(),
-            claim, reason: reason.into(), admission: None, committed: false }
+            claim, reason: reason.into(), admission: None, committed: false, api_context: api(state).ok() }
     }
 
     pub(crate) fn member(state: &Arc<Mutex<DaemonState>>, mut admission: Admission,
@@ -307,8 +315,9 @@ impl ClaimGuard {
         admission.record.claim = Some(claim.clone());
         let uid = admission.record.uid.clone();
         let request_id = admission.record.request_id.clone();
+        let api_context = admission.api_context.clone();
         Self { state: Arc::clone(state), uid, request_id, claim,
-            reason: "spawn_failed".into(), admission: Some(admission), committed: false }
+            reason: "spawn_failed".into(), admission: Some(admission), committed: false, api_context }
     }
 
     /// Called at the raw spawn boundary while holding the per-UID launch lock.
@@ -372,7 +381,8 @@ impl ClaimGuard {
     }
 
     fn release_claim(&self) -> Result<bool> {
-        let (api, daemon) = api(&self.state)?;
+        let (api, daemon) = self.api_context.as_ref()
+            .ok_or((ErrorCode::Internal, "occupancy release is waiting for API identity".into()))?;
         let body = json!({"actor":{"pid":"owner","name":"Owner"},"daemon_id":daemon,
             "session_uid":self.uid,"occupancy_id":self.claim["occupancy_id"],
             "occupancy_generation":self.claim["occupancy_generation"],
@@ -415,7 +425,8 @@ impl ClaimGuard {
                 Ok(true) => {
                     if let Some(admission) = &self.admission {
                         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(record) = state.occupancy_launches.get_mut(&admission.record.uid) {
+                        if let Some(record) = state.occupancy_launches.get_mut(&admission.record.uid)
+                            .filter(|r|r.claim.as_ref()==Some(&self.claim)) {
                             record.release_pending = false;
                         }
                         drop(state);
@@ -501,7 +512,8 @@ impl Admission {
         let claim=self.record.claim.clone().unwrap_or_default();
         // Observation-only standby launches never own a central claim.
         if !claim["occupancy_id"].is_number() { return Ok(false); }
-        let (api,daemon)=api(state)?;
+        let (api,daemon)=self.api_context.as_ref()
+            .ok_or((ErrorCode::Internal, "occupancy release is waiting for API identity".into()))?;
         let body=json!({"actor":{"pid":"owner","name":"Owner"},"daemon_id":daemon,
             "session_uid":self.record.uid,"occupancy_id":claim["occupancy_id"],
             "occupancy_generation":claim["occupancy_generation"],
@@ -516,7 +528,8 @@ impl Admission {
                     // compensation record for a re-admitted incarnation.
                     s.occupancy_launches.retain(|_, r| !(r.kind == "release"
                         && r.request_id == self.record.request_id && r.claim == self.record.claim));
-                } else if let Some(r)=s.occupancy_launches.get_mut(&self.record.uid){r.release_pending=false;}
+                } else if let Some(r)=s.occupancy_launches.get_mut(&self.record.uid)
+                    .filter(|r|r.claim==self.record.claim){r.release_pending=false;}
             }
             persist(state)?;
         }
@@ -540,6 +553,7 @@ pub(crate) enum Begin { Run(Admission), Existing(Value) }
 pub(crate) fn begin(state:&Arc<Mutex<DaemonState>>, uid:&str, request_id:&str,
     kind:&str, params:&Value, caller:Option<&str>) -> Result<Begin> {
     load(state)?;
+    let api_context = api(state).ok();
     let now=crate::agent_state::unix_now();
     let record={
         let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
@@ -567,7 +581,7 @@ pub(crate) fn begin(state:&Arc<Mutex<DaemonState>>, uid:&str, request_id:&str,
         s.occupancy_launches.insert(record.uid.clone(),record.clone());
         (record,key)
     };
-    let admission=Admission {record:record.0,key:record.1};
+    let admission=Admission {record:record.0,key:record.1,api_context};
     persist(state)?;
     Ok(Begin::Run(admission))
 }
@@ -800,6 +814,7 @@ pub(crate) fn member_plan(state:&Arc<Mutex<DaemonState>>, params:&Value, caller_
 
 pub(crate) fn tick(state:&Arc<Mutex<DaemonState>>) {
     if let Err((_,message))=load(state){eprintln!("cm occupancy queue: {message}");return;}
+    let api_context=api(state).ok(); // capture store slot before any launch lock
     let now=crate::agent_state::unix_now();
     let candidates:Vec<String>={let s=state.lock().unwrap_or_else(|p|p.into_inner());
         s.occupancy_launches.values().filter(|r|matches!(r.state.as_str(),"standby"|"admitting"))
@@ -838,7 +853,7 @@ pub(crate) fn tick(state:&Arc<Mutex<DaemonState>>) {
     for record in releases {
         let lock=launch_lock(state,&record.uid);
         let Ok(_launch)=lock.try_lock() else {continue};
-        let admission=Admission{record,key:"release-retry".into()};let _=admission.release(state);
+        let admission=Admission{record,key:"release-retry".into(),api_context:api_context.clone()};let _=admission.release(state);
     }
     // Refresh age/reason for connected viewers even while the hub stays down.
     let _=persist(state);

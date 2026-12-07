@@ -272,6 +272,37 @@ fn c1b_failed_holder_stop_retains_the_claim_even_after_deadline() {
 }
 
 #[test]
+fn c1b_commit_compensation_does_not_reacquire_store_slot_under_launch_lock() {
+    with_temp_home(|| {
+        let fixture = c1b_fixture();
+        let state = Arc::clone(&fixture.state);
+        let holder = Arc::new(Mutex::new(None));
+        let holder_result = Arc::clone(&holder);
+        c1b_hook("after_spawn", move || {
+            let handle = state.lock().unwrap().messaging.clone();
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _slot = handle.lock().unwrap();
+                held_tx.send(()).unwrap();
+                release_rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok()
+            });
+            held_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            *holder_result.lock().unwrap() = Some((worker, release_tx));
+            let root = state.lock().unwrap().messaging_root.clone();
+            std::fs::create_dir(root.join("occupancy-launches.json.tmp")).unwrap();
+        });
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["60".into()])));
+        assert!(mcp_start_session(&fixture.state, &c1b_params("store-slot-order"), Some("ts-caller")).is_err());
+        let (worker, release_tx) = holder.lock().unwrap().take().unwrap();
+        release_tx.send(()).unwrap();
+        assert!(worker.join().unwrap(), "completion/release waited for an earlier store slot while holding launch_lock");
+        assert!(fixture.central.lock().unwrap().live.is_none());
+        assert_eq!(fixture.state.lock().unwrap().sessions.len(), 1);
+    });
+}
+
+#[test]
 fn c1b_continuous_deferred_raw_spawn_cancels_standby_and_compensates_cas() {
     with_temp_home(|| {
         let fixture = c1b_fixture();
