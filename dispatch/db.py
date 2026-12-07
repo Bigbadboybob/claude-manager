@@ -77,6 +77,8 @@ async def init_db(pool: asyncpg.Pool):
     async with pool.acquire() as conn:
         for sql_file in sorted(sql_dir.glob("*.sql")):
             await conn.execute(sql_file.read_text())
+    from dispatch import occupancy
+    await occupancy.backfill(pool)
 
 
 async def add_task(pool: asyncpg.Pool, repo_url: str, repo_branch: str,

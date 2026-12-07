@@ -213,7 +213,12 @@ and jd since 2026-12-07; regen2b at its next start). Operator setup is in
    `credential` is optional. With `replica_ro`, the unit's environment
    contains `REPLICA_RL_RO_DSN` (a non-superuser, read-only replica login).
    The credential file itself is root-only; neither `cmlease` nor `cmunit`
-   can read it.
+   can read it. Use the DSN only through the environment: never put it on a
+   command line (`psql "$REPLICA_RL_RO_DSN"`), because process arguments are
+   readable by every user on the box. Split it into `PGHOST`, `PGPORT`,
+   `PGUSER`, `PGPASSWORD` and `PGDATABASE` for `psql`, or hand it to your
+   database driver inside the process. The replica is a read-only standby:
+   `pg_is_in_recovery()` is true and writes are refused.
 4. Start, then inspect:
 
    ```sh
@@ -223,6 +228,17 @@ and jd since 2026-12-07; regen2b at its next start). Operator setup is in
    ssh lease-<box> sudo -n /usr/local/bin/cm-lease unit-read --lease-id <L> --path <stdout path>
    ssh lease-<box> sudo -n /usr/local/bin/cm-lease unit-stop --lease-id <L> --name job1
    ```
+
+A unit cannot read the lease's checkout or `.venv` (home directories are
+hidden), and `stage` carries at most 64 MiB. Jobs that need large
+dependencies use a read-only runtime the operator provisions under
+`/opt/cm-toolchains/`, which units can read. For Python,
+`/opt/cm-toolchains/py312-canonical/bin/python` (CPython 3.12 with the
+canonical export's locked dependencies) is installed on regen2b, d6, d7 and
+d8: give the entry script that shebang and stage only your source tarball.
+For another dependency set, send the box operator a hashed requirements
+export (`uv export --frozen --no-dev --no-emit-project --format
+requirements-txt`).
 
 Each lease may record up to `max_units_per_lease` units (4), including failed
 starts; use a fresh name for every start. `unit-read` returns at most 4 MiB

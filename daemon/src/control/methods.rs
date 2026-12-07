@@ -660,7 +660,7 @@ pub(crate) fn start_session_with_spawn_fn(
     params: &Value,
     watcher_spawn_fn: crate::session_watch::WatcherSpawnFn,
 ) -> MethodResult {
-    start_session_with_origin(state_arc, params, watcher_spawn_fn, false)
+    start_session_with_origin(state_arc, params, watcher_spawn_fn, false, false)
 }
 
 fn start_session_with_origin(
@@ -668,8 +668,9 @@ fn start_session_with_origin(
     params: &Value,
     watcher_spawn_fn: crate::session_watch::WatcherSpawnFn,
     local_mcp_spawn: bool,
+    occupancy_admitted: bool,
 ) -> MethodResult {
-    let p: StartSessionParams = serde_json::from_value(params.clone())
+    let mut p: StartSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("params: {}", e)))?;
     // Uid sanity check (10c-e-3b-fix): the TUI is the source of
     // truth for uid identity. We sanity-check the format here so a
@@ -770,6 +771,28 @@ fn start_session_with_origin(
             ),
         ));
     }
+
+    let org_was_supplied=p.org.is_some();
+    let existing_uid={let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
+        s.sessions.contains_key(&p.uid) || s.exited_tombstone(&p.uid).is_some()
+            || s.workspaces.values().any(|w|w.sessions.iter().any(|e|e.uid==p.uid))};
+    let incoming_org={
+        let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
+        let mut org=p.org.clone().or_else(||persisted_org(&s,&p.uid));
+        crate::assistants::stamp_spawn(&s,&p.uid,p.managed_by_uid.as_deref(),&p.session_type,&mut org);
+        org
+    };
+    let use_occupancy = crate::occupancy::admission_enabled(state_arc)
+        && !existing_uid && crate::occupancy::admission_needed(
+        params.get("member").is_some(), crate::items::org::cache_loaded(),
+        incoming_org.as_ref().is_some_and(|o|o.get("member_id").is_some()));
+    let standby_guard=if occupancy_admitted || !use_occupancy {p.org=incoming_org;None} else {
+        match crate::occupancy::observe_or_defer(state_arc,&p.uid,&p.session_type,&p.workspace_id,
+            incoming_org,"raw",params)? {
+            crate::occupancy::Observation::Ready(org,guard)=>{p.org=org;guard},
+            crate::occupancy::Observation::Deferred(result)=>return Ok(result),
+        }
+    };
 
     // Lock just for workspace lookup (with optional auto-register),
     // then drop. We must NOT hold the state lock across
@@ -899,7 +922,7 @@ fn start_session_with_origin(
         let recorded = st.workspaces.values().any(|w| w.sessions.iter().any(|e| e.uid == session_uid))
             || st.exited_tombstone(&session_uid).is_some()
             || crate::resume_identity::lookup_uid(&st, &session_uid).ok().flatten().is_some();
-        if !recorded && p.org.is_none() && p.transcript_path.is_none()
+        if !recorded && !org_was_supplied && p.transcript_path.is_none()
             && params.get("resume_id").and_then(Value::as_str).is_none()
         {
             cm_holder_proto::org::set(&mut org, crate::assistants::PLACEMENT_V1, json!(true));
@@ -1583,6 +1606,9 @@ fn start_session_with_origin(
     let mut response = json!({ "session_uid": session_uid });
     if let Some(cg) = verified_cgroup_path {
         response["cgroup_path"] = Value::String(cg);
+    }
+    if let Some(guard)=standby_guard {
+        if let Err((_,warning))=guard.finish(state_arc,response.clone()) {response["occupancy_warning"]=json!(warning);}
     }
     Ok(response)
 }
@@ -2565,6 +2591,7 @@ pub fn kill_session(
 ) -> MethodResult {
     let p: KillSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("kill_session params: {}", e)))?;
+    if let Some(result)=crate::occupancy::cancel(state_arc,&p.session_uid,caller_uid)? {return Ok(result);}
 
     let recovery_gate = crate::claude_recovery::lifecycle_gate(&p.session_uid);
     let _recovery_read = recovery_gate.try_write().map_err(|_| (
@@ -2969,6 +2996,7 @@ pub fn list_sessions(
     params: &Value,
     caller_uid: Option<&str>,
 ) -> MethodResult {
+    crate::occupancy::load(state_arc)?;
     // `null` is treated as default (no params) — the Python
     // MCP tool calls control_client.call("list_sessions", {…})
     // with the params object, but synthetic / Operator callers
@@ -3358,6 +3386,7 @@ pub fn list_sessions(
     }
     // Stable order for deterministic test assertions and for
     // human-debuggable output.
+    sessions.extend(crate::occupancy::snapshot(&state,caller_uid));
     sessions.sort_by(|a, b| {
         a["session_uid"].as_str().unwrap_or("").cmp(b["session_uid"].as_str().unwrap_or(""))
     });
@@ -4758,6 +4787,7 @@ pub fn register_agent_subtask(
 // parity, pinned by a test). This is Operator-only.
 
 pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
+    let occupancy_error=crate::occupancy::load(state_arc).err().map(|e|e.1);
     // Read the already-open store without projecting names or touching disk.
     // Drop this lock before taking state again: delivery can hold the store
     // while it needs state, and health must not wait on that path.
@@ -4879,6 +4909,10 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         // doc/org-model.md §12: each role's list and their intersection.
         "capabilities": capabilities,
         "s4_min_write": state.config.s4_min_write,
+        "occupancy_admission": match state.config.occupancy_admission {
+            crate::config::OccupancyAdmission::On => "on",
+            crate::config::OccupancyAdmission::Off => "off",
+        },
         "holder_status_error": holder_status_err,
         "mcp_ok": mcp_ok,
         "mcp_detail": mcp_detail,
@@ -4894,6 +4928,8 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         "owner_notifications": state.owner_notifications.health(),
         "task_object_scope_audit": state.task_object_audit.health(),
         "sessions": total,
+        "occupancy_launches": crate::occupancy::snapshot(&state,None),
+        "occupancy_queue_error": occupancy_error,
         "sessions_with_transcript": with_transcript,
         "sessions_by_state": sessions_by_state,
         "workspaces": state.workspaces.len(),
@@ -8296,6 +8332,8 @@ struct McpStartSessionParams {
     #[serde(default)]
     task_id: Option<String>,
     #[serde(default)]
+    member: Option<String>,
+    #[serde(default)]
     item: Option<i64>,
     #[serde(default)]
     board: Option<String>,
@@ -10506,8 +10544,14 @@ fn start_agent_with_context(
 ) -> MethodResult {
     let mut p: McpStartSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("mcp_start_session params: {}", e)))?;
+    if p.member.is_some() && !crate::occupancy::admission_enabled(state_arc) {
+        return Err((ErrorCode::Conflict, "occupancy_admission is off on this host; member main launches are disabled".into()));
+    }
     if p.item.is_some() && (p.task_id.is_some() || operator_launch.is_some() || p.allow_shared_workspace) {
         return Err((ErrorCode::InvalidParams, "pass item or task_id, never both".into()));
+    }
+    if p.member.is_some() && (p.item.is_some() || p.task_id.is_some() || operator_launch.is_some() || p.allow_shared_workspace) {
+        return Err((ErrorCode::InvalidParams,"member main fill cannot also name item/task_id or a shared checkout".into()));
     }
     let staffing = {
         let s = state_arc.lock().unwrap_or_else(|p| p.into_inner());
@@ -10597,7 +10641,7 @@ fn start_agent_with_context(
     // three cap fields off the caller's `DaemonSession`. None
     // for an uncapped caller; the wrap is a passthrough then.
     let (
-        workspace_resolution,
+        mut workspace_resolution,
         caller_task_id,
         cap_inherit,
         caller_cols,
@@ -10876,6 +10920,16 @@ fn start_agent_with_context(
     // anything is spawned into it (`ensure_ready_worktree`): a reaped
     // worktree is re-created from its branch, an unrecoverable one fails
     // the call. Pre-fix this arm trusted state's `worktree_path` blindly.
+    let mut member_plan=if p.member.is_some() && crate::occupancy::admission_enabled(state_arc) {
+        if !matches!(p.type_.as_str(),"claude-code"|"codex") {return Err((ErrorCode::InvalidParams,"a member main must be a Claude or Codex agent".into()));}
+        match crate::occupancy::member_plan(state_arc,params,caller_uid.unwrap())? {
+            crate::occupancy::MemberAdmission::Ready(plan)=>{
+                workspace_resolution=WorkspaceResolution::Ready {workspace_id:plan.workspace_id.clone(),working_dir:plan.worktree_path.clone(),shared_with_caller:false};
+                Some(plan)
+            }
+            crate::occupancy::MemberAdmission::Deferred(result)=>return Ok(result),
+        }
+    }else{None};
     let mut item_workspace = if let Some(n) = p.item {
         if p.type_ == "bash" {
             return Err((ErrorCode::InvalidParams, "item-first spawn requires an agent, not bash".into()));
@@ -10917,7 +10971,7 @@ fn start_agent_with_context(
     // ux-5c: resolve the task binding BEFORE the spawn so the
     // auto-delivery lookup and the response can both use it.
     // (`start_session` gets the same value via `full_params`.)
-    let task_id_for_spawn = if p.item.is_some() { None } else { p.task_id.clone().or(caller_task_id) };
+    let task_id_for_spawn = if p.item.is_some() || p.member.is_some() { None } else { p.task_id.clone().or(caller_task_id) };
 
     // ux-5c: effective prompt + its provenance.
     //
@@ -11113,7 +11167,8 @@ fn start_agent_with_context(
     // Generate a fresh uid in the TUI format. Same generator
     // shape as `tui/src/app.rs::new_session_uid` —
     // `ts-<nanos>-<counter>`.
-    let session_uid = operator_launch.map(|c| c.uid.clone()).unwrap_or_else(new_daemon_minted_session_uid);
+    let session_uid = member_plan.as_ref().map(|m|m.claim_guard.uid().to_owned())
+        .or_else(||operator_launch.map(|c|c.uid.clone())).unwrap_or_else(new_daemon_minted_session_uid);
 
     // Build raw argv via the daemon-local mcp_config helper.
     // Writes the per-session claude.json (claude) or builds
@@ -11203,6 +11258,7 @@ fn start_agent_with_context(
     // pipeline in one place (validation, two-phase spawn,
     // reaper, registry insert).
     let mut full_params = serde_json::Map::new();
+    if let Some(plan)=&member_plan {full_params.insert("org".into(),Value::Object(plan.org.clone()));}
     if let Some(ws) = item_workspace.as_ref() {
         full_params.insert("org".into(), Value::Object(ws.org()));
     }
@@ -11282,8 +11338,18 @@ fn start_agent_with_context(
     }
 
     if let Some(ws) = item_workspace.as_mut() { ws.validate()?; }
-    let mut start_result = start_session_with_origin(state_arc, &Value::Object(full_params),
-        crate::session_watch::default_watcher_spawn_fn(), s4_supported_caller)?;
+    if let Some(plan)=member_plan.as_ref() {
+        if !plan.claim_guard.before_spawn()? { return Ok(plan.claim_guard.deferred()); }
+    }
+    let mut start_result = match start_session_with_origin(state_arc, &Value::Object(full_params),
+        crate::session_watch::default_watcher_spawn_fn(), s4_supported_caller, member_plan.is_some()) {
+        Ok(result)=>result,
+        Err(error)=>{
+            if let Some(plan)=member_plan.as_mut() { plan.claim_guard.set_reason("spawn_failed"); }
+            return Err(error);
+        }
+    };
+    if start_result.get("launched") == Some(&json!(false)) {return Ok(start_result);}
     if let Some(warning) = item_workspace.as_mut().and_then(|ws| ws.spawned()) {
         start_result["workspace_warning"] = json!(warning);
     }
@@ -11516,6 +11582,16 @@ fn start_agent_with_context(
     // Logged once the spawn has happened, like the §6.3 bootstrap rules.
     if let (Some(grant), Some(uid)) = (&launch_grant, caller_uid) {
         crate::items::grants::log_use(grant, uid);
+    }
+    if let Some(mut plan)=member_plan {
+        response["member"]=Value::Object(plan.org.clone());response["launched"]=json!(true);
+        response["request_id"]=json!(plan.claim_guard.request_id());
+        if !plan.claim_guard.commit(response.clone())? {
+            let mut state=state_arc.lock().unwrap_or_else(|p|p.into_inner());
+            let _=state.sessions.remove(&session_uid);
+            response["launched"]=json!(false);
+            response["occupancy_warning"]=json!("admission was cancelled before commit; spawned process was stopped");
+        }
     }
     Ok(response)
 }
@@ -12993,6 +13069,41 @@ pub(crate) fn restore_one_session_launch(
     if let Some(reason) = crate::claude_recovery::admission_refusal(&e.uid) {
         return Err((ErrorCode::Conflict, reason));
     }
+    let standby_plan=json!({"uid":e.uid,"workspace_id":workspace_id,"working_dir":worktree,"entry":e,"fork":fork,"label":e.label,"session_type":e.session_type});
+    let existing_uid={let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
+        s.sessions.contains_key(&e.uid) || s.exited_tombstone(&e.uid).is_some()
+            || s.workspaces.values().any(|w|w.sessions.iter().any(|entry|entry.uid==e.uid))};
+    let occupancy_enabled = crate::capabilities::advertised().iter().any(|c| c == crate::capabilities::OCCUPANCY_V1)
+        && (existing_uid || crate::occupancy::admission_enabled(state_arc))
+        && (crate::items::org::cache_loaded()
+        || e.org.as_ref().is_some_and(|o|o.get("member_id").is_some()));
+    let (org,standby_guard)=if occupancy_enabled {
+        if existing_uid {
+            // Existing UID restore/revive/resume never admits a new main.  A
+            // reachable API may nevertheless tell us that the old row was
+            // replaced; adopt its assistant attribution and notice.  API
+            // timeout/5xx is fail-static: use the cached snapshot and let
+            // central fencing reject member writes later.
+            match crate::occupancy::observed_org(state_arc,&e.uid,&e.session_type,workspace_id,e.org.clone()) {
+                Ok(org)=>(org,None),
+                Err((_,message)) if !crate::occupancy::admission_enabled(state_arc) => {
+                    eprintln!("cm occupancy {}: restore observation failed with admission off: {}; using cached org", e.uid, message);
+                    (e.org.clone(),None)
+                }
+                Err((ErrorCode::Internal,_))=>(e.org.clone(),None),
+                Err((ErrorCode::NotFound,_))=>(e.org.clone(),None),
+                Err(error)=>return Err(error),
+            }
+        } else {
+            match crate::occupancy::observe_or_defer(state_arc,&e.uid,&e.session_type,workspace_id,
+                e.org.clone(),"restore",&standby_plan)? {
+                crate::occupancy::Observation::Ready(org,guard)=>(org,guard),
+                crate::occupancy::Observation::Deferred(result)=>return Ok(result),
+            }
+        }
+    } else {(e.org.clone(),None)};
+    let mut admitted_entry=e.clone();admitted_entry.org=org;
+    let e=&admitted_entry;
     let resume = e.transcript_id.as_deref();
 
     // Snapshot existing transcript ids BEFORE the spawn so the detector armed
@@ -13030,7 +13141,7 @@ pub(crate) fn restore_one_session_launch(
             entry: e.clone(), transcript_ids: Default::default(),
         }) { eprintln!("cm-daemon: restore identity archive: {err}"); }
     }
-    let mut result = start_session(state_arc, &params)?;
+    let mut result = start_session_with_origin(state_arc,&params,crate::session_watch::default_watcher_spawn_fn(),false,true)?;
     if let Some(obj) = result.as_object_mut() {
         worktree_report.decorate(obj);
     }
@@ -13103,7 +13214,29 @@ pub(crate) fn restore_one_session_launch(
             t.in_flight = None;
         });
     }
+    if let Some(guard)=standby_guard {
+        if let Err((_,warning))=guard.finish(state_arc,result.clone()) {result["occupancy_warning"]=json!(warning);}
+    }
     Ok(result)
+}
+
+pub(crate) fn retry_occupancy_launch(state:&Arc<Mutex<DaemonState>>,record:&crate::occupancy::Launch)->MethodResult {
+    match record.kind.as_str() {
+        "member"=>{
+            let mut params=record.params.clone();
+            params["_occupancy_retry_uid"]=json!(record.uid);
+            mcp_start_session(state,&params,record.caller_uid.as_deref())
+        }
+        "raw"=>start_session(state,&record.params),
+        "restore"=>{
+            let entry:crate::manifest::ManifestEntry=serde_json::from_value(record.params["entry"].clone())
+                .map_err(|e|(ErrorCode::Internal,format!("invalid queued restore: {e}")))?;
+            let path=PathBuf::from(record.params["working_dir"].as_str().unwrap_or_default());
+            restore_one_session_launch(state,record.params["workspace_id"].as_str().unwrap_or_default(),&path,&entry,None,
+                record.params["fork"].as_bool().unwrap_or(false))
+        }
+        _=>Err((ErrorCode::InvalidParams,"unsupported queued occupancy launch kind".into())),
+    }
 }
 
 /// Params for `session.revive` — operator-triggered resurrection of one
@@ -14267,13 +14400,12 @@ pub fn trigger(
     // pinned session's uid (no new spawn); FRESH and the PERSISTENT dead->respawn
     // fallback mint a fresh uid for the new session. It lands in the in_flight
     // guard, the spawn params (respawn), AND last_run.session_uid (one identity).
-    let session_uid = match &persistent_target {
+    let mut session_uid = match &persistent_target {
         Some((uid, _)) => uid.clone(),
         None => new_daemon_minted_session_uid(),
     };
     // Accept the caller's idempotency key, else mint a fresh one.
     let fire_token = p.fire_token.clone().unwrap_or_else(new_fire_token);
-
     // Atomic inside-flock check-and-set (no TOCTOU): under the exclusive
     // per-task flock, reject a concurrent fire (`in_flight` already set) or a
     // duplicate idempotency key (== last_run.fire_token), else arm the
@@ -14314,6 +14446,39 @@ pub fn trigger(
 
     // run_mode label for the run record, audit line, and response.
     let run_mode_label = if is_persistent { "persistent" } else { "fresh" };
+
+    // The central CAS is deliberately last among the admission checks.  A
+    // successful claim remains owned by this guard until staging and spawning
+    // complete; every error path drops it and compensates the API row.
+    let mut claim_guard = if persistent_target.is_none() {
+        match crate::occupancy::claim_continuous(state_arc, &task.task_id, &session_uid,
+            &task.workspace_id, &fire_token, "continuous fresh main admission") {
+            Ok(Some(claim)) => {
+                // A replayed fire token carries the original admitted UID;
+                // keep that identity across a daemon retry instead of
+                // spawning a second main for the same fire.
+                if let Some(uid)=claim["session_uid"].as_str() {
+                    if uid != session_uid {
+                        session_uid=uid.to_owned();
+                        let _=crate::continuous::task::modify(&p.task_id, |t| {
+                            if let Some(inflight)=t.in_flight.as_mut() {
+                                if inflight.fire_token == fire_token { inflight.session_uid=session_uid.clone(); }
+                            }
+                        });
+                    }
+                }
+                Some(crate::occupancy::ClaimGuard::continuous(
+                    state_arc, claim, &session_uid, &fire_token, "spawn_failed"))
+            },
+            Ok(None) => None,
+            Err(e) => {
+                continuous_clear_in_flight_after_failure(
+                    &p.task_id, seq, &fire_token, &session_uid,
+                    run_mode_label, &trigger_source, &e.1);
+                return Err(e);
+            }
+        }
+    } else { None };
 
     // ---- Auto-`/compact` decision (persistent live fires only) --------------
     // The run just armed is `seq` (== run_count+1). compact-after-N gates on it
@@ -14444,7 +14609,7 @@ pub fn trigger(
             let (cols, rows) = caller_size.unwrap_or((80, 24));
             let working_dir = PathBuf::from(&task.worktree_path);
 
-            let full = match compose_continuous_spawn_params(
+            let mut full = match compose_continuous_spawn_params(
                 state_arc,
                 &session_uid,
                 &task.workspace_id,
@@ -14478,6 +14643,13 @@ pub fn trigger(
                     return Err(e);
                 }
             };
+            if let Some(claim)=claim_guard.as_ref().map(|g| g.claim_value()) {
+                let mut org=serde_json::Map::new();
+                for key in ["member_id","acting_as","occupancy_id","occupancy_generation"] {
+                    if let Some(value)=claim.get(key){org.insert(key.to_string(),value.clone());}
+                }
+                full["org"]=Value::Object(org);
+            }
 
             if let Err(e) = continuous_fresh_spawn(state_arc, &full) {
                 if let Some(b) = &consumer_batch {
@@ -14493,6 +14665,12 @@ pub fn trigger(
                     &e.1,
                 );
                 return Err(e);
+            }
+
+            // The process now exists, so the guard can safely disarm.  A
+            // stage or spawn failure above leaves it armed and compensates.
+            if let Some(mut guard)=claim_guard.take() {
+                let _ = guard.commit(json!({"session_uid":session_uid}))?;
             }
 
             // Deliver the resolved prompt to the freshly-spawned session. Clone
@@ -25175,6 +25353,7 @@ mod tests {
                 },
             );
             s.config = crate::config::DaemonConfig {
+                occupancy_admission: crate::config::OccupancyAdmission::Off,
                 session_scope: crate::config::SessionScope::TaskTree,
                 task_object_scope: Default::default(),
                 claude_limit_recovery: true,
@@ -27814,6 +27993,27 @@ while True:
         Arc::new(Mutex::new(DaemonState::new()))
     }
 
+    struct OccupancyTestHost;
+
+    impl Drop for OccupancyTestHost {
+        fn drop(&mut self) {
+            crate::items::org::reset_cache_for_test();
+        }
+    }
+
+    /// Remove cache/capability short circuits: only the admission switch may
+    /// keep these tests on their legacy spawn paths. Call under env_lock.
+    fn seed_occupancy_test_host(state: &Arc<Mutex<DaemonState>>) -> OccupancyTestHost {
+        crate::capabilities::record_boot(crate::capabilities::current_epoch(&state.lock().unwrap()));
+        crate::messaging::startup::open_for_test(state).expect("messaging identity");
+        crate::items::org::absorb_reply(&json!({"org":{"members":{
+            "ts-occupancy-main":{"id":"mem-existing","handle":"existing","kind":"agent","acting_as":"main"}
+        }}}), crate::agent_state::unix_now());
+        assert!(crate::items::org::cache_loaded());
+        assert!(crate::capabilities::advertised().iter().any(|c| c == crate::capabilities::OCCUPANCY_V1));
+        OccupancyTestHost
+    }
+
     /// H2 (restart hardening): `daemon.reload_config` hot-applies
     /// changed non-identity keys, leaves `auth`/`tls` untouched but
     /// names them in `requires_restart`, and re-runs the MCP preflight
@@ -27889,6 +28089,47 @@ while True:
             reload_config(&state).unwrap();
             assert_eq!(state.lock().unwrap().config.memory.trim_interval_secs, 2);
             assert_eq!(state.lock().unwrap().config.memory.trim_min_free_bytes, 1 << 30);
+        });
+    }
+
+    #[test]
+    fn occupancy_admission_reload_toggles_off_on_off_without_restart() {
+        with_temp_home(|| {
+            use std::os::unix::fs::PermissionsExt;
+
+            let state = make_state_arc();
+            let path = crate::config::default_config_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let params =
+                json!({"type":"codex", "label":"member", "member":"subject", "task_id":"task-x"});
+            assert!(!crate::occupancy::admission_enabled(&state));
+            for (name, enabled) in [("off", false), ("on", true), ("off", false)] {
+                std::fs::write(&path, format!("occupancy_admission = \"{name}\"\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let changed = crate::occupancy::admission_enabled(&state) != enabled;
+                let response = reload_config(&state).expect("hot reload");
+                assert_eq!(response["requires_restart"], json!([]));
+                assert_eq!(
+                    response["changed"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|k| k == "occupancy_admission"),
+                    changed
+                );
+                assert_eq!(crate::occupancy::admission_enabled(&state), enabled);
+                let (code, message) = mcp_start_session(&state, &params, None).unwrap_err();
+                if enabled {
+                    assert!(matches!(code, ErrorCode::InvalidParams));
+                    assert_eq!(
+                        message,
+                        "member main fill cannot also name item/task_id or a shared checkout"
+                    );
+                } else {
+                    assert!(matches!(code, ErrorCode::Conflict));
+                    assert_eq!(message, "occupancy_admission is off on this host; member main launches are disabled");
+                }
+            }
         });
     }
 
@@ -28954,6 +29195,265 @@ while True:
         drop(s);
         // Drop the restored bash child (its Drop SIGKILLs it).
         state.lock().unwrap().sessions.clear();
+    }
+
+    #[test]
+    fn restore_existing_member_api_failure_reuses_uid_without_claim_or_standby() {
+        with_temp_home(|| {
+            let wt = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap().join("restore-existing");
+            std::fs::create_dir_all(&wt).unwrap();
+            let stub = spawn_routed_stub(|method, path, _body| match (method, path) {
+                ("POST", "/org/occupancy/observe") => (500, r#"{"detail":"slow API"}"#.into()),
+                _ => (404, r#"{"detail":"unexpected"}"#.into()),
+            });
+            set_api_env(stub.port);
+            let state = make_state_arc();
+            crate::capabilities::record_boot(crate::capabilities::current_epoch(&state.lock().unwrap()));
+            crate::messaging::startup::open_for_test(&state).expect("messaging identity");
+            let uid = "ts-aaaaaaaaaaaaaaaa-7";
+            let mut entry = me(uid, "codex");
+            let mut org = cm_holder_proto::org::OrgObject::new();
+            org.insert("member_id".into(), json!("mem-existing"));
+            org.insert("acting_as".into(), json!("main"));
+            org.insert("occupancy_id".into(), json!(4));
+            org.insert("occupancy_generation".into(), json!(1));
+            entry.org = Some(org);
+            let mut ws = crate::manifest::ManifestWorkspace::default();
+            ws.id = "ws-existing".into(); ws.worktree_path = Some(wt.clone()); ws.sessions = vec![entry.clone()];
+            state.lock().unwrap().workspaces.insert("ws-existing".into(), ws);
+            recovery_test_restore_program(true);
+            let result = restore_one_session_launch(&state, "ws-existing", &wt, &entry, None, false)
+                .expect("offline existing restore must proceed");
+            recovery_test_restore_program(false);
+            assert_eq!(result["session_uid"], uid);
+            assert!(crate::occupancy::snapshot(&state.lock().unwrap(), None).is_empty(), "existing UID never queues standby");
+            let s = state.lock().unwrap();
+            assert_eq!(s.sessions[uid].org.as_ref().unwrap()["acting_as"], "main");
+            drop(s);
+            let requests = stub.requests.lock().unwrap();
+            assert!(requests.iter().any(|r| r.path == "/org/occupancy/observe"));
+            assert!(!requests.iter().any(|r| r.path == "/org/occupancy/claim"));
+            drop(requests);
+            state.lock().unwrap().sessions.clear();
+            clear_api_env();
+        });
+    }
+
+    #[test]
+    fn restore_existing_replaced_uid_adopts_assistant_notice_without_new_claim() {
+        with_temp_home(|| {
+            let wt = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap().join("restore-replaced");
+            std::fs::create_dir_all(&wt).unwrap();
+            let uid = "ts-bbbbbbbbbbbbbbbb-7";
+            let stub = spawn_routed_stub(move |method, path, _body| match (method, path) {
+                ("POST", "/org/occupancy/observe") => (200, format!(r#"{{"occupancies":{{"{uid}":{{"member_id":"mem-replaced","acting_as":"assistant","occupancy_id":8,"occupancy_generation":2,"notice":"Your main session was replaced"}}}}}}"#)),
+                _ => (404, r#"{"detail":"unexpected"}"#.into()),
+            });
+            set_api_env(stub.port);
+            let state = make_state_arc();
+            crate::capabilities::record_boot(crate::capabilities::current_epoch(&state.lock().unwrap()));
+            crate::messaging::startup::open_for_test(&state).expect("messaging identity");
+            let mut entry = me(uid, "codex");
+            let mut org = cm_holder_proto::org::OrgObject::new();
+            org.insert("member_id".into(), json!("mem-replaced"));
+            org.insert("acting_as".into(), json!("main"));
+            org.insert("occupancy_id".into(), json!(7));
+            org.insert("occupancy_generation".into(), json!(1));
+            entry.org = Some(org);
+            let mut ws = crate::manifest::ManifestWorkspace::default();
+            ws.id = "ws-replaced".into(); ws.worktree_path = Some(wt.clone()); ws.sessions = vec![entry.clone()];
+            state.lock().unwrap().workspaces.insert("ws-replaced".into(), ws);
+            recovery_test_restore_program(true);
+            let _ = restore_one_session_launch(&state, "ws-replaced", &wt, &entry, None, false)
+                .expect("replacement restore proceeds as assistant");
+            recovery_test_restore_program(false);
+            let s = state.lock().unwrap();
+            let restored = s.sessions[uid].org.as_ref().unwrap();
+            assert_eq!(restored["acting_as"], "assistant");
+            assert!(restored["occupancy_notice"].as_str().unwrap().contains("replaced"));
+            assert!(crate::occupancy::snapshot(&s, None).is_empty());
+            drop(s);
+            state.lock().unwrap().sessions.clear();
+            clear_api_env();
+        });
+    }
+
+    #[test]
+    fn restore_with_admission_off_keeps_legacy_spawn_without_claim_or_standby() {
+        with_temp_home(|| {
+            for status in [403, 409] {
+                let wt = std::env::var_os("HOME").map(std::path::PathBuf::from)
+                    .unwrap().join(format!("restore-admission-off-{status}"));
+                std::fs::create_dir_all(&wt).unwrap();
+                let stub = spawn_routed_stub(move |method, path, _body| match (method, path) {
+                    ("POST", "/org/occupancy/observe") => (status, r#"{"detail":"refused"}"#.into()),
+                    _ => (404, r#"{"detail":"unexpected"}"#.into()),
+                });
+                set_api_env(stub.port);
+                let state = make_state_arc();
+                // Transcript detectors can retain the first restored state;
+                // each API-error case needs its own messaging writer root.
+                state.lock().unwrap().messaging_root = wt.join("messaging");
+                let _host = seed_occupancy_test_host(&state);
+                let uid = "ts-cccccccccccccccc-7";
+                let mut entry = me(uid, "codex");
+                let mut org = cm_holder_proto::org::OrgObject::new();
+                org.insert("member_id".into(), json!("mem-existing"));
+                org.insert("acting_as".into(), json!("main"));
+                org.insert("occupancy_id".into(), json!(4));
+                org.insert("occupancy_generation".into(), json!(1));
+                entry.org = Some(org);
+                let mut ws = crate::manifest::ManifestWorkspace::default();
+                ws.id = "ws-admission-off".into();
+                ws.worktree_path = Some(wt.clone());
+                ws.sessions = vec![entry.clone()];
+                state.lock().unwrap().workspaces.insert(ws.id.clone(), ws);
+                recovery_test_restore_program(true);
+                let result = restore_one_session_launch(&state, "ws-admission-off", &wt, &entry, None, false)
+                    .expect("legacy restore");
+                recovery_test_restore_program(false);
+                assert_eq!(result["session_uid"], uid);
+                let s = state.lock().unwrap();
+                assert_eq!(s.sessions[uid].org, entry.org);
+                assert!(crate::occupancy::snapshot(&s, None).is_empty());
+                drop(s);
+                let requests = stub.requests.lock().unwrap();
+                assert!(requests.iter().any(|r| r.path == "/org/occupancy/observe"));
+                assert!(!requests.iter().any(|r| r.path == "/org/occupancy/claim"));
+                drop(requests);
+                state.lock().unwrap().sessions.clear();
+                clear_api_env();
+            }
+        });
+    }
+
+    #[test]
+    fn occupancy_admission_off_real_claim_and_member_boundaries() {
+        with_temp_home(|| {
+            let state = make_state_arc();
+            seed_mcp_spawn_fixture(&state, "ts-caller", None);
+            let _host = seed_occupancy_test_host(&state);
+            let (handle, wt) = {
+                let s = state.lock().unwrap();
+                (s.messaging.clone(), s.workspaces["ws-1"].worktree_path.clone().unwrap())
+            };
+            let daemon = handle.lock().unwrap().as_ref().unwrap().daemon_id.clone();
+            let member = json!({"member":{"id":"mem-existing","occupancy_generation":1,
+                "home_workspace":{"daemon_id":daemon,"workspace_id":"ws-1","path":wt}}});
+            let stub = spawn_routed_stub(move |method, path, _| match (method, path) {
+                ("GET", "/org/members/subject") => (200, member.to_string()),
+                _ => (500, r#"{"detail":"unexpected admission"}"#.into()),
+            });
+            set_api_env(stub.port);
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "test-token".into();
+            }
+            assert!(!crate::occupancy::admission_enabled(&state));
+            assert!(crate::occupancy::claim_continuous(&state, "ct-off", "ts-off", "ws-off", "fire-off", "off").unwrap().is_none());
+            match crate::occupancy::member_plan(&state, &json!({"member":"subject"}), "ts-caller") {
+                Err((ErrorCode::Conflict, message)) => assert!(message.contains("member main admission requires")),
+                _ => panic!("member_plan must refuse before preparing or claiming a launch"),
+            }
+            assert!(state.lock().unwrap().occupancy_launches.is_empty());
+            assert!(stub.requests.lock().unwrap().is_empty());
+            kill_all_sessions(&state);
+            clear_api_env();
+        });
+    }
+
+    #[test]
+    fn start_session_with_admission_off_bypasses_real_observation_and_standby() {
+        with_temp_home(|| {
+            let stub = spawn_routed_stub(|_, _, _| (500, r#"{"detail":"unexpected observation"}"#.into()));
+            set_api_env(stub.port);
+            let state = make_state_arc();
+            let _host = seed_occupancy_test_host(&state);
+            let wt = PathBuf::from(std::env::var_os("HOME").unwrap()).join("raw-off");
+            std::fs::create_dir_all(&wt).unwrap();
+            let uid = "ts-dddddddddddddddd-7";
+            let response = start_session(&state, &json!({
+                "uid":uid,"workspace_id":"ws-raw-off","worktree_path":wt,"working_dir":wt,
+                "label":"raw off","session_type":"codex","model":"gpt-6.1-sol","effort":"xhigh","argv":["/bin/sleep","60"],
+                "org":{"member_id":"mem-existing","acting_as":"main"}
+            })).expect("legacy raw spawn");
+            assert_eq!(response["session_uid"], uid);
+            assert!(state.lock().unwrap().sessions.contains_key(uid));
+            assert!(state.lock().unwrap().occupancy_launches.is_empty());
+            assert!(stub.requests.lock().unwrap().is_empty());
+            kill_all_sessions(&state);
+            clear_api_env();
+        });
+    }
+
+    #[test]
+    fn restore_unrecorded_with_admission_off_bypasses_real_observation_and_standby() {
+        with_temp_home(|| {
+            let stub = spawn_routed_stub(|_, _, _| (500, r#"{"detail":"unexpected observation"}"#.into()));
+            set_api_env(stub.port);
+            let state = make_state_arc();
+            let _host = seed_occupancy_test_host(&state);
+            let wt = PathBuf::from(std::env::var_os("HOME").unwrap()).join("restore-unrecorded-off");
+            std::fs::create_dir_all(&wt).unwrap();
+            let mut entry = me("ts-eeeeeeeeeeeeeeee-7", "codex");
+            entry.org = Some(serde_json::from_value(json!({"member_id":"mem-existing","acting_as":"main"})).unwrap());
+            let mut ws = crate::manifest::ManifestWorkspace::default();
+            ws.id = "ws-unrecorded-off".into();
+            ws.worktree_path = Some(wt.clone());
+            state.lock().unwrap().workspaces.insert(ws.id.clone(), ws);
+            recovery_test_restore_program(true);
+            let response = restore_one_session_launch(&state, "ws-unrecorded-off", &wt, &entry, None, false)
+                .expect("legacy unrecorded restore");
+            recovery_test_restore_program(false);
+            assert_eq!(response["session_uid"], entry.uid);
+            assert!(state.lock().unwrap().sessions.contains_key(&entry.uid));
+            assert!(state.lock().unwrap().occupancy_launches.is_empty());
+            assert!(stub.requests.lock().unwrap().is_empty());
+            kill_all_sessions(&state);
+            clear_api_env();
+        });
+    }
+
+    #[test]
+    fn occupancy_tick_with_admission_off_releases_pending_record_without_locking_state() {
+        with_temp_home(|| {
+            let state = make_state_arc();
+            let api_state = Arc::clone(&state);
+            let stub = spawn_routed_stub(move |method, path, _| {
+                assert!(api_state.try_lock().is_ok(), "state must be free during API I/O");
+                assert_eq!((method, path), ("POST", "/org/occupancy/release"));
+                (200, r#"{"released":false}"#.into())
+            });
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "test-token".into();
+                s.occupancy_loaded = true;
+                s.occupancy_launches.insert("release:pending-off".into(), crate::occupancy::Launch {
+                    uid: "ts-release-off".into(), request_id: "pending-off".into(), caller_uid: None,
+                    kind: "release".into(), params: json!({}), created_at: 0.0, deadline: 0.0,
+                    state: "failed".into(), reason: "spawn_failed".into(),
+                    claim: Some(json!({"occupancy_id":7,"occupancy_generation":2})),
+                    result: None, worktree_path: None, release_pending: true,
+                });
+            }
+            let _host = seed_occupancy_test_host(&state);
+            assert!(!crate::occupancy::admission_enabled(&state));
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let tick_state = Arc::clone(&state);
+            let worker = std::thread::spawn(move || {
+                crate::occupancy::tick(&tick_state);
+                done_tx.send(()).unwrap();
+            });
+            done_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("tick must finish without a state/persist deadlock");
+            worker.join().unwrap();
+            let s = state.try_lock().expect("state lock must be free after tick");
+            assert!(s.occupancy_launches.is_empty());
+            let disk: Value = serde_json::from_slice(&std::fs::read(s.messaging_root.join("occupancy-launches.json")).unwrap()).unwrap();
+            assert_eq!(disk, json!({}));
+            assert_eq!(stub.requests.lock().unwrap().len(), 1);
+        });
     }
 
     /// DESIGN_SEAMLESS_RESTART phase 4g (audit gap 2):
@@ -32620,6 +33120,31 @@ while True:
             );
             drop(reqs);
             kill_all_sessions(&state);
+        });
+    }
+
+    #[test]
+    fn mcp_member_spawn_with_admission_off_refuses_before_other_member_handling() {
+        let _tmp = with_temp_home(|| {
+            let state = make_state_arc();
+            seed_mcp_spawn_fixture(&state, "ts-caller", None);
+            let stub = spawn_routed_stub(|_method, _path, _body| {
+                (404, r#"{"detail":"unexpected occupancy call"}"#.into())
+            });
+            set_api_env(stub.port);
+            let _host = seed_occupancy_test_host(&state);
+            for extra in [json!({}), json!({"task_id":"task-x"}), json!({"item":1}), json!({"allow_shared_workspace":true})] {
+                let mut params = json!({"type":"codex","label":"member","member":"subject"});
+                params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                let (_, message) = mcp_start_session(&state, &params, Some("ts-caller")).unwrap_err();
+                assert_eq!(message, "occupancy_admission is off on this host; member main launches are disabled");
+            }
+            assert!(crate::occupancy::snapshot(&state.lock().unwrap(), None).is_empty());
+            let requests = stub.requests.lock().unwrap();
+            assert!(!requests.iter().any(|r| r.path == "/org/occupancy/claim"),
+                "admission off must make no member claim: {:?}", *requests);
+            drop(requests);
+            clear_api_env();
         });
     }
 
@@ -36476,6 +37001,46 @@ while True:
             assert_eq!(reloaded.run_count, 1);
             assert!(reloaded.in_flight.is_none());
             assert_eq!(reloaded.current_session_uid.as_deref(), Some(new_uid));
+        });
+    }
+
+    #[test]
+    fn trigger_with_admission_off_keeps_legacy_fire_and_makes_no_claim() {
+        with_continuous_home(|home| {
+            let wt = home.join("wt-off");
+            std::fs::create_dir_all(&wt).unwrap();
+            let task = continuous_task(
+                "ct-admission-off",
+                crate::continuous::task::Engine::Claude,
+                crate::continuous::task::RunMode::Fresh,
+                &wt,
+            );
+            crate::continuous::task::save(&task).expect("save");
+            let stub = spawn_routed_stub(|_method, _path, _body| {
+                (404, r#"{"detail":"unexpected occupancy call"}"#.into())
+            });
+            set_api_env(stub.port);
+            arm_continuous_spawn_spy_for_test();
+            let state = Arc::new(Mutex::new(DaemonState::new()));
+            let _host = seed_occupancy_test_host(&state);
+            assert_eq!(state.lock().unwrap().config.occupancy_admission,
+                crate::config::OccupancyAdmission::Off);
+            let response = trigger(&state, &Caller::operator("op-token"),
+                &json!({"task_id":"ct-admission-off"})).expect("legacy fire");
+            assert_eq!(response["fired"], json!(true));
+            assert_eq!(response["run_mode"], json!("fresh"));
+            let uid = response["session_uid"].as_str().expect("fresh uid");
+            assert!(is_valid_session_uid(uid));
+            assert!(crate::occupancy::snapshot(&state.lock().unwrap(), None).is_empty());
+            let requests = stub.requests.lock().unwrap();
+            assert!(!requests.iter().any(|r| r.path == "/org/occupancy/claim"),
+                "admission off must make no occupancy claim: {:?}", *requests);
+            drop(requests);
+            let captured = take_continuous_spawn_spy_for_test();
+            assert_eq!(captured.len(), 1, "one legacy fresh spawn");
+            assert_eq!(captured[0]["continuous_task_id"], json!("ct-admission-off"));
+            assert_eq!(captured[0]["uid"], json!(uid));
+            clear_api_env();
         });
     }
 

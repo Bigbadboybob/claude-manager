@@ -205,7 +205,7 @@ async def _staffing_offers(conn, board, groups, g, team_id) -> list[dict]:
     out = []
     for r in rows:
         member_id = await conn.fetchval(
-            """SELECT member_id FROM incarnations WHERE pid = $1 AND ended_at IS NULL
+            """SELECT member_id FROM incarnations WHERE pid = $1 AND role='main' AND ended_at IS NULL
                 ORDER BY id DESC LIMIT 1""", r["pid"]) if await _has_org_tables(conn) else None
         on_team = member_id and await conn.fetchval(
             """SELECT role FROM team_memberships WHERE team_id = $1 AND member_id = $2

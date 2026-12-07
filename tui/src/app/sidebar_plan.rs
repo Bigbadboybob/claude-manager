@@ -153,21 +153,33 @@ pub(super) fn plan_sidebar(
                     || actual_member(s).is_some_and(|m| is_main(m, s))
             })
             .collect();
-        let chosen = previous
-            .and_then(|a| a.session.as_deref())
-            .and_then(|uid| {
-                agents
-                    .iter()
-                    .copied()
-                    .find(|s| s.uid == uid && s.host_id.as_str() == ws.host_id.as_str())
-            })
-            .or_else(|| {
-                if previous.is_some_and(|a| a.explicit) {
-                    None
-                } else {
-                    (candidates.len() == 1).then(|| candidates[0])
-                }
-            });
+        // An automatic anchor may have been saved while the main was absent.
+        // Preserve explicit choices and ambiguity between multiple member mains.
+        let live_mains: Vec<_> = agents
+            .iter()
+            .copied()
+            .filter(|s| !s.session.exited && actual_member(s).is_some_and(|m| is_main(m, s)))
+            .collect();
+        let preferred_main = previous
+            .filter(|a| !a.explicit && a.session.is_some())
+            .and_then(|_| (live_mains.len() == 1).then(|| live_mains[0]));
+        let chosen = preferred_main.or_else(|| {
+            previous
+                .and_then(|a| a.session.as_deref())
+                .and_then(|uid| {
+                    agents
+                        .iter()
+                        .copied()
+                        .find(|s| s.uid == uid && s.host_id.as_str() == ws.host_id.as_str())
+                })
+                .or_else(|| {
+                    if previous.is_some_and(|a| a.explicit) {
+                        None
+                    } else {
+                        (candidates.len() == 1).then(|| candidates[0])
+                    }
+                })
+        });
         let mut anchor = if let Some(ts) = chosen {
             let member = resolve_member(ts);
             let (spawn_parent, missing_spawner) = spawner_workspace(ts, wi);
@@ -182,7 +194,9 @@ pub(super) fn plan_sidebar(
                         else {
                             break;
                         };
-                        if let Some(p) = main_workspace(mgr).filter(|p| *p != wi) {
+                        if let Some(p) = main_workspace(mgr)
+                            .filter(|p| *p != wi && workspaces[*p].host_id == ws.host_id)
+                        {
                             parent = Some(workspace_ref(p));
                             break;
                         }
@@ -1525,5 +1539,88 @@ mod tests {
             .unwrap()
             .manager_member_id = Some("mem-owner".into());
         assert_eq!(a.sidebar_plan().workspaces[&1].parent, None);
+    }
+
+    #[test]
+    fn returning_member_main_replaces_saved_assistant_anchor_unless_explicit() {
+        let mut a = app(&["ep", "manager", "report"]);
+        session(&mut a, 0, "ep", "codex", None);
+        session(&mut a, 1, "manager", "codex", None);
+        session(&mut a, 2, "report", "codex", Some("ep"));
+        session(&mut a, 2, "assistant", "codex", Some("report"));
+        let mut report = member("report", "Report", Some("manager"), None, Some("report"));
+        report["assistants"] = json!([
+            {"daemon_id":"d1","session_uid":"assistant","acting_as":"assistant"}]);
+        accept(
+            &mut a,
+            vec![
+                member("ep", "EP", Some("mem-owner"), None, Some("ep")),
+                member(
+                    "manager",
+                    "Manager",
+                    Some("mem-owner"),
+                    None,
+                    Some("manager"),
+                ),
+                report,
+            ],
+            vec![],
+        );
+        a.workspace_display_anchors.get_mut().insert(
+            "report".into(),
+            Anchor {
+                host: "h1".into(),
+                session: Some("assistant".into()),
+                ..Default::default()
+            },
+        );
+        let plan = a.sidebar_plan();
+        assert_eq!(plan.anchors["report"].session.as_deref(), Some("report"));
+        assert_eq!(plan.workspaces[&2].parent, Some(1));
+
+        a.workspace_display_anchors
+            .get_mut()
+            .get_mut("report")
+            .unwrap()
+            .explicit = true;
+        let plan = a.sidebar_plan();
+        assert_eq!(plan.anchors["report"].session.as_deref(), Some("assistant"));
+        assert_eq!(plan.workspaces[&2].parent, Some(0));
+    }
+
+    #[test]
+    fn member_main_without_manager_workspace_never_follows_spawner() {
+        let mut a = app(&["ep", "report", "remote-manager"]);
+        session(&mut a, 0, "ep", "codex", None);
+        session(&mut a, 1, "report", "codex", Some("ep"));
+        session(&mut a, 2, "manager", "codex", None);
+        a.workspaces[2].host_id = HostId::new("h2");
+        a.workspaces[2].sessions[0].host_id = HostId::new("h2");
+        let mut manager = member(
+            "manager",
+            "Manager",
+            Some("mem-owner"),
+            None,
+            Some("manager"),
+        );
+        manager["main"]["daemon_id"] = json!("d2");
+        accept(
+            &mut a,
+            vec![
+                member("ep", "EP", Some("mem-owner"), None, Some("ep")),
+                manager,
+                member(
+                    "report",
+                    "Report",
+                    Some("manager"),
+                    Some("team"),
+                    Some("report"),
+                ),
+            ],
+            vec![team("team", "Team", None, None, &[])],
+        );
+        let plan = a.sidebar_plan();
+        assert_eq!(plan.workspaces[&1].parent, None);
+        assert_eq!(plan.workspaces[&1].team.as_deref(), Some("team"));
     }
 }
