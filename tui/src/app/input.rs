@@ -6526,7 +6526,12 @@ exec /bin/sleep 30\n", argv_file.display())).unwrap();
                         stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                         let mut buf = [0; 4096];
                         let n = stream.read(&mut buf).unwrap();
-                        assert!(String::from_utf8_lossy(&buf[..n]).contains("/tasks/missing/model?engine=claude"));
+                        if !String::from_utf8_lossy(&buf[..n]).contains("/tasks/missing/model?engine=claude") {
+                            // Launch also promotes task status asynchronously. It
+                            // is independent of the model-default lookup.
+                            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
+                        }
                         let body = r#"{"model":"claude-sonnet-5-5","effort":"high"}"#;
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
                         return true;
