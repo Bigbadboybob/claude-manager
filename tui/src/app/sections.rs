@@ -631,6 +631,50 @@ pub(crate) mod layout_tests {
         assert!(!app.sidebar_filter_dim);
     }
 
+    #[test]
+    fn dim_filter_keeps_folds_and_renders_case_insensitive_matches() {
+        let mut app = sectioned_app();
+        app.sections[0].folded = true;
+        app.sidebar_filter = Some("TB".into());
+        app.sidebar_filter_dim = true;
+        assert!(!app.visual_items().iter().any(|i| matches!(i, VisualItem::WorkspaceHeader(1))), "filter must not unfold section");
+        app.cursor = Cursor::Section("s1".into());
+        assert!(app.toggle_sidebar_fold(), "fold key opens the section while filtering");
+        assert!(!app.sections[0].folded);
+        assert!(app.toggle_sidebar_fold(), "fold key closes the section while filtering");
+        assert!(app.sections[0].folded);
+        assert!(app.toggle_sidebar_fold());
+        app.cursor = Cursor::Workspace(0);
+        let buffer = sidebar_buffer(&mut app, 20);
+        let row = |needle: &str| (0..buffer.area.height).find(|&y| {
+            (0..buffer.area.width).map(|x| buffer[(x,y)].symbol()).collect::<String>().contains(needle)
+        }).unwrap();
+        let y = row(" b");
+        let x = (0..buffer.area.width).find(|&x| buffer[(x,y)].symbol() == "b").unwrap();
+        assert_ne!(buffer[(x, y)].fg, theme::DIM, "uppercase query matches lower-case task");
+    }
+
+    #[test]
+    fn item_filter_uses_its_own_holder_snapshot_with_host_identity() {
+        use crate::app::org_model::fixtures::{member, owner, snapshot};
+        use serde_json::json;
+        let mut app = test_app();
+        app.sidebar_view = SidebarView::Task;
+        app.workspaces = vec![bare_ws("one"), bare_ws("two")];
+        add_task_session(&mut app, 0, "first");
+        add_task_session(&mut app, 1, "second");
+        app.workspaces[1].sessions[0].uid = app.workspaces[0].sessions[0].uid.clone();
+        app.workspaces[1].sessions[0].host_id = cm_daemon::host_id::HostId::new("other");
+        let uid = app.workspaces[0].sessions[0].uid.clone();
+        let mut snap = snapshot(1, vec![owner(), member("m", "member", Some("mem-owner"), None, Some(&uid))], vec![]);
+        snap["host_daemons"] = json!({"local":"d1", "other":"d2"});
+        app.org.accept(snap);
+        app.org.filter_items.insert("swarm".into(), vec![json!({"n":7,"title":"Parser", "holders":[{"pid":format!("agent:d1:{uid}"),"daemon_id":"d1","session_uid":uid}]})]);
+        assert!(app.visual_item_matches(&VisualItem::Session(0,0), "parser"));
+        assert!(!app.visual_item_matches(&VisualItem::Session(1,0), "parser"));
+        assert!(app.orgchart.boards.items.is_empty(), "independent of F6's cache");
+    }
+
     pub(crate) fn sidebar_buffer(app: &mut App, height: u16) -> ratatui::buffer::Buffer {
         use ratatui::{backend::TestBackend, Terminal};
         app.keybinding_helper_visible = false;

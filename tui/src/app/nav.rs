@@ -800,22 +800,20 @@ impl App {
 
     pub(super) fn visual_item_matches(&self, item: &VisualItem, query: &str) -> bool {
         let contains = |s: &str| s.to_lowercase().contains(query);
-        let task_matches = |id: &str| self.find_task_entry(id).is_some_and(|t| {
-            contains(id)
-                || t.name.to_lowercase().contains(query)
-                || self.planning.placements.get(id).is_some_and(|placement| self.placement_matches(placement, query, &contains))
-        });
+        let task_matches = |id: &str| contains(id)
+            || self.find_task_entry(id).is_some_and(|t| contains(&t.name))
+            || self.planning.placements.get(id).is_some_and(|placement| self.placement_matches(placement, query, &contains));
         let session_holds_query = |wi: usize, si: usize| {
             let Some(ts) = self.workspaces.get(wi).and_then(|w| w.sessions.get(si)) else { return false; };
-            self.orgchart.boards.items.iter().any(|(board, items)| items.iter().any(|item| {
+            self.org.filter_items.iter().any(|(board, items)| items.iter().any(|item| {
                 // Include board item links/job metadata as well as the
                 // display fields: task placement links are the bridge from
                 // a planning task to its board item.
-                let body = format!("{} #{} {} {}", board, item["n"].as_i64().unwrap_or_default(), item["title"].as_str().unwrap_or(""), item);
+                let body = format!("{} #{} {} {} {} {}", board, item["n"].as_i64().unwrap_or_default(), item["title"].as_str().unwrap_or(""), item["job"], item["links"], item["task_id"]);
                 if !contains(&body) { return false; }
                 item["holders"].as_array().into_iter().flatten().any(|h| {
-                    h["session_uid"] == ts.uid
-                        || h["pid"].as_str().is_some_and(|pid| pid.ends_with(&format!(":{}", ts.uid)))
+                    let daemon = self.org_live().and_then(|s| s.host_daemons.get(ts.host_id.as_str())).map(String::as_str);
+                    holder_session_matches(h, daemon, &ts.uid)
                         || h["member_id"].as_str().is_some_and(|member_id| self.session_member_id(ts).as_deref() == Some(member_id))
                 })
             }))
@@ -876,17 +874,18 @@ impl App {
             let Some(member) = snap.member(id) else { return false; };
             if contains(&member.id) || contains(&member.handle) || member.aliases.iter().any(|a| contains(a)) { return true; }
             return self.workspaces.iter().enumerate().any(|(wi, ws)| ws.sessions.iter().enumerate().any(|(si, ts)| {
-                self.session_member_id(ts).as_deref() == Some(member.id.as_str()) && session_holds_query(wi, si)
+                self.session_member_id(ts).as_deref() == Some(member.id.as_str())
+                    && (session_holds_query(wi, si) || self.visual_item_matches(&VisualItem::Session(wi, si), query))
             }));
         }
         if kind == "team" {
             let Some(team) = snap.team(id) else { return false; };
             if contains(&team.id) || contains(&team.slug) || contains(&team.name) { return true; }
             return team.members.iter().any(|membership| self.workspaces.iter().enumerate().any(|(wi, ws)| ws.sessions.iter().enumerate().any(|(si, ts)| {
-                self.session_member_id(ts).as_deref() == Some(membership.member_id.as_str()) && session_holds_query(wi, si)
+                self.session_member_id(ts).as_deref() == Some(membership.member_id.as_str())
+                    && (session_holds_query(wi, si) || self.visual_item_matches(&VisualItem::Session(wi, si), query))
             })));
         }
-        let _ = query;
         false
     }
 
@@ -2189,6 +2188,25 @@ impl App {
                 out
             }
         }
+    }
+}
+
+fn holder_session_matches(holder: &serde_json::Value, daemon: Option<&str>, uid: &str) -> bool {
+    let Some(daemon) = daemon else { return false; };
+    (holder["daemon_id"].as_str() == Some(daemon) && holder["session_uid"].as_str() == Some(uid))
+        || holder["pid"].as_str() == Some(format!("agent:{daemon}:{uid}").as_str())
+}
+
+#[cfg(test)]
+mod filter_identity_tests {
+    use super::*;
+    #[test]
+    fn holder_requires_full_host_and_session_identity() {
+        let holder = serde_json::json!({"pid":"agent:d1:same", "daemon_id":"d1", "session_uid":"same"});
+        assert!(holder_session_matches(&holder, Some("d1"), "same"));
+        assert!(!holder_session_matches(&holder, Some("d2"), "same"));
+        assert!(!holder_session_matches(&holder, None, "same"));
+        assert!(!holder_session_matches(&serde_json::json!({"session_uid":"same"}), Some("d1"), "same"));
     }
 }
 

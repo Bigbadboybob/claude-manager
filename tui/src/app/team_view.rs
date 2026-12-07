@@ -411,6 +411,20 @@ mod tests {
     }
 
     #[test]
+    fn folded_unrelated_team_header_is_dimmed() {
+        let mut app = app_with_team();
+        app.sidebar_view = SidebarView::Team;
+        app.folded_org.insert("team:t1".into());
+        app.sidebar_filter = Some("no-such-item".into());
+        app.sidebar_filter_dim = true;
+        let buffer = crate::app::sections::layout_tests::sidebar_buffer(&mut app, 20);
+        let y = (0..buffer.area.height).find(|&y| (0..buffer.area.width).map(|x| buffer[(x,y)].symbol()).collect::<String>().contains("Swarm")).unwrap();
+        let x = (0..buffer.area.width).find(|&x| buffer[(x,y)].symbol() == "S").unwrap();
+        assert_eq!(buffer[(x,y)].fg, theme::DIM);
+        assert!(!app.visual_items().iter().any(|i| matches!(i, VisualItem::Session(..))), "the fold remains closed");
+    }
+
+    #[test]
     fn owner_sessions_unassigned_and_old_daemons() {
         let mut app = app_with_team();
         app.workspaces.push(ws("solo"));

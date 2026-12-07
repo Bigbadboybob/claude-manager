@@ -949,8 +949,9 @@ ask(topic=None, to=None, text, item=None)            # write, later
   pane requests `org(view="member")` and shows worked on, reviewed, owns now,
   may decide, mandate/staleness, viewer-specific focus and current items (old
   daemons keep the compact card). `e` edits the profile; `/?topic` runs `who`
-  and highlights ranked matches; Esc clears the topic matches. Authored text is
-  rendered as plain text.
+  and highlights ranked matches; Esc clears the topic matches. Member detail
+  is refreshed at most 60 seconds after its last read; unsupported older
+  daemons back off. Authored text is rendered as bounded plain text.
 - **Sessions sidebar** gains a Team sub-view (team → member → sessions,
   folding as today). The Task sub-view stays selectable until S8; since
   2026-11-05 it is titled Workspaces and has no task subheaders (a workspace

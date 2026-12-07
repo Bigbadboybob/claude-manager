@@ -1074,6 +1074,7 @@ impl App {
 
     fn close_orgchart(&mut self) {
         self.chart_actions_close();
+        self.org_clear_topic();
         self.orgchart.visible = false;
         self.orgchart.opened_from = None;
         self.orgchart.bash_uid = None;
@@ -1251,7 +1252,7 @@ impl App {
                         self.orgchart.follow.set(true);
                     }
                     self.orgchart.status.clear();
-                    self.org.topic_members.clear();
+                    self.org_clear_topic();
                     return true;
                 }
                 KeyCode::Enter => {
@@ -1260,7 +1261,7 @@ impl App {
                     if let Some(topic) = self.orgchart.last_query.clone() {
                         self.org_topic_search(&topic);
                     } else {
-                        self.org.topic_members.clear();
+                        self.org_clear_topic();
                     }
                     return true;
                 }
