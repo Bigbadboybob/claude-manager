@@ -563,13 +563,14 @@ pub(crate) fn begin(state:&Arc<Mutex<DaemonState>>, uid:&str, request_id:&str,
                 return Err((ErrorCode::Conflict,"occupancy request_id names another launch".into()));
             }
             if prior.state == "running" { return Ok(Begin::Existing(prior.result.clone().unwrap_or_else(||json!({"session_uid":prior.uid})))); }
-            if prior.kind=="member" && (s.sessions.contains_key(&prior.uid) || s.exited_tombstone(&prior.uid).is_some()
-                || s.workspaces.values().any(|w|w.sessions.iter().any(|e|e.uid==prior.uid))) {
+            let compensated = prior.state == "failed" && prior.claim.as_ref().is_some_and(|c| c["occupancy_id"].is_number())
+                && !prior.release_pending && now < prior.deadline;
+            if prior.kind=="member" && (s.sessions.contains_key(&prior.uid) || (!compensated
+                && (s.exited_tombstone(&prior.uid).is_some()
+                || s.workspaces.values().any(|w|w.sessions.iter().any(|e|e.uid==prior.uid))))) {
                 return Ok(Begin::Existing(prior.result.clone().unwrap_or_else(||json!({"session_uid":prior.uid,"launched":true,
                     "replayed":true,"warning":"the admitted session already exists; inspect it before sending more work"}))));
             }
-            let compensated = prior.state == "failed" && prior.claim.as_ref().is_some_and(|c| c["occupancy_id"].is_number())
-                && !prior.release_pending && now < prior.deadline;
             if !matches!(prior.state.as_str(),"standby"|"admitting") && !compensated {return Ok(Begin::Existing(prior.public(now)))};
         }
         let record=prior.unwrap_or_else(||Launch {uid:uid.into(),request_id:request_id.into(),caller_uid:caller.map(str::to_owned),

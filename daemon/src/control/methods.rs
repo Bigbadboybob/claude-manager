@@ -13815,13 +13815,25 @@ fn continuous_fresh_spawn(state_arc: &Arc<Mutex<DaemonState>>, full: &Value) -> 
         _ => Vec::new(),
     };
 
-    let result = start_session(state_arc, full)?;
+    let mut result = start_session(state_arc, full)?;
     if result["launched"] == false {
         // A process-free raw standby is not a successful continuous fire.
         // Cancel it before the trigger's guard compensates the accepted CAS;
         // otherwise tick could launch it later without owning that claim.
-        crate::occupancy::cancel(state_arc, &uid, None)?;
-        return Err((ErrorCode::Conflict, "continuous main was deferred before spawn; its queued launch was cancelled and the occupancy claim will be compensated".into()));
+        #[cfg(test)]
+        occupancy_spawn_hook("continuous_deferred");
+        match crate::occupancy::cancel(state_arc, &uid, None)? {
+            Some(_) => return Err((ErrorCode::Conflict, "continuous main was deferred before spawn; its queued launch was cancelled and the occupancy claim will be compensated".into())),
+            None => {
+                let s = state_arc.lock().unwrap_or_else(|p|p.into_inner());
+                if !s.sessions.contains_key(&uid) {
+                    return Err((ErrorCode::Conflict, "deferred continuous main disappeared before it could be launched".into()));
+                }
+                // Heartbeat won the race and committed the standby. Continue
+                // as a successful fire so its ClaimGuard retains that seat.
+                result = json!({"session_uid":uid,"launched":true,"already_running":true});
+            }
+        }
     }
 
     // Arm the detector so the session binds + persists its transcript_id —
