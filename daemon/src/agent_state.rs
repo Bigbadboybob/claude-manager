@@ -1909,6 +1909,31 @@ mod tests {
     fn osc(state: &str, kind: Option<&str>, message: Option<&str>, at: f64) -> crate::antigravity_osc::Event {
         crate::antigravity_osc::Event { state: state.into(), kind: kind.map(str::to_owned), message: message.map(str::to_owned), at }
     }
+    fn split_idle_restart(prompt_hook: bool) {
+        let mut cell = StateCell::new(0.0, Some(42));
+        cell.inputs.legacy.has_transcript = true;
+        if prompt_hook { cell.apply_agy_prompt(11.0).unwrap(); }
+        cell.apply_agy_osc(false, vec![osc("working", None, None, 12.0)]);
+        assert_eq!(cell.recompute(13.0).state, State::Working);
+        let mut tracker = crate::antigravity_osc::Tracker::default();
+        tracker.feed(b"\x1b]7501;state=id");
+        tracker.reset_restart_overflow();
+        let snapshot = serde_json::to_vec(&tracker).unwrap();
+        let mut adopted: crate::antigravity_osc::Tracker = serde_json::from_slice(&snapshot).unwrap();
+        let mut adopted_cell = cell.clone();
+        adopted.feed(b"le:app=antigravity\x07");
+        let (overflow, events) = adopted.take();
+        assert!(!overflow);
+        adopted_cell.apply_agy_osc(overflow, events);
+        let state = adopted_cell.recompute(unix_now() + 2.0);
+        assert_eq!(state.state, State::Idle);
+        assert_eq!(state.last_turn.status, Some(TurnStatus::Interrupted));
+        assert_eq!(state.turn_seq, 1);
+    }
+    #[test]
+    fn split_idle_osc_after_restart_closes_turn() { split_idle_restart(false); }
+    #[test]
+    fn split_idle_osc_after_restart_closes_interrupted_prompt_without_stop_hook() { split_idle_restart(true); }
     #[test]
     fn agy_osc_interrupt_closes_hook_turn_without_duplicate_start() {
         let mut cell = StateCell::new(0.0, Some(42));
@@ -2984,6 +3009,40 @@ mod tests {
         let mut state = DaemonState::new();
         state.sessions.insert(session.uid.clone(), session);
         state
+    }
+
+    #[test]
+    fn split_idle_osc_survives_fanout_and_state_sidecar_adoption() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = session_state();
+        let uid = "ts-agent-state";
+        let session = state.sessions.get_mut(uid).unwrap();
+        session.session_type = "antigravity".into();
+        session.transcript_path = Some("/fixture/transcript.jsonl".into());
+        let now = unix_now();
+        {
+            let mut cell = session.agent_state.lock().unwrap();
+            cell.inputs.spawned_at = now - 60.0;
+            cell.apply_agy_prompt(now - 4.0).unwrap();
+            cell.apply_agy_osc(false, vec![osc("working", None, None, now - 3.0)]);
+        }
+        session.fanout.push(b"\x1b]7501;state=id");
+        let record = RestartRecord::capture(session);
+        assert_eq!(record.state, State::Working);
+        crate::fanout_persist::save_rings(&state, dir.path()).unwrap();
+        let mut adopted = StateCell::new(now, Some(42));
+        record.restore(&mut adopted, legacy(&state.sessions[uid]), now);
+        let fanout = crate::session::PtyByteFanout::new(1024);
+        fanout.seed_agy_osc(crate::fanout_persist::take_agy_osc(dir.path(), uid).unwrap());
+        fanout.push(b"le:app=antigravity\x07");
+        let (overflow, events) = fanout.take_agy_osc();
+        assert!(!overflow);
+        assert_eq!(events.len(), 1, "the adopted tracker must complete the partial OSC");
+        adopted.apply_agy_osc(overflow, events);
+        let result = adopted.recompute(unix_now() + 2.0);
+        assert_eq!(result.state, State::Idle, "{result:?}");
+        assert_eq!(result.last_turn.status, Some(TurnStatus::Interrupted));
+        assert_eq!(result.turn_seq, 1);
     }
 
     #[test]

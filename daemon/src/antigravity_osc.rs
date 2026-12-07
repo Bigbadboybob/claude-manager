@@ -8,17 +8,33 @@ pub struct Event { pub state: String, pub kind: Option<String>, pub message: Opt
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 enum Scan { #[default] Ground, Esc, Osc(Vec<u8>), OscEsc(Vec<u8>), Discard, DiscardEsc }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(from = "TrackerSnapshot")]
 pub struct Tracker {
-    // A frame split across a brain restart is deliberately discarded. Older
-    // snapshots may contain `scan`; serde ignores it and starts at Ground.
-    #[serde(skip)]
     scan: Scan,
+    // Set only when the current scan starts while synchronized. Old snapshots
+    // lack this proof and cannot safely restore a partial frame.
+    scan_valid: bool,
     events: VecDeque<Event>,
     overflowed: bool,
+}
+#[derive(Deserialize)]
+struct TrackerSnapshot {
+    #[serde(default)] scan: Scan,
+    #[serde(default)] scan_valid: bool,
+    events: VecDeque<Event>,
+    overflowed: bool,
+}
+impl From<TrackerSnapshot> for Tracker {
+    fn from(saved: TrackerSnapshot) -> Self {
+        let valid = saved.scan_valid && !saved.overflowed;
+        Self { scan: if valid { saved.scan } else { Scan::Ground }, scan_valid: valid,
+            events: saved.events, overflowed: saved.overflowed }
+    }
 }
 impl Tracker {
     pub fn feed(&mut self, bytes: &[u8]) {
         for &b in bytes {
+            if matches!(self.scan, Scan::Ground) && b == 27 { self.scan_valid = !self.overflowed; }
             self.scan = match std::mem::take(&mut self.scan) {
                 Scan::Ground => if b == 27 { Scan::Esc } else { Scan::Ground },
                 Scan::Esc => match b { b']' => Scan::Osc(Vec::new()), 27 => Scan::Esc, _ => Scan::Ground },
@@ -32,6 +48,7 @@ impl Tracker {
                 Scan::Discard => match b { 7 => Scan::Ground, 27 => Scan::DiscardEsc, _ => Scan::Discard },
                 Scan::DiscardEsc => if b == b'\\' { Scan::Ground } else { Scan::Discard },
             };
+            if matches!(self.scan, Scan::Ground) { self.scan_valid = false; }
         }
     }
     fn finish(&mut self, bytes: &[u8]) {
@@ -59,13 +76,15 @@ impl Tracker {
         if overflowed { self.discard_partial_scan(); }
         (overflowed, self.events.drain(..).collect())
     }
-    pub fn discard_partial_scan(&mut self) { self.scan = Scan::Ground; }
+    pub fn discard_partial_scan(&mut self) { self.scan = Scan::Ground; self.scan_valid = false; }
     /// A restart must not adopt a lost-sync latch or its incomplete suffix.
     pub fn reset_restart_overflow(&mut self) {
-        self.discard_partial_scan();
         if self.overflowed {
+            self.discard_partial_scan();
             self.overflowed = false;
             self.events.clear();
+        } else if !self.scan_valid {
+            self.discard_partial_scan();
         }
     }
 }
@@ -120,25 +139,25 @@ mod tests {
     }
 
     #[test]
-    fn restart_discards_incomplete_osc_even_without_overflow() {
+    fn restart_preserves_incomplete_osc_without_overflow() {
         let mut tracker = Tracker::default();
         tracker.feed(b"\x1b]7501;state=id");
         tracker.reset_restart_overflow();
         let bytes = serde_json::to_vec(&tracker).unwrap();
         let mut restored: Tracker = serde_json::from_slice(&bytes).unwrap();
         restored.feed(b"le:app=antigravity\x07");
-        assert!(restored.take().1.is_empty());
+        assert_eq!(restored.take().1[0].state, "idle");
     }
 
     #[test]
-    fn restart_serialization_discards_partial_but_keeps_complete_events() {
+    fn restart_serialization_preserves_partial_and_complete_events() {
         let mut tracker = Tracker::default();
         tracker.feed(b"\x1b]7501;state=working:app=antigravity\x07\x1b]7501;state=id");
         let bytes = serde_json::to_vec(&tracker).unwrap();
         let mut restored: Tracker = serde_json::from_slice(&bytes).unwrap();
         restored.feed(b"le:app=antigravity\x07");
         let states: Vec<_> = restored.take().1.into_iter().map(|event| event.state).collect();
-        assert_eq!(states, ["working"]);
+        assert_eq!(states, ["working", "idle"]);
     }
     #[test]
     fn restart_snapshot_ignores_legacy_partial_and_keeps_complete_events() {
@@ -146,11 +165,33 @@ mod tests {
         t.feed(b"\x1b]7501;state=working:app=antigravity\x07\x1b]7501;state=id");
         let mut value = serde_json::to_value(&t).unwrap();
         value["scan"] = serde_json::json!({"Osc": b"7501;state=id"});
+        value.as_object_mut().unwrap().remove("scan_valid");
         let bytes = serde_json::to_vec(&value).unwrap();
         let mut restored: Tracker = serde_json::from_slice(&bytes).unwrap();
         restored.feed(b"le:app=antigravity\x07");
         let (_, events) = restored.take();
         assert_eq!(events.iter().map(|e| e.state.as_str()).collect::<Vec<_>>(), ["working"]);
+    }
+    #[test]
+    fn fresh_scan_after_overflow_drain_can_cross_restart() {
+        let mut tracker = overflow_with_partial_idle();
+        assert!(tracker.take().0);
+        tracker.feed(b"le:app=antigravity\x07\x1b]7501;state=id");
+        tracker.reset_restart_overflow();
+        let mut restored: Tracker = serde_json::from_slice(&serde_json::to_vec(&tracker).unwrap()).unwrap();
+        restored.feed(b"le:app=antigravity\x07");
+        assert_eq!(restored.take().1[0].state, "idle");
+    }
+    #[test]
+    fn overflowed_snapshot_rejects_even_a_marked_partial() {
+        let mut tracker = Tracker::default();
+        tracker.feed(b"\x1b]7501;state=id");
+        let mut saved = serde_json::to_value(&tracker).unwrap();
+        saved["overflowed"] = true.into();
+        let mut restored: Tracker = serde_json::from_value(saved).unwrap();
+        restored.reset_restart_overflow();
+        restored.feed(b"le:app=antigravity\x07");
+        assert!(restored.take().1.is_empty());
     }
     #[test]
     fn restart_discards_overflow_and_incomplete_suffix() {
