@@ -185,6 +185,8 @@ class DisposableNode(unittest.TestCase):
             try: cls.unitstate.rmdir()
             except OSError as exc: print('unit state retained:', exc, flush=True)
         if cls.readerstate.exists():
+            # The lock file persists by design (B5); slot markers must not.
+            (cls.readerstate / ".lock").unlink(missing_ok=True)
             leftovers = list(cls.readerstate.iterdir())
             if leftovers:
                 cleanup_failed = True
@@ -497,7 +499,8 @@ sys.argv=['cm-lease','unit-read','--lease-id',%r,'--path','/does/not/exist']
         self.assertNotIn('Traceback', refused.stderr)
         self.assertTrue(json.loads(refused.stderr.strip().splitlines()[-1])['refused'], refused.stderr)
         self.assertIn('unit class not enabled', refused.stderr)
-        self.assertFalse(node.READER_STATE.exists() and any(node.READER_STATE.iterdir()))
+        self.assertFalse(node.READER_STATE.exists() and any(
+            node.READER_SLOT_NAME.fullmatch(p.name) for p in node.READER_STATE.iterdir()))
         self.assertFalse(node.reap(no_unit)['failed'])
         self.assertTrue(node.release(ident, self.cfg)['released'])
 
