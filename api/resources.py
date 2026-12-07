@@ -65,11 +65,11 @@ def service_config():
     return url, token
 
 
-async def portal_call(method, path, *, actor, role, payload=None):
+async def portal_call(method, path, *, actor, role, payload=None, timeout=6):
     url, token = service_config()
     headers = {'Authorization': f'Bearer {token}', 'X-CM-Actor': actor, 'X-CM-Role': role}
     try:
-        async with httpx.AsyncClient(timeout=6, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             response = await client.request(method, url + path, headers=headers, json=payload)
         if not response.is_success:
             # Never reflect arbitrary upstream bodies/headers or credentials.

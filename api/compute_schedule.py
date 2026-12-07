@@ -10,10 +10,17 @@ from api.resources import portal_call
 logger = logging.getLogger('cm.api.compute_schedule')
 CHANNEL = 'cm_compute_schedule'
 DELIVERY_LOCK = 746392016
+# The portal appends each full-table event to its history; under load that can
+# exceed the 6 s interactive default, and a timed-out send is retried anyway.
+DELIVERY_TIMEOUT = 30
 
 
-async def deliver_pending(conn):
-    """One publisher across API processes; retry the same ID after any failure."""
+async def deliver_pending(conn, delivered=None):
+    """One publisher across API processes; retry the same ID after any failure.
+
+    ``delivered`` (a list) receives each acknowledged seq, so the caller can tell
+    a failing backlog that is still moving from one that is stuck.
+    """
     # Waiters take over if the leading process dies, even without a new source
     # event. A try-lock followed by an indefinite LISTEN wait would strand them.
     await conn.execute('SELECT pg_advisory_lock($1)', DELIVERY_LOCK)
@@ -25,8 +32,10 @@ async def deliver_pending(conn):
                 schedule = json.loads(schedule)
             await portal_call('POST', '/api/resources/booking-events', actor='cm-lease-authority', role='agent',
                               payload={'event_id': row['event_id'], 'event_time': row['event_time'].isoformat(),
-                                       'schedule': schedule})
+                                       'schedule': schedule}, timeout=DELIVERY_TIMEOUT)
             await conn.execute('UPDATE compute_schedule_outbox SET delivered_at=now() WHERE seq=$1', row['seq'])
+            if delivered is not None:
+                delivered.append(row['seq'])
     finally:
         await conn.execute('SELECT pg_advisory_unlock($1)', DELIVERY_LOCK)
 
@@ -36,6 +45,7 @@ async def publish_schedule(dsn):
     backoff = 1
     while True:
         conn = None
+        delivered = []
         try:
             changed, disconnected = asyncio.Event(), asyncio.Event()
             conn = await asyncpg.connect(dsn)
@@ -44,14 +54,19 @@ async def publish_schedule(dsn):
             while not disconnected.is_set():
                 # Clearing before reading closes the notify/drain/wait race.
                 changed.clear()
-                await deliver_pending(conn)
+                await deliver_pending(conn, delivered)
                 backoff = 1
                 await changed.wait()
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 -- reconnect on DB, HTTP or configuration failure
+        except Exception as exc:  # noqa: BLE001 -- reconnect on DB, HTTP or configuration failure
             # Do not interpolate exception bodies (HTTP credentials may occur).
-            logger.warning('compute schedule delivery unavailable; retrying pending events')
+            logger.warning('compute schedule delivery unavailable (%s, %d delivered first); retrying pending events',
+                           type(exc).__name__, len(delivered))
+            # An intermittent failure inside a moving backlog must not decay
+            # throughput to one event per maximum backoff.
+            if delivered:
+                backoff = 1
         finally:
             if conn is not None:
                 await conn.close(timeout=2)

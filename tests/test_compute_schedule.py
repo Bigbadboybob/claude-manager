@@ -79,3 +79,47 @@ def test_listener_drains_at_start_and_only_after_notifications():
                     with pytest.raises(asyncio.CancelledError):
                         await task
     asyncio.run(run())
+
+
+def test_delivery_uses_the_long_timeout_and_reports_progress():
+    conn = AsyncMock()
+    conn.fetchrow.side_effect = [event(1), event(2), None]
+    delivered = []
+    with patch.object(api, 'portal_call', new_callable=AsyncMock) as call:
+        call.return_value = {'ok': True}
+        asyncio.run(api.deliver_pending(conn, delivered))
+    assert delivered == [1, 2]
+    assert [args.kwargs['timeout'] for args in call.call_args_list] == [api.DELIVERY_TIMEOUT] * 2
+
+
+def _backoffs(deliver_side_effect, rounds=4):
+    """Sleeps the publisher takes when every drain fails after ``deliver_side_effect``."""
+    async def run():
+        sleeps = []
+        conn = AsyncMock()
+        conn.add_termination_listener = lambda callback: None
+        async def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) >= rounds:
+                raise asyncio.CancelledError
+        with patch.object(api.asyncpg, 'connect', return_value=conn), \
+                patch.object(api.asyncio, 'sleep', side_effect=sleep), \
+                patch.object(api, 'deliver_pending', new_callable=AsyncMock, side_effect=deliver_side_effect):
+            with pytest.raises(asyncio.CancelledError):
+                await api.publish_schedule('test-dsn')
+        return sleeps
+    return asyncio.run(run())
+
+
+def test_a_moving_backlog_keeps_the_short_backoff_after_intermittent_failures():
+    seq = iter(range(1, 100))
+    async def deliver_one_then_time_out(_conn, delivered):
+        delivered.append(next(seq))
+        raise RuntimeError('portal timeout')
+    assert _backoffs(deliver_one_then_time_out) == [1, 1, 1, 1]
+
+
+def test_a_stuck_backlog_still_backs_off_exponentially():
+    async def fail_at_once(_conn, delivered):
+        raise RuntimeError('portal down')
+    assert _backoffs(fail_at_once) == [1, 2, 4, 8]
