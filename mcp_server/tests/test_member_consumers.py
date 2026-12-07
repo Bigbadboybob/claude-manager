@@ -694,3 +694,24 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             rows = await conn.fetch('SELECT pid,main_member_id FROM board_members WHERE board_id=$1', late_board)
             self.assertEqual([(r['pid'], r['main_member_id']) for r in rows], [(claimed['pid'], 'mem_subject')])
+
+    async def test_enable_preserves_both_members_when_a_former_main_pid_was_reused(self):
+        from dispatch import board_members
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            await self.seed()
+            async with self.pool.acquire() as conn:
+                await conn.execute("INSERT INTO item_holders(item_id,pid,daemon_id,session_uid,role) VALUES($1,'agent:d1:mgr','d1','mgr','reviewer')", self.iid)
+                board = await items_db._board_by_ref(conn, 'work')
+                await board_members.add(conn, board, actor()['pid'], added_by='owner')
+                await board_members.add(conn, board, actor('mgr')['pid'], added_by='owner')
+            await self.session('free', 'd2')
+            await self.claim('free', 'd2', 'subject')
+            await self.claim('subject', 'd1', 'mgr')
+        await member_consumers.reconcile(self.pool)
+        async with self.pool.acquire() as conn:
+            holds = await conn.fetch('SELECT pid,role,main_member_id FROM item_holders WHERE item_id=$1', self.iid)
+            self.assertEqual({(h['pid'], h['role'], h['main_member_id']) for h in holds}, {
+                (actor('free', 'd2')['pid'], 'owner', 'mem_subject'), (actor()['pid'], 'reviewer', 'mem_mgr')})
+            joins = await conn.fetch('SELECT pid,main_member_id FROM board_members WHERE board_id=$1', self.bid)
+            self.assertEqual({(j['pid'], j['main_member_id']) for j in joins}, {
+                (actor('free', 'd2')['pid'], 'mem_subject'), (actor()['pid'], 'mem_mgr')})
