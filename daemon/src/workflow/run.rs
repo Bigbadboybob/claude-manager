@@ -243,20 +243,28 @@ pub struct PendingActivation {
     pub pre_clear_snapshot: Option<Vec<String>>,
     /// Unix-ms deadline after which the currently-pending Enter keystroke
     /// (`/clear`'s in `ClearBodySent`, the prompt's in `BodySent`) should fire.
-    /// A Codex redelivery also uses this deadline for its composer-clear/body gap.
     /// The Enter ENCODING is NOT frozen — it is recomputed from the live
     /// terminal mode at fire time. Persisted so a restart mid-gap still fires.
     #[serde(default)]
     pub enter_fire_at_ms: Option<u64>,
-    /// Bounded post-clear Codex delivery recovery. Persisted so restart cannot
-    /// reset the retry budget or resend a prompt whose new rollout appeared.
+    /// Bounded post-clear Codex observation window, persisted across ticks.
     #[serde(default)]
     pub codex_delivery: Option<CodexDeliveryConfirmation>,
+    /// Receipt for all writes in this activation, including deferred Enter.
+    #[serde(default)]
+    pub input_delivery: Option<ActivationDelivery>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActivationDelivery {
+    pub id: String,
+    pub uid: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodexDeliveryConfirmation {
     pub started_at_ms: u64,
+    /// Legacy retry fields retained to recognize an interrupted old retry.
     pub enter_retries: usize,
     pub redelivered: bool,
 }
@@ -775,6 +783,28 @@ where
     let json = serde_json::to_string_pretty(&run)?;
     fs::write(&tmp, json)?;
     fs::rename(&tmp, &path)?;
+    Ok(run)
+}
+
+/// Persist a receipt link before allowing any bytes to reach the PTY.
+pub(crate) fn modify_durable<F>(run_id: &str, mutate: F) -> Result<WorkflowRun, PersistError>
+where F: FnOnce(&mut WorkflowRun),
+{
+    validate_run_id(run_id)?;
+    let dir = run_dir(run_id);
+    fs::create_dir_all(&dir)?;
+    let _guard = LockGuard::exclusive(&dir)?;
+    let path = dir.join("state.json");
+    let mut run: WorkflowRun = serde_json::from_slice(&fs::read(&path)?)?;
+    mutate(&mut run);
+    let tmp = dir.join("state.json.tmp");
+    let json = serde_json::to_vec_pretty(&run)?;
+    use std::io::Write;
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(&json)?;
+    file.sync_all()?;
+    fs::rename(&tmp, &path)?;
+    fs::File::open(&dir)?.sync_all()?;
     Ok(run)
 }
 

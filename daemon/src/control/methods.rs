@@ -6514,7 +6514,7 @@ pub fn start_workflow(
             phase: crate::workflow::run::ActivationPhase::Queued,
             rendered_prompt: None,
             pre_clear_snapshot: None,
-            enter_fire_at_ms: None, codex_delivery: None,
+            enter_fire_at_ms: None, codex_delivery: None, input_delivery: None,
         });
     }
     if let Err(e) = crate::workflow::run::save(&run) {
@@ -7866,7 +7866,7 @@ pub fn workflow_transition(
                 phase: crate::workflow::run::ActivationPhase::Queued,
                 rendered_prompt: None,
                 pre_clear_snapshot: None,
-                enter_fire_at_ms: None, codex_delivery: None,
+                enter_fire_at_ms: None, codex_delivery: None, input_delivery: None,
             });
             Ok(())
         },

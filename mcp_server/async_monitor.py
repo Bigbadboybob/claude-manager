@@ -414,7 +414,7 @@ async def _watch_input_receipt(uid: str, delivery_id: str) -> dict:
         try:
             receipt = await asyncio.to_thread(control_client.call, "session.input_receipt", {
                 "session_uid": uid, "delivery_id": delivery_id,
-            })
+            }, timeout=2.0)
             if receipt.get("status") in ("uncertain", "written", "not_sent"):
                 return receipt
         except (control_client.ControlError, control_client.TransportError):

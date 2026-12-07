@@ -4,20 +4,26 @@ const {ownedProcesses,stopProcesses,removeScratch}=require('../../../scripts/ant
 const engine=process.env.CM_PLAIN_ENGINE||'claude-code', mode=process.env.CM_PLAIN_MODE||'queued';
 const fault=process.env.CM_PLAIN_FAULT||'';
 const crash=process.env.CM_PLAIN_CRASH==='1';
+const monitorFault=process.env.CM_PLAIN_MONITOR_FAULT==='1';
 const forceTest=process.env.CM_PLAIN_FORCE_TEST==='1';
 const forceInside=process.env.CM_PLAIN_FORCE_INSIDE==='1';
 const quietTest=process.env.CM_PLAIN_QUIET==='1';
 const stallJob=process.env.CM_PLAIN_STALL_JOB==='1';
 const unreceipted=process.env.CM_PLAIN_UNRECEIPTED==='1';
+const slowPreflight=Number(process.env.CM_PLAIN_SLOW_PREFLIGHT_MS||0);
+const maxWakeMs=Number(process.env.CM_PLAIN_MAX_WAKE_MS||0);
 const model=engine==='codex'?'gpt-6.1-sol':'claude-opus-4-6';
 const root=process.cwd(), ev=process.env.CM_AGY_EVIDENCE, tmp=fs.mkdtempSync(path.join(process.env.XDG_RUNTIME_DIR,'plain-'));
 const home=path.join(tmp,'home'), work=path.join(tmp,'work');fs.mkdirSync(path.join(home,'.cm'),{recursive:true});fs.mkdirSync(work);
 const sock=path.join(home,'.cm/daemon.sock'), token='fake-operator', records=path.join(ev,'fake-submissions.jsonl');
 const base={HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',TERM:'xterm-256color',XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR,TMPDIR:process.env.TMPDIR,CM_DAEMON_SOCKET:sock,CM_TUI_SOCKET:sock,CM_OPERATOR_TOKEN:token};
 if(quietTest)base.CM_FAKE_QUIET='1';
+if(monitorFault)base.CM_PLAIN_MONITOR_FAULT='1';
 if((mode==='mid'||forceTest)&&!forceInside) { base.LD_PRELOAD=process.env.CM_PLAIN_GATE_SO; base.CM_AGY_TEST_PTY_GATE=ev; if(fault) base.CM_PLAIN_FAULT=fault; if(forceTest)base.CM_PLAIN_FORCE_TEST='1'; }
 if(forceInside)base.CM_TEST_INPUT_GATE=ev;
-fs.writeFileSync(path.join(home,'.cm/daemon.toml'),`api_url = ""\napi_token = ""\nmcp_server_path = ${JSON.stringify(path.join(root,'mcp_server/server.py'))}\nmcp_proxy = false\n[scheduler]\nenabled = false\n`);
+const preflightServer=slowPreflight?path.join(tmp,'slow-selftest.py'):path.join(root,'mcp_server/server.py');
+if(slowPreflight)fs.writeFileSync(preflightServer,`import os, time\nif os.path.exists(${JSON.stringify(path.join(ev,'slow-preflight'))}): time.sleep(${slowPreflight/1000})\n`);
+fs.writeFileSync(path.join(home,'.cm/daemon.toml'),`api_url = ""\napi_token = ""\nmcp_server_path = ${JSON.stringify(preflightServer)}\nmcp_proxy = false\n[scheduler]\nenabled = false\n`);
 const log=fs.openSync(path.join(ev,'daemon.log'),'w');const holder=spawn(process.env.CM_AGY_HOLDER_BINARY,['--brain',process.env.CM_AGY_CM_BINARY],{env:base,stdio:['ignore',log,log],detached:true});fs.closeSync(log);
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 let sender=null;
@@ -47,7 +53,7 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
    console.log('PASS unreceipted late PTY job blocks normal freeze; force reports and crosses it');return;
  }
  let accepted;
- if(crash){
+ if(crash||monitorFault){
    const out=fs.openSync(path.join(ev,'sender.log'),'w');
    sender=spawn(process.env.CM_AGY_PYTHON,[path.join(root,'tests/fixtures/input-restart/sender-monitor.py'),'ts-fade-1',note,ev],{cwd:root,env:{...base,CM_TUI_SESSION_ID:'ts-fade-1',PYTHONPATH:root},stdio:['ignore',out,out],detached:true});fs.closeSync(out);
    accepted=await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-accepted.json'),'utf8')),'sender auto-monitor registration',30);
@@ -68,6 +74,7 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
    console.log('PASS unresolved while late PTY worker is active; resolution succeeds only after worker exits');return;
  }
  const control=process.env.CM_PLAIN_CONTROL==='1';
+ if(slowPreflight)fs.writeFileSync(path.join(ev,'slow-preflight'),'1');
  const restart=control?{control:true}:crash?(process.kill(before.brain_pid,'SIGKILL'),{crash:'SIGKILL'}):await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY});const t2=Date.now();
  if(!control&&!crash)assert.equal(restart.accepted,true);
  let duringRestart=null;
@@ -90,6 +97,13 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
    assert.equal(forceRestart.accepted,true);
  }
  if(mode==='mid'&&!forceTest&&!forceInside)fs.writeFileSync(path.join(ev,'release'),'continue');
+ let earlyMonitor=null, startupInput=null;
+ if(crash&&slowPreflight&&maxWakeMs){
+   earlyMonitor=await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'early sender monitor',90);
+   startupInput=await rpc('send_input',{session_uid:'ts-fade-1',text:'MUST-NOT-BE-ACCEPTED'});
+   assert.equal(startupInput.ok,false,JSON.stringify(startupInput));
+   assert.equal(startupInput.error.code,'conflict');assert.match(startupInput.error.message,/startup in progress/);
+ }
  const h=control?before:await until(async()=>{const r=await rpc('daemon.health');return r.ok&&r.result.holder_epoch===before.holder_epoch+1&&r.result;},'new brain',90);
  if(!control){assert.notEqual(h.brain_pid,before.brain_pid);process.kill(holder.pid,0);process.kill(pid,0);}
  const initial={writerForceReport:h.restart_writer?.last_forced,old_brain:before.brain_pid,new_brain:h.brain_pid,holder:holder.pid,fake_pid:pid,start,accepted,restart,duringRestart,timeoutHealth,forceRestart,times:{send_started:t0,send_accepted:t1,restart_accepted:t2,body_written:mode==='mid'?bodyAt:null},uid:'ts-fade-1',note,engine,mode};
@@ -141,8 +155,9 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
      resolution={refused,resolved};
    }
    let monitor=null;
-   if(crash){monitor=await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'sender monitor uncertainty',45);assert.equal(monitor.result.input_delivery.id,accepted.delivery_id);assert.equal(monitor.result.input_delivery.status,'uncertain');}
-   fs.writeFileSync(path.join(ev,'fault-receipt.json'),JSON.stringify({...initial,fault,crash,chunks,submissions:lines,receipt,secondRestart,listing:row,resolution,monitor},null,2));
+   if(crash||monitorFault){monitor=earlyMonitor||await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'sender monitor uncertainty',90);assert.equal(monitor.result.input_delivery.id,accepted.delivery_id);assert.equal(monitor.result.input_delivery.status,'uncertain');assert.equal(monitor.event.id,'monitor:'+accepted.monitor.monitor_id);if(monitorFault){assert.equal(monitor.event.status,'observed');assert.deepEqual(monitor.native_events,['monitor:'+accepted.monitor.monitor_id]);}console.log('uncertain wake publication latency_ms='+(monitor.observed_at_ms-t2));}
+   fs.writeFileSync(path.join(ev,'fault-receipt.json'),JSON.stringify({...initial,fault,crash,chunks,submissions:lines,receipt,secondRestart,listing:row,resolution,monitor,startupInput},null,2));
+   if(crash&&maxWakeMs)assert.ok(monitor.observed_at_ms-t2<=maxWakeMs,`wake publication took ${monitor.observed_at_ms-t2}ms (limit ${maxWakeMs}ms)`);
    console.log('OBSERVED '+(crash?'brain crash':fault)+': uncertain receipt retained; no replay observed');return;
  }
  const submitted=await until(()=>{try{const lines=fs.readFileSync(records,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);return lines.filter(x=>x.body.includes(note));}catch{return false}},'fake Claude submission',30);
