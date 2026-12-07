@@ -149,6 +149,11 @@ continues to see all processes. Namespace setup failure never falls back to
 host execution. See [process isolation](compute-lease-process-isolation.md)
 for the boundary, tests and future d7 activation requirements.
 
+The `OWNER.md` at the root of a lease workdir is the node's ownership marker.
+Do not overwrite or replace it: release then cannot verify the directory and
+skips its cleanup, leaving the checkout for an operator to remove by hand.
+Write your own receipts and notes under a subdirectory such as `runs/`.
+
 ## Private PostgreSQL in a lease run
 
 Use `cm-lease-pg` inside the same lease run as the test command. It creates a
