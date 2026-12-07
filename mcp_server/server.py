@@ -1859,6 +1859,15 @@ def org(
         handle, manager chain and teams remain unchanged; the old main is
         closed and both local sessions receive a `[cm-org]` notice when
         present on this host. Allowed for Owner or the member's manager chain.
+      - `action="handover", member=...`: list the durable handover checklist.
+        Pass `decision="accept"` or `"release"`, `entry_id=...` and a
+        `request_id` to decide one entry (release also needs `reason`). Accept
+        takes responsibility. Release hands items and pending pushes to the
+        manager; monitor/job/workspace entries record a disposition without
+        stopping processes or deleting work. Until entries settle, affected
+        items show `handover` and board alerts go to the manager. Requires
+        member continuity to be enabled. The current incoming holder, its
+        member's main or manager chain, and Owner may act.
       - `action="setup", session_uid=..., name=, channels=, board=, group=,
         epic=, items=, poc_of=, hire=`: set up a session you spawned, the
         same steps as `start_session`'s spawn-time setup (see there), with
@@ -1908,6 +1917,8 @@ def org(
     try:
         return _org_untrusted(control_client.call("org", params, socket_path=route.path))
     except control_client.ControlError as e:
+        if action == "handover" and str(e.code).lower() in ('unknown_method', 'unsupported_feature'):
+            raise RuntimeError("org handover needs a C3 brain/API deploy") from e
         raise RuntimeError(f"org failed ({e.code}): {e.message}") from e
 
 
@@ -1917,6 +1928,7 @@ _ORG_IDS = frozenset({
     "main_pid", "main_session_uid", "main_daemon_id", "home_workspace_id",
     "source_daemon_id", "set_by", "stand_in", "deputy", "source_key", "corrects",
     "sha", "head", "head_sha", "base_sha", "mf_sha", "occupancy_id",
+    "handover_id", "entry_id", "source_pid", "target_pid", "decision_digest",
 })
 _ORG_ENUMS = {
     "type": {"item_event", "item", "receipt", "review_hold", "epic", "team", "commit",
@@ -1938,6 +1950,10 @@ _ORG_ENUMS = {
     "private_reports": {"excluded"},
     "attribution": {"member_trailer", "session_org_facts", "historical_session"},
     "outcome": {"done", "cancelled"},
+    "phase": {"replacing", "reconciling", "ready"},
+    "disposition": {"pending", "accepted", "released", "superseded"},
+    "decision": {"get", "accept", "release"},
+    "dirty_state": {"clean", "dirty", "not tracked"},
     "field": {"title", "mandate", "focus_pinned", "focus_note", "ask_me_about"},
     "changed": {"title", "mandate", "focus_pinned", "focus_note", "ask_me_about"},
 }

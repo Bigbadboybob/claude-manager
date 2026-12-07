@@ -210,7 +210,7 @@ impl Store {
                 let rules: BTreeMap<_,_> = personal.preferences.rules.iter().filter(|(_,r)|r.scope.channel.is_some()).collect();
                 resources["channel_follows"] = json!({"source_pid":actor,"source_occupancy_id":record["occupancy_id"],"rules":rules});
             }
-            json!({"pid":actor,"occupancy_id":record["occupancy_id"],"resources":resources})
+            json!({"pid":actor,"member_id":record["id"],"occupancy_id":record["occupancy_id"],"resources":resources})
         }).collect())
     }
 
@@ -308,7 +308,7 @@ mod tests {
         let prior = store.send(&people[0].id,"sender","agent",&json!({"dm":"ep","body":"old DM","request_id":"before"}),&people).unwrap();
         store.publish_member_routes(&projection(&people, 1, true)).unwrap();
         for (index, token) in ["ep","main/ep","ep/main","member:mem_ep","task-orchestrator"].into_iter().enumerate() {
-            let sent = send(&mut store,&people,&format!("mention-{index}"),&format!("@{token} ready"));
+            let sent = send(&mut store,&people,&format!("mention-{index}"),&format!("@{token}: ready"));
             assert_eq!(sent["event"]["data"]["mentions"], json!([people[2].id]), "{token}");
         }
         let next = store.send(&people[0].id,"sender","agent",&json!({"dm":"ep","body":"new DM","request_id":"after"}),&people).unwrap();
@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(sent["warnings"][0]["code"],"ambiguous_body_mention");
         let explicit = send(&mut store,&people,"qualified","@main/ep please check");
         assert_eq!(explicit["event"]["data"]["mentions"],json!([people[2].id]));
-        let legacy = send(&mut store,&people,"legacy-name","@other please check");
+        let legacy = send(&mut store,&people,"legacy-name","@other: please check");
         assert_eq!(legacy["event"]["data"]["mentions"],json!([people[3].id]));
     }
 

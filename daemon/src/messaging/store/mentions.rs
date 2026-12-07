@@ -70,7 +70,8 @@ fn body_mention_tokens_with_members(body: &str, member_routes: bool) -> Vec<Stri
             let mut end = start;
             while end < chars.len()
                 && (chars[end].is_alphanumeric() || "-_.".contains(chars[end])
-                    || member_routes && "/:".contains(chars[end]))
+                    || member_routes && (chars[end]=='/' || chars[end]==':'
+                        && chars[start..end].iter().map(char::to_ascii_lowercase).eq("member".chars())))
             {
                 end += 1;
             }
