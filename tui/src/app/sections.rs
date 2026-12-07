@@ -685,6 +685,9 @@ pub(crate) mod layout_tests {
         let mut snap = snapshot(1, vec![owner(), member("m", "holder", Some("mem-owner"), None, Some(&uid))], vec![]);
         snap["host_daemons"] = json!({"local":"d1"});
         app.org.accept(snap);
+        app.workspace_display_anchors.borrow_mut().remove("b");
+        app.workspace_sections.insert("b".into(), "s1".into());
+        assert_eq!(app.section_of_workspace(1).as_deref(), Some("s1"));
         app.org.filter_items.insert("swarm".into(), vec![json!({"n":7,"title":"Parser","holders":[{"pid":format!("agent:d1:{uid}")}]})]);
         app.sidebar_filter = Some("Parser".into());
         app.sidebar_filter_dim = true;
