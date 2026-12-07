@@ -56,7 +56,7 @@ class CleanupTests(unittest.TestCase):
         return path
 
     def job(self, rows=None):
-        return {'id': str(uuid.uuid4()), 'phase': 'queued', 'task_id': 'task-1', 'family': ['task-1'],
+        return {'id': str(uuid.uuid4()), 'phase': 'queued', 'worker_protocol': 3, 'task_id': 'task-1', 'family': ['task-1'],
                 'candidates': rows or [self.parent]}
 
     def run_apply(self, job):
@@ -311,16 +311,325 @@ class CleanupTests(unittest.TestCase):
             sent.append((method, params))
             return {'ok': True, 'result': {}}
 
-        with patch.object(cleanup, 'daemon_rpc', side_effect=rpc):
-            closed = cleanup.close_job_sessions(self.job())
+        job = self.job()
+        job['closing_sessions'] = [{'session_uid': 'ts-mine', 'task_id': 'task-1'}]
+        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'daemon_rpc', side_effect=rpc):
+            closed = cleanup.close_job_sessions(job)
         self.assertEqual(closed, ['ts-mine'])
         self.assertEqual(sent, [('kill_session', {'session_uid': 'ts-mine'})])
 
     def test_an_unreachable_daemon_never_fails_the_job(self):
         job = self.job()
-        with patch.object(cleanup, 'daemon_rpc', side_effect=OSError('socket gone')):
+        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'daemon_rpc', side_effect=OSError('socket gone')):
             self.assertEqual(cleanup.close_job_sessions(job), [])
         self.assertTrue(any('could not list sessions' in w for w in job.get('warnings', [])))
+
+    def test_review107_kept_unfinished_remains_kept_after_terminal_transition(self):
+        job = self.job()
+        job.update(unfinished_sessions=[{'session_uid': 'kept', 'task_id': 'task-1'}],
+                   closing_sessions=[], approved_unfinished_sessions=[])
+        rows = [{'session_uid': 'kept', 'task_id': 'task-1', 'type': 'codex'}]
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}) as rpc:
+            self.assertEqual(cleanup.close_job_sessions(job), [])
+            self.assertFalse(any(c.args[0] == 'kill_session' for c in rpc.call_args_list))
+
+    def test_review107_late_terminal_session_never_closes(self):
+        job = self.job()
+        job.update(unfinished_sessions=[], closing_sessions=[{'session_uid': 'seen', 'task_id': 'task-1'}],
+                   approved_unfinished_sessions=[])
+        rows = [{'session_uid': 'seen', 'task_id': 'task-1', 'type': 'codex'},
+                {'session_uid': 'late', 'task_id': 'task-1', 'type': 'codex'}]
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}):
+            self.assertEqual(cleanup.close_job_sessions(job), ['seen'])
+
+    def test_review107_owner_shell_never_closes_even_if_previewed(self):
+        job = self.job()
+        job.update(unfinished_sessions=[], closing_sessions=[{'session_uid': 'shell', 'task_id': 'task-1'}],
+                   approved_unfinished_sessions=[])
+        rows = [{'session_uid': 'shell', 'task_id': 'task-1', 'type': 'bash', 'kind': 'shell'}]
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}) as rpc:
+            self.assertEqual(cleanup.close_job_sessions(job), [])
+            self.assertTrue(any(c.args[1] == {'include_shells': True} for c in rpc.call_args_list))
+
+    def test_review107_unversioned_apply_is_rejected_before_and_after_preview(self):
+        job = self.job()
+        for phase in ('scanning', 'preview'):
+            with self.subTest(phase=phase):
+                job['phase'] = phase
+                cleanup.write_job(job)
+                with patch.object(cleanup, 'spawn') as spawn:
+                    with self.assertRaisesRegex(ValueError, '(?i)upgrade.*tui'):
+                        cleanup.request({'action': 'apply', 'id': job['id']})
+                    spawn.assert_not_called()
+                self.assertEqual(cleanup.read_job(job['id'])['phase'], phase)
+
+    def test_review107_legacy_queued_job_never_resumes_apply(self):
+        job = self.job()
+        cleanup.write_job(job)
+        with patch.object(cleanup, 'apply') as apply:
+            cleanup.worker(job['id'])
+            apply.assert_not_called()
+        result = cleanup.read_job(job['id'])
+        self.assertEqual(result['phase'], 'error')
+        self.assertIn('Upgrade the TUI', result['message'])
+
+    def test_round5_incomplete_runtime_actual_spawn_records_error(self):
+        tools = self.base / 'incomplete-runtime'
+        tools.mkdir()
+        helper = tools / 'worktree_cleanup.py'
+        helper.write_text(Path(cleanup.__file__).read_text())
+        (tools / 'worktree_lineage.py').write_text(Path(lineage.__file__).read_text())
+        ident = str(uuid.uuid4())
+        real_popen = subprocess.Popen
+        children = []
+        def capture(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            children.append(child)
+            return child
+        with patch.object(cleanup, '__file__', str(helper)), \
+             patch.object(cleanup.subprocess, 'Popen', side_effect=capture), \
+             patch.dict(os.environ, {'PYTHONPATH': ''}):
+            try:
+                cleanup.request({'action': 'preview', 'id': ident, 'task_id': 'task-1', 'confirmation_version': 2})
+            except RuntimeError:
+                pass
+            children[0].wait(timeout=10)
+            job = cleanup.read_job(ident)
+        self.assertEqual(job['phase'], 'error')
+        self.assertIn('worktree_reaper', job['message'])
+
+    def test_round5_worker_exit_before_handshake_records_exit_and_stderr(self):
+        helper = self.base / 'early_exit.py'
+        helper.write_text('import sys\nprint("startup diagnostic", file=sys.stderr)\nsys.exit(7)\n')
+        job = self.job()
+        job['phase'] = 'scanning'
+        cleanup.write_job(job)
+        with patch.object(cleanup, '__file__', str(helper)):
+            with self.assertRaisesRegex(RuntimeError, 'exit code 7'):
+                cleanup.spawn_or_error(job['id'])
+        result = cleanup.read_job(job['id'])
+        self.assertEqual(result['phase'], 'error')
+        self.assertIn('startup diagnostic', result['message'])
+
+    def test_round5_slow_worker_keeps_lock_after_launcher_timeout(self):
+        helper = self.base / 'delayed.py'
+        real_helper = str(Path(cleanup.__file__).resolve())
+        helper.write_text('import os, sys, time\ntime.sleep(0.4)\nos.execv(sys.executable, [sys.executable, '
+                          + repr(real_helper) + '] + sys.argv[1:])\n')
+        job = self.job()
+        job['phase'] = 'scanning'
+        cleanup.write_job(job)
+        children = []
+        real_popen = subprocess.Popen
+        def capture(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            children.append(child)
+            return child
+        with patch.object(cleanup, '__file__', str(helper)), patch.object(cleanup, 'STARTUP_TIMEOUT', 0.1), \
+             patch.object(cleanup.subprocess, 'Popen', side_effect=capture):
+            self.assertEqual(cleanup.spawn_or_error(job['id']), 'starting')
+            with cleanup.worker_lock(job['id']) as competing:
+                self.assertIsNone(competing)
+            children[0].wait(timeout=10)
+        # The test runtime has no daemon state; the started worker fails safe.
+        self.assertEqual(cleanup.read_job(job['id'])['phase'], 'error')
+
+    def test_round4_startup_failure_marks_own_job_error(self):
+        job = self.job()
+        job['phase'] = 'scanning'
+        cleanup.write_job(job)
+        with patch.object(cleanup, 'load_project_modules', side_effect=RuntimeError('startup failed')):
+            try:
+                cleanup.worker(job['id'])
+            except RuntimeError:
+                pass
+        self.assertEqual(cleanup.read_job(job['id'])['phase'], 'error')
+
+    def test_round4_spawn_failure_marks_new_job_error(self):
+        ident = str(uuid.uuid4())
+        with patch.object(cleanup.subprocess, 'Popen', side_effect=RuntimeError('spawn failed')):
+            with self.assertRaisesRegex(RuntimeError, 'spawn failed'):
+                cleanup.request({'action': 'preview', 'id': ident, 'task_id': 'task-1', 'confirmation_version': 2})
+        self.assertEqual(cleanup.read_job(ident)['phase'], 'error')
+
+    def test_round4_startup_system_exit_marks_own_job_error(self):
+        job = self.job()
+        job['phase'] = 'scanning'
+        cleanup.write_job(job)
+        with patch.object(cleanup, 'load_project_modules', side_effect=SystemExit('stopping')):
+            with self.assertRaises(SystemExit):
+                cleanup.worker(job['id'])
+        self.assertEqual(cleanup.read_job(job['id'])['phase'], 'error')
+
+    def test_round4_legacy_preview_is_refused(self):
+        with patch.object(cleanup, 'spawn') as spawn:
+            with self.assertRaisesRegex(ValueError, 'Upgrade the TUI'):
+                cleanup.request({'action': 'preview', 'id': str(uuid.uuid4()), 'task_id': 'task-1'})
+            spawn.assert_not_called()
+
+    def test_round4_replayed_legacy_worker_is_marked_error(self):
+        job = self.job()
+        job.update(phase='scanning', worker_protocol=2)
+        cleanup.write_job(job)
+        with patch.object(cleanup, 'preview') as preview:
+            cleanup.worker(job['id'])
+            preview.assert_not_called()
+        self.assertEqual(cleanup.read_job(job['id'])['phase'], 'error')
+
+    def test_round4_shared_checkout_does_not_include_or_close_other_workspace(self):
+        rows = [
+            {'session_uid': 'a', 'task_id': None, 'workspace_id': 'A', 'worktree_path': str(self.worktree), 'type': 'codex'},
+            {'session_uid': 'b', 'task_id': None, 'workspace_id': 'B', 'worktree_path': str(self.worktree), 'type': 'codex'},
+            {'session_uid': 'b-task', 'task_id': 'task-1', 'workspace_id': 'B', 'worktree_path': str(self.worktree), 'type': 'codex'},
+        ]
+        job = {'id': str(uuid.uuid4()), 'phase': 'scanning', 'task_id': None, 'mark_done': False,
+               'workspace_id': 'A', 'worktree_path': str(self.worktree)}
+        killed = []
+        def rpc(method, params, timeout=15):
+            if method == 'list_sessions':
+                return {'ok': True, 'result': rows}
+            killed.append(params['session_uid'])
+            return {'ok': True}
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', side_effect=rpc), \
+             patch.object(reaper, 'process_references', return_value={}):
+            cleanup.preview(job)
+            cleanup.close_job_sessions(job)
+        self.assertEqual([row['session_uid'] for row in job['closing_sessions']], ['a'])
+        self.assertEqual(killed, ['a'])
+
+    def test_round4_workspace_cleanup_requires_workspace_id(self):
+        with patch.object(cleanup, 'spawn') as spawn:
+            with self.assertRaisesRegex(ValueError, 'requires workspace_id'):
+                cleanup.request({'action': 'preview', 'id': str(uuid.uuid4()),
+                                 'worktree_path': str(self.worktree), 'mark_done': False,
+                                 'confirmation_version': 2})
+            spawn.assert_not_called()
+
+    def test_round4_validation_rechecks_reopened_and_missing_tasks(self):
+        self.context.tasks['task-1'] = dataclasses.replace(self.context.tasks['task-1'], status='running')
+        rows = [
+            {'session_uid': 'reopened', 'task_id': 'task-1', 'workspace_id': 'A', 'type': 'codex'},
+            {'session_uid': 'missing', 'task_id': 'missing', 'workspace_id': 'A', 'type': 'codex'},
+            {'session_uid': 'taskless', 'task_id': None, 'workspace_id': 'A', 'type': 'codex'},
+            {'session_uid': 'other', 'task_id': None, 'workspace_id': 'B', 'type': 'codex'},
+        ]
+        job = {'id': str(uuid.uuid4()), 'task_id': None, 'mark_done': False, 'workspace_id': 'A',
+               'root_task_ids': ['task-1', 'missing'], 'family': ['task-1', 'missing'],
+               'closing_sessions': rows, 'unfinished_sessions': []}
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}):
+            self.assertEqual(cleanup.validate_local_sessions(job, []), ['taskless'])
+            self.context.tasks['task-1'] = dataclasses.replace(self.context.tasks['task-1'], status='unknown')
+            self.assertEqual(cleanup.validate_local_sessions(job, []), ['taskless'])
+            self.context.tasks['task-1'] = dataclasses.replace(self.context.tasks['task-1'], status='done')
+            self.assertEqual(cleanup.validate_local_sessions(job, []), ['reopened', 'taskless'])
+
+    def test_round4_apply_preserves_sessions_kept_by_validation(self):
+        job = self.job()
+        job.update(mark_done=False, workspace_id='A', closing_sessions=[
+            {'session_uid': 'reopened', 'task_id': 'task-1', 'workspace_id': 'A'}],
+            protected_session_ids=['reopened'])
+        rows = [{'session_uid': 'reopened', 'task_id': 'task-1', 'workspace_id': 'A', 'type': 'codex'}]
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}):
+            self.assertEqual(cleanup.close_job_sessions(job), [])
+
+    def test_round4_validate_then_apply_keeps_reopened_session_even_if_it_finishes_later(self):
+        self.context.tasks['task-1'] = dataclasses.replace(self.context.tasks['task-1'], status='running')
+        rows = [
+            {'session_uid': 'reopened', 'task_id': 'task-1', 'workspace_id': 'A', 'type': 'codex'},
+            {'session_uid': 'taskless', 'task_id': None, 'workspace_id': 'A', 'type': 'codex'},
+            {'session_uid': 'other', 'task_id': None, 'workspace_id': 'B', 'type': 'codex'},
+        ]
+        job = self.job()
+        job.update(phase='preview', confirmation_protocol=2, task_id=None, root_task_ids=['task-1'],
+                   family=['task-1'], mark_done=False, workspace_id='A', closing_sessions=rows,
+                   unfinished_sessions=[])
+        cleanup.write_job(job)
+        killed = []
+        def rpc(method, params, timeout=15):
+            if method == 'list_sessions':
+                return {'ok': True, 'result': rows}
+            killed.append(params['session_uid'])
+            return {'ok': True}
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', side_effect=rpc), patch.object(cleanup, 'spawn'):
+            checked = cleanup.request({'action': 'validate', 'id': job['id'], 'workspace_id': 'A', 'confirmation_version': 2})
+            self.assertEqual(checked['allowed_session_ids'], ['taskless'])
+            queued = cleanup.request({'action': 'apply', 'id': job['id'], 'workspace_id': 'A',
+                                      'confirmation_version': 2, 'protected_session_ids': ['reopened']})
+            self.context.tasks['task-1'] = dataclasses.replace(self.context.tasks['task-1'], status='done')
+            self.assertEqual(cleanup.close_job_sessions(queued), ['taskless'])
+            self.assertEqual(killed, ['taskless'])
+
+    def test_round3_workspace_preview_includes_taskless_agents_not_shells(self):
+        rows = [
+            {'session_uid': 'taskless', 'task_id': None, 'workspace_id': 'ws', 'worktree_path': str(self.worktree), 'type': 'codex'},
+            {'session_uid': 'shell', 'task_id': None, 'workspace_id': 'ws', 'worktree_path': str(self.worktree), 'type': 'bash', 'kind': 'shell'},
+            {'session_uid': 'elsewhere', 'task_id': None, 'workspace_id': 'other', 'worktree_path': str(self.repo), 'type': 'codex'},
+        ]
+        job = {'id': str(uuid.uuid4()), 'phase': 'scanning', 'task_id': None, 'mark_done': False, 'workspace_id': 'ws', 'worktree_path': str(self.worktree)}
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}), \
+             patch.object(reaper, 'process_references', return_value={}):
+            cleanup.preview(job)
+        self.assertEqual([row['session_uid'] for row in job['closing_sessions']], ['taskless'])
+
+    def test_round3_host_closes_only_previewed_taskless_in_same_workspace(self):
+        job = self.job()
+        job.update(mark_done=False, workspace_id='ws', worktree_path=str(self.worktree),
+                   closing_sessions=[{'session_uid': 'taskless', 'task_id': None, 'workspace_id': 'ws'}])
+        rows = [
+            {'session_uid': 'taskless', 'task_id': None, 'workspace_id': 'ws', 'worktree_path': str(self.worktree), 'type': 'codex'},
+            {'session_uid': 'late', 'task_id': None, 'workspace_id': 'ws', 'worktree_path': str(self.worktree), 'type': 'codex'},
+            {'session_uid': 'shell', 'task_id': None, 'workspace_id': 'ws', 'worktree_path': str(self.worktree), 'type': 'bash'},
+        ]
+        def rpc(method, params, timeout=15):
+            return {'ok': True, 'result': rows if method == 'list_sessions' else {}}
+        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'daemon_rpc', side_effect=rpc):
+            self.assertEqual(cleanup.close_job_sessions(job), ['taskless'])
+
+    def test_review107_previewed_terminal_reopened_or_reassigned_is_kept(self):
+        self.context.tasks['task-1'] = dataclasses.replace(self.context.tasks['task-1'], status='running')
+        job = self.job()
+        job['closing_sessions'] = [{'session_uid': 'reopened', 'task_id': 'task-1'},
+                                   {'session_uid': 'moved', 'task_id': 'old-task'}]
+        rows = [{'session_uid': 'reopened', 'task_id': 'task-1', 'type': 'codex'},
+                {'session_uid': 'moved', 'task_id': 'task-1', 'type': 'codex'}]
+        with patch.object(cleanup, 'base_context', return_value=self.context), \
+             patch.object(cleanup, 'daemon_rpc', return_value={'ok': True, 'result': rows}):
+            self.assertEqual(cleanup.close_job_sessions(job), [])
+
+    def test_unfinished_sessions_require_previewed_identity_approval(self):
+        self.context.tasks['child'] = reaper.TaskFacts('child', 'running', 'oneshot', None, None, None, 'task-1')
+        rows = [{'session_uid': 'root', 'task_id': 'task-1', 'label': 'Root'},
+                {'session_uid': 'child-one', 'task_id': 'child', 'label': 'Worker One'}]
+        job = self.job()
+        job.update(phase='scanning', worktree_path=str(self.worktree), mark_done=True)
+        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'family_sessions', return_value=rows):
+            cleanup.preview(job)
+        self.assertEqual(job['unfinished_sessions'], [{'session_uid': 'child-one', 'label': 'Worker One', 'task_id': 'child', 'workspace_id': None}])
+        self.assertEqual(job['closing_sessions'][0]['label'], 'Root')
+        with patch.object(cleanup, 'spawn'):
+            with self.assertRaises(ValueError):
+                cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2, 'approved_unfinished_sessions': ['new']})
+            queued = cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2, 'approved_unfinished_sessions': ['child-one']})
+        rows.append({'session_uid': 'new', 'task_id': 'child', 'label': 'Late worker'})
+        sent = []
+        def rpc(method, params, timeout=15):
+            if method == 'list_sessions':
+                return {'ok': True, 'result': rows}
+            sent.append(params['session_uid'])
+            return {'ok': True}
+        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'daemon_rpc', side_effect=rpc):
+            self.assertEqual(cleanup.close_job_sessions({**queued, 'approved_unfinished_sessions': []}), ['root'])
+            sent.clear()
+            self.assertEqual(cleanup.close_job_sessions(queued), ['root', 'child-one'])
+            self.assertEqual(sent, ['root', 'child-one'])
 
     def test_primary_checkout_is_never_removed(self):
         primary = lineage.register(self.repo, task_ids=['task-1'], inherit_session=False)
@@ -339,13 +648,14 @@ class CleanupTests(unittest.TestCase):
     def test_preview_is_read_only_and_apply_request_is_idempotent(self):
         job = self.job()
         job.update(worktree_path=str(self.worktree), phase='scanning')
-        with patch.object(cleanup, 'base_context', return_value=self.context):
+        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'family_sessions', return_value=[]):
             cleanup.preview(job)
         self.assertTrue(self.worktree.exists())
         self.assertEqual(cleanup.read_job(job['id'])['phase'], 'preview')
         with patch.object(cleanup, 'spawn') as spawn:
-            first = cleanup.request({'action': 'apply', 'id': job['id']})
-            second = cleanup.request({'action': 'apply', 'id': job['id']})
+            first = cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2})
+            with cleanup.worker_lock(job['id']):
+                second = cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2})
         self.assertEqual(first['phase'], 'queued')
         self.assertEqual(second['phase'], 'queued')
         spawn.assert_called_once_with(job['id'])
@@ -360,7 +670,7 @@ class CleanupTests(unittest.TestCase):
 
     def workspace_preview(self):
         job = {'id': str(uuid.uuid4()), 'phase': 'scanning', 'task_id': None, 'worktree_path': str(self.worktree)}
-        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(reaper, 'process_references', return_value={}):
+        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'family_sessions', return_value=[]), patch.object(reaper, 'process_references', return_value={}):
             cleanup.preview(job)
         return job
 
@@ -629,35 +939,36 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(result['results'][0]['removed'])
         self.assertIn('task_not_terminal', result['results'][0]['message'])
 
-    def test_apply_during_scan_is_accepted_and_runs_right_after_the_preview(self):
+    def test_versioned_apply_during_scan_requires_a_completed_preview(self):
         job = self.job()
         job.update(phase='scanning', worktree_path=str(self.worktree))
         cleanup.write_job(job)
         with patch.object(cleanup, 'spawn') as spawn:
-            accepted = cleanup.request({'action': 'apply', 'id': job['id']})
-            again = cleanup.request({'action': 'apply', 'id': job['id']})
-        spawn.assert_not_called()  # the scanning worker carries on
-        self.assertEqual((accepted['phase'], accepted['apply_requested']), ('scanning', True))
-        self.assertTrue(again['apply_requested'])
+            with cleanup.worker_lock(job['id']):
+                with self.assertRaisesRegex(ValueError, 'preview is not ready'):
+                    cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2})
+        spawn.assert_not_called()
         with patch.object(cleanup, 'base_context', return_value=self.context), \
+                patch.object(cleanup, 'family_sessions', return_value=[]), \
                 patch.object(reaper, 'refresh_dynamic_state'), \
                 patch.object(reaper, 'process_references', return_value={}):
             cleanup.worker(job['id'])
         done = cleanup.read_job(job['id'])
-        self.assertEqual(done['phase'], 'complete')
-        self.assertTrue(done['results'][0]['removed'])
+        self.assertEqual(done['phase'], 'preview')
+        self.assertTrue(self.worktree.exists())
 
-    def test_preview_keeps_an_apply_request_that_arrived_while_it_scanned(self):
+    def test_preview_ignores_legacy_apply_requested_during_scan(self):
         job = self.job()
         job.update(phase='scanning', worktree_path=str(self.worktree))
         cleanup.write_job(job)
         in_memory = dict(job)  # the worker's copy, read before the request
-        cleanup.request({'action': 'apply', 'id': job['id']})
-        with patch.object(cleanup, 'base_context', return_value=self.context):
+        job['apply_requested'] = True
+        cleanup.write_job(job)
+        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'family_sessions', return_value=[]):
             cleanup.preview(in_memory)
         saved = cleanup.read_job(job['id'])
-        self.assertEqual(saved['phase'], 'queued')
-        self.assertTrue(saved['apply_requested'])
+        self.assertEqual(saved['phase'], 'preview')
+        self.assertNotIn('apply_requested', saved)
         self.assertTrue(saved['candidates'])
 
     def test_fast_git_reads_match_git_for_linked_primary_and_detached_checkouts(self):
@@ -696,16 +1007,17 @@ class CleanupTests(unittest.TestCase):
 
     def test_preview_retry_and_worker_resume_are_idempotent(self):
         job = self.job()
-        job.update(phase='scanning', worktree_path=str(self.worktree))
+        job.update(phase='scanning', worktree_path=str(self.worktree), mark_done=True)
         cleanup.write_job(job)
         with patch.object(cleanup, 'spawn') as spawn:
-            result = cleanup.request({'action': 'preview', 'id': job['id'], 'task_id': 'task-1', 'worktree_path': str(self.worktree)})
+            with cleanup.worker_lock(job['id']):
+                result = cleanup.request({'action': 'preview', 'id': job['id'], 'task_id': 'task-1', 'worktree_path': str(self.worktree), 'confirmation_version': 2, 'mark_done': True})
         self.assertEqual(result['id'], job['id'])
         spawn.assert_not_called()
-        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(reaper, 'refresh_dynamic_state'), patch.object(reaper, 'process_references', return_value={}):
+        with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'family_sessions', return_value=[]), patch.object(reaper, 'refresh_dynamic_state'), patch.object(reaper, 'process_references', return_value={}):
             cleanup.worker(job['id'])
             with patch.object(cleanup, 'spawn'):
-                cleanup.request({'action': 'apply', 'id': job['id']})
+                cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2})
             cleanup.worker(job['id'])
             before = cleanup.read_job(job['id'])
             cleanup.worker(job['id'])

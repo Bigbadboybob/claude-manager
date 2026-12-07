@@ -55,10 +55,12 @@ class FakeHost:
             ident, action = params['id'], params['action']
             job = self.jobs.get(ident)
             if action == 'preview':
+                assert params['confirmation_version'] == 2
                 if job is None:
                     job = self.jobs[ident] = {'id': ident, 'task_id': params['task_id'], 'phase': 'scanning', 'reads': 0}
                 answers.append(dict(job))
             elif action == 'apply':
+                assert params['confirmation_version'] == 2
                 if job['task_id'] in self.refuse_apply:
                     answers.append({'error': 'preview is stale; re-run preview', 'transient': False})
                     continue
@@ -68,7 +70,7 @@ class FakeHost:
             else:
                 job['reads'] += 1
                 if job['phase'] == 'scanning' and job['reads'] >= self.scan_rounds:
-                    job.update(phase='preview', candidates=[{'path': p, 'reason': 'terminal_and_inactive'}
+                    job.update(phase='preview', confirmation_protocol=2, candidates=[{'path': p, 'reason': 'terminal_and_inactive'}
                                                             for p in self.candidates(job['task_id'])])
                 elif job['phase'] in ('queued', 'running') and self.apply_rounds is not None and job['reads'] >= self.apply_rounds:
                     job.update(phase='complete', results=[{'path': c['path'], 'removed': True, 'message': 'reaped'}
@@ -85,6 +87,59 @@ def ids(n):
 
 
 class ReapBatchTests(unittest.TestCase):
+    def test_round7_batch_retries_finishing_preview(self):
+        clock = FakeClock()
+        host = FakeHost(clock, candidates=lambda tid: ['/wt/test'])
+        attempts = []
+        def call(hostname, calls):
+            if calls and calls[0]['action'] == 'apply':
+                attempts.append(1)
+                if len(attempts) == 1:
+                    return [{'error':'cleanup preview is finishing; retry apply', 'transient':False}]
+            return host(hostname, calls)
+        jobs = reap_tasks.run('remote', ids(1), False, 60, call=call, clock=clock, sleep=clock.sleep)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(jobs[0].summary.get('results'))
+        self.assertEqual(host.applied, ids(1))
+
+    def test_round7_finishing_retry_has_limit_and_rechecks_terminal(self):
+        clock = FakeClock()
+        host = FakeHost(clock, candidates=lambda tid: ['/wt/test'])
+        attempts = []
+        def call(hostname, calls):
+            if calls and calls[0]['action'] == 'apply':
+                attempts.append(1)
+                return [{'error':'cleanup preview is finishing; retry apply', 'transient':False}]
+            return host(hostname, calls)
+        jobs = reap_tasks.run('remote', ids(1), False, 5, call=call, clock=clock, sleep=clock.sleep)
+        self.assertEqual(len(attempts), 6)
+        self.assertIn('refused after 6 attempts', jobs[0].summary['error'])
+        self.assertLessEqual(clock.now, 65)
+
+        clock = FakeClock()
+        host = FakeHost(clock, candidates=lambda tid: ['/wt/test'])
+        attempts = []
+        def terminal_after_refusal(hostname, calls):
+            if calls and calls[0]['action'] == 'apply':
+                attempts.append(1)
+                host.jobs[calls[0]['id']].update(phase='error', message='worker lost')
+                return [{'error':'cleanup preview is finishing; retry apply', 'transient':False}]
+            return host(hostname, calls)
+        jobs = reap_tasks.run('remote', ids(1), False, 60, call=terminal_after_refusal, clock=clock, sleep=clock.sleep)
+        self.assertEqual(len(attempts), 1)
+        self.assertIn('worker lost', jobs[0].summary['error'])
+
+    def test_old_helper_is_not_sent_an_apply(self):
+        clock = FakeClock()
+        host = FakeHost(clock, candidates=lambda tid: ['/wt/test'])
+        def old_host(host_name, calls):
+            return [{k: v for k, v in answer.items() if k != 'confirmation_protocol'}
+                    for answer in host(host_name, calls)]
+        jobs = reap_tasks.run('cm-manager', ids(1), False, 10, call=old_host,
+                              clock=clock, sleep=clock.sleep)
+        self.assertFalse(host.applied)
+        self.assertIn('helper needs upgrading', jobs[0].summary['error'])
+
     def drive(self, host, task_ids, *, dry_run=False, wait=90.0, concurrency=6, preview_timeout=180.0):
         emitted = []
         jobs = reap_tasks.run('cm-manager', task_ids, dry_run, wait, call=host, clock=host.clock,
