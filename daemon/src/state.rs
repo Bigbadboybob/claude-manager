@@ -438,6 +438,8 @@ pub struct PlanningParent {
 /// almost always mutate — even read-only-looking calls like
 /// `list_sessions` need a consistent snapshot.
 pub struct DaemonState {
+    pub occupancy_launches: std::collections::BTreeMap<String, crate::occupancy::Launch>,
+    pub occupancy_loaded: bool,
     /// Initial agy MCP readiness failures, by reason, for this brain lifetime.
     /// Retained after session removal; exposed by daemon.health.
     pub antigravity_readiness_failures: std::collections::BTreeMap<&'static str, u64>,
@@ -900,6 +902,8 @@ pub struct SessionViewAny {
 impl Default for DaemonState {
     fn default() -> Self {
         Self {
+            occupancy_launches: Default::default(),
+            occupancy_loaded: false,
             sessions: HashMap::new(),
             agent_state_runtime: Arc::new(crate::agent_state::Runtime::default()),
             recently_exited: VecDeque::new(),

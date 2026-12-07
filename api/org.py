@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from api.auth import verify_token
 from api.items_models import Actor, AttributedActor
-from dispatch import member_workspaces, org_db
+from dispatch import member_workspaces, occupancy, org_db
 from dispatch.items_rules import ItemsError
 
 router = APIRouter(prefix="/org", dependencies=[Depends(verify_token)])
@@ -187,6 +187,44 @@ class RebindMainBody(_Strict):
     pid: Annotated[str, Field(min_length=1, max_length=300)]
     reason: Annotated[str, Field(min_length=1, max_length=500)]
     request_id: RequestId | None = None
+    expected_generation: int | None = Field(default=None, ge=0)
+
+
+class OccupancyClaimBody(_Strict):
+    actor: AttributedActor
+    member: Short | None = None
+    daemon_id: Short
+    session_uid: Short
+    workspace_id: Short | None = None
+    expected_generation: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
+    request_id: RequestId
+    replace: bool = False
+    continuous_id: Short | None = None
+
+
+class OccupancySession(_Strict):
+    session_uid: Annotated[str, Field(min_length=1, max_length=200)]
+    engine: Short
+    workspace_id: Short | None = None
+    member_id: Short | None = None
+    acting_as: Short | None = None
+    reviving: bool = False
+
+
+class OccupancyObserveBody(_Strict):
+    daemon_id: Annotated[str, Field(min_length=1, max_length=200)]
+    sessions: list[OccupancySession] = Field(max_length=10000)
+
+
+class OccupancyReleaseBody(_Strict):
+    actor: AttributedActor
+    daemon_id: Short
+    session_uid: Short
+    occupancy_id: int | None = Field(default=None, ge=1)
+    occupancy_generation: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
+    request_id: RequestId
 
 
 class ReinstateBody(_Strict):
@@ -435,7 +473,30 @@ async def member_authority_batch(body: AuthorityBatchBody, request: Request):
 async def rebind_main(ref: Ref, body: RebindMainBody, request: Request):
     return await _call(org_db.rebind_main(
         _pool(request), body.actor.model_dump(), ref, session=body.pid,
-        reason=body.reason, request_id=body.request_id))
+        reason=body.reason, request_id=body.request_id, expected_generation=body.expected_generation))
+
+
+@router.post("/occupancy/claim")
+async def claim_occupancy(body: OccupancyClaimBody, request: Request):
+    fields = body.model_dump()
+    actor = fields.pop("actor")
+    ref = fields.pop("member")
+    return await _call(occupancy.claim(_pool(request), actor, ref, **fields))
+
+
+@router.post("/occupancy/observe")
+async def observe_occupancy(body: OccupancyObserveBody, request: Request):
+    return await _call(occupancy.observe(_pool(request), body.daemon_id,
+                                       [s.model_dump(exclude_unset=True) for s in body.sessions]))
+
+
+@router.post("/occupancy/release")
+async def release_occupancy(body: OccupancyReleaseBody, request: Request):
+    return await _call(occupancy.release(_pool(request), body.actor.model_dump(exclude_unset=True),
+                                         daemon_id=body.daemon_id, session_uid=body.session_uid,
+                                         occupancy_id=body.occupancy_id,
+                                         occupancy_generation=body.occupancy_generation,
+                                         reason=body.reason, request_id=body.request_id))
 
 
 @router.post("/members/{ref:path}/reinstate")

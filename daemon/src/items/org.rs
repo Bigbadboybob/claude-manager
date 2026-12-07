@@ -1058,6 +1058,7 @@ pub fn member_detail(state: &Arc<Mutex<DaemonState>>, reference: &str, caller_ui
 /// heartbeat row. An old API ignores unknown row keys.
 pub(crate) fn session_facts(state: &DaemonState, sess: &DaemonSession, now: f64) -> Map<String, Value> {
     let mut facts = Map::new();
+    facts.insert("occupancy_protocol".into(),json!(1));
     let worktree = state
         .workspaces
         .get(&sess.workspace_id)

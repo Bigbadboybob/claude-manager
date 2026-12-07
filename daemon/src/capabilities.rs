@@ -49,7 +49,7 @@ pub const KNOWN: [&str; 6] = [
 /// that build. `assistant_guard_v1` likewise lights up only once the
 /// rollback pin has it, so a rollback never reaches a brain that would close
 /// an assistant this one keeps.
-pub const BRAIN_ONLY: &[&str] = &[ORG_MARKS_V1, LIFECYCLE_GUARD_V1, ASSISTANT_GUARD_V1];
+pub const BRAIN_ONLY: &[&str] = &[ORG_MARKS_V1, LIFECYCLE_GUARD_V1, ASSISTANT_GUARD_V1, OCCUPANCY_V1];
 
 /// What this brain build implements: the record capabilities it shares with
 /// the holder (holder-proto) plus [`BRAIN_ONLY`].
@@ -290,7 +290,7 @@ mod tests {
             ["org_preserve_v1", "lifecycle_guard_v1", "org_stamp_v1", "occupancy_v1", "org_marks_v1",
              "assistant_guard_v1"],
         );
-        assert_eq!(brain(), ["org_preserve_v1", "org_marks_v1", "lifecycle_guard_v1", "assistant_guard_v1"]);
+        assert_eq!(brain(), ["org_preserve_v1", "org_marks_v1", "lifecycle_guard_v1", "assistant_guard_v1", "occupancy_v1"]);
         assert_eq!(LIFECYCLE_GUARD_V1, crate::lifecycle_guard::CAPABILITY);
     }
 
