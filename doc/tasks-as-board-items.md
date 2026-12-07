@@ -290,14 +290,17 @@ What close-out 3 and 4 still need (audit of main 55729fad):
   items, epics, receipts, `report_done`, commits and tags), staleness
   display, `who` and `org(view="directory")`, and F6's `/topic` highlight
   (F6 `/` matches labels and handles only).
-- **S6 (#98).** Holds are still keyed by session pid (`item_holders`
-  primary key `(item_id, pid)`; `member_id` columns exist but stay unfilled),
-  and so are pushes, board orchestrator/steward and gate grantor/editor
-  allowlists. `rebind_main` hands holds over by hand. Missing: incarnations
-  on spawn, revive and Fresh fires; `occupancy_v1` fencing; member-keyed
-  holds with every consumer switched together; push retargeting; `@handle`
-  → the member's main session; the handover checklist; `cm-ws/` workspaces.
-  `start_session(hire=…)` is built.
+- **S6 (#98).** C1 occupancy is merged (`6e42aa82`) and C1b admission
+  hardening is merged (`d3fe13c6`), with admission off by default. C2
+  (`ce214275`, `b3076c05`) captures durable main-seat bindings behind
+  `CM_MEMBER_CONSUMERS=off` (the API default). When enabled after every daemon
+  advertises `occupancy_v1`, occupancy/rebind atomically retarget holds,
+  board/gate authority, existing launch scope and pending pushes; all existing
+  consumers keep using the committed PID assignments. Assistant delegation is
+  preserved. SQL 051 has a marker-gated metadata backfill. Off-mode board and
+  item-detail responses are tested byte for byte through a capable replacement;
+  old clients need no new parameters. C3 still supplies `@handle` and handover.
+  `cm-ws/` workspaces and `start_session(hire=…)` are built.
 
 Lanes. Every lane is a Codex Sol worker in its own worktree; tests run on a
 compute lease; S8-Lead reviews and merges to main. Start times depend on

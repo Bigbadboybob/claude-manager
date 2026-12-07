@@ -1057,7 +1057,7 @@ clients working. Permission changes run in shadow before they enforce.
 | **S3 epics, groups, placement** | `groups` with headings and epics; PoC as a member id with a real team; staffing flow; epic close plan (§7.6); link-first placement (§7.1) with field ownership, status mirror, translated legacy writes, `terminal_via=item` and the lock order; item roles, single owner, holder migration; description revisions; launch grants for owner-role holders; `possible_duplicate`; the planning view's read-only "on boards" section. **Lifecycle guard:** the terminal sweep skips `terminal_via=item` closes for non-ephemeral sessions; the sweep and `mark_subtask_done` teardown both skip members' main sessions and never remove `home`/`stream`/pinned workspaces; ephemeral and unclassified workspaces keep today's teardown | per host: daemons ship and advertise `lifecycle_guard_v1` first; central mirroring for a task turns on only when every daemon holding its sessions advertises it. Rollback with placed tasks: mirroring off, links kept |
 | **S4 daemon stamping** | daemons stamp `member_id` and `acting_as` (`org_stamp_v1`); standing-rules delivery (§8.4) | occupancy rows and fencing wait for S6 (`occupancy_v1`) |
 | **S5 profiles, discovery, shadow scope** | `profile_set`, `org(view=member/team/directory)`, `who` over items, epics, receipts, `report_done`, commits and tags; staleness display; manager-chain scope and new board-edit rule computed and logged beside the old rules (observational) | end of v1 |
-| **S6 members become real** | C1 occupancy rows/generations and spawn/revive/Fresh admission, API CAS fencing (`occupancy_v1`, shadow by default); C2 holds/consumers follow members; C3 handles and handover. Spawn defaults and `hire` (§4.2); offline standby queued records; member workspaces and `cm-ws/` branches; `start_session(item=…)`; bootstrap allow rules (§6.3) | consumers roll before inherited holds turn on |
+| **S6 members become real** | C1 occupancy (`6e42aa82`), C1b admission hardening (`d3fe13c6`, admission default off); C2 consumer boundary (`ce214275`, `b3076c05`, API setting default off); C3 handles and handover follows. Spawn defaults and `hire` (§4.2); offline standby queued records; member workspaces and `cm-ws/` branches; `start_session(item=…)`; bootstrap allow rules (§6.3) | consumers roll before inherited holds turn on |
 | **S7 scope cutover** | per host, after a week of shadow logs with only expected differences: manager-chain scope and the new board-edit rule authoritative | rollback = shadow with bootstrap rules (§6.3) |
 
 **C1 built in `c46312c8` (2026-12-06; handoff merge includes current main);
@@ -1085,8 +1085,8 @@ preserves the row, replacement closes the old main and increments the
 generation, and a replaced uid returns as an assistant with a notice.
 Member-scoped API writes fence in `shadow` by default via
 `CM_OCCUPANCY_FENCING=shadow|enforce`; shadow logs would-refuse decisions and
-keeps the legacy result. Existing pid-keyed item/gate behavior and manual
-`rebind_main` handoff remain unchanged for C2. A marker-gated backfill fills
+keeps the legacy result. With C2 disabled, existing pid-keyed item/gate
+behavior and manual `rebind_main` handoff remain unchanged. A marker-gated backfill fills
 member ids on current holds and pending pushes without moving them. Offline
 member starts use visible durable queued records with stable uid/key, bounded
 expiry, cancellation and process-free admission; the TUI displays standby rows
@@ -1098,6 +1098,34 @@ gates, and retries reuse the fire-token UID. Existing UID restores consult the
 central row when the host advertises `occupancy_v1`; a replaced row resumes as
 an assistant, while API failures use the cached snapshot without queuing a new
 main.
+
+**C2 consumer cutover (`ce214275`, `b3076c05`).** The single API setting
+`CM_MEMBER_CONSUMERS=off|on` defaults to `off`, independently of daemon
+admission and API fencing. SQL 051 captures hidden main-seat bindings on
+holds, pushes, board joins, launch grants, board orchestrator/steward and gate
+allowlists. The metadata backfill runs once behind
+`051_member_consumer_bindings`; migration files contain no data updates.
+An assistant's delegated hold continues to belong to that assistant.
+
+With the setting on, occupancy claims and `rebind_main` apply a replacement
+in one transaction under task → board locks. Existing holder checks, live
+state/flags, capacity, placement authority snapshots and gate allowlists all
+see the committed new PID. Existing launch grants follow their owner without
+creating new scope. A vacant seat keeps its holds with a `member:<id>` token;
+pending main pushes wait for a fill. Push retargeting creates a linked delivery
+ID, preserving text and fencing delayed acknowledgements from the old UID,
+including replacements on the same daemon. Grant message authors, content,
+SHA and scope stay fixed; the current main may issue/revoke for its member.
+
+Roll out the API and SQL first, verify every enrolled daemon advertises
+`occupancy_v1`, then set `CM_MEMBER_CONSUMERS=on` on the API and restart it.
+Startup reconciles the current bindings; an incompatible daemon prevents
+inheritance, and a rolled-back daemon's heartbeat withdraws its advertisement
+and returns `member_consumers_unsupported`. Old daemons/clients retain their
+legacy behavior while the setting is off; tools gain no required parameters.
+Rollback to `off` stops further inheritance; already committed transfers remain
+ordinary PID assignments. No brain/MCP/TUI deployment is needed for C2 beyond
+the prerequisite occupancy-capable brains. Admission stays off by default.
 | **S8 cleanup** | retire `agent_task_edges` and task bindings for scope (irreversible, announced); Task sub-view becomes a filter; full convergence of tasks into items (O6, §16.1 preconditions) | |
 
 S5 agent profiles **D1 is implemented, pending deploy**, in

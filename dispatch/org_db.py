@@ -1107,6 +1107,8 @@ async def _create_member(conn, actor, *, handle, kind, title, manager_ref, team_
                VALUES ($1, 'main', 1, $2, $3, $4, $5)""",
             member_id, session["pid"], session["daemon_id"], session["session_uid"],
             session["workspace_id"])
+        from dispatch import member_consumers
+        await member_consumers.capture_existing_main_locked(conn, member_id, session['pid'])
     if continuous:
         await conn.execute(
             """INSERT INTO continuous_members (daemon_id, continuous_id, member_id, planning_task_id)

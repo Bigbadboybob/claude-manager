@@ -127,6 +127,8 @@ async def reconcile_member_locked(conn, member_id: str) -> dict:
         FROM incarnations i JOIN members m ON m.id=i.member_id
         LEFT JOIN session_states s ON s.pid=i.pid
         WHERE i.member_id=$1 AND i.role='main' AND i.ended_at IS NULL""", member_id)
+    if main:
+        await capture_existing_main_locked(conn, member_id, main['pid'])
     pid = main['pid'] if main else f'member:{member_id}'
     daemon = main['daemon_id'] if main else None
     uid = main['session_uid'] if main else None
@@ -201,6 +203,37 @@ async def reconcile_member_locked(conn, member_id: str) -> dict:
     return {'handed_back': handed, 'kept': []}
 
 
+async def capture_existing_main_locked(conn, member_id: str, pid: str):
+    """Bind retained work when an existing assistant becomes a new main.
+
+    Capture metadata only, including while consumers are off. Do not steal
+    a binding already belonging to another seat. The caller owns task lock;
+    take board locks before touching board-owned rows.
+    """
+    boards = await conn.fetch("""SELECT b.* FROM boards b WHERE
+        EXISTS(SELECT 1 FROM item_holders h JOIN items i ON i.id=h.item_id
+                WHERE i.board_id=b.id AND h.pid=$1 AND h.main_member_id IS NULL)
+        OR EXISTS(SELECT 1 FROM board_members j WHERE j.board_id=b.id AND j.pid=$1 AND j.main_member_id IS NULL)
+        OR b.orchestrator_pid=$1 OR b.steward_pid=$1
+        OR $1=ANY(b.gate_editors) OR $1=ANY(b.waiver_grantors)
+        ORDER BY b.id FOR UPDATE""", pid)
+    for board in boards:
+        bindings = {field: dict(values) for field, values in board['consumer_bindings'].items()}
+        for field in BOARD_FIELDS:
+            values = board[field] if field in ('gate_editors', 'waiver_grantors') else [board[field]]
+            if pid in values:
+                bindings.setdefault(field, {}).setdefault(pid, member_id)
+        if bindings != board['consumer_bindings']:
+            await conn.execute('UPDATE boards SET consumer_bindings=$2 WHERE id=$1', board['id'], bindings)
+        await conn.execute("""UPDATE item_holders h SET main_member_id=$3 FROM items i
+            WHERE h.item_id=i.id AND i.board_id=$1 AND h.pid=$2 AND h.main_member_id IS NULL""", board['id'], pid, member_id)
+        await conn.execute('UPDATE board_members SET main_member_id=$3 WHERE board_id=$1 AND pid=$2 AND main_member_id IS NULL',
+                           board['id'], pid, member_id)
+    await conn.execute("UPDATE item_pushes SET main_member_id=$2 WHERE pid=$1 AND main_member_id IS NULL AND kind<>'compute_lease'", pid, member_id)
+    await conn.execute('UPDATE launch_grants SET main_member_id=$2 WHERE pid=$1 AND main_member_id IS NULL', pid, member_id)
+    await conn.execute('UPDATE item_grants SET grantor_member_id=$2 WHERE grantor_pid=$1 AND grantor_member_id IS NULL', pid, member_id)
+
+
 async def _retarget_pushes(conn, member_id, main):
     # A new delivery ID fences late acknowledgements from the old daemon,
     # including replacement on the SAME host. Keep the original outbox row
@@ -213,7 +246,7 @@ async def _retarget_pushes(conn, member_id, main):
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
             ON CONFLICT(dedupe) DO UPDATE SET dedupe=EXCLUDED.dedupe RETURNING id""",
             push['board_id'], main['daemon_id'], main['session_uid'], main['pid'], push['kind'], push['text'],
-            f"{push['dedupe']}:main-route:{main['id']}", push['owner_alert'], push['created_at'],
+            f"main-route:{push['id']}:{main['id']}", push['owner_alert'], push['created_at'],
             push['member_id'], member_id)
         await conn.execute('UPDATE item_pushes SET superseded_by=$2 WHERE id=$1', push['id'], routed)
 

@@ -10,7 +10,7 @@ from unittest import mock
 os.environ.setdefault('CM_DB_DSN', 'postgres://stub')
 os.environ.setdefault('CM_API_TOKEN', 'stub')
 
-from dispatch import db, gate_db, items_db, member_consumers, occupancy, org_db, task_object_scope  # noqa: E402
+from dispatch import db, gate_db, items_db, member_consumers, occupancy, org_db, task_object_scope
 
 DSN = os.environ.get('CM_ITEMS_TEST_DSN')
 OWNER = {'pid': 'owner', 'name': 'Owner'}
@@ -37,6 +37,7 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         import asyncpg
         import httpx
         from fastapi import FastAPI
+
         from api.items import router as items_router
         from api.org import router as org_router
 
@@ -161,6 +162,28 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
             r = await self.http.patch(f'/boards/work/items/1/grants/{label}', json={'actor': actor(), 'revoke': True})
             self.assertEqual(r.status_code, 200, r.text)
 
+    async def test_off_exited_board_join_keeps_legacy_cleanup(self):
+        from dispatch import board_members
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            await self.seed()
+            async with self.pool.acquire() as conn:
+                await board_members.add(conn, await items_db._board_by_ref(conn, 'work'), actor()['pid'], added_by='owner')
+                await conn.execute("UPDATE session_states SET state='exited',exited_at=now()-interval '25 hours' WHERE pid=$1", actor()['pid'])
+                self.assertEqual(await board_members.end_exited(conn, 'd1'), 1)
+                self.assertEqual(await conn.fetchval('SELECT count(*) FROM board_members WHERE board_id=$1', self.bid), 0)
+
+    async def test_off_item_detail_hides_internal_binding_and_is_byte_identical(self):
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            await self.seed()
+            await self.session()
+            body = {'board': 'work', 'n': 1, 'section': 'holders', 'index': 0, 'offset': 0}
+            before = await self.http.post('/items/read', json=body)
+            self.assertEqual(before.status_code, 200, before.text)
+            self.assertNotIn('main_member_id', before.json()['data'])
+            await self.claim()
+            after = await self.http.post('/items/read', json=body)
+            self.assertEqual(before.content, after.content)
+
     async def test_replacement_moves_holds_flags_capacity_scope_and_existing_launch_grant(self):
         from api import board_engine
         await self.seed(authorities=False)
@@ -271,11 +294,14 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(beat['pushes'][0]['attempts'], 1)
 
     async def test_same_uid_revive_after_24_hour_vacancy_preserves_hold_and_incarnation(self):
+        from dispatch import board_members
         await self.seed()
         async with self.pool.acquire() as conn:
+            await board_members.add(conn, await items_db._board_by_ref(conn, 'work'), actor()['pid'], added_by='owner')
             row = await conn.fetchrow("SELECT * FROM incarnations WHERE pid=$1 AND ended_at IS NULL", actor()['pid'])
             await conn.execute("UPDATE members SET status='vacant' WHERE id='mem_subject'")
             await conn.execute("UPDATE session_states SET state='exited',exited_at=now()-interval '25 hours' WHERE pid=$1", actor()['pid'])
+            self.assertEqual(await board_members.end_exited(conn, 'd1'), 0)
         await self.session('subject', 'd1')
         revived = await self.http.post('/org/occupancy/observe', json={'daemon_id': 'd1', 'sessions': [
             {'session_uid': 'subject', 'engine': 'codex', 'reviving': True}]})
@@ -403,9 +429,8 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
     async def test_failed_consumer_update_rolls_back_the_whole_replacement(self):
         await self.seed()
         await self.session()
-        with mock.patch.object(member_consumers, '_retarget_pushes', side_effect=RuntimeError('storage failure')):
-            with self.assertRaisesRegex(RuntimeError, 'storage failure'):
-                await self.claim()
+        with mock.patch.object(member_consumers, '_retarget_pushes', side_effect=RuntimeError('storage failure')), self.assertRaisesRegex(RuntimeError, 'storage failure'):
+            await self.claim()
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval("SELECT occupancy_generation FROM members WHERE id='mem_subject'"), 1)
             self.assertEqual(await conn.fetchval('SELECT pid FROM item_holders WHERE item_id=$1', self.iid), actor()['pid'])
@@ -434,3 +459,36 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         await board_engine.close_out(self.pool)
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval('SELECT count(*) FROM item_pushes WHERE board_id=$1', self.bid), 0)
+
+    async def test_promoted_assistant_keeps_its_work_through_its_next_main_replacement(self):
+        await self.seed()
+        helper = await self.session('helper', 'd1')
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO org_session_facts(pid,daemon_id,session_uid,member_id,acting_as,assignment_authoritative) VALUES($1,'d1','helper','mem_subject','assistant',true)", helper['pid'])
+            await conn.execute("INSERT INTO incarnations(member_id,role,occupancy_generation,pid,daemon_id,session_uid) VALUES('mem_subject','assistant',1,$1,'d1','helper')", helper['pid'])
+        r = await self.http.post('/boards/work/items', json={'actor': OWNER, 'items': [
+            {'title': 'Helper work', 'status': 'active', 'holders': [{**helper, 'role': 'owner'}]}]})
+        self.assertEqual(r.status_code, 200, r.text)
+        await org_db.promote(self.pool, OWNER, pid=helper['pid'], handle='new-member',
+                             reason='independent work', with_subtree=False)
+        who = await self.session('promoted-next', 'd2')
+        await self.claim('promoted-next', 'd2', 'new-member')
+        items = (await self.http.get('/boards/work')).json()['items']
+        self.assertEqual(items[0]['holders'][0]['pid'], actor()['pid'])
+        self.assertEqual(items[1]['holders'][0]['pid'], who['pid'])
+
+    async def test_metadata_backfill_is_once_only_and_does_not_change_off_responses(self):
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONSUMERS': 'off'}):
+            await self.seed(grant=True)
+            before = (await self.http.get('/boards/work')).content
+            async with self.pool.acquire() as conn:
+                await conn.execute('DELETE FROM migrations_applied WHERE name=$1', member_consumers.BACKFILL)
+                await conn.execute('UPDATE item_holders SET main_member_id=NULL WHERE item_id=$1', self.iid)
+                await conn.execute('UPDATE item_pushes SET main_member_id=NULL WHERE board_id=$1', self.bid)
+                await conn.execute('UPDATE item_grants SET grantor_member_id=NULL WHERE item_id=$1', self.iid)
+                await conn.execute("UPDATE boards SET consumer_bindings='{}'::jsonb WHERE id=$1", self.bid)
+            await asyncio.gather(member_consumers.backfill(self.pool), member_consumers.backfill(self.pool))
+            self.assertEqual((await self.http.get('/boards/work')).content, before)
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT main_member_id FROM item_holders WHERE item_id=$1', self.iid), 'mem_subject')
+                self.assertEqual(await conn.fetchval('SELECT count(*) FROM migrations_applied WHERE name=$1', member_consumers.BACKFILL), 1)
