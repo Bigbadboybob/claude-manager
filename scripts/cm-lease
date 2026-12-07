@@ -1399,20 +1399,42 @@ def check_owner_dir_cap(path, cfg):
         raise Refused(f'owner workdir {path} uses {size} bytes; cap is {limit} bytes')
 
 
+ITERATION_MARKER = '.cm-lease-owner'
+
+
 def prepare_iteration_workdir(path, owner, ident, user):
+    # The node's ownership marker is ITERATION_MARKER. OWNER.md belongs to the
+    # owner: the house rule asks every agent to label its directories there, so
+    # the node never rewrites it. Workspaces created before the marker moved
+    # carry the node's marker in OWNER.md; it is honoured only while it still
+    # has the node's own format, so a human label never blocks a grant.
     code = r"""import os, pathlib, sys, time
 p = pathlib.Path(sys.argv[1]); p.mkdir(mode=0o700, exist_ok=True)
-m = p / 'OWNER.md'
-try:
-    fd = os.open(m, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd) as f: text = f.read(65536)
-    if not text.startswith('owner: ' + sys.argv[2] + '\n'): raise RuntimeError('owner marker mismatch')
-except FileNotFoundError: pass
-fd = os.open(m, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+marker = p / sys.argv[4]
+def read(path):
+    try: fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError: return None
+    with os.fdopen(fd) as f: return f.read(65536)
+text = read(marker)
+if text is None:
+    legacy = read(p / 'OWNER.md')
+    if legacy is not None and legacy.startswith('owner: ') and '\nkeep: iteration workspace\n' in legacy:
+        text = legacy
+if text is not None and not text.startswith('owner: ' + sys.argv[2] + '\n'):
+    raise RuntimeError('iteration workspace %s belongs to another owner (%s says %r)'
+                       % (p, sys.argv[4], text.split('\n', 1)[0]))
+fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
 with os.fdopen(fd, 'w') as f:
     f.write('owner: %s\nlast lease: %s\nlast used: %s\nkeep: iteration workspace\ndelete-after: owner review\n' % (sys.argv[2], sys.argv[3], int(time.time())))
 """
-    run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-c', code, str(path), owner, ident)
+    try:
+        run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-c', code, str(path), owner, ident,
+            ITERATION_MARKER)
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr if isinstance(exc.stderr, str) else ''
+        if 'belongs to another owner' in stderr:
+            raise Refused(stderr.strip().splitlines()[-1].removeprefix('RuntimeError: ')) from exc
+        raise
 
 
 def expiry(value, cfg):

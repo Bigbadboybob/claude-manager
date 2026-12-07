@@ -936,7 +936,50 @@ def test_iteration_directory_reused_and_single_active_lease(context, tmp_path, m
     assert result['released'] and workdir.exists() and (workdir / 'repo').is_dir()
     again = node.grant(second, cfg)
     assert again['workdir'] == str(workdir)
-    assert second.lease_id in (workdir / 'OWNER.md').read_text()
+    assert second.lease_id in (workdir / node.ITERATION_MARKER).read_text()
+    assert not (workdir / 'OWNER.md').exists()
+
+
+def _iteration_grant(context, tmp_path, monkeypatch):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    owners = tmp_path / 'owners'
+    owners.mkdir()
+    monkeypatch.setattr(node, 'OWNERS_ROOT', owners)
+    args.iteration, args.owner_slug = True, 'lease-svc'
+    return cfg, args, owners / 'lease-svc'
+
+
+def test_iteration_human_owner_md_never_blocks_a_grant(context, tmp_path, monkeypatch):
+    cfg, args, workdir = _iteration_grant(context, tmp_path, monkeypatch)
+    workdir.mkdir()
+    label = 'session: Some-Agent\npurpose: iteration scratch\nkeep: repo\ndelete-after: review\n'
+    (workdir / 'OWNER.md').write_text(label)
+    node.grant(args, cfg)
+    assert (workdir / 'OWNER.md').read_text() == label
+    assert (workdir / node.ITERATION_MARKER).read_text().startswith('owner: %s\n' % args.owner)
+
+
+def test_iteration_legacy_node_marker_in_owner_md_still_guards(context, tmp_path, monkeypatch):
+    cfg, args, workdir = _iteration_grant(context, tmp_path, monkeypatch)
+    workdir.mkdir()
+    legacy = 'owner: someone-else\nlast lease: x\nlast used: 1\nkeep: iteration workspace\ndelete-after: owner review\n'
+    (workdir / 'OWNER.md').write_text(legacy)
+    with pytest.raises(node.Refused, match='belongs to another owner'):
+        node.grant(args, cfg)
+    assert not (workdir / node.ITERATION_MARKER).exists()
+    (workdir / 'OWNER.md').write_text(legacy.replace('someone-else', args.owner))
+    node.grant(args, cfg)
+    assert (workdir / node.ITERATION_MARKER).read_text().startswith('owner: %s\n' % args.owner)
+
+
+def test_iteration_marker_wins_over_any_owner_md(context, tmp_path, monkeypatch):
+    cfg, args, workdir = _iteration_grant(context, tmp_path, monkeypatch)
+    workdir.mkdir()
+    (workdir / node.ITERATION_MARKER).write_text('owner: someone-else\n')
+    (workdir / 'OWNER.md').write_text('owner: %s\nkeep: iteration workspace\n' % args.owner)
+    with pytest.raises(node.Refused, match='belongs to another owner'):
+        node.grant(args, cfg)
 
 
 def test_iteration_cap_refuses_oversized_workdir(context, tmp_path, monkeypatch):
