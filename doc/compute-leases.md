@@ -213,7 +213,12 @@ and jd since 2026-12-07; regen2b at its next start). Operator setup is in
    `credential` is optional. With `replica_ro`, the unit's environment
    contains `REPLICA_RL_RO_DSN` (a non-superuser, read-only replica login).
    The credential file itself is root-only; neither `cmlease` nor `cmunit`
-   can read it.
+   can read it. Use the DSN only through the environment: never put it on a
+   command line (`psql "$REPLICA_RL_RO_DSN"`), because process arguments are
+   readable by every user on the box. Split it into `PGHOST`, `PGPORT`,
+   `PGUSER`, `PGPASSWORD` and `PGDATABASE` for `psql`, or hand it to your
+   database driver inside the process. The replica is a read-only standby:
+   `pg_is_in_recovery()` is true and writes are refused.
 4. Start, then inspect:
 
    ```sh
