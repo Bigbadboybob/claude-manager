@@ -229,6 +229,17 @@ and jd since 2026-12-07; regen2b at its next start). Operator setup is in
    ssh lease-<box> sudo -n /usr/local/bin/cm-lease unit-stop --lease-id <L> --name job1
    ```
 
+A unit cannot read the lease's checkout or `.venv` (home directories are
+hidden), and `stage` carries at most 64 MiB. Jobs that need large
+dependencies use a read-only runtime the operator provisions under
+`/opt/cm-toolchains/`, which units can read. For Python,
+`/opt/cm-toolchains/py312-canonical/bin/python` (CPython 3.12 with the
+canonical export's locked dependencies) is installed on regen2b, d6, d7 and
+d8: give the entry script that shebang and stage only your source tarball.
+For another dependency set, send the box operator a hashed requirements
+export (`uv export --frozen --no-dev --no-emit-project --format
+requirements-txt`).
+
 Each lease may record up to `max_units_per_lease` units (4), including failed
 starts; use a fresh name for every start. `unit-read` returns at most 4 MiB
 (64 MiB with `--tar`), and at most 2 readers per lease and 8 per box run at
