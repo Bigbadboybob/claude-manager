@@ -408,7 +408,13 @@ struct SwitchCandidate {
     generation: u64,
     child_start_time: Option<u64>,
     turn_seq: u64,
+    /// Historical sighting for dismissal handling; never proof of the
+    /// currently displayed screen, which must be observed again each pass.
     seen: bool,
+    /// When CM observed the switch, independent of the screen probe. Old
+    /// journals may lack it; only those candidates restart on observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switch_observed_at: Option<f64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -429,7 +435,14 @@ fn observe_limit_switch(state: &Arc<Mutex<crate::state::DaemonState>>,
 fn observe_limit_switch_profile(state: &Arc<Mutex<crate::state::DaemonState>>,
     observation: &mut AccountObservation, profile: &Path,
     uses_profile: impl Fn(libc::pid_t, &Path) -> io::Result<bool>) -> io::Result<()> {
+    observe_limit_switch_profile_at(state, observation, profile, uses_profile, None)
+}
+
+fn observe_limit_switch_profile_at(state: &Arc<Mutex<crate::state::DaemonState>>,
+    observation: &mut AccountObservation, profile: &Path,
+    uses_profile: impl Fn(libc::pid_t, &Path) -> io::Result<bool>, test_now: Option<f64>) -> io::Result<()> {
     let account = observation.fingerprint(profile)?;
+    let now = test_now.unwrap_or_else(crate::agent_state::unix_now);
     let path = {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         let Some(base) = &st.daemon_sessions_path else { return Ok(()); };
@@ -456,7 +469,8 @@ fn observe_limit_switch_profile(state: &Arc<Mutex<crate::state::DaemonState>>,
                 let mut cell = s.agent_state.lock().unwrap_or_else(|p| p.into_inner());
                 cell.inputs.limit_account_switch = None;
                 candidates.insert(uid.clone(), SwitchCandidate { pid: s.pid, generation: s.generation,
-                    child_start_time: cell.child_start_time, turn_seq: cell.inputs.turn_seq, seen: false });
+                    child_start_time: cell.child_start_time, turn_seq: cell.inputs.turn_seq, seen: false,
+                    switch_observed_at: Some(now) });
             }
         }
         drop(st);
@@ -530,10 +544,28 @@ fn observe_limit_switch_profile(state: &Arc<Mutex<crate::state::DaemonState>>,
             continue;
         };
         observation.switch_screens.insert(uid.clone(), ((candidate.pid, candidate.generation, cursor, geometry, cols, rows), menu));
-        if menu && !candidate.seen {
-            journal.candidates.get_mut(&uid).unwrap().seen = true;
-            // Save the sighting before publishing its deadline. A race with
-            // the next repaint is checked again below and on the next pass.
+        let initially_valid = {
+            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let valid = st.sessions.get(&uid).is_some_and(|s| s.pid == candidate.pid
+                && s.generation == candidate.generation && !s.last_exit.kernel_set()
+                && Arc::ptr_eq(&s.agent_state, &cell));
+            let fresh = fanout.snapshot_since(Some(cursor));
+            let c = cell.lock().unwrap_or_else(|p| p.into_inner());
+            valid && c.child_start_time == candidate.child_start_time && c.inputs.turn_seq == candidate.turn_seq
+                && !fresh.closed && fresh.cursor == cursor && fanout.geometry_version() == geometry
+        };
+        if !initially_valid {
+            cell.lock().unwrap_or_else(|p| p.into_inner()).inputs.limit_account_switch = None;
+            continue;
+        }
+        if (menu && !candidate.seen) || candidate.switch_observed_at.is_none() {
+            let entry = journal.candidates.get_mut(&uid).unwrap();
+            if menu { entry.seen = true; }
+            // An old brain may have dropped this field. A valid screen poll
+            // starts a new clock; never infer an earlier switch.
+            if entry.switch_observed_at.is_none() { entry.switch_observed_at = Some(now); }
+            // Save the lifecycle fact and fallback time before publishing a
+            // deadline. The repaint is checked again below and on the next pass.
             crate::state::write_json_atomic(&path, &serde_json::to_string(&journal)?, true)?;
         }
         // Fence both the session incarnation and screen against races while
@@ -550,14 +582,10 @@ fn observe_limit_switch_profile(state: &Arc<Mutex<crate::state::DaemonState>>,
             continue;
         }
         if menu {
-            let now = crate::agent_state::unix_now();
-            if c.inputs.limit_account_switch.is_none() {
-                c.inputs.limit_account_switch = Some(crate::agent_state::LimitAccountSwitch {
-                    at: now, observed_at: now, turn_seq: candidate.turn_seq,
-                });
-            } else if let Some(switch) = c.inputs.limit_account_switch.as_mut() {
-                switch.observed_at = now;
-            }
+            let switch_at = journal.candidates[&uid].switch_observed_at.expect("menu observation sets switch time");
+            c.inputs.limit_account_switch = Some(crate::agent_state::LimitAccountSwitch {
+                at: switch_at, observed_at: now, turn_seq: candidate.turn_seq,
+            });
         } else {
             c.inputs.limit_account_switch = None;
             drop(c);
@@ -1658,6 +1686,17 @@ mod tests {
         st.sessions["switch-test"].fanout.push(format!("\x1b[2J\x1b[H{text}").as_bytes());
     }
 
+    fn switch_poll_at(state: &Arc<Mutex<crate::state::DaemonState>>, observation: &mut AccountObservation,
+        profile: &Path, now: f64) {
+        observe_limit_switch_profile_at(state, observation, profile, |_, _| Ok(true), Some(now)).unwrap();
+    }
+
+    fn screen_state_at(state: &Arc<Mutex<crate::state::DaemonState>>, now: f64) -> crate::agent_state::AgentState {
+        let st = state.lock().unwrap();
+        let result = st.sessions["switch-test"].agent_state.lock().unwrap().recompute(now);
+        result
+    }
+
     #[test]
     fn switch_waits_for_delayed_real_menu_and_clears_when_it_disappears() {
         use crate::agent_state::{Source, State};
@@ -1665,25 +1704,29 @@ mod tests {
         let (state, profile, mut observation) = switch_fixture(dir.path());
         draw_switch_screen(&state, "❯ ");
         write_switch_profile(&profile, "123e4567-e89b-12d3-a456-426614174001");
-        observe_limit_switch_profile(&state, &mut observation, &profile, |_, _| Ok(true)).unwrap();
+        let switch_at = crate::agent_state::unix_now();
+        switch_poll_at(&state, &mut observation, &profile, switch_at);
         let path = dir.path().join("daemon-claude-limit-account.json");
         let journal: SwitchJournal = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(!journal.candidates["switch-test"].seen, "a switch with no menu stays pending");
+        assert_eq!(journal.candidates["switch-test"].switch_observed_at, Some(switch_at));
         draw_switch_screen(&state, SWITCH_MENU);
-        observe_limit_switch_profile(&state, &mut observation, &profile, |_, _| Ok(true)).unwrap();
+        // The menu is first observed twenty minutes after the switch.
+        switch_poll_at(&state, &mut observation, &profile, switch_at + 1200.0);
         {
             let st = state.lock().unwrap();
             let mut cell = st.sessions["switch-test"].agent_state.lock().unwrap();
-            let now = crate::agent_state::unix_now();
-            cell.inputs.limit_account_switch.as_mut().unwrap().at = now - 1799.0;
-            let early = cell.recompute(now);
-            assert_ne!(early.detail.waiting_for.as_deref(), Some("rate_limit_after_account_switch"));
-            cell.inputs.limit_account_switch.as_mut().unwrap().at = now - 1800.0;
-            let due = cell.recompute(now);
-            assert_eq!((due.state, due.source), (State::WaitingOnHuman, Source::Screen));
-            assert_eq!(due.detail.waiting_for.as_deref(), Some("rate_limit_after_account_switch"));
-            assert_ne!(cell.recompute(now + 11.0).source, Source::Screen, "stale screen evidence fails safe");
+            assert_eq!(cell.inputs.limit_account_switch.as_ref().unwrap().at, switch_at);
+            assert_ne!(cell.recompute(switch_at + 1200.0).source, Source::Screen);
         }
+        switch_poll_at(&state, &mut observation, &profile, switch_at + 1799.0);
+        assert_ne!(screen_state_at(&state, switch_at + 1799.0).source, Source::Screen);
+        switch_poll_at(&state, &mut observation, &profile, switch_at + 1800.0);
+        let due = screen_state_at(&state, switch_at + 1800.0);
+        assert_eq!((due.state, due.source), (State::WaitingOnHuman, Source::Screen));
+        assert_eq!(due.since, switch_at + 1800.0);
+        assert_eq!(due.detail.waiting_for.as_deref(), Some("rate_limit_after_account_switch"));
+        assert_ne!(screen_state_at(&state, switch_at + 1811.0).source, Source::Screen, "stale screen evidence fails safe");
         // The same unstamped clear used by the menu worker leaves no deadline,
         // even if old failure or presence data remains in the state cell.
         draw_switch_screen(&state, "❯ ");
@@ -1711,36 +1754,103 @@ mod tests {
     }
 
     #[test]
-    fn rollback_restore_requires_a_fresh_screen_observation() {
+    fn first_menu_poll_after_deadline_alerts_immediately() {
+        use crate::agent_state::Source;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, profile, mut observation) = switch_fixture(dir.path());
+        draw_switch_screen(&state, "❯ ");
+        write_switch_profile(&profile, "123e4567-e89b-12d3-a456-426614174001");
+        let switch_at = crate::agent_state::unix_now();
+        switch_poll_at(&state, &mut observation, &profile, switch_at);
+        draw_switch_screen(&state, SWITCH_MENU);
+        switch_poll_at(&state, &mut observation, &profile, switch_at + 2000.0);
+        let state_at_poll = screen_state_at(&state, switch_at + 2000.0);
+        assert_eq!(state_at_poll.source, Source::Screen);
+        assert_eq!(state_at_poll.since, switch_at + 1800.0);
+        let _ = state.lock().unwrap().sessions.get_mut("switch-test").unwrap().kill();
+    }
+
+    #[test]
+    fn same_version_restart_preserves_switch_deadline_but_rechecks_screen() {
         use crate::agent_state::Source;
         let dir = tempfile::tempdir().unwrap();
         let (state, profile, mut observation) = switch_fixture(dir.path());
         draw_switch_screen(&state, SWITCH_MENU);
         write_switch_profile(&profile, "123e4567-e89b-12d3-a456-426614174001");
-        observe_limit_switch_profile(&state, &mut observation, &profile, |_, _| Ok(true)).unwrap();
-        state.lock().unwrap().sessions["switch-test"].agent_state.lock().unwrap()
-            .inputs.limit_account_switch.as_mut().unwrap().at -= 3600.0;
+        let switch_at = crate::agent_state::unix_now();
+        switch_poll_at(&state, &mut observation, &profile, switch_at);
+        switch_poll_at(&state, &mut observation, &profile, switch_at + 1700.0);
         crate::agent_state::save_checked(&state).unwrap();
         let sidecar: Value = serde_json::from_slice(&std::fs::read(dir.path().join("daemon-agent-state.json")).unwrap()).unwrap();
         assert_ne!(sidecar["sessions"]["switch-test"]["source"], "screen");
         assert!(sidecar["sessions"]["switch-test"].get("limit_account_switch").is_none());
-        let st = state.lock().unwrap();
-        let session = &st.sessions["switch-test"];
-        assert_eq!(crate::agent_state::current(session).source, Source::Screen);
-        assert_eq!(crate::agent_state::restore(&st).unwrap(), 1);
-        assert!(session.agent_state.lock().unwrap().inputs.limit_account_switch.is_none());
-        assert_ne!(crate::agent_state::current(session).source, Source::Screen);
-        drop(st);
-        observe_limit_switch_profile(&state, &mut AccountObservation::default(), &profile, |_, _| Ok(true)).unwrap();
-        let st = state.lock().unwrap();
-        let mut cell = st.sessions["switch-test"].agent_state.lock().unwrap();
-        let now = crate::agent_state::unix_now();
-        cell.inputs.limit_account_switch.as_mut().unwrap().at = now - 1799.0;
-        assert_ne!(cell.recompute(now).source, Source::Screen);
-        cell.inputs.limit_account_switch.as_mut().unwrap().at = now - 1800.0;
-        assert_eq!(cell.recompute(now).source, Source::Screen);
-        drop(cell);
-        drop(st);
+        assert_eq!(crate::agent_state::restore(&state.lock().unwrap()).unwrap(), 1);
+        {
+            let st = state.lock().unwrap();
+            assert!(st.sessions["switch-test"].agent_state.lock().unwrap().inputs.limit_account_switch.is_none());
+        }
+        assert_ne!(screen_state_at(&state, switch_at + 1799.0).source, Source::Screen);
+        let mut restarted = AccountObservation::default();
+        switch_poll_at(&state, &mut restarted, &profile, switch_at + 1799.0);
+        assert_ne!(screen_state_at(&state, switch_at + 1799.0).source, Source::Screen);
+        switch_poll_at(&state, &mut restarted, &profile, switch_at + 1800.0);
+        let due = screen_state_at(&state, switch_at + 1800.0);
+        assert_eq!(due.source, Source::Screen);
+        assert_eq!(due.since, switch_at + 1800.0);
+        let _ = state.lock().unwrap().sessions.get_mut("switch-test").unwrap().kill();
+    }
+
+    #[test]
+    fn switch_after_downtime_starts_at_first_observation() {
+        use crate::agent_state::Source;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, profile, _) = switch_fixture(dir.path());
+        draw_switch_screen(&state, SWITCH_MENU);
+        // The profile changes while no observer is running. The next process
+        // sees only the old durable baseline and the current profile.
+        write_switch_profile(&profile, "123e4567-e89b-12d3-a456-426614174001");
+        let observed_at = crate::agent_state::unix_now() + 3600.0;
+        let mut restarted = AccountObservation::default();
+        switch_poll_at(&state, &mut restarted, &profile, observed_at);
+        let journal: SwitchJournal = serde_json::from_slice(&std::fs::read(dir.path().join("daemon-claude-limit-account.json")).unwrap()).unwrap();
+        assert_eq!(journal.candidates["switch-test"].switch_observed_at, Some(observed_at));
+        switch_poll_at(&state, &mut restarted, &profile, observed_at + 1799.0);
+        assert_ne!(screen_state_at(&state, observed_at + 1799.0).source, Source::Screen);
+        switch_poll_at(&state, &mut restarted, &profile, observed_at + 1800.0);
+        assert_eq!(screen_state_at(&state, observed_at + 1800.0).source, Source::Screen);
+        let _ = state.lock().unwrap().sessions.get_mut("switch-test").unwrap().kill();
+    }
+
+    #[test]
+    fn old_journal_without_switch_time_restarts_at_next_screen_observation() {
+        use crate::agent_state::Source;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, profile, mut observation) = switch_fixture(dir.path());
+        draw_switch_screen(&state, "❯ ");
+        write_switch_profile(&profile, "123e4567-e89b-12d3-a456-426614174001");
+        let switch_at = crate::agent_state::unix_now();
+        switch_poll_at(&state, &mut observation, &profile, switch_at);
+        crate::agent_state::save_checked(&state).unwrap();
+        // Simulate an older brain rewriting its journal without the new field.
+        let path = dir.path().join("daemon-claude-limit-account.json");
+        let mut old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        old["candidates"]["switch-test"].as_object_mut().unwrap().remove("switch_observed_at");
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(crate::agent_state::restore(&state.lock().unwrap()).unwrap(), 1);
+        let mut restarted = AccountObservation::default();
+        let reobserved_at = switch_at + 2000.0;
+        assert_ne!(screen_state_at(&state, reobserved_at).source, Source::Screen);
+        switch_poll_at(&state, &mut restarted, &profile, reobserved_at);
+        let journal: SwitchJournal = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(journal.candidates["switch-test"].switch_observed_at, Some(reobserved_at));
+        assert_ne!(screen_state_at(&state, reobserved_at).source, Source::Screen);
+        draw_switch_screen(&state, SWITCH_MENU);
+        switch_poll_at(&state, &mut restarted, &profile, reobserved_at + 1200.0);
+        assert_ne!(screen_state_at(&state, reobserved_at + 1200.0).source, Source::Screen);
+        switch_poll_at(&state, &mut restarted, &profile, reobserved_at + 1799.0);
+        assert_ne!(screen_state_at(&state, reobserved_at + 1799.0).source, Source::Screen);
+        switch_poll_at(&state, &mut restarted, &profile, reobserved_at + 1800.0);
+        assert_eq!(screen_state_at(&state, reobserved_at + 1800.0).source, Source::Screen);
         let _ = state.lock().unwrap().sessions.get_mut("switch-test").unwrap().kill();
     }
 

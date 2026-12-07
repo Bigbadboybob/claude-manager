@@ -417,8 +417,8 @@ pub struct Inputs {
     pub previous: Option<AgentState>,
     #[serde(default)]
     pub limit_menu: Option<LimitMenuRecord>,
-    // A restart (including old -> new rollback) must re-observe the screen;
-    // a lost deadline restarts then, rather than trusting stale sidecar data.
+    // A restart must re-observe the screen. The switch time is stored
+    // separately; if an older brain dropped it, observation starts it anew.
     #[serde(skip)]
     pub limit_account_switch: Option<LimitAccountSwitch>,
 }
@@ -1439,7 +1439,7 @@ impl RestartRecord {
         if state.source == Source::Screen {
             // Screen observations are ephemeral. Persist only the underlying
             // state so an older brain can read the sidecar and a later new
-            // brain must re-observe the menu before starting a fresh deadline.
+            // brain must re-observe the menu before using the persisted switch time.
             let mut inputs = c.inputs.clone();
             inputs.limit_account_switch = None;
             inputs.previous = None;
