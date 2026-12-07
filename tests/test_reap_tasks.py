@@ -87,6 +87,48 @@ def ids(n):
 
 
 class ReapBatchTests(unittest.TestCase):
+    def test_round7_batch_retries_finishing_preview(self):
+        clock = FakeClock()
+        host = FakeHost(clock, candidates=lambda tid: ['/wt/test'])
+        attempts = []
+        def call(hostname, calls):
+            if calls and calls[0]['action'] == 'apply':
+                attempts.append(1)
+                if len(attempts) == 1:
+                    return [{'error':'cleanup preview is finishing; retry apply', 'transient':False}]
+            return host(hostname, calls)
+        jobs = reap_tasks.run('remote', ids(1), False, 60, call=call, clock=clock, sleep=clock.sleep)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(jobs[0].summary.get('results'))
+        self.assertEqual(host.applied, ids(1))
+
+    def test_round7_finishing_retry_has_limit_and_rechecks_terminal(self):
+        clock = FakeClock()
+        host = FakeHost(clock, candidates=lambda tid: ['/wt/test'])
+        attempts = []
+        def call(hostname, calls):
+            if calls and calls[0]['action'] == 'apply':
+                attempts.append(1)
+                return [{'error':'cleanup preview is finishing; retry apply', 'transient':False}]
+            return host(hostname, calls)
+        jobs = reap_tasks.run('remote', ids(1), False, 5, call=call, clock=clock, sleep=clock.sleep)
+        self.assertEqual(len(attempts), 6)
+        self.assertIn('refused after 6 attempts', jobs[0].summary['error'])
+        self.assertLessEqual(clock.now, 65)
+
+        clock = FakeClock()
+        host = FakeHost(clock, candidates=lambda tid: ['/wt/test'])
+        attempts = []
+        def terminal_after_refusal(hostname, calls):
+            if calls and calls[0]['action'] == 'apply':
+                attempts.append(1)
+                host.jobs[calls[0]['id']].update(phase='error', message='worker lost')
+                return [{'error':'cleanup preview is finishing; retry apply', 'transient':False}]
+            return host(hostname, calls)
+        jobs = reap_tasks.run('remote', ids(1), False, 60, call=terminal_after_refusal, clock=clock, sleep=clock.sleep)
+        self.assertEqual(len(attempts), 1)
+        self.assertIn('worker lost', jobs[0].summary['error'])
+
     def test_old_helper_is_not_sent_an_apply(self):
         clock = FakeClock()
         host = FakeHost(clock, candidates=lambda tid: ['/wt/test'])

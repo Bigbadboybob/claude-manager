@@ -414,7 +414,7 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(result['phase'], 'error')
         self.assertIn('startup diagnostic', result['message'])
 
-    def test_round5_late_worker_cannot_start_after_timeout(self):
+    def test_round5_slow_worker_keeps_lock_after_launcher_timeout(self):
         helper = self.base / 'delayed.py'
         real_helper = str(Path(cleanup.__file__).resolve())
         helper.write_text('import os, sys, time\ntime.sleep(0.4)\nos.execv(sys.executable, [sys.executable, '
@@ -430,14 +430,12 @@ class CleanupTests(unittest.TestCase):
             return child
         with patch.object(cleanup, '__file__', str(helper)), patch.object(cleanup, 'STARTUP_TIMEOUT', 0.1), \
              patch.object(cleanup.subprocess, 'Popen', side_effect=capture):
-            with self.assertRaisesRegex(RuntimeError, 'timeout'):
-                cleanup.spawn_or_error(job['id'])
+            self.assertEqual(cleanup.spawn_or_error(job['id']), 'starting')
+            with cleanup.worker_lock(job['id']) as competing:
+                self.assertIsNone(competing)
             children[0].wait(timeout=10)
-        result = cleanup.read_job(job['id'])
-        self.assertEqual(result['phase'], 'error')
-        self.assertIsNone(result.get('worker_pid'))
-        self.assertIn('exit code still running (timeout)', result['message'])
-        self.assertIn('stderr tail:', result['message'])
+        # The test runtime has no daemon state; the started worker fails safe.
+        self.assertEqual(cleanup.read_job(job['id'])['phase'], 'error')
 
     def test_round4_startup_failure_marks_own_job_error(self):
         job = self.job()
@@ -656,7 +654,8 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(cleanup.read_job(job['id'])['phase'], 'preview')
         with patch.object(cleanup, 'spawn') as spawn:
             first = cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2})
-            second = cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2})
+            with cleanup.worker_lock(job['id']):
+                second = cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2})
         self.assertEqual(first['phase'], 'queued')
         self.assertEqual(second['phase'], 'queued')
         spawn.assert_called_once_with(job['id'])
@@ -945,8 +944,9 @@ class CleanupTests(unittest.TestCase):
         job.update(phase='scanning', worktree_path=str(self.worktree))
         cleanup.write_job(job)
         with patch.object(cleanup, 'spawn') as spawn:
-            with self.assertRaisesRegex(ValueError, 'preview is not ready'):
-                cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2})
+            with cleanup.worker_lock(job['id']):
+                with self.assertRaisesRegex(ValueError, 'preview is not ready'):
+                    cleanup.request({'action': 'apply', 'id': job['id'], 'confirmation_version': 2})
         spawn.assert_not_called()
         with patch.object(cleanup, 'base_context', return_value=self.context), \
                 patch.object(cleanup, 'family_sessions', return_value=[]), \
@@ -1010,7 +1010,8 @@ class CleanupTests(unittest.TestCase):
         job.update(phase='scanning', worktree_path=str(self.worktree), mark_done=True)
         cleanup.write_job(job)
         with patch.object(cleanup, 'spawn') as spawn:
-            result = cleanup.request({'action': 'preview', 'id': job['id'], 'task_id': 'task-1', 'worktree_path': str(self.worktree), 'confirmation_version': 2, 'mark_done': True})
+            with cleanup.worker_lock(job['id']):
+                result = cleanup.request({'action': 'preview', 'id': job['id'], 'task_id': 'task-1', 'worktree_path': str(self.worktree), 'confirmation_version': 2, 'mark_done': True})
         self.assertEqual(result['id'], job['id'])
         spawn.assert_not_called()
         with patch.object(cleanup, 'base_context', return_value=self.context), patch.object(cleanup, 'family_sessions', return_value=[]), patch.object(reaper, 'refresh_dynamic_state'), patch.object(reaper, 'process_references', return_value={}):

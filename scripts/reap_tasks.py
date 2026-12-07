@@ -57,6 +57,9 @@ CALL_TIMEOUT = 90.0
 #: Bound on each daemon RPC inside a round.
 RPC_TIMEOUT = 20.0
 POLL_SECS = 3.0
+FINISHING_RETRY_LIMIT = 6
+FINISHING_RETRY_INTERVAL = 9.0
+FINISHING_RETRY_WINDOW = 60.0
 PROGRESS_SECS = 30.0
 #: Terminal phases. `complete` can still mean RETAINED — read every result's
 #: `removed` flag and message rather than trusting the phase.
@@ -119,6 +122,10 @@ class Job:
     apply_submitted: bool = False
     state: dict = dataclasses.field(default_factory=dict)
     last_error: str | None = None
+    finishing_retries: int = 0
+    finishing_deadline: float | None = None
+    finishing_retry_after: float = 0.0
+    finishing_recheck: bool = False
     summary: dict | None = None
 
     @property
@@ -190,13 +197,18 @@ def run(host: str | None, task_ids: list[str], dry_run: bool, wait: float, *,
             if job.stage == "scanning" and job.preview_started is not None and now - job.preview_started >= preview_timeout:
                 close(job, error=f"preview did not settle within {preview_timeout:g}s "
                                  f"(phase={job.state.get('phase')}; {job.last_error or 'no error'}; status id {job.job_id})")
+            elif job.stage == "applying" and not job.apply_submitted and job.finishing_deadline is not None and now >= job.finishing_deadline:
+                close(job, error=f"apply refused after retry window: {job.last_error or 'preview is finishing'} (status id {job.job_id})")
         if watch_deadline is None and all(j.stage in ("applying", "done") for j in jobs):
             watch_deadline = now + wait
         if watch_deadline is not None and now >= watch_deadline:
             for job in jobs:
                 if job.stage == "applying":
+                    if not job.apply_submitted and job.finishing_deadline is not None and now < job.finishing_deadline:
+                        continue
                     if not job.apply_submitted:
-                        close(job, error=f"apply was never accepted: {job.last_error or 'no answer'} (status id {job.job_id})")
+                        prefix = "apply refused after retries" if job.finishing_deadline is not None else "apply was never accepted"
+                        close(job, error=f"{prefix}: {job.last_error or 'no answer'} (status id {job.job_id})")
                     else:
                         seen = f"; last status read failed: {job.last_error}" if job.last_error else ""
                         apply_summary(job, note=f"still settling (phase={job.state.get('phase')}) after --wait "
@@ -218,30 +230,57 @@ def run(host: str | None, task_ids: list[str], dry_run: bool, wait: float, *,
                 # Submit (again): preview under the same id is idempotent.
                 calls.append((job, "preview", {"action": "preview", "id": job.job_id, "task_id": job.task_id, "confirmation_version": 2}))
             elif job.stage == "applying" and not job.apply_submitted:
-                calls.append((job, "apply", {"action": "apply", "id": job.job_id, "confirmation_version": 2}))
+                if job.finishing_recheck:
+                    calls.append((job, "status", {"action": "status", "id": job.job_id}))
+                elif now >= job.finishing_retry_after:
+                    calls.append((job, "apply", {"action": "apply", "id": job.job_id, "confirmation_version": 2}))
             elif job.stage == "applying":
                 calls.append((job, "status", {"action": "status", "id": job.job_id}))
 
         try:
-            answers = call(host, [params for _, _, params in calls])
+            answers = call(host, [params for _, _, params in calls]) if calls else []
         except RemoteError as exc:
             progress(f"remote round failed ({len(calls)} call(s)); retrying: {exc}")
             answers = [{"error": str(exc), "transient": True} for _ in calls]
         for (job, kind, _), answer in zip(calls, answers):
             if "error" in answer:
                 job.last_error = answer["error"]
+                if kind == "apply" and "preview is finishing; retry apply" in job.last_error.lower():
+                    job.finishing_retries += 1
+                    if job.finishing_deadline is None:
+                        job.finishing_deadline = clock() + FINISHING_RETRY_WINDOW
+                    if job.finishing_retries >= FINISHING_RETRY_LIMIT:
+                        close(job, error=f"apply refused after {job.finishing_retries} attempts: {job.last_error} (status id {job.job_id})")
+                    else:
+                        job.finishing_recheck = True
+                        job.finishing_retry_after = clock() + FINISHING_RETRY_INTERVAL
+                    continue
                 if not answer.get("transient") and kind in ("preview", "apply"):
                     # The daemon refused the request: that is an answer, so report
                     # it now. Transport failures (timeouts, ssh) are retried.
                     close(job, error=f"{kind} refused: {job.last_error} (status id {job.job_id})")
                 continue
-            job.last_error = None
+            if not job.finishing_recheck:
+                job.last_error = None
             if job.stage == "scanning":
                 on_preview_state(job, answer, dry_run)
                 if job.done:
                     emit(job)
             elif job.stage == "applying":
                 job.state = answer
+                if kind == "status" and job.finishing_recheck:
+                    phase = answer.get("phase")
+                    if phase in DONE_PHASES:
+                        apply_summary(job)
+                        emit(job)
+                    elif phase in ("queued", "running", "applying"):
+                        job.apply_submitted = True
+                        job.finishing_recheck = False
+                    elif phase == "preview" and answer.get("confirmation_protocol") == 2:
+                        job.finishing_recheck = False
+                    else:
+                        close(job, error=f"apply refused: preview changed to {phase} (status id {job.job_id})")
+                    continue
                 if kind == "apply":
                     job.apply_submitted = True
                 if answer.get("phase") in DONE_PHASES:

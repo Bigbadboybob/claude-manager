@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import uuid
@@ -61,7 +62,7 @@ def write_job(job: dict) -> None:
             os.unlink(name)
 
 
-RUNNABLE_PHASES = {'scanning', 'queued', 'running'}
+RUNNABLE_PHASES = {'scanning', 'queued', 'running', 'applying'}
 
 
 @contextlib.contextmanager
@@ -74,9 +75,9 @@ def worker_lock(ident: str):
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            yield False
+            yield None
         else:
-            yield True
+            yield stream.fileno()
 
 
 def task_family(tasks: dict[str, reaper.TaskFacts], root: str | None) -> set[str]:
@@ -581,6 +582,7 @@ def apply(job: dict) -> None:
 
 
 STARTUP_TIMEOUT = 10.0
+WORKER_STARTUP_TIMEOUT = 60.0
 
 
 def worker_log_tail(ident: str, offset: int = 0) -> str:
@@ -605,68 +607,70 @@ def mark_job_error(ident: str, exc: BaseException, token: str | None = None) -> 
     return True
 
 
-def fail_spawn_if_owned(ident: str, token: str, exc: BaseException) -> bool:
-    """A parent may fail only its own unowned, still-runnable reservation."""
-    with worker_lock(ident) as owned:
-        if owned:
-            return mark_job_error(ident, exc, token)
-    return False
+def recover_orphan(ident: str) -> dict:
+    """A runnable receipt with no lock owner lost its worker; never replay it."""
+    with worker_lock(ident) as fd:
+        job = read_job(ident)
+        if fd is not None and job.get('phase') in RUNNABLE_PHASES:
+            mark_job_error(ident, RuntimeError('worker lost; re-run cleanup'))
+            print(f'cleanup {ident}: worker lost; re-run cleanup', file=sys.stderr)
+            job = read_job(ident)
+        return job
 
 
-def spawn(ident: str) -> None:
-    token = str(uuid.uuid4())
-    started = job_path(ident).with_suffix(f'.{token}.started')
-    noop = job_path(ident).with_suffix(f'.{token}.noop')
-    cancelled = job_path(ident).with_suffix(f'.{token}.cancelled')
-    # Reserve this launch under the same lock used for worker ownership. If a
-    # worker already owns the job, this launch can only be a duplicate.
-    with worker_lock(ident) as owned:
-        if owned:
+def spawn(ident: str) -> str | None:
+    # The inherited flock is both the reservation and worker ownership. It is
+    # held continuously across Popen and the child's whole lifetime.
+    with worker_lock(ident) as fd:
+        if fd is None:
+            return
+        child = None
+        try:
             job = read_job(ident)
             if job.get('phase') not in RUNNABLE_PHASES:
                 return
+            token = str(uuid.uuid4())
+            started = job_path(ident).with_suffix(f'.{token}.started')
             job.update(worker_start_token=token, worker_pid=None)
             write_job(job)
-    log = job_path(ident).with_suffix('.log')
-    try:
-        with log.open('ab') as stream:
-            offset = stream.tell()
-            child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'worker', ident, '--cleanup-v3', token],
-                                     stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, start_new_session=True,
-                                     cwd=str(home()), env={**os.environ, 'PATH': str(Path.home() / '.local/bin') + ':' + os.environ.get('PATH', '/usr/bin:/bin')})
-    except BaseException as exc:
-        if fail_spawn_if_owned(ident, token, exc):
+            log = job_path(ident).with_suffix('.log')
+            with log.open('ab') as stream:
+                offset = stream.tell()
+                child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'worker', ident,
+                                          '--cleanup-v3', token, str(fd)], pass_fds=(fd,),
+                                         stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, start_new_session=True,
+                                         cwd=str(home()), env={**os.environ, 'PATH': str(Path.home() / '.local/bin') + ':' + os.environ.get('PATH', '/usr/bin:/bin')})
+            deadline = time.monotonic() + STARTUP_TIMEOUT
+            while True:
+                rc = child.poll()
+                if rc is not None:
+                    started.unlink(missing_ok=True)
+                    if rc == 0 and read_job(ident).get('phase') not in RUNNABLE_PHASES:
+                        return
+                    why = f'cleanup worker startup failed: exit code {rc}; stderr tail: {worker_log_tail(ident, offset)}'
+                    mark_job_error(ident, RuntimeError(why), token)
+                    raise RuntimeError(why)
+                if started.exists():
+                    started.unlink(missing_ok=True)
+                    return
+                if time.monotonic() >= deadline:
+                    # Closing this fd does not release the shared flock: the
+                    # child inherited the same open file description.
+                    return 'starting'
+                time.sleep(0.05)
+        except BaseException as exc:
+            # Before Popen there is no other owner; after exit the inherited
+            # lock has returned to this launcher. Never race a live child.
+            if child is None or child.poll() is not None:
+                try:
+                    mark_job_error(ident, exc)
+                except Exception as mark_exc:
+                    print(f'cannot record cleanup job {ident} failure: {mark_exc}', file=sys.stderr)
             raise
-        print(f'cleanup duplicate spawn ignored: {exc}', file=sys.stderr)
-        return
-    deadline = time.monotonic() + STARTUP_TIMEOUT
-    while True:
-        rc = child.poll()
-        if noop.exists():
-            noop.unlink(missing_ok=True)
-            return
-        if rc in (None, 0) and started.exists():
-            started.unlink(missing_ok=True)
-            return
-        if rc is not None or time.monotonic() >= deadline:
-            cancelled.touch(mode=0o600)
-            if noop.exists() or (rc is None and started.exists()):
-                noop.unlink(missing_ok=True)
-                started.unlink(missing_ok=True)
-                return
-            started.unlink(missing_ok=True)
-            tail = worker_log_tail(ident, offset)
-            why = f'cleanup worker startup failed: exit code {rc if rc is not None else "still running (timeout)"}; stderr tail: {tail}'
-            exc = RuntimeError(why)
-            if fail_spawn_if_owned(ident, token, exc):
-                raise exc
-            print(f'cleanup duplicate startup ignored: {why}', file=sys.stderr)
-            return
-        time.sleep(0.05)
 
 
-def spawn_or_error(ident: str) -> None:
-    spawn(ident)
+def spawn_or_error(ident: str) -> str | None:
+    return spawn(ident)
 
 
 def request(params: dict) -> dict:
@@ -686,7 +690,7 @@ def request(params: dict) -> dict:
         path = job_path(ident)
         with lineage.locked(path.with_suffix('.request-lock')):
             if path.exists():
-                old = read_job(ident)
+                old = recover_orphan(ident)
                 if (old.get('task_id') != params.get('task_id') or old.get('worktree_path') != params.get('worktree_path')
                         or old.get('workspace_id') != params.get('workspace_id')
                         or old.get('mark_done') != (params.get('mark_done', bool(params.get('task_id'))) is True)):
@@ -698,11 +702,13 @@ def request(params: dict) -> dict:
                    'mark_done': params.get('mark_done', bool(params.get('task_id'))) is True,
                    'worktree_path': params.get('worktree_path'), 'created_at': time.time(), 'message': 'Finding associated worktrees…'}
             write_job(job)
-            spawn_or_error(ident)
+            if spawn_or_error(ident) == 'starting':
+                return {**job, 'message': 'Worker starting…'}
             return job
     ident = str(uuid.UUID(params['id']))
     if action == 'status':
-        return read_job(ident)
+        with lineage.locked(job_path(ident).with_suffix('.request-lock')):
+            return recover_orphan(ident)
     if action == 'validate':
         if params.get('confirmation_version') != 2:
             raise ValueError('Upgrade the TUI: cleanup validation requires confirmation version 2')
@@ -723,7 +729,11 @@ def request(params: dict) -> dict:
             job = read_job(ident)
             if job.get('workspace_id') != params.get('workspace_id'):
                 raise ValueError('workspace does not match the preview')
-            if job['phase'] in ('queued', 'running', 'complete'):
+            if job['phase'] in RUNNABLE_PHASES:
+                job = recover_orphan(ident)
+                if job['phase'] != 'scanning':
+                    return job
+            if job['phase'] == 'complete':
                 return job
             if job['phase'] == 'scanning':
                 raise ValueError('preview is not ready')
@@ -752,48 +762,71 @@ def request(params: dict) -> dict:
                 job['confirmation_version'] = 2
                 job.update(phase='queued', message='Cleanup queued; waiting for task closure.')
                 write_job(job)
-            spawn_or_error(ident)
+            if spawn_or_error(ident) == 'starting':
+                return {**job, 'message': 'Worker starting…'}
             return job
     raise ValueError('unknown cleanup action')
 
 
-def worker(ident: str, token: str | None = None) -> bool:
+def worker(ident: str, token: str | None = None, inherited_fd: int | None = None) -> bool:
     noop = job_path(ident).with_suffix(f'.{token}.noop') if token is not None else None
     try:
-        with worker_lock(ident) as owned:
+        if inherited_fd is not None:
+            held = os.fstat(inherited_fd)
+            expected = job_path(ident).with_suffix('.worker-lock').stat()
+            if (held.st_dev, held.st_ino) != (expected.st_dev, expected.st_ino):
+                raise ValueError('cleanup worker lock descriptor does not match job')
+            fcntl.flock(inherited_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock = contextlib.nullcontext(inherited_fd) if inherited_fd is not None else worker_lock(ident)
+        with lock as owned:
             if not owned:
                 if noop is not None:
                     noop.touch(mode=0o600)
                 return True
+            ready = threading.Event()
+            startup_gate = threading.Lock()
+            if inherited_fd is not None:
+                def startup_watchdog() -> None:
+                    if ready.wait(WORKER_STARTUP_TIMEOUT):
+                        return
+                    with startup_gate:
+                        if ready.is_set():
+                            return
+                        try:
+                            mark_job_error(ident, RuntimeError('startup timeout'), token)
+                        except Exception as exc:
+                            print(f'cannot record cleanup startup timeout {ident}: {exc}', file=sys.stderr, flush=True)
+                        # This is the owner exiting itself; it does not signal
+                        # a process or touch any session. Its flock is released.
+                        os._exit(1)
+                threading.Thread(target=startup_watchdog, name='cleanup-startup-watchdog', daemon=True).start()
             try:
-                job = read_job(ident)
-                if (job.get('phase') not in RUNNABLE_PHASES
-                        or (token is not None and job.get('worker_start_token') != token)):
-                    if noop is not None:
-                        noop.touch(mode=0o600)
-                    return True
-                cancelled = job_path(ident).with_suffix(f'.{token}.cancelled') if token is not None else None
-                if cancelled is not None and cancelled.exists():
-                    raise RuntimeError(f'cleanup worker startup failed: exit code still running (timeout); stderr tail: {worker_log_tail(ident)}')
-                job.update(worker_pid=os.getpid(), worker_start_token=token)
-                write_job(job)
-                if token is not None:
-                    job_path(ident).with_suffix(f'.{token}.started').touch(mode=0o600)
-                    if cancelled.exists():
-                        raise RuntimeError(f'cleanup worker startup failed: exit code still running (timeout); stderr tail: {worker_log_tail(ident)}')
+                with startup_gate:
+                    job = read_job(ident)
+                    if (job.get('phase') not in RUNNABLE_PHASES
+                            or (token is not None and job.get('worker_start_token') != token)):
+                        if noop is not None:
+                            noop.touch(mode=0o600)
+                        return True
+                    job.update(worker_pid=os.getpid(), worker_start_token=token)
+                    write_job(job)
                 load_project_modules()
+                with startup_gate:
+                    if token is not None:
+                        job_path(ident).with_suffix(f'.{token}.started').touch(mode=0o600)
+                    ready.set()
                 if job.get('worker_protocol') != 3:
                     raise ValueError('superseded by upgrade; re-run cleanup')
                 if job['phase'] == 'scanning':
                     preview(job)
-                if job['phase'] in ('queued', 'running'):
+                if job['phase'] in ('queued', 'running', 'applying'):
                     if job.get('confirmation_version') != 2:
                         raise ValueError('Upgrade the TUI: legacy cleanup apply was not confirmed')
                     with lineage.locked(home() / 'worktree-reaper.lock'):
                         # The receipt may have changed while waiting for the
                         # reaper. Never act on the earlier in-memory snapshot.
                         job = read_job(ident)
-                        if (job.get('phase') not in ('queued', 'running')
+                        if (job.get('phase') not in ('queued', 'running', 'applying')
                                 or (token is not None and job.get('worker_start_token') != token)):
                             return True
                         if job.get('confirmation_version') != 2 or job.get('worker_protocol') != 3:
@@ -803,11 +836,15 @@ def worker(ident: str, token: str | None = None) -> bool:
                         apply(job)
                 return True
             except BaseException as exc:
-                mark_job_error(ident, exc, token)
+                with startup_gate:
+                    ready.set()
+                    mark_job_error(ident, exc, token)
                 traceback.print_exc()
                 if not isinstance(exc, Exception):
                     raise
                 return False
+            finally:
+                ready.set()
     except BaseException:
         # No ownership was acquired: another worker's receipt is never ours.
         traceback.print_exc()
@@ -822,9 +859,8 @@ def bootstrap() -> None:
         print(f'worktree inventory: {exc}', file=sys.stderr)
     for path in (home() / 'worktree-cleanup').glob('*.json'):
         try:
-            job = json.loads(path.read_text())
-            if job['phase'] in ('scanning', 'queued', 'running'):
-                spawn_or_error(job['id'])
+            with lineage.locked(path.with_suffix('.request-lock')):
+                recover_orphan(path.stem)
         except Exception as exc:  # noqa: BLE001 - one failed job must not block recovery
             print(f'cleanup bootstrap {path}: {exc}', file=sys.stderr)
             continue
@@ -840,10 +876,10 @@ if __name__ == '__main__':
             print(json.dumps({'error': str(exc)}))
             sys.exit(1)
     elif sys.argv[1:2] == ['worker']:
-        if len(sys.argv) != 5 or sys.argv[3] != '--cleanup-v3':
+        if len(sys.argv) != 6 or sys.argv[3] != '--cleanup-v3':
             print('superseded by upgrade; re-run cleanup', file=sys.stderr)
             sys.exit(1)
-        sys.exit(0 if worker(sys.argv[2], sys.argv[4]) else 1)
+        sys.exit(0 if worker(sys.argv[2], sys.argv[4], int(sys.argv[5])) else 1)
     elif sys.argv[1:2] == ['bootstrap']:
         load_project_modules()
         bootstrap()

@@ -1,5 +1,7 @@
 """Actual workers competing for a cleanup receipt and the reaper lock."""
 import os
+import signal
+import threading
 from pathlib import Path
 import subprocess
 import sys
@@ -73,6 +75,134 @@ class CleanupOwnershipTests(unittest.TestCase):
     def wait_children(self):
         for child in self.children:
             child.wait(timeout=10)
+
+    def test_round7_concurrent_launches_never_lose_all_workers(self):
+        marker, ran = self.root / 'owner', self.root / 'ran'
+        helper = self.root / 'race-helper.py'
+        source = Path(cleanup.__file__).read_text()
+        needle = "        with worker_lock(ident) as owned:\n            if not owned:\n"
+        if needle in source:
+            source = source.replace(needle, "        with worker_lock(ident) as owned:\n            if owned:\n                Path(" + repr(str(marker)) + ").touch()\n                time.sleep(.5)\n            if not owned:\n", 1)
+        source = source.replace("if __name__ == '__main__':", "def race_preview(job):\n    Path(" + repr(str(ran)) + ").touch()\n    job['phase']='preview'; write_job(job)\npreview=race_preview\n\nif __name__ == '__main__':")
+        helper.write_text(source)
+        wrapper = self.root / 'wait-owner.py'
+        wrapper.write_text('import os,sys,time\nfrom pathlib import Path\nwhile not Path(' + repr(str(marker)) + ').exists(): time.sleep(.01)\nos.execv(sys.executable,[sys.executable,' + repr(str(helper)) + ']+sys.argv[1:])\n')
+        a_entered, release_a = threading.Event(), threading.Event()
+        results = []
+        def capture(args, **kwargs):
+            args = list(args)
+            if threading.current_thread().name == 'A':
+                a_entered.set()
+                if not release_a.wait(5):
+                    raise RuntimeError('launcher barrier timed out')
+            else:
+                args[1] = str(wrapper)
+            child = self.real_popen(args, **kwargs)
+            self.children.append(child)
+            return child
+        def launch():
+            try:
+                cleanup.spawn_or_error(self.ident)
+            except Exception as exc:
+                results.append(exc)
+        cleanup.write_job(self.job('scanning'))
+        with patch.object(cleanup, '__file__', str(helper)), patch.object(cleanup.subprocess, 'Popen', side_effect=capture):
+            a = threading.Thread(target=launch, name='A')
+            b = threading.Thread(target=launch, name='B')
+            a.start()
+            self.assertTrue(a_entered.wait(5))
+            b.start()
+            time.sleep(.2)
+            release_a.set()
+            a.join(10); b.join(10)
+            self.wait_children()
+        self.assertFalse(a.is_alive() or b.is_alive())
+        self.assertEqual(results, [])
+        self.assertEqual(cleanup.read_job(self.ident)['phase'], 'preview')
+        self.assertTrue(ran.exists())
+
+    def test_round7_reservation_write_failure_marks_job_error(self):
+        original = cleanup.write_job
+        calls = []
+        def write(job):
+            calls.append(job['phase'])
+            if len(calls) == 2:
+                raise OSError('transient reservation write failure')
+            return original(job)
+        with patch.object(cleanup, 'write_job', side_effect=write), patch.object(cleanup.subprocess, 'Popen') as popen:
+            with self.assertRaises(OSError):
+                cleanup.request({'action':'preview', 'id':self.ident, 'task_id':'t', 'confirmation_version':2})
+            popen.assert_not_called()
+        self.assertEqual(cleanup.read_job(self.ident)['phase'], 'error')
+
+    def test_round7_exit_after_handshake_does_not_leave_orphan(self):
+        helper = self.root / 'crash-after-start.py'
+        source = Path(cleanup.__file__).read_text()
+        marker = "job_path(ident).with_suffix(f'.{token}.started').touch(mode=0o600)"
+        self.assertIn(marker, source)
+        helper.write_text(source.replace(marker, marker + '\n                    os._exit(8)', 1))
+        cleanup.write_job(self.job('scanning'))
+        try:
+            self.spawn(helper)
+        except RuntimeError:
+            pass
+        self.wait_children()
+        state = cleanup.request({'action': 'status', 'id': self.ident})
+        self.assertEqual(state['phase'], 'error')
+
+    def test_round7_killed_worker_is_recovered_as_orphan(self):
+        ready = self.root / 'scanning'
+        helper = self.root / 'orphan-helper.py'
+        source = Path(cleanup.__file__).read_text().replace("if __name__ == '__main__':", "def slow_preview(job):\n    Path(" + repr(str(ready)) + ").touch()\n    time.sleep(60)\npreview=slow_preview\n\nif __name__ == '__main__':")
+        helper.write_text(source)
+        cleanup.write_job(self.job('scanning'))
+        self.spawn(helper)
+        self.wait_for(ready)
+        with cleanup.worker_lock(self.ident) as competing:
+            self.assertIsNone(competing, 'the child must retain the launcher lock')
+        os.kill(self.children[0].pid, signal.SIGKILL)
+        self.children[0].wait(timeout=5)
+        result = cleanup.request({'action':'status', 'id':self.ident})
+        self.assertEqual(result['phase'], 'error')
+        self.assertIn('worker lost', result['message'])
+
+    def test_round7_worker_deadline_after_launcher_returns_starting(self):
+        entered = self.root / 'stalled-bootstrap'
+        helper = self.root / 'slow-bootstrap.py'
+        source = Path(cleanup.__file__).read_text().replace('WORKER_STARTUP_TIMEOUT = 60.0', 'WORKER_STARTUP_TIMEOUT = 0.4')
+        needle = "                load_project_modules()\n                with startup_gate:"
+        self.assertIn(needle, source)
+        source = source.replace(needle, "                Path(" + repr(str(entered)) + ").touch()\n                time.sleep(5)\n" + needle, 1)
+        helper.write_text(source)
+        before = time.monotonic()
+        with patch.object(cleanup, '__file__', str(helper)), patch.object(cleanup, 'STARTUP_TIMEOUT', .1):
+            result = cleanup.request({'action':'preview', 'id':self.ident, 'task_id':'t', 'confirmation_version':2})
+        elapsed = time.monotonic() - before
+        self.assertEqual(result['phase'], 'scanning')
+        self.assertIn('starting', result['message'].lower())
+        self.assertLess(elapsed, 1)
+        self.wait_for(entered)
+        receipt = cleanup.read_job(self.ident)
+        self.assertEqual(receipt['phase'], 'scanning')
+        with cleanup.worker_lock(self.ident) as competing:
+            self.assertIsNone(competing, 'worker retains inherited lock after launcher returns')
+        self.assertEqual(cleanup.read_job(self.ident), receipt)
+        self.wait_children()
+        result = cleanup.read_job(self.ident)
+        self.assertEqual(result['phase'], 'error')
+        self.assertIn('startup timeout', result['message'])
+        with cleanup.worker_lock(self.ident) as available:
+            self.assertIsNotNone(available, 'worker exit releases the lock')
+
+    def test_round7_bootstrap_recovers_only_unowned_jobs(self):
+        cleanup.write_job(self.job('queued'))
+        other = str(uuid.uuid4())
+        cleanup.write_job({**self.job('scanning'), 'id': other})
+        with cleanup.worker_lock(other), patch.object(cleanup, 'inventory'), patch.object(cleanup, 'base_context'):
+            cleanup.bootstrap()
+            self.assertEqual(cleanup.read_job(other)['phase'], 'scanning')
+        self.assertEqual(cleanup.read_job(self.ident)['phase'], 'error')
+        self.assertIn('worker lost', cleanup.read_job(self.ident)['message'])
 
     def test_completed_receipt_duplicate_is_noop(self):
         job = self.job('complete')

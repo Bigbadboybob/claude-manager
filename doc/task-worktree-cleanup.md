@@ -211,11 +211,16 @@ worker continues without the viewer and
 waits briefly for closure; a failed status update retains a
 nonterminal task's checkout. Requests and per-path results are saved after every
 step under `~/.cm/worktree-cleanup/<id>.json`, with a sibling `.log`. The daemon
-resumes unfinished jobs at startup; a worker lock prevents duplicate execution.
-The lock holder owns the receipt; duplicate starts leave it unchanged. A start
-timeout can fail a job only if its launch token still owns an unlocked receipt.
-Cleanup shares the scheduled reaper's host lock and rechecks the receipt after
-acquiring it. An apply submitted while preview is finishing can be retried.
+checks unfinished jobs at startup; a live worker retains the job lock across
+restart. The launcher passes that lock to its worker, so concurrent starts do
+not replace its reservation. If an unfinished receipt has no lock owner,
+startup or a subsequent status request marks it `error: worker lost`; run a
+fresh cleanup preview. Cleanup shares the scheduled reaper's host lock and
+rechecks the receipt after acquiring it. An apply submitted while preview is
+finishing can be retried. If startup exceeds ten seconds, the launcher reports
+that the worker is starting and returns; the worker still holds the inherited
+lock. The worker records an error and exits if its bootstrap and handshake
+take longer than sixty seconds.
 
 **Upgrade order:** deploy the host helper/daemon first, then upgrade the laptop
 TUI. An old TUI's unversioned host apply is refused, but the old TUI can still
