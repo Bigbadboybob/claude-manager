@@ -372,6 +372,27 @@ lost-completion retries report incomplete byte accounting rather than claiming
 all freed space was measured. There is no agent sudo or compute MCP purge
 surface, and release never automatically purges retained evidence.
 
+### Before enabling a box
+
+Enrolling a box takes three changes, and all three are needed:
+- a pool entry in `compute-pool.json` (slots, `ssh_target`, overrides);
+- an executor route in the executor's own config (it does not use the `lease-*` ssh aliases);
+- the `lease-<box>` alias for operators.
+
+The executor's enable loop then admits the box after its own drain check.
+
+Before setting `enabled: true`, run these checks as the lease user. A box that lacks any of them accepts grants and fails them:
+- `sudo -n cm-lease status` answers;
+- `cm-lease-pg --pg 16` and `--pg 17` with `--timescaledb` run `select 1`;
+- `go version` reports the wrapper's Go;
+- `/usr/bin/python3.12` exists;
+- the mirror resolves `main`;
+- `/home` has room for the first grants.
+
+On 12-07, regen1b was enabled without its private-PG step, and PRIVATE_PG legs failed with rc 127 for 13 minutes. Check `unit-preflight` (root) through the executor route.
+
+Record anything the box does differently from the d boxes, such as its OS release and its git and system-python versions. Lease owners need those facts to steer legs that depend on them.
+
 ## Access decisions before widening
 
 - **Separate executor identity:** Code and configuration are prepared; follow
