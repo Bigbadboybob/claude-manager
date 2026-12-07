@@ -40,10 +40,11 @@ CREATE INDEX IF NOT EXISTS member_handover_entries_item_pending
     ON member_handover_entries(item_id) WHERE disposition = 'pending';
 
 CREATE TABLE IF NOT EXISTS member_continuity_facts (
-    pid TEXT PRIMARY KEY,
+    pid TEXT NOT NULL,
     daemon_id TEXT NOT NULL,
     session_uid TEXT NOT NULL,
-    occupancy_id BIGINT REFERENCES incarnations(id),
+    occupancy_id BIGINT NOT NULL REFERENCES incarnations(id),
     resources JSONB NOT NULL DEFAULT '{}'::jsonb,
-    reported_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    reported_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (pid, occupancy_id)
 );

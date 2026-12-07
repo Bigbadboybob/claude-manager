@@ -22,7 +22,11 @@ impl Store {
             return Ok(());
         }
         let key = format!("api-member-routes:{revision}");
-        self.publish(ROUTES_EVENT, None, "Member routes updated", projection.clone(),
+        let mut data = projection.clone();
+        if projection["enabled"] == true {
+            data["channel_state"] = self.member_channel_state(projection)?;
+        }
+        self.publish(ROUTES_EVENT, None, "Member routes updated", data,
             "system", "System", "system", &key, &hash(&serde_json::to_vec(projection)?))?;
         Ok(())
     }
@@ -63,20 +67,151 @@ impl Store {
             return Err(err("unauthorized", "Member routes are API-authored at the coordinator"));
         }
         Self::validate_member_projection(&event["data"])?;
-        if self.member_routes["revision"] == event["data"]["revision"] && self.member_routes != event["data"] {
+        let projection = Self::route_projection(event);
+        if self.member_routes["revision"] == projection["revision"] && self.member_routes != projection {
             return Err(err("identity_conflict", "Conflicting API member route revision"));
+        }
+        if event["data"]["enabled"] == true {
+            let state = &event["data"]["channel_state"];
+            let memberships: BTreeMap<String,BTreeSet<String>> = serde_json::from_value(state["memberships"].clone())?;
+            let _: BTreeMap<String,BTreeSet<String>> = serde_json::from_value(state["member_channels"].clone())?;
+            let _: BTreeMap<String,String> = serde_json::from_value(state["sources"].clone())?;
+            if memberships.keys().any(|id|!self.memberships.contains_key(id)) {
+                return Err(err("dependency_missing","Member route channel metadata is not available yet"));
+            }
         }
         Ok(())
     }
 
+    fn route_projection(event: &Value) -> Value {
+        let mut projection = event["data"].clone();
+        if let Some(object) = projection.as_object_mut() { object.remove("channel_state"); }
+        projection
+    }
+
     pub(super) fn reduce_member_event(&mut self, event: &Value) -> Result<()> {
-        if event["type"] != ROUTES_EVENT { return Ok(()); }
+        if event["type"] != ROUTES_EVENT {
+            if self.member_continuity_enabled() {
+                let actor = if event["type"] == "channel.membership" || event["type"] == "membership.enrollment" {
+                    event["data"]["participant_id"].as_str()
+                } else if event["type"] == "channel.create" { event["actor"]["id"].as_str() } else { None };
+                if let Some(member) = actor.and_then(|actor| self.route_records().find(|r| r["pid"] == actor)) {
+                    let member = required(member,"id")?;
+                    let pid = actor.unwrap();
+                    let channels = self.memberships.iter().filter(|(_,ms)| ms.contains(pid)).map(|(id,_)|id.clone()).collect();
+                    self.member_channels.insert(member,channels);
+                }
+            }
+            return Ok(());
+        }
         self.validate_member_event(event)?;
         if self.member_routes["revision"].as_u64().is_some_and(|old| old >= event["data"]["revision"].as_u64().unwrap()) {
             return Ok(());
         }
-        self.member_routes = event["data"].clone();
+        let next = Self::route_projection(event);
+        if next["enabled"] == true {
+            let state = &event["data"]["channel_state"];
+            let memberships: BTreeMap<String,BTreeSet<String>> = serde_json::from_value(state["memberships"].clone())?;
+            for (id,members) in memberships {
+                self.memberships.insert(id.clone(),members);
+                self.membership_revisions.insert(id,strv(event,"id").into());
+            }
+            self.member_channels = serde_json::from_value(state["member_channels"].clone())?;
+            self.member_channel_sources = serde_json::from_value(state["sources"].clone())?;
+        }
+        self.member_routes = next;
+        self.member_route_event = event["id"].as_str().map(str::to_owned);
         Ok(())
+    }
+
+    fn member_channel_state(&self, next: &Value) -> Result<Value> {
+        let records = next["members"].as_array().unwrap();
+        let mut memberships = self.memberships.clone();
+        let mut member_channels = self.member_channels.clone();
+        let mut sources = self.member_channel_sources.clone();
+        let current: BTreeMap<String,String> = records.iter().filter_map(|r|
+            Some((r["pid"].as_str()?.to_owned(),r["id"].as_str()?.to_owned()))).collect();
+        // Capture every source before changing any PID set. This also handles
+        // two members exchanging PIDs across an OFF interval.
+        for record in records {
+            let member = required(record,"id")?;
+            if !self.member_continuity_enabled() || !member_channels.contains_key(&member) {
+                let mut source_pids: BTreeSet<String> = record["pid"].as_str().map(str::to_owned).into_iter().collect();
+                if let Some(old) = self.member_channel_sources.get(&member) {
+                    source_pids.insert(old.clone());
+                } else {
+                    source_pids.extend(record["main_history"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+                }
+                source_pids.retain(|pid| current.get(pid).is_none_or(|m| m==&member));
+                let channels = self.memberships.iter().filter(|(_,ms)| source_pids.iter().any(|p|ms.contains(p))).map(|(id,_)|id.clone()).collect();
+                member_channels.insert(member,channels);
+            }
+        }
+        for (member, source) in &self.member_channel_sources {
+            if current.get(source).is_some_and(|m| m!=member) { continue; }
+            for channel in member_channels.get(member).into_iter().flatten() {
+                if let Some(members) = memberships.get_mut(channel) { members.remove(source); }
+            }
+        }
+        for record in records {
+            let member = required(record,"id")?;
+            if let Some(pid) = record["pid"].as_str() {
+                for channel in member_channels.get(&member).into_iter().flatten() {
+                    if let Some(members) = memberships.get_mut(channel) { members.insert(pid.into()); }
+                }
+                sources.insert(member,pid.into());
+            }
+        }
+        memberships.retain(|id,ms| self.memberships.get(id)!=Some(ms));
+        Ok(json!({"memberships":memberships,"member_channels":member_channels,"sources":sources}))
+    }
+
+    pub(crate) fn apply_member_preferences(&mut self) -> Result<()> {
+        if !self.member_continuity_enabled() { return Ok(()); }
+        let fence = self.member_route_event.as_ref().and_then(|id| self.replication.receipts.get(id))
+            .and_then(|r| r["position"].as_str()).and_then(|s|s.parse::<u64>().ok());
+        if self.sync_enabled() && fence.is_none() { return Ok(()); }
+        let local = format!("agent:{}:",self.daemon_id);
+        let records: Vec<_> = self.route_records().filter(|r|r["pid"].as_str().is_some_and(|p|p.starts_with(&local))).cloned().collect();
+        for record in records {
+            let actor = required(&record,"pid")?;
+            let binding = format!("{}:{}",strv(&record,"id"),record["occupancy_id"]);
+            let mut state = self.personal_state(&actor);
+            if state.member_follow_binding.as_deref()==Some(&binding) { continue; }
+            if let Some(rules) = record["channel_follows"].get("rules") {
+                let mut rules: BTreeMap<String,preferences::Follow> = serde_json::from_value(rules.clone())?;
+                for (key, rule) in rules.iter_mut() {
+                    if rule.scope.channel.is_none() { continue; }
+                    rule.since = self.position;
+                    rule.wake_since = Some(self.position);
+                    rule.hub_since = fence;
+                    state.preferences.rules.insert(key.clone(),rule.clone());
+                }
+                state.preferences.revision += 1;
+            }
+            state.member_follow_binding = Some(binding);
+            self.save_personal(state)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn continuity_resource_facts(&mut self) -> Result<Vec<Value>> {
+        self.apply_member_preferences()?;
+        if !self.member_continuity_enabled() { return Ok(Vec::new()); }
+        let local = format!("agent:{}:",self.daemon_id);
+        Ok(self.route_records().filter(|r|r["pid"].as_str().is_some_and(|p|p.starts_with(&local))).map(|record| {
+            let actor = strv(record,"pid");
+            let personal = self.personal_state(actor);
+            let monitors: Vec<_> = personal.monitors.values().filter(|m|m.state=="active").map(|m|
+                json!({"id":m.id,"scope":m.scope,"mode":m.mode,"expires_at":m.expires_at})).collect();
+            let mut resources = json!({"monitors":monitors});
+            let binding = format!("{}:{}",strv(record,"id"),record["occupancy_id"]);
+            if personal.member_follow_binding.as_deref()==Some(&binding) {
+                let rules: BTreeMap<_,_> = personal.preferences.rules.iter().filter(|(_,r)|r.scope.channel.is_some()).collect();
+                resources["channel_follows"] = json!({"source_pid":actor,"source_occupancy_id":record["occupancy_id"],"rules":rules});
+            }
+            json!({"pid":actor,"occupancy_id":record["occupancy_id"],"resources":resources})
+        }).collect())
     }
 
     pub(super) fn route_records(&self) -> impl Iterator<Item = &Value> {
@@ -232,5 +367,40 @@ mod tests {
         store.publish_member_routes(&projection(&people,4,false)).unwrap();
         let sent = send(&mut store,&people,"disabled","@ep legacy");
         assert_eq!(sent["event"]["data"]["mentions"],json!([people[1].id]));
+    }
+
+    #[test]
+    fn channel_memberships_and_follows_transfer_once_without_replaying_history_as_wakes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let people = people(&mut store);
+        let mut first = projection(&people,1,true);
+        first["members"][0]["pid"] = json!(people[1].id);
+        first["members"][0]["occupancy_id"] = json!(1);
+        store.publish_member_routes(&first).unwrap();
+        store.channel_action(&people[1].id,&json!({"action":"create","path":"work","request_id":"mk-work"}),&people).unwrap();
+        store.channel_action(&people[0].id,&json!({"action":"join","path":"work","request_id":"join-work"}),&people).unwrap();
+        store.follow(&people[1].id,&json!({"action":"set","scope":{"channel":"work"},"inbox":true,"wake":true,
+            "confirm":true,"reason":"member channel","request_id":"follow-work"}),&people).unwrap();
+        let history = store.send(&people[0].id,"sender","agent",&json!({"channel":"work","body":"old history","request_id":"old-history"}),&people).unwrap();
+        let facts = store.continuity_resource_facts().unwrap();
+        let mut next = projection(&people,2,true);
+        next["members"][0]["channel_follows"] = facts[0]["resources"]["channel_follows"].clone();
+        store.publish_member_routes(&next).unwrap();
+        let work = store.channels["work"].clone();
+        assert!(store.joined(&people[2].id,&work));
+        assert!(!store.joined(&people[1].id,&work));
+        store.follow(&people[2].id,&json!({"action":"get"}),&people).unwrap();
+        assert!(!store.wake_intents().get("new").into_iter().flatten().any(|w|w.event_id==history["event_id"].as_str().unwrap()));
+        let fresh = store.send(&people[0].id,"sender","agent",&json!({"channel":"work","body":"new work","request_id":"new-work"}),&people).unwrap();
+        assert!(store.wake_intents()["new"].iter().any(|w|w.event_id==fresh["event_id"].as_str().unwrap()));
+        let saved = serde_json::to_value(store.personal_state(&people[2].id)).unwrap();
+        store.publish_member_routes(&next).unwrap();
+        store.apply_member_preferences().unwrap();
+        assert_eq!(saved,serde_json::to_value(store.personal_state(&people[2].id)).unwrap());
+        drop(store);
+        let mut store = Store::open(tmp.path()).unwrap();
+        store.apply_member_preferences().unwrap();
+        assert_eq!(saved,serde_json::to_value(store.personal_state(&people[2].id)).unwrap());
     }
 }

@@ -30,7 +30,7 @@ async def require_compatible(conn):
                           f'CM_MEMBER_CONTINUITY=on requires {CAPABILITY} on every daemon; {missing} is missing it')
 
 
-async def projection(pool):
+async def projection(pool, *, daemon_id=None, facts=()):
     """One complete API-authored projection, fenced by a durable revision.
 
     OFF emits nothing on an unactivated database. A disable after activation
@@ -45,12 +45,17 @@ async def projection(pool):
         await org_db._lock(conn)
         if enabled():
             await require_compatible(conn)
+            await ingest_facts_locked(conn, daemon_id, facts)
         await conn.execute('INSERT INTO member_continuity_projection(singleton) VALUES(true) ON CONFLICT DO NOTHING')
         current = await conn.fetchrow('SELECT * FROM member_continuity_projection WHERE singleton FOR UPDATE')
         payload = {'enabled': enabled(), 'members': []}
         if enabled():
             rows = await conn.fetch("""SELECT m.id,m.org_id,m.handle,m.status,i.id AS occupancy_id,
                 i.pid,i.occupancy_generation,
+                (SELECT f.resources->'channel_follows' FROM member_continuity_facts f
+                    JOIN incarnations h ON h.id=f.occupancy_id AND h.member_id=m.id AND h.role='main'
+                    WHERE f.resources ? 'channel_follows'
+                    ORDER BY h.occupancy_generation DESC,f.reported_at DESC LIMIT 1) AS channel_follows,
                 coalesce((SELECT jsonb_agg(a.alias ORDER BY a.alias) FROM member_aliases a
                            WHERE a.member_id=m.id),'[]'::jsonb) AS aliases,
                 coalesce((SELECT jsonb_agg(DISTINCT h.pid ORDER BY h.pid) FROM incarnations h
@@ -72,3 +77,27 @@ async def projection(pool):
             revision = await conn.fetchval("""UPDATE member_continuity_projection
                 SET revision=revision+1,payload=$1 WHERE singleton RETURNING revision""", payload)
         return {'revision': revision, **payload}
+
+
+async def ingest_facts_locked(conn, daemon_id, facts):
+    """Accept bounded daemon facts only for its current API-known incarnation."""
+    if not daemon_id:
+        return
+    for fact in (facts or ())[:1000]:
+        if not isinstance(fact, dict):
+            continue
+        pid = fact.get('pid')
+        if not isinstance(pid, str) or not pid.startswith(f'agent:{daemon_id}:'):
+            continue
+        occupancy_id = fact.get('occupancy_id')
+        if type(occupancy_id) is not int or occupancy_id <= 0:
+            continue
+        incarnation = await conn.fetchrow("""SELECT * FROM incarnations WHERE pid=$1
+            AND daemon_id=$2 AND id=$3 AND ended_at IS NULL""", pid, daemon_id, occupancy_id)
+        resources = fact.get('resources')
+        if not incarnation or not isinstance(resources, dict) or len(json.dumps(resources)) > 256_000:
+            continue
+        await conn.execute("""INSERT INTO member_continuity_facts(pid,daemon_id,session_uid,occupancy_id,resources)
+            VALUES($1,$2,$3,$4,$5) ON CONFLICT(pid,occupancy_id) DO UPDATE SET
+                resources=member_continuity_facts.resources||EXCLUDED.resources,reported_at=now()""",
+            pid, daemon_id, incarnation['session_uid'], incarnation['id'], resources)

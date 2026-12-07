@@ -2358,7 +2358,7 @@ async def team_update(pool, actor: dict, ref: str, changes: dict, *, reason=None
 # ---- heartbeat ---------------------------------------------------------------
 
 async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities=None,
-                           acked_mark_ids=(), reports=()) -> dict:
+                           acked_mark_ids=(), reports=(), continuity_facts=()) -> dict:
     """The org half of a daemon heartbeat: record per-session facts, record
     capabilities, confirm acked home marks, and return
     `{members: {session_uid: member summary}, workspace_marks: [...]}` for
@@ -2591,7 +2591,7 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
         "occupancies": occupancy_rows,
     }
     from dispatch import member_continuity
-    continuity = await member_continuity.projection(pool)
+    continuity = await member_continuity.projection(pool, daemon_id=daemon_id, facts=continuity_facts)
     if continuity is not None:
         result['member_continuity'] = continuity
     return result

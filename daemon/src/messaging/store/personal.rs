@@ -19,6 +19,8 @@ pub(super) struct Personal {
     pub monitors: BTreeMap<String, super::watches::Monitor>,
     pub preferences: super::preferences::Preferences,
     pub channel_wake_reminder_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_follow_binding: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

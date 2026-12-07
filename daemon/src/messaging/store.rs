@@ -75,11 +75,11 @@ fn err(code: &str, message: impl Into<String>) -> ChatError {
 const MAX_EVENT_BYTES: usize = 64 * 1024;
 const MAX_HOST_DIRECTORY_BYTES: usize = 1024 * 1024;
 fn check_event_size(event: &Value, len: usize) -> Result<()> {
-    if event["type"] == "host.update" && event["actor"]["id"] == "system" {
+    if matches!(event["type"].as_str(), Some("host.update" | "member.routes")) && event["actor"]["id"] == "system" {
         if len > MAX_HOST_DIRECTORY_BYTES {
             return Err(err(
                 "event_too_large",
-                format!("Host directory event is {len} bytes, over the 1 MiB limit"),
+                format!("System directory event is {len} bytes, over the 1 MiB limit"),
             ));
         }
     } else if len > MAX_EVENT_BYTES {
@@ -443,6 +443,9 @@ pub struct Store {
     /// Latest `owner.availability` record (Null until Owner sets a level).
     pub owner_availability: Value,
     member_routes: Value,
+    member_route_event: Option<String>,
+    member_channels: BTreeMap<String, BTreeSet<String>>,
+    member_channel_sources: BTreeMap<String, String>,
     pub owner_notifications: Option<std::sync::Arc<crate::owner_notifications::Feed>>,
     channel_norms: BTreeMap<String, Value>,
     enrollment_revision: String,
@@ -544,6 +547,9 @@ impl Store {
             norms: json!({}),
             owner_availability: Value::Null,
             member_routes: Value::Null,
+            member_route_event: None,
+            member_channels: BTreeMap::new(),
+            member_channel_sources: BTreeMap::new(),
             channel_norms: BTreeMap::new(),
             enrollment_revision: required(&meta, "enrollment_revision")?,
             owner_identity_revision: required(&meta, "owner_identity_revision")?,

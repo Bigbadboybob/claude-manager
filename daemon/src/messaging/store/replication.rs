@@ -1453,6 +1453,10 @@ impl Store {
                         members.remove(&actor);
                     }
                 }
+                "member.routes" if e["data"]["enabled"] == true
+                    && e["data"]["channel_state"]["memberships"].get(channel).is_some() => {
+                    members = serde_json::from_value(e["data"]["channel_state"]["memberships"][channel].clone())?;
+                }
                 _ => continue,
             }
             if e["id"] == revision {
@@ -2309,6 +2313,28 @@ mod tests {
         drop(p.replica);
         p.replica = Store::open(&p._tmp.path().join("replica")).unwrap();
         assert_eq!(p.replica.member_routes,projection);
+    }
+
+    #[test]
+    fn member_route_membership_revision_validates_an_offline_here_audience() {
+        let mut p = pair();
+        let mut projection = json!({"revision":1,"enabled":true,"members":[{
+            "id":"mem_ep","org_id":"main","handle":"ep","aliases":["ep"],
+            "pid":p.people[0].id,"occupancy_id":1,"occupancy_generation":1,
+            "main_history":[p.people[0].id,p.people[1].id],"participants":[p.people[0].id,p.people[1].id]
+        }]});
+        p.hub.publish_member_routes(&projection).unwrap();
+        projection["revision"] = json!(2);
+        projection["members"][0]["pid"] = json!(p.people[1].id);
+        projection["members"][0]["occupancy_id"] = json!(2);
+        p.hub.publish_member_routes(&projection).unwrap();
+        catch_up(&mut p);
+        let actor = p.people[1].id.clone();
+        let sent = p.replica.send(&actor,"b","agent",&json!({"channel":"general","body":"ready",
+            "mention_here":true,"request_id":"member-here"}),&p.people).unwrap();
+        assert!(!sent["event"]["data"]["mention_recipients"].as_array().unwrap().contains(&json!(p.people[0].id)));
+        let wire = p.replica.wire_event(sent["event_id"].as_str().unwrap()).unwrap();
+        p.hub.accept_upload(&p.replica.daemon_id,&wire).unwrap();
     }
     #[test]
     fn outbox_counts_own_pending_messages_until_the_hub_accepts_them() {
