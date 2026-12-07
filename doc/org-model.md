@@ -726,11 +726,19 @@ receipts, closed epics and legacy review holds are caught up by the hub job
 `python -m dispatch.org_evidence_scan --max-seconds 60 --batch-size 200`
 using the API service's environment (`CM_DB_DSN` and `CM_API_TOKEN`). Run it
 periodically alongside the commit scanner; its schedule is a deploy decision.
-The job reports JSON progress, per-producer cursors and completeness; each
-batch commits evidence and source receipts atomically. Deadlines roll back
-the in-flight batch, and reruns resume safely. Cursors are progress markers,
-not lower bounds: the receipt anti-join still catches lower event IDs that
-commit late. `--max-batches` optionally bounds each invocation further.
+The job reports JSON progress, per-producer cursors and completeness. Events,
+receipts, closed epics and reviewer/approver holds each have a separate
+bounded transaction, so a timeout cannot roll back earlier producer progress.
+The deadline includes pool creation and connection setup; expiry exits with
+code 124 after reporting progress. `--max-batches` limits rounds of the four
+producer batches. Cursors are progress markers, not exclusion watermarks.
+SQL 054 installs a transactional pending-source queue, bootstrapped once
+behind a `migrations_applied` marker. Source changes and their pending keys
+commit together, including late lower event IDs. Reads check only this queue
+for completeness and use a read-only REPEATABLE READ snapshot for evidence
+and coverage. Evidence display is capped in SQL; profile expertise and tag
+verification retain all-history semantics through SQL aggregates. Commit
+correction checks traverse only the referenced commit's revert descendants.
 While catch-up remains, reads return existing evidence with
 `evidence_complete=false`; another read does not advance ingestion. Live
 holds and availability remain current independently of this history job.

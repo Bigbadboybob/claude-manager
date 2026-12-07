@@ -32,6 +32,9 @@ async def candidates(pool, actor, *, mode="who", intent="explain", scope="team",
     if mode not in ("who", "directory", "owner_of") or intent not in ("explain", "owner", "approve") or scope not in ("team", "org"):
         raise org_db._err(422, "invalid_discovery", "invalid discovery mode, intent or scope")
     async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        # At the response caps, JIT compilation costs more than executing the
+        # indexed reads (about 400ms on the caught-up scale fixture).
+        await conn.execute("SET LOCAL jit=off")
         teams = await org_db._teams(conn, "WHERE i.team_status <> 'archived'", limit=TEAM_SCAN_LIMIT)
         team_map = {t["id"]: t for t in teams}
         selected_team = None
@@ -119,7 +122,7 @@ async def candidates(pool, actor, *, mode="who", intent="explain", scope="team",
         grants = await conn.fetch("""SELECT g.*, i.number, i.title, i.job, i.links, b.slug
             FROM item_grants g JOIN items i ON i.id=g.item_id JOIN boards b ON b.id=g.board_id
             WHERE g.revoked_at IS NULL AND i.status NOT IN ('done','dropped')
-            ORDER BY g.id DESC LIMIT $1""", GRANT_SCAN_LIMIT)
+            ORDER BY g.id DESC LIMIT $1""", GRANT_SCAN_LIMIT) if mode == "who" and intent == "approve" else []
         grant_pids = [(g["grantor_pid"], g["created_at"]) for g in grants]
         grant_members = dict(zip((g["id"] for g in grants), await org_profiles.members_at_times(conn, grant_pids)))
         docs, rows = [], []

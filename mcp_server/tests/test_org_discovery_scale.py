@@ -147,6 +147,16 @@ class DiscoveryScale(unittest.IsolatedAsyncioTestCase):
             await org_profiles.refresh(conn)
             await conn.execute("VACUUM ANALYZE")
         await self.measure_discovery(complete=True)
+        # Exercise the actual HTTP renderer too; timing ends before client
+        # parsing so it measures the API response rather than two JSON walks.
+        for mode in ("who", "owner_of", "directory"):
+            start = time.perf_counter()
+            response = await self.http.post("/org/discovery", json={"actor": base.OWNER, "scope": "org", "mode": mode})
+            elapsed = time.perf_counter()-start
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()["coverage"]["evidence_complete"])
+            print(f"DISCOVERY_HTTP {mode} seconds={elapsed:.4f} bytes={len(response.content)}", flush=True)
+            self.assertLess(elapsed, 1.5)
 
     async def measure_discovery(self, *, complete):
         # A local socket hides N+1 regressions. Model a modest 10ms database
@@ -175,3 +185,10 @@ class DiscoveryScale(unittest.IsolatedAsyncioTestCase):
         if os.environ.get("S8_DISCOVERY_PROFILE"):
             for query, times in sorted(measured.timings.items(), key=lambda pair: sum(pair[1]), reverse=True)[:15]:
                 print(f"SQL seconds={sum(times):.4f} calls={len(times)} max={max(times):.4f} {query[:300]}", flush=True)
+            query = next(q for q in measured.timings if "wanted(mid)" in q)
+            async with self.pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+                await conn.execute("SET LOCAL jit=off")
+                ids = [r["id"] for r in await conn.fetch("SELECT id FROM members")]
+                raw = await conn.fetchval("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) " + query, ids, [], 201, True)
+                plan = json.loads(raw)[0]
+                print("EVIDENCE_PLAN " + json.dumps(plan), flush=True)

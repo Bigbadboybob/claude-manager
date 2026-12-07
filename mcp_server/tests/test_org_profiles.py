@@ -438,6 +438,25 @@ class ProfilesDb(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(actual, expected)
             self.assertEqual(await org_profiles.hold_members(conn, []), [])
 
+    async def test_all_history_score_and_tags_survive_the_display_cap(self):
+        await self.fixture()
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO org_evidence
+                (source_key,attribution_role,member_id,kind,occurred_at,title,ref,weight)
+                SELECT 'old:'||n,'owner',$1,'item_closed',now()-n*interval '1 second',
+                    CASE n WHEN 400 THEN 'Archive token' WHEN 399 THEN 'Codecé'
+                           WHEN 398 THEN 'Driver—term' ELSE 'Recent work' END,
+                    jsonb_build_object('type','item_event','id',n),3 FROM generate_series(1,400) n""", self.mid)
+            await org_profiles.put(conn, key="correct:2", role="owner", member=self.mid,
+                kind="correction", at=org_db.utcnow(), title="Corrected", ref={}, corrects="old:2")
+            await conn.execute("UPDATE members SET profile=$2 WHERE id=$1", self.mid,
+                {"ask_me_about": {"value": ["archive token", "codec", "driver term"]}})
+        detail = await self.detail()
+        self.assertEqual(len(detail["evidence"]), 200)
+        self.assertNotIn({"untrusted_text": "Archive token"}, [e["title"] for e in detail["evidence"]])
+        self.assertEqual(detail["expertise_score"], 399*3)
+        self.assertEqual([tag["verified"] for tag in detail["ask_me_about"]], [True, False, True])
+
     async def test_refresh_does_not_rewrite_existing_reviewer_hold_evidence(self):
         await self.fixture()
         await self.new_item("Stable review evidence", reviewer=True)

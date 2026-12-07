@@ -1,12 +1,13 @@
 -- Transactional work queue: reads can test completeness without scanning
 -- all historical sources. Source changes and their pending keys commit
 -- together, including transactions that allocate a lower event id early.
+CREATE SEQUENCE IF NOT EXISTS org_evidence_pending_generation;
 CREATE TABLE IF NOT EXISTS org_evidence_pending (
     producer TEXT NOT NULL,
     source_key TEXT NOT NULL,
     source_id BIGINT,
-    generation BIGINT NOT NULL DEFAULT 1,
-    PRIMARY KEY (producer, source_key)
+    generation BIGINT NOT NULL DEFAULT nextval('org_evidence_pending_generation'),
+    PRIMARY KEY (producer, source_key, generation)
 );
 CREATE INDEX IF NOT EXISTS org_evidence_pending_order
     ON org_evidence_pending(producer, source_id, source_key);
@@ -30,9 +31,7 @@ BEGIN
         DELETE FROM org_evidence_pending p WHERE p.producer=v_producer AND p.source_key=v_key;
     ELSE
         INSERT INTO org_evidence_pending(producer,source_key,source_id)
-        VALUES (v_producer,v_key,v_seq)
-        ON CONFLICT (producer,source_key) DO UPDATE
-            SET generation=org_evidence_pending.generation+1;
+        VALUES (v_producer,v_key,v_seq);
     END IF;
     RETURN NULL;
 END $$;
@@ -94,6 +93,18 @@ DECLARE
     visiting TEXT[] := '{}'; resolved JSONB := '{}'; edges JSONB := '{}';
     key TEXT; child TEXT; seen TEXT; children TEXT[]; done BOOLEAN; n INTEGER;
 BEGIN
+    -- Most authored commits have no revert children. Avoid allocating the
+    -- traversal stack/maps for that common indexed lookup.
+    IF NOT EXISTS (SELECT 1 FROM org_commit_sources s WHERE s.source_key=root AND s.active) THEN
+        RETURN false;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM org_commit_reverts r WHERE r.target_key=root)
+       AND NOT EXISTS (SELECT 1 FROM org_evidence e WHERE e.corrects=root
+           AND e.ref->>'type'='commit_revert' AND e.ref->>'direct' IS DISTINCT FROM 'false'
+           AND EXISTS (SELECT 1 FROM org_commit_scans s WHERE s.repo=e.ref->>'repo'
+               AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head')) THEN
+        RETURN true;
+    END IF;
     WHILE coalesce(array_length(stack,1),0)>0 LOOP
         n := array_length(stack,1); key := stack[n]; done := expanded[n];
         stack := stack[:n-1]; expanded := expanded[:n-1];

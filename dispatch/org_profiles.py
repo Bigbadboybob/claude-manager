@@ -559,13 +559,16 @@ def current_commits(active, edges):
     return {key for key, value in valid.items() if value}
 
 
-_EVIDENCE_SELECT = """SELECT e.*, i.status AS item_status,
-        CASE WHEN e.kind='commit' THEN NOT org_evidence_commit_current(e.source_key)
-             ELSE EXISTS(SELECT 1 FROM org_evidence c WHERE c.corrects=e.source_key
-                         AND c.member_id=e.member_id) END AS corrected
+_EVIDENCE_SELECT = """SELECT e.*, i.status AS item_status, correction.corrected
     FROM org_evidence e LEFT JOIN items i ON i.id=e.item_id
+    CROSS JOIN LATERAL (SELECT
+        CASE WHEN e.kind='commit' THEN NOT org_evidence_commit_current(e.source_key)
+             ELSE coalesce((SELECT true FROM org_evidence c WHERE c.corrects IS NOT NULL
+                         AND c.corrects=e.source_key AND c.member_id=e.member_id LIMIT 1),false) END AS corrected
+        OFFSET 0) correction
     WHERE e.member_id=ANY($1::text[]) AND (e.kind<>'report_done' OR e.member_id=ANY($2::text[]))
-      AND (e.kind<>'commit' OR EXISTS(SELECT 1 FROM org_commit_sources s WHERE s.source_key=e.source_key))
+      AND (e.kind<>'commit' OR NOT correction.corrected OR coalesce((SELECT true FROM org_commit_sources s
+          WHERE s.source_key=e.source_key LIMIT 1),false))
       AND (coalesce(e.ref->>'type','') NOT IN ('commit_revert','commit_restore','commit_removed') OR EXISTS(
           SELECT 1 FROM org_commit_scans s WHERE s.repo=e.ref->>'repo'
               AND s.ref=e.ref->>'branch' AND s.head=e.ref->>'head'))"""

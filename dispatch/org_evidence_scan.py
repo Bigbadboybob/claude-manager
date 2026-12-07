@@ -3,8 +3,8 @@
 Run on the API hub with CM_DB_DSN, e.g.:
 python -m dispatch.org_evidence_scan --max-seconds 60 --batch-size 200
 
-Receipts and evidence commit atomically per batch. Cursors report progress;
-the pending anti-join also finds lower IDs that committed after the cursor.
+Each producer commits evidence and queue acknowledgements atomically in its
+own bounded batch. Transactional source triggers preserve late lower IDs.
 Overlapping jobs serialize on the evidence advisory lock and obey the same
 deadline. No schema initialization or deployment is performed by this job.
 """
@@ -92,7 +92,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-seconds", type=float, default=60)
     parser.add_argument("--batch-size", type=int, default=200)
-    parser.add_argument("--max-batches", type=int, default=1000)
+    parser.add_argument("--max-batches", type=int, default=1000,
+                        help="Maximum rounds, each with one batch per producer")
     args = parser.parse_args(argv)
     try:
         result = asyncio.run(run(max_seconds=args.max_seconds, batch_size=args.batch_size,
