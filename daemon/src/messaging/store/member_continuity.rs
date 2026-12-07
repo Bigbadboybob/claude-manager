@@ -393,6 +393,8 @@ mod tests {
         assert_eq!(serde_json::to_vec(&json!([before.mentions,before.resolved,before.warnings])).unwrap(),
             serde_json::to_vec(&json!([after.mentions,after.resolved,after.warnings])).unwrap());
         assert_eq!(after.mentions,BTreeSet::from([people[1].id.clone()]));
+        assert_eq!(after.warnings.iter().map(|w|w["token"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["@main"], "OFF keeps slash as the legacy token boundary");
         let sent = store.send(&people[0].id,"sender","agent",&json!({"dm":"ep","body":"old","request_id":"off-dm"}),&people).unwrap();
         assert!(store.conversations[sent["event"]["conversation_id"].as_str().unwrap()].contains(&people[1].id));
     }
