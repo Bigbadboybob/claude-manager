@@ -286,9 +286,12 @@ impl PtyByteFanout {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).agy_osc.take()
     }
     pub fn agy_osc_snapshot(&self) -> crate::antigravity_osc::Tracker {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).agy_osc.clone()
+        let mut snapshot = self.inner.lock().unwrap_or_else(|p| p.into_inner()).agy_osc.clone();
+        snapshot.discard_partial_scan();
+        snapshot
     }
-    pub fn seed_agy_osc(&self, tracker: crate::antigravity_osc::Tracker) {
+    pub fn seed_agy_osc(&self, mut tracker: crate::antigravity_osc::Tracker) {
+        tracker.reset_restart_overflow();
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).agy_osc = tracker;
     }
 
@@ -4414,6 +4417,18 @@ mod tests {
         // Channel is open but no item should be queued (no buffer
         // contents means no replay).
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn agy_osc_snapshot_discards_partial_without_changing_live_parser() {
+        let fanout = PtyByteFanout::new(1024);
+        fanout.push(b"\x1b]7501;state=id");
+        let mut snapshot = fanout.agy_osc_snapshot();
+        snapshot.feed(b"le:app=antigravity\x07");
+        assert!(snapshot.take().1.is_empty());
+        // Snapshotting must not discard a valid live fragment.
+        fanout.push(b"le:app=antigravity\x07");
+        assert_eq!(fanout.take_agy_osc().1[0].state, "idle");
     }
 
     #[test]

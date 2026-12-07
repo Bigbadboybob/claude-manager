@@ -299,7 +299,7 @@ asyncio.run(main())`;
       const beforeOccurrences=fs.readFileSync(row.transcript_path,'utf8').split(marker).length-1;
       check('native wake held after authenticated route lookup',()=>{
         assert.equal(event.status,'submitting');assert.equal(event.binding.conversation_id,row.transcript_id);
-        assert.ok(['T','t'].includes(stat[0]));assert.ok(beforeOccurrences<=1);
+        assert.ok(['T','t'].includes(stat[0]));assert.equal(beforeOccurrences,0);
       });
       boundary.events.push({phase:'native-after-route',event,process:nativeProcess,before_occurrences:beforeOccurrences});writeBoundary();
     }
@@ -353,6 +353,15 @@ q.change(sys.argv[5],{"pending"},status="uncertain",binding=prior["binding"],err
       check('same stopped agentapi helper spans the brain restart',()=>{
         assert.equal(stat[19],nativeProcess.start_ticks);assert.ok(['T','t'].includes(stat[0]));
       });
+      const preReleaseRows=await ok('list_sessions',{});
+      const preRelease=before.map(({row,state})=>{
+        const got=preReleaseRows.find(s=>s.session_uid===row.session_uid);
+        return {uid:row.session_uid,before_turn_seq:state.turn_seq,after_turn_seq:got?.agent_state?.turn_seq};
+      });
+      boundary.events.push({phase:'native-before-release',sessions:preRelease});writeBoundary();
+      check('brain restart adds no turns before native helper release',()=>{
+        for(const item of preRelease)assert.equal(item.after_turn_seq,item.before_turn_seq,JSON.stringify(item));
+      });
       fs.writeFileSync(path.join(evidence,'native-release'),'continue');
       const event=await until(()=>{try{const e=JSON.parse(fs.readFileSync(nativePath));return e.status==='uncertain'&&e;}catch{return false;}},'ambiguous native wake retained',80);
       await until(()=>fs.existsSync(path.join(evidence,'native-agentapi-accepted')),'agentapi succeeded before lost acknowledgement',30);
@@ -395,7 +404,7 @@ q.change(sys.argv[5],{"pending"},status="uncertain",binding=prior["binding"],err
         assert.equal(current.pid,identity.pid);assert.equal(current.incarnation,identity.incarnation);assert.equal(stat[19],start);
         assert.equal(found.transcript_id,row.transcript_id);assert.equal(found.workspace_id,row.workspace_id);assert.equal(found.worktree_path,work);
         assert.equal(found.agent_state.state,'idle');assert.equal(found.agent_state.source,state.source);
-        if(note||nativePath)assert.ok(found.agent_state.turn_seq>=state.turn_seq);
+        if(note||(nativePath&&i===0))assert.ok(found.agent_state.turn_seq>=state.turn_seq);
         else assert.equal(found.agent_state.turn_seq,state.turn_seq);
       });
       const id='after-split-'+row.session_uid, marker='[cm-after-split '+row.session_uid+']';
