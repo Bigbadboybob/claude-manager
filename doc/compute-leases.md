@@ -181,6 +181,57 @@ stopping PostgreSQL and removing its socket directory. These disposable
 clusters disable durability and trust local socket clients. If stopping fails,
 the helper returns 97 and retains data, logs and sockets for recovery.
 
+## Detached units inside a lease
+
+A unit is a sandboxed systemd service that runs inside your lease's slice, as
+the dedicated non-admin `cmunit` account, and can outlive your ssh session.
+Use it for detached jobs and for jobs that need the read-only replica.
+Units are enabled on boxes whose node config has a `unit` section (d6, d7, d8
+and jd since 2026-12-07; regen2b at its next start). Operator setup is in
+[compute-unit-lease-phase1_5-deploy.md](compute-unit-lease-phase1_5-deploy.md).
+
+1. Hold a normal lease (`compute_request`).
+2. Put the job script and the spec **directly in the lease workdir**, not in a
+   subdirectory. The script is executed directly, so it needs a shebang such as
+   `#!/usr/bin/python3`; without one, systemd reports exit status 203.
+3. Write the spec. Output paths live under `/var/lib/cm-lease-outputs/`, and
+   each `mkdirs` entry is one new directory directly under that root (its parent
+   must already exist):
+
+   ```json
+   {"name": "job1",
+    "exec_script": {"path": "/home/cmlease/lease/<L>/job.py", "sha256": "<sha256 of job.py>"},
+    "working_directory": "/var/lib/cm-lease-outputs/job1-<L8>",
+    "mkdirs": ["/var/lib/cm-lease-outputs/job1-<L8>"],
+    "stdout": "/var/lib/cm-lease-outputs/job1-<L8>/out.txt",
+    "stderr": "/var/lib/cm-lease-outputs/job1-<L8>/err.txt",
+    "runtime_max_seconds": 3600, "memory_max_mb": 4096,
+    "allowed_cpus": "<your lease cpuset>",
+    "credential": "replica_ro"}
+   ```
+
+   `credential` is optional. With `replica_ro`, the unit's environment
+   contains `REPLICA_RL_RO_DSN` (a non-superuser, read-only replica login).
+   The credential file itself is root-only; neither `cmlease` nor `cmunit`
+   can read it.
+4. Start, then inspect:
+
+   ```sh
+   ssh lease-<box> sudo -n /usr/local/bin/cm-lease unit-start --lease-id <L> \
+     --spec /home/cmlease/lease/<L>/spec.json --spec-sha256 <sha256 of spec.json>
+   ssh lease-<box> sudo -n /usr/local/bin/cm-lease unit-status --lease-id <L>
+   ssh lease-<box> sudo -n /usr/local/bin/cm-lease unit-read --lease-id <L> --path <stdout path>
+   ssh lease-<box> sudo -n /usr/local/bin/cm-lease unit-stop --lease-id <L> --name job1
+   ```
+
+Each lease may record up to `max_units_per_lease` units (4), including failed
+starts; use a fresh name for every start. `unit-read` returns at most 4 MiB
+(64 MiB with `--tar`), and at most 2 readers per lease and 8 per box run at
+once. Releasing the lease stops its units; `unit-read` works only while the
+lease is held, so copy results out first. The output directories
+(`/var/lib/cm-lease-outputs/<lease id>/`) currently stay on the box after
+release and are not yet swept automatically.
+
 ## Node installation
 
 The planned installation surface is SQL/API, daemon and MCP, the standalone
