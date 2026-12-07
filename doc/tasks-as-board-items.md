@@ -299,7 +299,13 @@ What close-out 3 and 4 still need (audit of main 55729fad):
   consumers keep using the committed PID assignments. Assistant delegation is
   preserved. SQL 051 has a marker-gated metadata backfill. Off-mode board and
   item-detail responses are tested byte for byte through a capable replacement;
-  old clients need no new parameters. C3 still supplies `@handle` and handover.
+  old clients need no new parameters. Re-review fixes (`5d8d536f`, `68eddb54`)
+  resolve reopened holders, launch grants and pushes from durable member
+  identity, and accept current-incarnation receipts independently of exit
+  observations. Every API schema start, including with consumers off, has a
+  configurable `CM_SCHEMA_INIT_TIMEOUT_S` deadline (default 120 seconds);
+  timeout fails startup and releases the schema guard.
+  C3 still supplies `@handle` and handover.
   `cm-ws/` workspaces and `start_session(hire=…)` are built.
 
 Lanes. Every lane is a Codex Sol worker in its own worktree; tests run on a
