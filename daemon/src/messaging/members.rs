@@ -86,7 +86,8 @@ pub(crate) fn absorb_api_reply(state: &Arc<Mutex<DaemonState>>, reply: &Value) {
     // No API call, state lock or per-UID lock is held while entering Store.
     let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
     let Some(store) = slot.as_mut().filter(|s| s.is_coordinator()) else { return; };
-    if let Err(error) = store.publish_member_routes(projection) {
+    let mut authority = super::task_authority::View::new(store);
+    if let Err(error) = authority.publish_member_routes(projection) {
         eprintln!("cm messaging: API member routes: {error}");
     }
 }

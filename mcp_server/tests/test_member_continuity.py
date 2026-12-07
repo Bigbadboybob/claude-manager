@@ -236,3 +236,41 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await conn.fetch('SELECT * FROM item_pushes ORDER BY id'), pushes)
                 self.assertEqual(await conn.fetchval('SELECT count(*) FROM member_handovers'), 0)
             self.assertEqual((await self.http.get('/boards/work')).content, before)
+
+    async def test_board_alerts_route_to_manager_until_entries_are_decided_and_off_retains_target(self):
+        from api import board_engine
+        from dispatch import items_db
+
+        await self.seed(authorities=False)
+        who = await self.session()
+        await self.claim()
+        async with self.pool.acquire() as conn, conn.transaction():
+            await board_engine._push(conn, str(self.bid), who, 'board', 'pending handover alert', items_db.utcnow())
+            on = await conn.fetchval("SELECT pid FROM item_pushes WHERE text='pending handover alert'")
+            self.assertEqual(on, 'agent:d1:mgr')
+            with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
+                await board_engine._push(conn, str(self.bid), who, 'board', 'legacy target alert', items_db.utcnow())
+            off = await conn.fetchval("SELECT pid FROM item_pushes WHERE text='legacy target alert'")
+            self.assertEqual(off, who['pid'])
+        entries = (await self.checklist(who))[-1]['entries']
+        for entry in entries:
+            await self.decide(who, entry)
+        async with self.pool.acquire() as conn, conn.transaction():
+            await board_engine._push(conn, str(self.bid), who, 'board', 'ready target alert', items_db.utcnow())
+            self.assertEqual(await conn.fetchval("SELECT pid FROM item_pushes WHERE text='ready target alert'"), who['pid'])
+
+    async def test_old_brain_heartbeat_cannot_ack_or_change_state_until_continuity_is_off(self):
+        from .test_member_consumers import actor
+        await self.seed(authorities=False)
+        body = {'sessions': [actor() | {'state': 'working', 'engine': 'codex'}],
+            'acked_push_ids': [self.push_id], 'capabilities': ['occupancy_v1']}
+        refused = await self.http.post('/hosts/d1/heartbeat', json=body)
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertEqual(refused.json()['detail']['code'], 'member_continuity_unsupported')
+        async with self.pool.acquire() as conn:
+            self.assertIsNone(await conn.fetchval('SELECT delivered_at FROM item_pushes WHERE id=$1', self.push_id))
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
+            accepted = await self.http.post('/hosts/d1/heartbeat', json=body)
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+        async with self.pool.acquire() as conn:
+            self.assertIsNotNone(await conn.fetchval('SELECT delivered_at FROM item_pushes WHERE id=$1', self.push_id))

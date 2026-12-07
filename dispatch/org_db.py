@@ -2594,6 +2594,13 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
     continuity = await member_continuity.projection(pool, daemon_id=daemon_id, facts=continuity_facts)
     if continuity is not None:
         result['member_continuity'] = continuity
+    if member_continuity.enabled():
+        from dispatch import member_handover
+        async with pool.acquire() as conn:
+            summaries = await member_handover.pending_summaries(conn, daemon_id)
+        for uid, summary in summaries.items():
+            if uid in result['members']:
+                result['members'][uid]['handover'] = summary
     return result
 
 

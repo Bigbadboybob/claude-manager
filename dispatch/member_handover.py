@@ -141,8 +141,9 @@ async def assignments_locked(conn, tx, previous):
         added = [h for h in it.holders if h['pid'] not in old_pids]
         if not added or not old_pids-new_pids:
             continue
-        target = next((h for h in added if h.get('role') == 'owner'), added[0])
-        incoming = await conn.fetchrow("SELECT * FROM incarnations WHERE pid=$1 AND ended_at IS NULL", target['pid'])
+        added.sort(key=lambda h: h.get('role') != 'owner')
+        incoming = [row for h in added if (row := await conn.fetchrow(
+            "SELECT * FROM incarnations WHERE pid=$1 AND ended_at IS NULL", h['pid']))]
         if not incoming:
             continue  # an unbound legacy participant has no member checklist
         await conn.execute("""UPDATE member_handover_entries e SET disposition='superseded',decided_at=now(),
@@ -153,12 +154,13 @@ async def assignments_locked(conn, tx, previous):
             WHERE phase<>'ready' AND NOT EXISTS(SELECT 1 FROM member_handover_entries e
                 WHERE e.handover_id=h.id AND e.disposition='pending')""")
         revision = await conn.fetchval('SELECT max(id) FROM item_events WHERE item_id=$1', it.id)
-        key = f"assignment:{it.id}:{revision}:{incoming['id']}"
+        key = f"assignment:{it.id}:{revision}"
         for push in await conn.fetch("""SELECT * FROM item_pushes WHERE item_id=$1 AND pid=ANY($2::text[])
             AND delivered_at IS NULL AND superseded_by IS NULL AND kind<>'compute_lease' ORDER BY id FOR UPDATE""", it.id, list(old_pids-new_pids)):
-            await _route_push(conn, push, incoming, key)
-        await begin_locked(conn, tx.actor, incoming['member_id'], incoming,
-                           source_pid=next(iter(sorted(old_pids-new_pids))), kind='reassignment', key=key, item_id=it.id)
+            await _route_push(conn, push, incoming[0], key)
+        for target in incoming:
+            await begin_locked(conn, tx.actor, target['member_id'], target,
+                source_pid=next(iter(sorted(old_pids-new_pids))), kind='reassignment', key=f"{key}:{target['id']}", item_id=it.id)
 
 
 async def alert_targets(conn, board_id, target, *, item_id=None):
@@ -277,12 +279,26 @@ async def get_or_decide(pool, actor, ref, *, decision='get', entry_id=None, reas
 
 
 async def _view(conn, member_id, target_pid=None):
+    await conn.execute("""UPDATE member_handovers h SET phase='ready',ready_at=now() WHERE member_id=$1 AND phase<>'ready'
+        AND NOT EXISTS(SELECT 1 FROM member_handover_entries e WHERE e.handover_id=h.id AND e.disposition='pending')""", member_id)
     headers = await conn.fetch('SELECT * FROM member_handovers WHERE member_id=$1 AND ($2::text IS NULL OR target_pid=$2) ORDER BY id', member_id, target_pid)
     result = []
     for header in headers:
         entries = await conn.fetch('SELECT * FROM member_handover_entries WHERE handover_id=$1 ORDER BY id', header['id'])
         result.append({**dict(header), 'entries': [dict(e) for e in entries]})
     return org_db._json_safe({'member_id': member_id, 'handovers': result})
+
+
+async def pending_summaries(conn, daemon_id):
+    rows = await conn.fetch("""SELECT i.session_uid,h.id,h.member_id,h.phase,count(e.id) AS pending_entries
+        FROM member_handovers h JOIN incarnations i ON i.id=h.occupancy_id AND i.ended_at IS NULL
+        JOIN member_handover_entries e ON e.handover_id=h.id AND e.disposition='pending'
+        WHERE i.daemon_id=$1 AND h.phase<>'ready' GROUP BY i.session_uid,h.id ORDER BY h.id""", daemon_id)
+    result = {}
+    for row in rows:
+        result.setdefault(row['session_uid'], []).append({
+            'handover_id': row['id'], 'phase': row['phase'], 'pending_entries': row['pending_entries']})
+    return result
 
 
 async def _release(conn, actor, entry, reason):
@@ -315,9 +331,9 @@ async def _release(conn, actor, entry, reason):
 
 
 async def _route_push(conn, push, target, key):
-    new = await conn.fetchval("""INSERT INTO item_pushes(board_id,item_id,daemon_id,session_uid,pid,kind,text,dedupe,owner_alert)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(dedupe) DO UPDATE SET dedupe=EXCLUDED.dedupe RETURNING id""",
+    new = await conn.fetchval("""INSERT INTO item_pushes(board_id,item_id,daemon_id,session_uid,pid,kind,text,dedupe,owner_alert,member_id,created_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(dedupe) DO UPDATE SET dedupe=EXCLUDED.dedupe RETURNING id""",
         push['board_id'], push['item_id'], target['daemon_id'], target['session_uid'], target['pid'], push['kind'], push['text'],
-        f"handover:{key}:{push['id']}", target.get('owner_alert', False))
+        f"handover:{key}:{push['id']}", target.get('owner_alert', False), push['member_id'], push['created_at'])
     await conn.execute('UPDATE item_pushes SET superseded_by=$2 WHERE id=$1', push['id'], new)
     return new
