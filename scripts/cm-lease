@@ -1421,7 +1421,18 @@ def recorded_iteration_owners(path):
         if not isinstance(row, dict):
             complete = False
             continue
-        if row.get('workdir') != str(path) or row.get('iteration') is not True:
+        iteration = row.get('iteration', False)
+        if not isinstance(iteration, bool):
+            complete = False
+            continue
+        if not iteration:
+            continue
+        workdir = row.get('workdir')
+        if not isinstance(workdir, str) or not workdir:
+            # An iteration row whose path is unknown cannot be proven unrelated.
+            complete = False
+            continue
+        if workdir != str(path):
             continue
         if not isinstance(row.get('owner'), str) or not row['owner']:
             complete = False

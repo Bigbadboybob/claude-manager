@@ -950,9 +950,9 @@ def _iteration_grant(context, tmp_path, monkeypatch):
     return cfg, args, owners / 'lease-svc'
 
 
-def _record_release(workdir, owner, ident='00000000-0000-4000-8000-0000000000aa', created=1):
-    node.CLEANUP_STATE.mkdir(parents=True, exist_ok=True)
-    row = {'iteration': True, 'workdir': str(workdir), 'owner': owner, 'created': created}
+def _record_release(workdir, owner, ident='00000000-0000-4000-8000-0000000000aa', created=1, **extra):
+    node.CLEANUP_STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    row = {'iteration': True, 'workdir': str(workdir), 'owner': owner, 'created': created, **extra}
     (node.CLEANUP_STATE / (ident + '.json')).write_text(json.dumps({'row': row, 'result': {'released': True}}))
 
 
@@ -1004,7 +1004,8 @@ def test_iteration_present_marker_is_authoritative_over_stale_receipts(context, 
     assert args.lease_id in (workdir / node.ITERATION_MARKER).read_text()
 
 
-@pytest.mark.parametrize('bad', ['[]', 'null', '"x"', '7', '{"row": [1]}', '{"row": {"iteration": true}}', '{not json'])
+@pytest.mark.parametrize('bad', ['[]', 'null', '"x"', '7', '{"row": [1]}', '{"row": {"iteration": true}}', '{not json',
+                                 '{"row": {"iteration": true, "workdir": 5}}', '{"row": {"iteration": "yes"}}'])
 def test_iteration_malformed_receipts_withhold_trust_but_never_crash(context, tmp_path, monkeypatch, bad):
     # Review R3-2: unrelated malformed history must not raise; it only makes
     # the ambiguous legacy case refuse.
@@ -1017,6 +1018,17 @@ def test_iteration_malformed_receipts_withhold_trust_but_never_crash(context, tm
         node.grant(args, cfg)
 
 
+@pytest.mark.parametrize('owner', [None, '', 7])
+def test_iteration_matching_row_without_a_usable_owner_withholds_trust(context, tmp_path, monkeypatch, owner):
+    cfg, args, workdir = _iteration_grant(context, tmp_path, monkeypatch)
+    workdir.mkdir()
+    (workdir / 'OWNER.md').write_text('session: Some-Agent\nkeep: repo\n')
+    _record_release(workdir, args.owner)
+    _record_release(workdir, owner, ident='00000000-0000-4000-8000-0000000000ec')
+    with pytest.raises(node.Refused, match='is ambiguous'):
+        node.grant(args, cfg)
+
+
 def test_iteration_release_completes_despite_malformed_receipts_and_no_marker(context, tmp_path, monkeypatch):
     # An old node granted without the new marker; the agent then relabelled
     # OWNER.md. Release trusts the active reservation and never scans history.
@@ -1024,7 +1036,7 @@ def test_iteration_release_completes_despite_malformed_receipts_and_no_marker(co
     node.grant(args, cfg)
     (workdir / node.ITERATION_MARKER).unlink()
     (workdir / 'OWNER.md').write_text('my own label\n')
-    node.CLEANUP_STATE.mkdir(parents=True, exist_ok=True)
+    node.CLEANUP_STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     (node.CLEANUP_STATE / '00000000-0000-4000-8000-0000000000ee.json').write_text('[]')
     _record_release(workdir, 'owner-A', ident='00000000-0000-4000-8000-0000000000ef', created=9)
     result = node.release(LEASE, cfg)
