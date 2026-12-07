@@ -574,6 +574,7 @@ impl App {
         // reason: drop it.
         if self.sidebar_filter.is_some() {
             self.sidebar_filter = None;
+            self.sidebar_filter_dim = false;
             changed = true;
             if shown(self) {
                 self.needs_redraw = true;
@@ -744,6 +745,7 @@ impl App {
             // A filtered-out header cannot hold the selection after collapse.
             if self.sidebar_filter.is_some() && self.sidebar_cursor_index(&self.visual_items()).is_none() {
                 self.sidebar_filter = None;
+                self.sidebar_filter_dim = false;
             }
             self.note_session_focus_change(previous_session);
         } else {

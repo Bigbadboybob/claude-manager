@@ -16,6 +16,7 @@ use crate::client_session::DaemonRpcError;
 use cm_daemon::control::protocol::ErrorCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 
 /// While an org screen (F6, the roster, a dialog) is open.
@@ -153,6 +154,30 @@ pub(super) fn spawn_owner_org_snapshot(targets: Vec<(String, PathBuf, String)>, 
     rx
 }
 
+pub(super) fn spawn_owner_member_detail(
+    targets: Vec<(String, PathBuf, String)>, member: String,
+) -> mpsc::Receiver<Result<(String, Value), RpcFail>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let params = json!({"member": member.clone()});
+        let result = owner_rpc(&targets, "org.member", &params)
+            .map(|value| (member, value));
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+pub(super) fn spawn_owner_who(
+    targets: Vec<(String, PathBuf, String)>, topic: String,
+) -> mpsc::Receiver<Result<Value, RpcFail>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let params = json!({"topic": topic, "scope": "org", "limit": 20});
+        let _ = tx.send(owner_rpc(&targets, "org.who", &params));
+    });
+    rx
+}
+
 // ---- shapes (org-tui-shapes, agreed with #13 and #14) ----------------------
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -217,6 +242,13 @@ pub(super) struct Member {
     pub home_workspace: Option<HomeWorkspace>,
     pub assistants: Vec<MemberSession>,
     pub revision: i64,
+    /// S5 member facts when a newer snapshot/API includes them. Older
+    /// daemons omit these fields and keep the existing compact card.
+    pub worked_on: Vec<Value>,
+    pub reviewed: Vec<Value>,
+    pub owns_now: Vec<Value>,
+    pub may_decide: Vec<Value>,
+    pub mandate_stale: bool,
 }
 
 impl Member {
@@ -436,6 +468,10 @@ pub(super) struct OrgState {
     pub(super) support: Support,
     pub(super) snapshot: Option<OrgSnapshot>,
     rx: Option<mpsc::Receiver<Result<Value, RpcFail>>>,
+    pub(super) detail_rx: Option<mpsc::Receiver<Result<(String, Value), RpcFail>>>,
+    pub(super) member_details: HashMap<String, Value>,
+    pub(super) topic_rx: Option<mpsc::Receiver<Result<Value, RpcFail>>>,
+    pub(super) topic_members: HashSet<String>,
     last_poll: Option<Instant>,
     last_full: Option<Instant>,
     retry_at: Option<Instant>,
@@ -520,6 +556,22 @@ impl App {
 
     /// Replies, and the visible-only poll.
     pub fn org_tick(&mut self) {
+        if let Some(r) = self.org.topic_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.org.topic_rx = None;
+            if let Ok(value) = r {
+                self.org.topic_members = value["members"].as_array().into_iter().flatten()
+                    .filter_map(|row| row["member"].as_str().or_else(|| row["id"].as_str()))
+                    .map(str::to_owned).collect();
+                self.needs_redraw = true;
+            }
+        }
+        if let Some(r) = self.org.detail_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.org.detail_rx = None;
+            if let Ok((member, value)) = r {
+                self.org.member_details.insert(member, value);
+                self.needs_redraw = true;
+            }
+        }
         if let Some(r) = self.org.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.org.rx = None;
             self.needs_redraw = true;
@@ -530,27 +582,46 @@ impl App {
         }
         self.member_section_migration_tick();
         if !self.org_wanted() || self.org.rx.is_some() {
-            return;
+            // A member detail read is independent of the snapshot poll.
+        } else {
+            let every = if self.org_screen_open() { POLL } else { BACKGROUND_POLL };
+            if self.org.retry_at.is_some_and(|t| Instant::now() < t) || self.org.last_poll.is_some_and(|t| t.elapsed() < every) {
+                return;
+            }
+            let mut params = json!({});
+            let full_due = self.org.last_full.is_none_or(|t| t.elapsed() >= FULL_READ);
+            match (&self.org.snapshot, full_due) {
+                (Some(s), false) => params["since_version"] = json!(s.version),
+                _ => self.org.last_full = Some(Instant::now()),
+            }
+            self.org.last_poll = Some(Instant::now());
+            self.org.retry_at = None;
+            let targets = self.owner_rpc_targets();
+            if targets.is_empty() {
+                self.org.retry_at = Some(Instant::now() + ERROR_RETRY);
+            } else {
+                self.org.rx = Some(spawn_owner_org_snapshot(targets, params));
+            }
         }
-        let every = if self.org_screen_open() { POLL } else { BACKGROUND_POLL };
-        if self.org.retry_at.is_some_and(|t| Instant::now() < t) || self.org.last_poll.is_some_and(|t| t.elapsed() < every) {
-            return;
+        if self.org.detail_rx.is_none() && self.orgchart.visible {
+            let model = self.org_model(false);
+            let focus = self.orgchart_focus(&model);
+            let member = model.nodes.get(focus).and_then(|n| n.card.as_ref()).and_then(|c| c.member_id.clone());
+            if let Some(member) = member.filter(|id| !self.org.member_details.contains_key(id)) {
+                let targets = self.owner_rpc_targets();
+                if !targets.is_empty() {
+                    self.org.detail_rx = Some(spawn_owner_member_detail(targets, member));
+                }
+            }
         }
-        let mut params = json!({});
-        let full_due = self.org.last_full.is_none_or(|t| t.elapsed() >= FULL_READ);
-        match (&self.org.snapshot, full_due) {
-            (Some(s), false) => params["since_version"] = json!(s.version),
-            _ => self.org.last_full = Some(Instant::now()),
-        }
-        self.org.last_poll = Some(Instant::now());
-        self.org.retry_at = None;
+    }
+
+    pub(super) fn org_topic_search(&mut self, topic: &str) {
+        self.org.topic_members.clear();
+        self.org.topic_rx = None;
         let targets = self.owner_rpc_targets();
-        if targets.is_empty() {
-            // Tests, or no daemon yet: nothing to ask.
-            self.org.retry_at = Some(Instant::now() + ERROR_RETRY);
-            return;
-        }
-        self.org.rx = Some(spawn_owner_org_snapshot(targets, params));
+        if topic.trim().is_empty() || targets.is_empty() { return; }
+        self.org.topic_rx = Some(spawn_owner_who(targets, topic.trim().to_owned()));
     }
 }
 

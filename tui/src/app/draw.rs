@@ -2039,13 +2039,15 @@ impl App {
             t
         };
         // Leader marks: the lead of each task with subtasks, by level.
-        let marks = tree.as_ref().map_or_else(HashMap::new, |t| self.leader_marks(&t.org));
+        // Leadership marks come from host-qualified org facts only. A task
+        // tree without a live org snapshot has no marks.
+        let marks: HashMap<String, &'static str> = HashMap::new();
         let org_marks = tree.as_ref().map(|t| &t.org_marks);
         let org_rows: HashSet<_> = tree.as_ref().into_iter().flat_map(|t| t.session_members.keys().copied()).collect();
         // Owner-led tasks (pinned, or standing in for a division root): their
         // workspace header carries the level's leader mark with Owner's ♔
         // beside it.
-        let owner_led = if tree.is_some() { self.owner_leads() } else { HashMap::new() };
+        let owner_led: HashMap<String, bool> = HashMap::new();
         let owner_mark = |task_id: &str| -> Option<Vec<Span<'static>>> {
             owner_led.get(task_id)?;
             let level = tree.as_ref().map_or(1, |t| t.org.level(task_id));
@@ -2166,10 +2168,16 @@ impl App {
                                 .find_map(|t| self.task_colors.get(t.as_str()).map(String::as_str))
                         })
                         .and_then(theme::user_color);
+                    let filter_dim = self.sidebar_filter_dim
+                        && self.sidebar_filter.is_some()
+                        && matches!(self.sidebar_view, SidebarView::Task | SidebarView::Team)
+                        && !self.visual_item_matches(vi, self.sidebar_filter.as_deref().unwrap_or(""));
                     let base_style = if is_selected {
                         Style::default()
                             .fg(theme::TEXT)
                             .add_modifier(Modifier::BOLD)
+                    } else if filter_dim {
+                        Style::default().fg(theme::DIM)
                     } else if let Some(c) = ws_accent {
                         Style::default().fg(c)
                     } else {
@@ -2396,10 +2404,16 @@ impl App {
                         .as_deref()
                         .or(ws.color.as_deref())
                         .and_then(theme::user_color);
+                    let filter_dim = self.sidebar_filter_dim
+                        && self.sidebar_filter.is_some()
+                        && matches!(self.sidebar_view, SidebarView::Task | SidebarView::Team)
+                        && !self.visual_item_matches(vi, self.sidebar_filter.as_deref().unwrap_or(""));
                     let base_style = if is_selected {
                         Style::default()
                             .fg(theme::TEXT)
                             .add_modifier(Modifier::BOLD)
+                    } else if filter_dim {
+                        Style::default().fg(theme::DIM)
                     } else if matches!(idle_bucket, Some(IdleAgeBucket::Stale))
                         && !self.session_has_alert(&ts.uid, &ts.host_id)
                         && !owner_blocked

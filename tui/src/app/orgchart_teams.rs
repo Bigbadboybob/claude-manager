@@ -30,6 +30,7 @@
 use super::org_model::{Member, OrgSnapshot, Team};
 use super::orgchart::{ChartModel, ChartNode, ChartSession, NodeKind, OrgCard};
 use super::*;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// The Owner-level box for sessions with no path to a member that some
@@ -388,6 +389,12 @@ impl App {
             }
         }
         let mut m = m.prune();
+        for node in &mut m.nodes {
+            if let Some(card) = node.card.as_mut() {
+                card.topic_match = card.member_id.as_deref().is_some_and(|id| self.org.topic_members.contains(id))
+                    || card.team_id.as_deref().and_then(|id| snap.team(id)).and_then(|team| team.lead_member_id.as_deref()).is_some_and(|id| self.org.topic_members.contains(id));
+            }
+        }
         // Teams and members with reports stack their leaf reports, as do
         // other boxes (Owner, Unassigned) with a wide fan-out of leaves.
         for i in 0..m.nodes.len() {
@@ -788,10 +795,42 @@ impl App {
         if x.vacant() {
             lines.push(Line::from(vec![label("vacant"), text(self.vacant_line(snap, x))]));
         }
-        if let Some(md) = x.mandate.as_deref().filter(|s| !s.is_empty()) {
-            lines.push(Line::from(vec![label("mandate"), text(md.to_owned())]));
+        let detail = self.org.member_details.get(&x.id);
+        let detail_string = |key: &str| detail.and_then(|v| v.get(key)).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let mandate = detail_string("mandate").or(x.mandate.as_deref()).filter(|s| !s.is_empty());
+        if let Some(md) = mandate {
+            let stale = detail.and_then(|v| v.get("mandate_stale")).and_then(Value::as_bool).unwrap_or(x.mandate_stale);
+            let suffix = if stale { " (stale)" } else { "" };
+            lines.push(Line::from(vec![label("mandate"), text(format!("{md}{suffix}"))]));
         }
-        lines.push(Line::from(vec![label("focus"), text(x.focus_text().unwrap_or("—").to_owned())]));
+        let focus = detail_string("focus")
+            .or_else(|| detail_string("focus_pinned"))
+            .or_else(|| detail_string("focus_note"))
+            .or_else(|| x.focus_text())
+            .unwrap_or("—");
+        lines.push(Line::from(vec![label("focus"), text(focus.to_owned())]));
+        let fact_text = |v: &Value| {
+            v.get("title").and_then(Value::as_str)
+                .or_else(|| v.get("name").and_then(Value::as_str))
+                .or_else(|| v.get("text").and_then(Value::as_str))
+                .or_else(|| v.as_str())
+                .unwrap_or("evidence")
+                .to_owned()
+        };
+        // The compact snapshot keeps old-daemon compatibility. When F6 has
+        // fetched the Owner-visible org.member detail, prefer its four facts
+        // while preserving snapshot fields that older APIs already provide.
+        for (label_name, key, fallback) in [
+            ("worked on", "worked_on", &x.worked_on),
+            ("reviewed", "reviewed", &x.reviewed),
+            ("owns now", "owns_now", &x.owns_now),
+            ("may decide", "may_decide", &x.may_decide),
+        ] {
+            let values = detail.and_then(|v| v.get(key)).and_then(Value::as_array).filter(|v| !v.is_empty()).unwrap_or(fallback);
+            if !values.is_empty() {
+                lines.push(Line::from(vec![label(label_name), text(values.iter().map(fact_text).collect::<Vec<_>>().join("; "))]));
+            }
+        }
         let uids: Vec<&str> = node.sessions.iter().map(|s| s.uid.as_str()).chain(card.folded.iter().filter_map(|&(wi, si)| self.workspaces.get(wi)?.sessions.get(si).map(|t| t.uid.as_str()))).collect();
         let held = self.orgchart.boards.held_by_member(&x.id, &uids);
         lines.push(Line::styled(format!("Current items ({})", held.len()), Style::default().fg(theme::HEADER)));
@@ -1138,14 +1177,32 @@ mod tests {
         app.cursor = Cursor::Session(1, 0); // orgchart
         app.handle_event(&key(KeyCode::F(6)));
         app.orgchart.boards.items.insert("swarm".into(), vec![json!({"n": 15, "status": "active", "title": "Org model TUI", "holders": [{"session_uid": "ts-20-0"}]})]);
+        app.org.member_details.insert("m2".into(), json!({
+            "worked_on": [{"title": "workspace filter"}],
+            "reviewed": [{"title": "F6 pane"}],
+            "owns_now": [{"title": "org model TUI"}],
+            "may_decide": [{"title": "release"}],
+            "mandate": "orgchart mandate",
+            "mandate_stale": true,
+            "focus": "workspace filter"
+        }));
         let m = app.org_model(false);
         let text: Vec<String> = app.orgchart_info_lines(&m, app.orgchart_focus(&m), 70).iter().map(|l| l.to_string()).collect();
         let joined = text.join("\n");
-        for want in ["orgchart \u{00b7} orgchart title", "team     Swarm", "manager  ep", "guest in Items", "mandate  orgchart mandate", "focus    org model TUI", "Current items (1)", "swarm #15", "engine"] {
+        for want in ["orgchart \u{00b7} orgchart title", "team     Swarm", "manager  ep", "guest in Items", "mandate  orgchart mandate (stale)", "focus    workspace filter", "worked on", "workspace filter", "reviewed", "F6 pane", "owns now", "org model TUI", "may decide", "release", "Current items (1)", "swarm #15", "engine"] {
             assert!(joined.contains(want), "missing {want:?}:\n{joined}");
         }
         // The session's own items aren't listed a second time.
         assert!(!joined.contains("Board items"), "{joined}");
+    }
+
+    #[test]
+    fn who_results_highlight_matching_member_cards() {
+        let mut app = team_app();
+        app.org.topic_members.insert("m2".into());
+        let chart = app.org_model(false);
+        assert!(node(&chart, "member:m2").card.as_ref().is_some_and(|card| card.topic_match));
+        assert!(!node(&chart, "member:m4").card.as_ref().is_some_and(|card| card.topic_match));
     }
 
     #[test]

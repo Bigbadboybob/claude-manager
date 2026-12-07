@@ -598,6 +598,39 @@ pub(crate) mod layout_tests {
         app.workspaces[wi].sessions.push(ts);
     }
 
+    #[test]
+    fn workspace_filter_keeps_rows_and_dims_unrelated_sessions() {
+        let mut app = test_app();
+        app.sidebar_view = SidebarView::Task;
+        app.workspaces = vec![bare_ws("one"), bare_ws("two")];
+        app.tasks = vec![task("t-one", "one", None), task("t-two", "two", None)];
+        add_task_session(&mut app, 0, "t-one");
+        add_task_session(&mut app, 1, "t-two");
+        app.sidebar_filter = Some("t-one".into());
+        app.sidebar_filter_dim = true;
+        let visual = app.visual_items_task();
+        assert!(visual.iter().any(|item| matches!(item, VisualItem::WorkspaceHeader(0))));
+        assert!(visual.iter().any(|item| matches!(item, VisualItem::WorkspaceHeader(1))));
+        assert!(app.visual_item_matches(&VisualItem::Session(0, 0), "t-one"));
+        assert!(!app.visual_item_matches(&VisualItem::Session(1, 0), "t-one"));
+
+        app.sidebar_view = SidebarView::Status;
+        app.sidebar_filter_dim = false;
+        assert!(!app.visual_items().iter().any(|item| matches!(item, VisualItem::Session(1, 0))), "Status keeps hide-only filtering");
+    }
+
+    #[test]
+    fn escape_clears_an_active_workspace_filter() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.sidebar_view = SidebarView::Task;
+        app.sidebar_filter = Some("item".into());
+        app.sidebar_filter_dim = true;
+        assert!(app.handle_event(&Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
+        assert!(app.sidebar_filter.is_none());
+        assert!(!app.sidebar_filter_dim);
+    }
+
     pub(crate) fn sidebar_buffer(app: &mut App, height: u16) -> ratatui::buffer::Buffer {
         use ratatui::{backend::TestBackend, Terminal};
         app.keybinding_helper_visible = false;
