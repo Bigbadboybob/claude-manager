@@ -11509,7 +11509,9 @@ fn start_agent_with_context(
     // deterministic child. Bash keeps its real shell lifecycle.
     #[cfg(test)]
     let (final_program, final_argv_tail) = if matches!(p.type_.as_str(), "claude-code" | "codex") {
-        SPAWN_PROGRAM_OVERRIDE.with(|c| c.borrow().clone()).unwrap_or((final_program, final_argv_tail))
+        SPAWN_PROGRAM_OVERRIDE.with(|c| c.borrow().clone())
+            .map(|ov| fake_spawn_with_settings(ov, &p.type_, resolved_model.as_ref().map(|v| v.0.as_str()), resolved_effort.as_ref().map(|v| v.0.as_str())))
+            .unwrap_or((final_program, final_argv_tail))
     } else {
         (final_program, final_argv_tail)
     };
@@ -14041,6 +14043,7 @@ fn continuous_fresh_spawn(state_arc: &Arc<Mutex<DaemonState>>, full: &Value) -> 
     #[cfg(test)]
     let test_full=SPAWN_PROGRAM_OVERRIDE.with(|program|program.borrow().clone()).map(|(program,args)| {
         let mut params=full.clone();
+        let (program, args) = fake_spawn_with_settings((program, args), full["session_type"].as_str().unwrap_or(""), full["model"].as_str(), full["effort"].as_str());
         params["argv"]=json!(std::iter::once(program).chain(args).collect::<Vec<_>>());
         params
     });
@@ -18558,6 +18561,24 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Run a test substitute while retaining the resolved flags for the same
+/// production spawn gate. The shell executes only the quoted substitute;
+/// its trailing positional words expose the settings without passing them on.
+#[cfg(test)]
+fn fake_spawn_with_settings(
+    (program, args): (String, Vec<String>), engine: &str,
+    model: Option<&str>, effort: Option<&str>,
+) -> (String, Vec<String>) {
+    if !crate::models::takes_model(engine) { return (program, args); }
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let command = std::iter::once(program.as_str()).chain(args.iter().map(String::as_str))
+        .map(quote).collect::<Vec<_>>().join(" ");
+    let mut tail = vec!["-c".into(), format!("exec {command}"), "--".into()];
+    if let Some(model) = model { tail.extend(crate::models::model_args(engine, model)); }
+    if let Some(effort) = effort { tail.extend(crate::models::effort_args(engine, effort)); }
+    ("/bin/sh".into(), tail)
+}
+
 #[cfg(test)]
 pub(crate) fn set_spawn_program_override_for_test(prog: Option<(String, Vec<String>)>) {
     SPAWN_PROGRAM_OVERRIDE.with(|c| *c.borrow_mut() = prog);
@@ -18587,7 +18608,7 @@ fn resolve_workflow_spawn_program(
             ))
         });
         if let Some(ov) = SPAWN_PROGRAM_OVERRIDE.with(|c| c.borrow().clone()) {
-            return Ok(ov);
+            return Ok(fake_spawn_with_settings(ov, session_type, model, effort));
         }
     }
     // Workflow roles discard the H1 `--session-id` pin (third element):
