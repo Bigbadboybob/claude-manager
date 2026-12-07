@@ -69,8 +69,12 @@ fn start_with(
                         if restored {
                             crate::maintenance::messaging_ready(&state);
                             super::sync::start(&state);
-                            let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
+                            let (handle, health) = {
+                                let state = state.lock().unwrap_or_else(|p| p.into_inner());
+                                (state.messaging.clone(), state.messaging_health.clone())
+                            };
                             Store::start_checkpoint_sweep(&handle);
+                            Store::start_projection_sweep(&handle, health);
                             super::delivery::signal(&state);
                             break;
                         }
