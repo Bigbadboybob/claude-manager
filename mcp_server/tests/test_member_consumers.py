@@ -66,6 +66,9 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
                 await conn.execute("INSERT INTO org_session_facts(pid,daemon_id,session_uid,member_id,acting_as,assignment_authoritative) VALUES($1,'d1',$2,$3,'main',true)",
                                    actor(uid)['pid'], uid, f'mem_{uid}')
                 await conn.execute("INSERT INTO session_states(pid,daemon_id,session_uid,engine,state,name) VALUES($1,'d1',$2,'codex','working',$2)", actor(uid)['pid'], uid)
+        clock = mock.patch.object(items_db, 'utcnow', return_value=items_db.utcnow())
+        clock.start()
+        self.addCleanup(clock.stop)
 
     async def asyncTearDown(self):
         await self.http.aclose()
