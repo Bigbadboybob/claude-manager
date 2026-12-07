@@ -181,7 +181,7 @@ impl Store {
             if let Some(rules) = record["channel_follows"].get("rules") {
                 let mut rules: BTreeMap<String,preferences::Follow> = serde_json::from_value(rules.clone())?;
                 for (key, rule) in rules.iter_mut() {
-                    if rule.scope.channel.is_none() { continue; }
+                    if !self.public_follow(rule) { continue; }
                     rule.since = self.position;
                     rule.wake_since = Some(self.position);
                     rule.hub_since = fence;
@@ -207,11 +207,52 @@ impl Store {
             let mut resources = json!({"monitors":monitors});
             let binding = format!("{}:{}",strv(record,"id"),record["occupancy_id"]);
             if personal.member_follow_binding.as_deref()==Some(&binding) {
-                let rules: BTreeMap<_,_> = personal.preferences.rules.iter().filter(|(_,r)|r.scope.channel.is_some()).collect();
+                let rules: BTreeMap<_,_> = personal.preferences.rules.iter().filter(|(_,r)|self.public_follow(r)).collect();
                 resources["channel_follows"] = json!({"source_pid":actor,"source_occupancy_id":record["occupancy_id"],"rules":rules});
             }
+            if personal.member_private_follow_binding.as_deref()==Some(&binding) {
+                let rules: BTreeMap<_,_> = personal.preferences.rules.iter().filter(|(_,r)|
+                    r.scope.thread.is_none() && r.scope.conversation.is_none() && (r.scope.peer.is_some() || r.scope.dms)).collect();
+                resources["dm_follows"] = json!({"source_pid":actor,"source_occupancy_id":record["occupancy_id"],"rules":rules});
+            }
+            let tied: Vec<_> = personal.preferences.rules.iter().filter(|(_,r)|!self.public_follow(r)
+                && (r.scope.thread.is_some() || r.scope.conversation.is_some())).map(|(id,r)|
+                    json!({"id":id,"scope":r.scope,"state":"tied to outgoing session"})).collect();
+            resources["private_follows"] = json!(tied);
             json!({"pid":actor,"member_id":record["id"],"occupancy_id":record["occupancy_id"],"resources":resources})
         }).collect())
+    }
+
+    fn public_follow(&self, rule: &preferences::Follow) -> bool {
+        rule.scope.channel.is_some() || rule.scope.conversation.as_ref().is_some_and(|id|self.channels.values().any(|c|c==id))
+    }
+
+    /// Private preferences arrive only in the owning daemon's authenticated
+    /// API reply. They never enter globally replicated route metadata.
+    pub(crate) fn absorb_private_member_preferences(&mut self, records: &Value) -> Result<()> {
+        let local = format!("agent:{}:",self.daemon_id);
+        for record in records.as_array().into_iter().flatten() {
+            let actor = required(record,"pid")?;
+            if !actor.starts_with(&local) || record["occupancy_id"].as_u64().is_none() { continue; }
+            let binding = format!("{}:{}",strv(record,"member_id"),record["occupancy_id"]);
+            let mut state = self.personal_state(&actor);
+            if state.member_private_follow_binding.as_deref()==Some(&binding) { continue; }
+            if let Some(rules) = record["follows"].get("rules") {
+                let mut rules: BTreeMap<String,preferences::Follow> = serde_json::from_value(rules.clone())?;
+                for (key,rule) in rules.iter_mut() {
+                    if rule.scope.thread.is_some() || rule.scope.conversation.is_some()
+                        || rule.scope.peer.as_deref()==Some(&actor) || !(rule.scope.peer.is_some() || rule.scope.dms) { continue; }
+                    rule.since = self.position;
+                    rule.wake_since = Some(self.position);
+                    rule.hub_since = None;
+                    state.preferences.rules.insert(key.clone(),rule.clone());
+                }
+                state.preferences.revision += 1;
+            }
+            state.member_private_follow_binding = Some(binding);
+            self.save_personal(state)?;
+        }
+        Ok(())
     }
 
     pub(super) fn route_records(&self) -> impl Iterator<Item = &Value> {
@@ -402,5 +443,52 @@ mod tests {
         let mut store = Store::open(tmp.path()).unwrap();
         store.apply_member_preferences().unwrap();
         assert_eq!(saved,serde_json::to_value(store.personal_state(&people[2].id)).unwrap());
+    }
+
+    #[test]
+    fn private_audiences_stay_fixed_while_peer_preferences_apply_only_to_future_dms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let people = people(&mut store);
+        let mut first = projection(&people,1,true);
+        first["members"][0]["pid"] = json!(people[1].id);
+        first["members"][0]["occupancy_id"] = json!(1);
+        store.publish_member_routes(&first).unwrap();
+        store.absorb_private_member_preferences(&json!([{"member_id":"mem_ep","pid":people[1].id,"occupancy_id":1,"follows":null}])).unwrap();
+        let group = store.send(&people[1].id,"old","agent",&json!({"dm":[people[0].id,people[3].id],
+            "body":"private group","request_id":"private-group"}),&people).unwrap();
+        let direct = store.send(&people[1].id,"old","agent",&json!({"dm":people[0].id,
+            "body":"private thread root","request_id":"private-root"}),&people).unwrap();
+        let public = send(&mut store,&people,"public-root","public thread root");
+        for (index,scope) in [json!({"conversation":group["event"]["conversation_id"]}),
+            json!({"thread":direct["event_id"]}),json!({"thread":public["event_id"]}),
+            json!({"dm":people[3].id}),json!({"dms":true})].into_iter().enumerate() {
+            let revision = store.personal_state(&people[1].id).preferences.revision;
+            store.follow(&people[1].id,&json!({"action":"set","scope":scope,"inbox":true,"wake":false,
+                "expected_revision":revision,"request_id":format!("scope-{index}")}),&people).unwrap();
+        }
+        let facts = store.continuity_resource_facts().unwrap();
+        let resources = &facts[0]["resources"];
+        assert_eq!(resources["private_follows"].as_array().unwrap().len(),2);
+        assert_eq!(resources["dm_follows"]["rules"].as_object().unwrap().len(),2);
+        assert_eq!(resources["channel_follows"]["rules"].as_object().unwrap().len(),1);
+        let mut next = projection(&people,2,true);
+        next["members"][0]["channel_follows"] = resources["channel_follows"].clone();
+        store.publish_member_routes(&next).unwrap();
+        let shared = serde_json::to_string(&store.events.last().unwrap().event).unwrap();
+        assert!(!shared.contains(group["event"]["conversation_id"].as_str().unwrap()));
+        assert!(!shared.contains(direct["event_id"].as_str().unwrap()));
+        store.absorb_private_member_preferences(&json!([{"member_id":"mem_ep","pid":people[2].id,
+            "occupancy_id":2,"follows":resources["dm_follows"]}])).unwrap();
+        store.apply_member_preferences().unwrap();
+        let inherited = store.personal_state(&people[2].id);
+        assert_eq!(inherited.preferences.rules.len(),3);
+        assert!(inherited.preferences.rules.values().any(|r|r.scope.peer.as_deref()==Some(&people[3].id)));
+        assert!(inherited.preferences.rules.values().any(|r|r.scope.dms));
+        assert_eq!(store.send(&people[2].id,"new","agent",&json!({"conversation":group["event"]["conversation_id"],
+            "body":"must not enter old group","request_id":"no-history"}),&people).unwrap_err().code,"not_found");
+        let future = store.send(&people[3].id,"other","agent",&json!({"dm":people[2].id,
+            "body":"future DM","request_id":"future-dm"}),&people).unwrap();
+        assert!(!store.wake_intents().get("new").into_iter().flatten().any(|w|w.event_id==future["event_id"].as_str().unwrap()));
     }
 }

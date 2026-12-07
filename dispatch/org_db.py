@@ -2598,6 +2598,7 @@ async def heartbeat_extras(pool, daemon_id: str, sessions: list, *, capabilities
         from dispatch import member_handover
         async with pool.acquire() as conn:
             summaries = await member_handover.pending_summaries(conn, daemon_id)
+            result['member_private_preferences'] = await member_continuity.private_preferences(conn, daemon_id)
         for uid, summary in summaries.items():
             if uid in result['members']:
                 result['members'][uid]['handover'] = summary

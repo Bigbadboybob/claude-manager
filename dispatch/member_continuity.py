@@ -101,3 +101,15 @@ async def ingest_facts_locked(conn, daemon_id, facts):
             VALUES($1,$2,$3,$4,$5) ON CONFLICT(pid,occupancy_id) DO UPDATE SET
                 resources=member_continuity_facts.resources||EXCLUDED.resources,reported_at=now()""",
             pid, daemon_id, incarnation['session_uid'], incarnation['id'], resources)
+
+
+async def private_preferences(conn, daemon_id):
+    """Only the successor's host receives peer/incoming-DM preference rules."""
+    if not enabled():
+        return []
+    rows = await conn.fetch("""SELECT i.member_id,i.pid,i.id AS occupancy_id,
+        (SELECT f.resources->'dm_follows' FROM member_continuity_facts f
+            JOIN incarnations h ON h.id=f.occupancy_id AND h.member_id=i.member_id AND h.role='main'
+            WHERE f.resources ? 'dm_follows' ORDER BY h.occupancy_generation DESC,f.reported_at DESC LIMIT 1) AS follows
+        FROM incarnations i WHERE i.daemon_id=$1 AND i.role='main' AND i.ended_at IS NULL ORDER BY i.id""", daemon_id)
+    return [dict(row) for row in rows]

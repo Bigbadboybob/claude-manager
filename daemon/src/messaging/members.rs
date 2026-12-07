@@ -81,14 +81,22 @@ fn dirty_state(path: &Path) -> &'static str {
 }
 
 pub(crate) fn absorb_api_reply(state: &Arc<Mutex<DaemonState>>, reply: &Value) {
-    let Some(projection) = reply["org"].get("member_continuity") else { return; };
+    if reply["org"].get("member_continuity").is_none()
+        && reply["org"].get("member_private_preferences").is_none() { return; }
     let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
     // No API call, state lock or per-UID lock is held while entering Store.
     let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(store) = slot.as_mut().filter(|s| s.is_coordinator()) else { return; };
+    let Some(store) = slot.as_mut() else { return; };
     let mut authority = super::task_authority::View::new(store);
-    if let Err(error) = authority.publish_member_routes(projection) {
-        eprintln!("cm messaging: API member routes: {error}");
+    if let Some(private) = reply["org"].get("member_private_preferences") {
+        if let Err(error) = authority.absorb_private_member_preferences(private) {
+            eprintln!("cm messaging: private member preferences: {error}");
+        }
+    }
+    if let Some(projection) = reply["org"].get("member_continuity").filter(|_|authority.is_coordinator()) {
+        if let Err(error) = authority.publish_member_routes(projection) {
+            eprintln!("cm messaging: API member routes: {error}");
+        }
     }
 }
 
@@ -105,5 +113,14 @@ mod tests {
         assert_eq!(dirty_state(temp.path()),"dirty");
         assert_eq!(std::fs::read_to_string(temp.path().join("uncommitted")).unwrap(),"keep me");
         assert_eq!(dirty_state(&temp.path().join("missing")),"not tracked");
+    }
+
+    #[test]
+    fn off_api_reply_does_not_acquire_the_messaging_slot() {
+        let state = Arc::new(Mutex::new(DaemonState::default()));
+        let handle = state.lock().unwrap().messaging.clone();
+        let _held = handle.lock().unwrap();
+        absorb_api_reply(&state,&json!({"org":{"members":{}}}));
+        assert!(state.try_lock().is_ok());
     }
 }
