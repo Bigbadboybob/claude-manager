@@ -239,7 +239,6 @@ async def reconcile_member_locked(conn, member_id: str) -> dict:
     pid = main['pid'] if main else f'member:{member_id}'
     daemon = main['daemon_id'] if main else None
     uid = main['session_uid'] if main else None
-    name = main['name'] if main else await conn.fetchval('SELECT handle FROM members WHERE id=$1', member_id)
     boards = await conn.fetch("""SELECT b.* FROM boards b WHERE
         EXISTS (SELECT 1 FROM item_holders h JOIN items i ON i.id=h.item_id
                  WHERE i.board_id=b.id AND h.main_member_id=$1 AND h.pid<>$2 AND i.closed_at IS NULL)
@@ -254,12 +253,26 @@ async def reconcile_member_locked(conn, member_id: str) -> dict:
     for raw_board in boards:
         board = dict(raw_board)
         bid = board['id']
-        holds = await conn.fetch("""SELECT h.*,i.number FROM item_holders h
-            JOIN items i ON i.id=h.item_id WHERE i.board_id=$1 AND h.main_member_id=$2
-              AND h.pid<>$3 AND i.closed_at IS NULL AND i.archived_at IS NULL
-              AND i.link_archived_at IS NULL ORDER BY i.id,h.pid FOR UPDATE OF h""", bid, member_id, pid)
+        # A PID may have been reused by another member while consumers were
+        # off. Resolve every bound key on this board together: deleting only
+        # one member's source first can overwrite another member's old key.
+        # Task lock keeps all main identities stable without taking member
+        # locks out of order; acknowledgements never mutate these tables.
+        holds = await conn.fetch("""SELECT h.*,i.number,
+            coalesce(c.pid,'member:'||h.main_member_id) AS current_pid,
+            coalesce(c.daemon_id,h.daemon_id) AS current_daemon,
+            coalesce(c.session_uid,h.session_uid) AS current_uid,
+            coalesce(s.name,m.handle) AS current_name
+            FROM item_holders h JOIN items i ON i.id=h.item_id
+            LEFT JOIN incarnations c ON c.member_id=h.main_member_id AND c.role='main' AND c.ended_at IS NULL
+            LEFT JOIN session_states s ON s.pid=c.pid LEFT JOIN members m ON m.id=h.main_member_id
+            WHERE i.board_id=$1 AND h.main_member_id IS NOT NULL
+              AND h.pid<>coalesce(c.pid,'member:'||h.main_member_id)
+              AND i.closed_at IS NULL AND i.archived_at IS NULL
+              AND i.link_archived_at IS NULL ORDER BY i.id,h.pid FOR UPDATE OF h""", bid)
         for h in holds:
             await conn.execute('DELETE FROM item_holders WHERE item_id=$1 AND pid=$2', h['item_id'], h['pid'])
+        for h in holds:
             await conn.execute("""INSERT INTO item_holders(item_id,pid,session_uid,daemon_id,name,
                 added_at,role,member_id,via_member_id,attribution,main_member_id)
                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$8)
@@ -267,38 +280,52 @@ async def reconcile_member_locked(conn, member_id: str) -> dict:
                     role=CASE WHEN EXCLUDED.role='owner' THEN 'owner' ELSE coalesce(item_holders.role,EXCLUDED.role) END,
                     main_member_id=EXCLUDED.main_member_id,member_id=EXCLUDED.member_id,
                     added_at=least(item_holders.added_at,EXCLUDED.added_at)""",
-                h['item_id'], pid, uid if main else h['session_uid'], daemon if main else h['daemon_id'], name, h['added_at'], h['role'], member_id,
+                h['item_id'], h['current_pid'], h['current_uid'], h['current_daemon'], h['current_name'], h['added_at'], h['role'], h['main_member_id'],
                 h['via_member_id'], h['attribution'])
             await conn.execute("""INSERT INTO item_events(board_id,item_id,item_number,actor_pid,type,prev,new,reason)
                 VALUES($1,$2,$3,'owner','holder_rebound',$4,$5,'member main changed')""", bid, h['item_id'], h['number'],
-                {'pid': h['pid'], 'member_id': member_id}, {'pid': pid, 'member_id': member_id, 'role': h['role']})
-            handed.append({'board': board['slug'], 'n': h['number'], 'role': h['role'], 'to': pid})
+                {'pid': h['pid'], 'member_id': h['main_member_id']},
+                {'pid': h['current_pid'], 'member_id': h['main_member_id'], 'role': h['role']})
+            if h['main_member_id'] == member_id:
+                handed.append({'board': board['slug'], 'n': h['number'], 'role': h['role'], 'to': h['current_pid']})
         bindings = {field: dict(values) for field, values in board['consumer_bindings'].items()}
+        bound_members = sorted({m for field in BOARD_FIELDS for m in bindings.get(field, {}).values()})
+        targets = {m: f'member:{m}' for m in bound_members}
+        for current in await conn.fetch("""SELECT member_id,pid FROM incarnations
+            WHERE member_id=ANY($1::text[]) AND role='main' AND ended_at IS NULL""", bound_members):
+            targets[current['member_id']] = current['pid']
         changed = {}
         for field in BOARD_FIELDS:
             bound = bindings.get(field, {})
-            prior = {p for p, m in bound.items() if m == member_id}
-            if not prior or prior == {pid}:
+            resolved = {targets[m]: m for m in bound.values()}
+            if not bound or resolved == bound:
                 continue
             if field in ('gate_editors', 'waiver_grantors'):
-                changed[field] = sorted(({*board[field]} - prior) | {pid})
+                changed[field] = sorted(({*board[field]} - set(bound)) | set(resolved))
             else:
-                changed[field] = pid
-            bindings[field] = {**{p: m for p, m in bound.items() if m != member_id}, pid: member_id}
+                changed[field] = next(iter(resolved))
+            bindings[field] = resolved
         if changed:
             cols = ', '.join(f'{key}=${i+3}' for i, key in enumerate(changed))
             await conn.execute(f'UPDATE boards SET consumer_bindings=$2,{cols},updated_at=now() WHERE id=$1',
                                bid, bindings, *changed.values())
             await conn.execute("""INSERT INTO item_events(board_id,actor_pid,type,new,reason)
                 VALUES($1,'owner','authority_rebound',$2,'member main changed')""", bid, changed)
-        joins = await conn.fetch('SELECT * FROM board_members WHERE board_id=$1 AND main_member_id=$2 AND pid<>$3',
-                                 bid, member_id, pid)
+        joins = await conn.fetch("""SELECT j.*,coalesce(c.pid,'member:'||j.main_member_id) AS current_pid,
+            c.daemon_id AS current_daemon,c.session_uid AS current_uid,coalesce(s.name,m.handle) AS current_name
+            FROM board_members j LEFT JOIN incarnations c ON c.member_id=j.main_member_id
+                AND c.role='main' AND c.ended_at IS NULL
+            LEFT JOIN session_states s ON s.pid=c.pid LEFT JOIN members m ON m.id=j.main_member_id
+            WHERE j.board_id=$1 AND j.main_member_id IS NOT NULL
+              AND j.pid<>coalesce(c.pid,'member:'||j.main_member_id) ORDER BY j.pid""", bid)
         for join in joins:
             await conn.execute('DELETE FROM board_members WHERE board_id=$1 AND pid=$2', bid, join['pid'])
+        for join in joins:
             await conn.execute("""INSERT INTO board_members(board_id,pid,name,session_uid,daemon_id,group_id,
                 added_by,reason,added_at,main_member_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-                ON CONFLICT(board_id,pid) DO NOTHING""", bid, pid, name, uid, daemon,
-                join['group_id'], join['added_by'], join['reason'], join['added_at'], member_id)
+                ON CONFLICT(board_id,pid) DO UPDATE SET main_member_id=EXCLUDED.main_member_id""",
+                bid, join['current_pid'], join['current_name'], join['current_uid'], join['current_daemon'],
+                join['group_id'], join['added_by'], join['reason'], join['added_at'], join['main_member_id'])
     # Launch scope follows an existing grant, never the act of becoming an
     # owner. Merge an already-present destination grant without broadening it.
     await conn.execute("""UPDATE launch_grants g SET revoked_at=now(),reason='member replacement merged existing grant'

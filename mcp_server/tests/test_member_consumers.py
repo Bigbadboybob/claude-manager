@@ -704,6 +704,10 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
                 board = await items_db._board_by_ref(conn, 'work')
                 await board_members.add(conn, board, actor()['pid'], added_by='owner')
                 await board_members.add(conn, board, actor('mgr')['pid'], added_by='owner')
+            allowed = [actor()['pid'], actor('mgr')['pid']]
+            patch = await self.http.patch('/boards/work', json={'actor': OWNER,
+                'gate_editors': allowed, 'waiver_grantors': allowed})
+            self.assertEqual(patch.status_code, 200, patch.text)
             await self.session('free', 'd2')
             await self.claim('free', 'd2', 'subject')
             await self.claim('subject', 'd1', 'mgr')
@@ -715,3 +719,6 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
             joins = await conn.fetch('SELECT pid,main_member_id FROM board_members WHERE board_id=$1', self.bid)
             self.assertEqual({(j['pid'], j['main_member_id']) for j in joins}, {
                 (actor('free', 'd2')['pid'], 'mem_subject'), (actor()['pid'], 'mem_mgr')})
+        settings = (await self.http.get('/boards/work')).json()['board']['settings']
+        for field in ('gate_editors', 'waiver_grantors'):
+            self.assertEqual(set(settings[field]), {actor('free', 'd2')['pid'], actor()['pid']})
