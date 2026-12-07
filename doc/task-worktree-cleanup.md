@@ -219,8 +219,8 @@ fresh cleanup preview. Cleanup shares the scheduled reaper's host lock and
 rechecks the receipt after acquiring it. An apply submitted while preview is
 finishing can be retried. If startup exceeds ten seconds, the launcher reports
 that the worker is starting and returns; the worker still holds the inherited
-lock. The worker records an error and exits if its bootstrap and handshake
-take longer than sixty seconds.
+lock. If its bootstrap and handshake take longer than sixty seconds, the
+worker exits; the next status check or bootstrap records `worker lost`.
 
 **Upgrade order:** deploy the host helper/daemon first, then upgrade the laptop
 TUI. An old TUI's unversioned host apply is refused, but the old TUI can still

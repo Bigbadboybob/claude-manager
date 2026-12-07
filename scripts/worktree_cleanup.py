@@ -789,16 +789,16 @@ def worker(ident: str, token: str | None = None, inherited_fd: int | None = None
                 def startup_watchdog() -> None:
                     if ready.wait(WORKER_STARTUP_TIMEOUT):
                         return
-                    with startup_gate:
+                    if startup_gate.acquire(blocking=False):
                         if ready.is_set():
+                            startup_gate.release()
                             return
-                        try:
-                            mark_job_error(ident, RuntimeError('startup timeout'), token)
-                        except Exception as exc:
-                            print(f'cannot record cleanup startup timeout {ident}: {exc}', file=sys.stderr, flush=True)
-                        # This is the owner exiting itself; it does not signal
-                        # a process or touch any session. Its flock is released.
-                        os._exit(1)
+                    elif ready.is_set():
+                        return
+                    # Do not wait on the startup gate or perform receipt I/O:
+                    # either can be stalled. Exiting this worker releases its
+                    # flock; status/bootstrap then records the orphan safely.
+                    os._exit(1)
                 threading.Thread(target=startup_watchdog, name='cleanup-startup-watchdog', daemon=True).start()
             try:
                 with startup_gate:
@@ -837,8 +837,8 @@ def worker(ident: str, token: str | None = None, inherited_fd: int | None = None
                 return True
             except BaseException as exc:
                 with startup_gate:
-                    ready.set()
                     mark_job_error(ident, exc, token)
+                    ready.set()
                 traceback.print_exc()
                 if not isinstance(exc, Exception):
                     raise

@@ -188,11 +188,67 @@ class CleanupOwnershipTests(unittest.TestCase):
             self.assertIsNone(competing, 'worker retains inherited lock after launcher returns')
         self.assertEqual(cleanup.read_job(self.ident), receipt)
         self.wait_children()
-        result = cleanup.read_job(self.ident)
+        result = cleanup.request({'action': 'status', 'id': self.ident})
         self.assertEqual(result['phase'], 'error')
-        self.assertIn('startup timeout', result['message'])
+        self.assertIn('worker lost', result['message'])
         with cleanup.worker_lock(self.ident) as available:
             self.assertIsNotNone(available, 'worker exit releases the lock')
+
+    def test_round8_watchdog_exits_when_receipt_section_is_stalled(self):
+        entered = self.root / 'receipt-stalled'
+        helper = self.root / 'stalled-receipt.py'
+        source = Path(cleanup.__file__).read_text().replace('WORKER_STARTUP_TIMEOUT = 60.0', 'WORKER_STARTUP_TIMEOUT = 0.3')
+        needle = '                with startup_gate:\n                    job = read_job(ident)\n'
+        self.assertIn(needle, source)
+        source = source.replace(needle, '                with startup_gate:\n                    Path(' + repr(str(entered)) + ').touch()\n                    time.sleep(1)\n                    job = read_job(ident)\n', 1)
+        helper.write_text(source)
+        cleanup.write_job(self.job('scanning'))
+        self.assertEqual(self.spawn(helper, timeout=.1), 'starting')
+        self.wait_for(entered)
+        time.sleep(.45)
+        try:
+            self.assertIsNotNone(self.children[0].poll(), 'watchdog must not wait on the stalled receipt gate')
+        finally:
+            self.wait_children()
+        result = cleanup.request({'action': 'status', 'id': self.ident})
+        self.assertEqual(result['phase'], 'error')
+        self.assertIn('worker lost', result['message'])
+
+    def test_round8_watchdog_does_not_interrupt_scan_after_handshake(self):
+        entered = self.root / 'slow-preview'
+        helper = self.root / 'slow-preview.py'
+        source = Path(cleanup.__file__).read_text().replace('WORKER_STARTUP_TIMEOUT = 60.0', 'WORKER_STARTUP_TIMEOUT = 0.2')
+        source = source.replace("if __name__ == '__main__':", "def slow_preview(job):\n    Path(" + repr(str(entered)) + ").touch()\n    time.sleep(.5)\n    job['phase']='preview'; write_job(job)\npreview=slow_preview\n\nif __name__ == '__main__':")
+        helper.write_text(source)
+        cleanup.write_job(self.job('scanning'))
+        self.spawn(helper)
+        self.wait_for(entered)
+        self.wait_children()
+        self.assertEqual(self.children[0].returncode, 0)
+        self.assertEqual(cleanup.read_job(self.ident)['phase'], 'preview')
+
+    def test_round8_watchdog_exits_if_startup_error_receipt_stalls(self):
+        entered = self.root / 'error-receipt-stalled'
+        helper = self.root / 'stalled-error-receipt.py'
+        source = Path(cleanup.__file__).read_text().replace('WORKER_STARTUP_TIMEOUT = 60.0', 'WORKER_STARTUP_TIMEOUT = 0.3')
+        override = ("def failing_import():\n    raise RuntimeError('bootstrap failed')\n"
+                    "load_project_modules=failing_import\n"
+                    "_original_mark_job_error=mark_job_error\n"
+                    "def slow_mark(*args, **kwargs):\n    Path(" + repr(str(entered)) + ").touch()\n"
+                    "    time.sleep(1)\n    return _original_mark_job_error(*args, **kwargs)\n"
+                    "mark_job_error=slow_mark\n\nif __name__ == '__main__':")
+        helper.write_text(source.replace("if __name__ == '__main__':", override))
+        cleanup.write_job(self.job('scanning'))
+        self.assertEqual(self.spawn(helper, timeout=.1), 'starting')
+        self.wait_for(entered)
+        time.sleep(.45)
+        try:
+            self.assertIsNotNone(self.children[0].poll(), 'watchdog must also cover a stalled error receipt')
+        finally:
+            self.wait_children()
+        result = cleanup.request({'action': 'status', 'id': self.ident})
+        self.assertEqual(result['phase'], 'error')
+        self.assertIn('worker lost', result['message'])
 
     def test_round7_bootstrap_recovers_only_unowned_jobs(self):
         cleanup.write_job(self.job('queued'))
