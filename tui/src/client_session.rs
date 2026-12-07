@@ -3196,7 +3196,12 @@ time.sleep(60)
         let (socket, working_dir, state, stop, handle) = start_test_daemon("ws-spawner");
         let parent = test_uid();
         let child = test_uid();
-        let argv = vec!["/bin/sleep".to_string(), "60".to_string()];
+        // A stand-in executable named for the engine receives the real flags.
+        use std::os::unix::fs::PermissionsExt;
+        let fake = working_dir.join("codex");
+        std::fs::write(&fake, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let argv = vec![fake.to_string_lossy().into_owned(), "-m".into(), "gpt-6.1-terra".into(), "-c".into(), "model_reasoning_effort=\"xhigh\"".into()];
         let mut parent_config = bash_config(&socket, &working_dir, "op", &parent,
             "ws-spawner", "parent", &argv, 80, 24);
         parent_config.session_type = "codex";

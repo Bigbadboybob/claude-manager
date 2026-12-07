@@ -883,7 +883,11 @@ impl App {
             Span::styled(resume_label, resume_style),
             Span::styled(resume_hint, dim),
         ]));
-        lines.push(self.form_model.line(" Model: ", active_field == 3));
+        if resume_from.is_some() {
+            lines.push(Line::from(Span::styled(" Model and effort: use resumed session settings", dim)));
+        } else {
+            lines.push(self.form_model.line(" Model: ", active_field == 3));
+        }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Tab field \u{00b7} j/k type \u{00b7} Enter start \u{00b7} Esc cancel",

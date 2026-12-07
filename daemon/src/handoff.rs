@@ -1482,6 +1482,26 @@ mod tests {
         assert_eq!((e2.model.as_deref(), e2.effort.as_deref()), (Some("claude-opus-5-5"), Some("high")));
     }
 
+    #[test]
+    fn handoff_composes_explicit_settings_for_the_destination_engine() {
+        let _lock = crate::test_support::env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path().to_str().unwrap());
+        let state = Arc::new(Mutex::new(crate::state::DaemonState::new()));
+        let mut entry: crate::manifest::ManifestEntry = serde_json::from_value(json!({
+            "uid": "ts-123-0", "label": "handoff", "session_type": "claude-code",
+            "model": "claude-opus-5-5", "effort": "max"
+        })).unwrap();
+        let plan = plan("claude-code", entry.model.as_deref(), entry.effort.as_deref(),
+            &req(Some("codex"), Some("gpt-6-luna"), Some("low"))).unwrap();
+        entry.session_type = plan.to_engine.clone();
+        set_pick(&mut entry, &plan);
+        let params = crate::control::methods::compose_restore_params(&state, "ws", home.path(), &entry).unwrap();
+        let argv: Vec<String> = params["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert_eq!(crate::models::argv_model("codex", &argv), Some("gpt-6-luna"));
+        assert_eq!(crate::models::argv_effort("codex", &argv).as_deref(), Some("low"));
+    }
+
     /// The queue pass checks boundaries (which read this registry) without
     /// holding it: a regression here deadlocked the daemon on the first
     /// queued handoff.

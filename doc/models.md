@@ -98,7 +98,7 @@ per engine. Sources:
 | `transcript` | Read from the conversation's transcript. |
 | `default_on_resume` | A resume with nothing recorded or in the transcript: the task or config default, logged. |
 | `task_invalid_fallback` | The task's default is not valid for this engine (a codex task default of `max` effort): the config default, logged. The form prefill skips such a value too. |
-| `lookup_timeout` | The task default lookup missed the restore budget or timed out: the config default for now. Provisional: the next respawn looks the task up again instead of reusing it. |
+| `lookup_timeout` | The task default lookup timed out: the config default was used. A respawn keeps that recorded value. |
 
 ## Setting a task's default
 

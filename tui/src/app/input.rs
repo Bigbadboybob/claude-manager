@@ -1336,7 +1336,7 @@ pub(crate) fn handle_new_terminal_session(
     // 3 = model. Tab/BackTab cycle between them; j/k cycle the session
     // type when field 0 is active (within-field). j/k on the picker
     // fields are no-ops (would conflict with the picker selection later).
-    if *state.active_field == 3 && state.model.key(*key) {
+    if *state.active_field == 3 && state.resume_from.is_none() && state.model.key(*key) {
         return InputOutcome::Consumed;
     }
     match (key.code, *state.active_field) {
@@ -1416,11 +1416,12 @@ pub(crate) fn handle_new_terminal_session(
             )
         }
         (KeyCode::Enter, _) => {
-            let model = match state.model.value() {
+            let resuming = state.resume_from.is_some();
+            let model = match if resuming { state.model.resume_value() } else { state.model.value() } {
                 Ok(m) => m,
                 Err(e) => return InputOutcome::Status(e),
             };
-            let effort = state.model.effort_value();
+            let effort = if resuming { state.model.resume_effort_value() } else { state.model.effort_value() };
             InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace {
                 workspace_id: state.workspace_id.to_string(),
                 session_type: state.session_type.clone(),
@@ -4123,6 +4124,7 @@ impl App {
         } else {
             Vec::new()
         };
+        let previous_parent = self.new_session_reports_to.parent_task_id().map(str::to_owned);
         let outcome = match &mut self.input_mode {
             InputMode::WorktreeCleanup(menu) => match event {
                 CrosstermEvent::Key(key) => menu.key(*key),
@@ -4392,6 +4394,16 @@ impl App {
                 )
             }
         };
+        if let InputMode::NewSession { engine, .. } = &self.input_mode {
+            let parent = self.new_session_reports_to.parent_task_id().map(str::to_owned);
+            if parent != previous_parent {
+                use cm_daemon::models::Setting;
+                let models = parent.as_deref().map(|p| self.task_defaults(p, Setting::Model)).unwrap_or_default();
+                let efforts = parent.as_deref().map(|p| self.task_defaults(p, Setting::Effort)).unwrap_or_default();
+                let complete = parent.as_deref().map(|p| self.planning.task_chain_complete(p));
+                self.form_model.set_task_defaults(engine.as_session_type(), models, efforts, complete);
+            }
+        }
         self.apply_input_outcome(outcome)
     }
 
@@ -5929,6 +5941,43 @@ mod input_handler_tests {
 
     // ── NewSession seed-from (chunk 5) ────────────────────────────
 
+    #[test]
+    fn new_workspace_and_reporting_launch_submit_the_shown_settings() {
+        use crate::task_picker::{ReportsTo, TaskChoice};
+        let (mut label, mut branch, mut timeout, mut repo, mut host, mut active) =
+            new_session_state("probe", "", "2", "git@x:r.git", 1);
+        let mut engine = LaunchEngine::Codex;
+        let mut model = super::super::model_field::ModelField::new("codex");
+        let mut parent = ReportsTo::Standalone;
+        let mut submit = |model: &mut super::super::model_field::ModelField, parent: &mut ReportsTo| {
+            handle_new_session(NewSessionMut {
+                model, engine: &mut engine, label_text: &mut label, branch_text: &mut branch,
+                idle_timeout_text: &mut timeout, repo_url: &mut repo, seed_from: &mut None,
+                host_id: &mut host, active_field: &mut active, reports_to: parent,
+                picker: &mut None, report_tasks: &[],
+            }, ctx_no_repos(), &key(KeyCode::Enter))
+        };
+        let shown_model = model.text.clone();
+        let shown_effort = model.effort.clone();
+        match submit(&mut model, &mut parent) {
+            InputOutcome::Submit(SubmitAction::CreateLocalSession { model, effort, .. }) => {
+                assert_eq!(model, Some(shown_model));
+                assert_eq!(effort, Some(shown_effort));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        model.set_task_defaults("codex", [("codex".into(), "gpt-6-luna".into())].into(), [("codex".into(), "low".into())].into(), Some(true));
+        parent = ReportsTo::Task(TaskChoice { task_id: "parent".into(), name: "Parent".into() });
+        match submit(&mut model, &mut parent) {
+            InputOutcome::Submit(SubmitAction::CreateReportingWorkspace { parent, model, effort, .. }) => {
+                assert_eq!(parent.task_id, "parent");
+                assert_eq!(model.as_deref(), Some("gpt-6-luna"));
+                assert_eq!(effort.as_deref(), Some("low"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
     /// Field 7 "Reports to": Enter (or typing) opens the task picker, a pick
     /// sets the parent, and the submit becomes a reporting-workspace create.
     #[test]
@@ -6448,6 +6497,203 @@ mod input_handler_tests {
         );
         assert_consumed(&outcome);
         assert_eq!(session_type, "codex");
+    }
+
+    #[test]
+    fn review_152_delta_displayed_task_settings_match_actual_launch() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        let _lock = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path().to_str().unwrap());
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let argv_file = home.path().join("argv.txt");
+        let fake = bin.join("claude");
+        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'
+exec /bin/sleep 30\n", argv_file.display())).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let _path = crate::test_support::EnvVarGuard::set("PATH", &path);
+        let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        api.set_nonblocking(true).unwrap();
+        let port = api.local_addr().unwrap().port();
+        let api_thread = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                match api.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        let mut buf = [0; 4096];
+                        let n = stream.read(&mut buf).unwrap();
+                        if !String::from_utf8_lossy(&buf[..n]).contains("/tasks/missing/model?engine=claude") {
+                            // Launch also promotes task status asynchronously. It
+                            // is independent of the model-default lookup.
+                            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
+                        }
+                        let body = r#"{"model":"claude-sonnet-5-5","effort":"high"}"#;
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                        return true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+                    Err(e) => panic!("API listener: {e}"),
+                }
+            }
+        });
+        let (socket, _worktree, state, stop, daemon) = crate::client_session::tests::start_test_daemon("remote-ws");
+        { let mut st = state.lock().unwrap(); st.config.api_url = format!("http://127.0.0.1:{port}"); st.config.api_token = "test".into(); }
+        let app = App::new(crate::config::Config { api_url: String::new(), api_token: String::new(), gcp_project: String::new(), gcp_zone: String::new(), repos: Default::default() });
+        let mut field = super::super::model_field::ModelField::for_task(
+            "claude", [("claude".to_string(), "claude-opus-5-5".to_string())].into(),
+            [("claude".to_string(), "low".to_string())].into(), true);
+        let displayed_model = field.text.clone();
+        let displayed_effort = field.effort.clone();
+        let mut engine = "claude".to_string();
+        let task = Some("missing".to_string());
+        let result = handle_new_terminal_session(NewTerminalSessionMut {
+            model: &mut field, workspace_id: "remote-ws", session_type: &mut engine, task_id: &task,
+            seed_from: &mut None, resume_from: &mut None, active_field: &mut 0,
+        }, ctx_no_repos(), &key(KeyCode::Enter));
+        let (model, effort) = match result {
+            InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace { model, effort, .. }) => (model, effort),
+            other => panic!("unexpected form outcome: {other:?}"),
+        };
+        let uid = crate::client_session::tests::test_uid();
+        let launched = crate::client_session::rpc_add_session_with_resume(&socket, "op-test", &uid, "remote-ws", "agent", "claude-code", Some("missing"), 80, 24, None, None, model.as_deref(), effort.as_deref());
+        let used_api = api_thread.join().unwrap();
+        let launched = launched.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !argv_file.exists() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+        let argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
+        let _ = crate::client_session::rpc_kill_session(&socket, "op-test", &uid);
+        crate::client_session::tests::stop_test_daemon(&socket, stop, daemon);
+        assert_eq!(launched.model.as_deref(), Some(displayed_model.as_str()), "actual model differs from displayed task default");
+        assert_eq!(launched.effort.as_deref(), Some(displayed_effort.as_str()), "actual effort differs from displayed task default");
+        assert!(!used_api, "explicit displayed choices should not require a task lookup");
+        assert!(argv.contains("--model\nclaude-opus-5-5\n"), "{argv}");
+        assert!(argv.contains("--effort\nlow\n"), "{argv}");
+    }
+
+
+    #[test]
+    fn review_152_missing_task_snapshot_uses_remote_task_defaults_end_to_end() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        let _lock = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path().to_str().unwrap());
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let argv_file = home.path().join("argv.txt");
+        let fake = bin.join("claude");
+        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'
+exec /bin/sleep 30\n", argv_file.display())).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let _path = crate::test_support::EnvVarGuard::set("PATH", &path);
+        let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        api.set_nonblocking(true).unwrap();
+        let port = api.local_addr().unwrap().port();
+        let api_thread = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                match api.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        let mut buf = [0; 4096];
+                        let n = stream.read(&mut buf).unwrap();
+                        assert!(String::from_utf8_lossy(&buf[..n]).contains("/tasks/missing/model?engine=claude"));
+                        let body = r#"{"model":"claude-sonnet-5-5","effort":"high"}"#;
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                        return true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+                    Err(e) => panic!("API listener: {e}"),
+                }
+            }
+        });
+        let (socket, _worktree, state, stop, daemon) = crate::client_session::tests::start_test_daemon("remote-ws");
+        { let mut st = state.lock().unwrap(); st.config.api_url = format!("http://127.0.0.1:{port}"); st.config.api_token = "test".into(); }
+        let app = App::new(crate::config::Config { api_url: String::new(), api_token: String::new(), gcp_project: String::new(), gcp_zone: String::new(), repos: Default::default() });
+        let mut field = app.model_field_for_task("claude", Some("missing"));
+        let mut engine = "claude".to_string();
+        let task = Some("missing".to_string());
+        let result = handle_new_terminal_session(NewTerminalSessionMut {
+            model: &mut field, workspace_id: "remote-ws", session_type: &mut engine, task_id: &task,
+            seed_from: &mut None, resume_from: &mut None, active_field: &mut 0,
+        }, ctx_no_repos(), &key(KeyCode::Enter));
+        let (model, effort) = match result {
+            InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace { model, effort, .. }) => (model, effort),
+            other => panic!("unexpected form outcome: {other:?}"),
+        };
+        let uid = crate::client_session::tests::test_uid();
+        let launched = crate::client_session::rpc_add_session_with_resume(&socket, "op-test", &uid, "remote-ws", "agent", "claude-code", Some("missing"), 80, 24, None, None, model.as_deref(), effort.as_deref());
+        let used_api = api_thread.join().unwrap();
+        let launched = launched.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !argv_file.exists() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+        let argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
+        let _ = crate::client_session::rpc_kill_session(&socket, "op-test", &uid);
+        crate::client_session::tests::stop_test_daemon(&socket, stop, daemon);
+        assert!(used_api, "the host must resolve the task omitted from the viewer snapshot");
+        assert_eq!(launched.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(launched.effort.as_deref(), Some("high"));
+        assert!(argv.contains("--model\nclaude-sonnet-5-5\n"), "{argv}");
+        assert!(argv.contains("--effort\nhigh\n"), "{argv}");
+    }
+
+    #[test]
+    fn add_session_submits_shown_defaults_but_resume_preserves_recorded_settings() {
+        let mut session_type = "codex".to_string();
+        let mut model = super::super::model_field::ModelField::new("codex");
+        let expected_model = model.text.clone();
+        let expected_effort = model.effort.clone();
+        let mut resume = None;
+        let mut submit = |model: &mut super::super::model_field::ModelField, resume: &mut Option<String>| {
+            handle_new_terminal_session(
+                NewTerminalSessionMut {
+                    model, workspace_id: "remote-ws", session_type: &mut session_type,
+                    task_id: &None, seed_from: &mut None, resume_from: resume, active_field: &mut 0,
+                }, ctx_no_repos(), &key(KeyCode::Enter),
+            )
+        };
+        match submit(&mut model, &mut resume) {
+            InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace { model, effort, .. }) => {
+                // Capture the actual remote RPC, not just the form outcome.
+                use cm_daemon::control::{protocol::Response, wire};
+                let dir = tempfile::tempdir().unwrap();
+                let socket = dir.path().join("remote.sock");
+                let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+                let server = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let request = wire::read_request(&mut stream).unwrap().unwrap();
+                    wire::write_response(&mut stream, &Response::ok(request.id.clone(), serde_json::json!({
+                        "session_uid": "ts-aaaa-0", "workspace_id": "remote-ws", "worktree_path": "/remote/worktree"
+                    }))).unwrap();
+                    request
+                });
+                crate::client_session::rpc_add_session_with_resume(&socket, "op-test", "ts-aaaa-0", "remote-ws", "agent", "codex", None, 80, 24, None, None, model.as_deref(), effort.as_deref()).unwrap();
+                let request = server.join().unwrap();
+                assert_eq!(request.method, "add_session");
+                assert_eq!(request.params["model"], expected_model);
+                assert_eq!(request.params["effort"], expected_effort);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        model.text = "gpt-6-astra".into();
+        model.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        resume = Some("existing-transcript".into());
+        match submit(&mut model, &mut resume) {
+            InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace { model, effort, .. }) => {
+                assert_eq!((model, effort), (None, None));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

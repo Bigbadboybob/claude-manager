@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mcp_server.native_codex import (
-    apply_launch_model, apply_launch_permissions, launch_effort, launch_model, launch_permissions, split_args,
+    apply_launch_model, apply_launch_permissions, launch_effort, launch_model, launch_permissions, require_launch_settings, split_args,
 )
 
 BYPASS = "--dangerously-bypass-approvals-and-sandbox"
@@ -124,6 +124,7 @@ class CodexResumeArgsTests(unittest.TestCase):
                 backend, frontend = split_args(argv)
                 self.assertEqual(launch_model(argv), "gpt-6-luna")
                 self.assertIn('model="gpt-6-luna"', backend)
+                self.assertEqual(backend[backend.index("-m") + 1], "gpt-6-luna")
                 self.assertEqual(frontend[frontend.index("-m") + 1], "gpt-6-luna")
                 if argv[0] == "resume":
                     self.assertEqual(frontend[-2:], ["resume", "saved-thread"])
@@ -134,6 +135,14 @@ class CodexResumeArgsTests(unittest.TestCase):
                          {"threadId": "saved", "model": "gpt-6-luna"})
         self.assertEqual(params["model"], "gpt-6-astra", "the request is copied, not mutated")
         self.assertIs(apply_launch_model(params, None), params)
+
+    def test_launcher_refuses_unpinned_model_or_effort(self):
+        effort = ["-c", 'model_reasoning_effort="high"']
+        with self.assertRaisesRegex(ValueError, "explicit model and effort"):
+            require_launch_settings([BYPASS, *effort])
+        with self.assertRaisesRegex(ValueError, "explicit model and effort"):
+            require_launch_settings([BYPASS, "-m", "gpt-6-luna"])
+        self.assertEqual(require_launch_settings([BYPASS, "-m", "gpt-6-luna", *effort]), ("gpt-6-luna", "high"))
 
     def test_effort_reaches_frontend_backend_and_thread_requests(self):
         effort = ["-c", 'model_reasoning_effort="xhigh"']
@@ -154,6 +163,7 @@ class CodexResumeArgsTests(unittest.TestCase):
                 self.assertIn('model_reasoning_effort="xhigh"', backend)
                 self.assertIn('model_reasoning_effort="xhigh"', frontend)
                 self.assertIn('model="gpt-6-luna"', backend)
+                self.assertEqual(backend[backend.index("-m") + 1], "gpt-6-luna")
                 self.assertEqual(frontend[frontend.index("-m") + 1], "gpt-6-luna")
                 if argv[0] in ("resume", "fork"):
                     self.assertEqual(frontend[-2:], [argv[0], argv[-1]])

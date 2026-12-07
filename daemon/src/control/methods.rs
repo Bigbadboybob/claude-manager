@@ -533,16 +533,74 @@ impl SpawnedChild {
     }
 }
 
+/// Return only arguments that the recognized engine (or CM's native Codex
+/// launcher) receives. Do not infer a command from a shell's positional args.
+/// The only outer wrapper CM composes is the constrained systemd scope shape.
+fn engine_argv_segment<'a>(
+    engine: &str, argv: &'a [String], native: Option<(&std::path::Path, &str)>,
+    antigravity: Option<&std::path::Path>,
+) -> Option<&'a [String]> {
+    let mut words = argv;
+    let first = words.first()?.as_str();
+    if matches!(first, "systemd-run" | "/usr/bin/systemd-run" | "/bin/systemd-run") {
+        let mut i = 1;
+        loop {
+            match words.get(i)?.as_str() {
+                "--" => { words = words.get(i + 1..)?; break; }
+                "--user" | "--scope" | "--quiet" => i += 1,
+                arg if arg.starts_with("--unit=") => i += 1,
+                "-p" => {
+                    let prop = words.get(i + 1)?;
+                    if !["MemoryHigh=", "MemoryMax=", "MemorySwapMax="].iter().any(|p| prop.starts_with(p)) { return None; }
+                    i += 2;
+                }
+                _ => return None,
+            }
+        }
+    }
+    let program = words.first()?;
+    let name = std::path::Path::new(program).file_name()?.to_str()?;
+    let direct = match crate::models::engine_key(engine)? {
+        "claude" => name == "claude",
+        "codex" => name == "codex",
+        "antigravity" => antigravity.map_or(matches!(name, "agy" | "antigravity"), |p| p == std::path::Path::new(program)),
+        _ => false,
+    };
+    let args = if direct {
+        &words[1..]
+    } else if crate::models::engine_key(engine) == Some("codex") {
+        let launcher = std::env::var_os("HOME").map(std::path::PathBuf::from).map(|p| p.join(".cm/mcp/launcher.sh"));
+        let cm_launcher = launcher.as_deref() == Some(std::path::Path::new(program)) && words.get(1).map(String::as_str) == Some("native_codex.py");
+        let direct_python = native.is_some_and(|(script, python)| program == python && words.get(1).is_some_and(|s| std::path::Path::new(s) == script));
+        if !(cm_launcher || direct_python)
+            || words.get(2).map(String::as_str) != Some("--session-uid")
+            || words.get(3).is_none()
+            || words.get(4).map(String::as_str) != Some("--cm-env")
+            || words.get(5).is_none()
+            || words.get(6).map(String::as_str) != Some("--")
+        { return None; }
+        &words[7..]
+    } else { return None; };
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    Some(&args[..end])
+}
+
 /// The model gate every spawn passes: CM never leaves a claude or codex
 /// session on its engine's default model. An agent spawn must name its
-/// model — in `params.model`, in its argv (`--model` / `-m`), or both, in
-/// which case they must agree — and that model is what gets recorded.
+/// model in its argv (`--model` / `-m`). When `params.model` is also
+/// present it must agree, and that model is what gets recorded.
 /// A spawn route that forgets the model fails here, loudly, rather than
 /// quietly launching on whatever the engine picks. Bash takes no model.
+#[cfg(test)]
 fn start_session_model(
-    session_type: &str,
-    declared: Option<&str>,
-    argv: &[String],
+    session_type: &str, declared: Option<&str>, argv: &[String],
+) -> Result<Option<String>, (ErrorCode, String)> {
+    start_session_model_with_context(session_type, declared, argv, None, None)
+}
+
+fn start_session_model_with_context(
+    session_type: &str, declared: Option<&str>, argv: &[String],
+    native: Option<(&std::path::Path, &str)>, antigravity: Option<&std::path::Path>,
 ) -> Result<Option<String>, (ErrorCode, String)> {
     let invalid = |m: String| (ErrorCode::InvalidParams, m);
     let declared = declared.filter(|m| !m.trim().is_empty());
@@ -552,7 +610,13 @@ fn start_session_model(
             None => Ok(None),
         };
     }
-    let in_argv = crate::models::argv_model(session_type, argv);
+    let segment = engine_argv_segment(session_type, argv, native, antigravity);
+    if segment.is_some_and(|args| args.iter().filter(|a| {
+        matches!(a.as_str(), "--model" | "-m") || a.starts_with("--model=")
+    }).count() > 1) {
+        return Err(invalid("multiple model flags in engine argv".into()));
+    }
+    let in_argv = segment.and_then(|args| crate::models::argv_model(session_type, args));
     let model = match (declared, in_argv) {
         (Some(d), Some(a)) => {
             let d = crate::models::validate_model(d).map_err(invalid)?;
@@ -563,10 +627,11 @@ fn start_session_model(
             }
             d
         }
-        (Some(m), None) | (None, Some(m)) => crate::models::validate_model(m).map_err(invalid)?,
+        (None, Some(m)) => crate::models::validate_model(m).map_err(invalid)?,
+        (Some(_), None) => return Err(invalid(format!("a {session_type} spawn must name its model in argv"))),
         (None, None) => {
             return Err(invalid(format!(
-                "a {session_type} spawn must name its model (`model` or the argv's model flag); \
+                "a {session_type} spawn must name its model in argv; \
                  CM never relies on the engine's default model. A viewer older than the \
                  daemon sends neither: update the TUI."
             )))
@@ -576,13 +641,19 @@ fn start_session_model(
 }
 
 /// The effort gate, beside [`start_session_model`]: an agent spawn must
-/// name its reasoning effort in `params.effort`, in its argv (`--effort`
-/// / codex's `model_reasoning_effort` override), or both, agreeing. Bash
+/// name its reasoning effort in its argv (`--effort` / codex's
+/// `model_reasoning_effort` override). A declaration must agree. Bash
 /// takes none.
+#[cfg(test)]
 fn start_session_effort(
-    session_type: &str,
-    declared: Option<&str>,
-    argv: &[String],
+    session_type: &str, declared: Option<&str>, argv: &[String],
+) -> Result<Option<String>, (ErrorCode, String)> {
+    start_session_effort_with_context(session_type, declared, argv, None, None)
+}
+
+fn start_session_effort_with_context(
+    session_type: &str, declared: Option<&str>, argv: &[String],
+    native: Option<(&std::path::Path, &str)>, antigravity: Option<&std::path::Path>,
 ) -> Result<Option<String>, (ErrorCode, String)> {
     let invalid = |m: String| (ErrorCode::InvalidParams, m);
     let declared = declared.filter(|e| !e.trim().is_empty());
@@ -592,7 +663,22 @@ fn start_session_effort(
             None => Ok(None),
         };
     }
-    let in_argv = crate::models::argv_effort(session_type, argv);
+    let segment = engine_argv_segment(session_type, argv, native, antigravity);
+    if segment.is_some_and(|args| args.iter().enumerate().filter(|(i, arg)| {
+        match crate::models::engine_key(session_type) {
+            Some("claude" | "antigravity") => arg.as_str() == "--effort" || arg.starts_with("--effort="),
+            Some("codex") => {
+                let config = if matches!(arg.as_str(), "-c" | "--config") {
+                    args.get(i + 1).map(String::as_str)
+                } else { arg.strip_prefix("--config=") };
+                config.is_some_and(|s| s.starts_with("model_reasoning_effort="))
+            }
+            _ => false,
+        }
+    }).count() > 1) {
+        return Err(invalid("multiple effort flags in engine argv".into()));
+    }
+    let in_argv = segment.and_then(|args| crate::models::argv_effort(session_type, args));
     let effort = match (declared, in_argv.as_deref()) {
         (Some(d), Some(a)) => {
             let d = crate::models::validate_effort(session_type, d).map_err(invalid)?;
@@ -601,10 +687,11 @@ fn start_session_effort(
             }
             d
         }
-        (Some(e), None) | (None, Some(e)) => crate::models::validate_effort(session_type, e).map_err(invalid)?,
+        (None, Some(e)) => crate::models::validate_effort(session_type, e).map_err(invalid)?,
+        (Some(_), None) => return Err(invalid(format!("a {session_type} spawn must name its effort in argv"))),
         (None, None) => {
             return Err(invalid(format!(
-                "a {session_type} spawn must name its effort (`effort` or the argv's effort flag); \
+                "a {session_type} spawn must name its effort in argv; \
                  CM never relies on the engine's default effort. A viewer older than the \
                  daemon sends neither: update the TUI."
             )))
@@ -759,8 +846,16 @@ fn start_session_with_origin(
         ));
     }
 
-    let model = start_session_model(&p.session_type, p.model.as_deref(), &p.argv)?;
-    let effort = start_session_effort(&p.session_type, p.effort.as_deref(), &p.argv)?;
+    let (server, antigravity) = {
+        let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        (crate::mcp_config::resolve_server_path(Some(&st.config.mcp_server_path)), st.config.antigravity.binary.clone())
+    };
+    let native = server.as_deref().filter(|_| p.session_type == "codex" && p.argv.iter().any(|arg| {
+        std::path::Path::new(arg).file_name().and_then(|s| s.to_str()).is_some_and(|name| name.starts_with("python"))
+    })).map(|server| (server.with_file_name("native_codex.py"), crate::mcp_config::resolve_python_interpreter(server)));
+    let native = native.as_ref().map(|(script, python)| (script.as_path(), python.as_str()));
+    let model = start_session_model_with_context(&p.session_type, p.model.as_deref(), &p.argv, native, Some(&antigravity))?;
+    let effort = start_session_effort_with_context(&p.session_type, p.effort.as_deref(), &p.argv, native, Some(&antigravity))?;
 
     // Sub-2b-3 review-4 #1: reject partial cap tuples at the
     // entry point. The cap triple `(memory_cap_bytes,
@@ -11501,13 +11596,17 @@ fn start_agent_with_context(
         }
         None => (program, argv_tail),
     };
+    #[cfg(test)]
+    capture_composed_argv(&p.type_, &final_program, &final_argv_tail);
     // MCP fixtures use the same thread-local fake-agent seam as workflow
     // fixtures. Keep argv/config composition above real, but never launch an
     // installed agent (or its native frontend) when the fixture requested a
     // deterministic child. Bash keeps its real shell lifecycle.
     #[cfg(test)]
     let (final_program, final_argv_tail) = if matches!(p.type_.as_str(), "claude-code" | "codex") {
-        SPAWN_PROGRAM_OVERRIDE.with(|c| c.borrow().clone()).unwrap_or((final_program, final_argv_tail))
+        SPAWN_PROGRAM_OVERRIDE.with(|c| c.borrow().clone())
+            .map(|ov| fake_spawn_with_settings(ov, &p.type_, resolved_model.as_ref().map(|v| v.0.as_str()), resolved_effort.as_ref().map(|v| v.0.as_str())))
+            .unwrap_or((final_program, final_argv_tail))
     } else {
         (final_program, final_argv_tail)
     };
@@ -13078,7 +13177,7 @@ fn continuous_restorable(task_id: &str) -> bool {
 /// `transcript_path` (resume continues the same file), and the re-applied
 /// memory cap (graceful-degrade to uncapped if the cgroup prefix is gone).
 #[cfg(test)]
-fn compose_restore_params(
+pub(crate) fn compose_restore_params(
     state_arc: &Arc<Mutex<DaemonState>>,
     workspace_id: &str,
     worktree: &std::path::Path,
@@ -13446,7 +13545,11 @@ pub(crate) fn restore_one_session_launch(
     let mut params = params;
     #[cfg(test)]
     if RECOVERY_TEST_RESTORE.with(|value| value.get()) {
-        params["argv"] = json!(["/bin/sleep", "60"]);
+        let (program, args) = fake_spawn_with_settings(
+            ("/bin/sleep".into(), vec!["60".into()]), &e.session_type,
+            params["model"].as_str(), params["effort"].as_str(),
+        );
+        params["argv"] = json!(std::iter::once(program).chain(args).collect::<Vec<_>>());
     }
     {
         let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
@@ -14034,6 +14137,7 @@ fn continuous_fresh_spawn(state_arc: &Arc<Mutex<DaemonState>>, full: &Value) -> 
     #[cfg(test)]
     let test_full=SPAWN_PROGRAM_OVERRIDE.with(|program|program.borrow().clone()).map(|(program,args)| {
         let mut params=full.clone();
+        let (program, args) = fake_spawn_with_settings((program, args), full["session_type"].as_str().unwrap_or(""), full["model"].as_str(), full["effort"].as_str());
         params["argv"]=json!(std::iter::once(program).chain(args).collect::<Vec<_>>());
         params
     });
@@ -18549,6 +18653,48 @@ thread_local! {
     /// without depending on the agent binaries.
     static SPAWN_PROGRAM_OVERRIDE: std::cell::RefCell<Option<(String, Vec<String>)>> =
         const { std::cell::RefCell::new(None) };
+    static COMPOSED_ARGV: std::cell::RefCell<Option<Vec<(String, Vec<String>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn capture_composed_argv(engine: &str, program: &str, tail: &[String]) {
+    COMPOSED_ARGV.with(|slot| {
+        if let Some(rows) = slot.borrow_mut().as_mut() {
+            rows.push((engine.to_owned(), std::iter::once(program.to_owned()).chain(tail.iter().cloned()).collect()));
+        }
+    });
+}
+
+#[cfg(test)]
+fn arm_composed_argv() { COMPOSED_ARGV.with(|slot| *slot.borrow_mut() = Some(Vec::new())); }
+
+#[cfg(test)]
+fn take_composed_argv() -> Vec<(String, Vec<String>)> {
+    COMPOSED_ARGV.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+}
+
+/// Substitute a harmless executable named for the engine, retaining the
+/// composed setting arguments. All files live in the isolated test HOME.
+#[cfg(test)]
+fn fake_spawn_with_settings(
+    (program, mut args): (String, Vec<String>), engine: &str,
+    model: Option<&str>, effort: Option<&str>,
+) -> (String, Vec<String>) {
+    if !crate::models::takes_model(engine) { return (program, args); }
+    if !std::path::Path::new(&program).exists() { return (program, args); }
+    use std::os::unix::fs::PermissionsExt;
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let command = std::iter::once(program.as_str()).chain(args.iter().map(String::as_str))
+        .map(quote).collect::<Vec<_>>().join(" ");
+    let dir = tempfile::Builder::new().prefix("cm-fake-engine-").tempdir().unwrap().keep();
+    let binary = dir.join(if crate::models::engine_key(engine) == Some("codex") { "codex" } else { "claude" });
+    std::fs::write(&binary, format!("#!/bin/sh\nexec {command}\n")).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    args.clear();
+    if let Some(model) = model { args.extend(crate::models::model_args(engine, model)); }
+    if let Some(effort) = effort { args.extend(crate::models::effort_args(engine, effort)); }
+    (binary.to_string_lossy().into_owned(), args)
 }
 
 #[cfg(test)]
@@ -18580,7 +18726,11 @@ fn resolve_workflow_spawn_program(
             ))
         });
         if let Some(ov) = SPAWN_PROGRAM_OVERRIDE.with(|c| c.borrow().clone()) {
-            return Ok(ov);
+            if COMPOSED_ARGV.with(|slot| slot.borrow().is_some()) {
+                let (program, tail, _) = crate::mcp_config::build_args(session_type, uid, workflow, server_path_override, None, model, effort)?;
+                capture_composed_argv(session_type, &program, &tail);
+            }
+            return Ok(fake_spawn_with_settings(ov, session_type, model, effort));
         }
     }
     // Workflow roles discard the H1 `--session-id` pin (third element):
@@ -19062,7 +19212,7 @@ pub(crate) struct TaskDefaults {
     pub effort: Option<String>,
     /// The lookup didn't answer in time (the restore budget, or the
     /// request's own timeout): a config default it leads to is recorded
-    /// as `lookup_timeout` and resolved again on the next respawn.
+    /// as `lookup_timeout`; the chosen value is pinned on respawn.
     pub timed_out: bool,
 }
 
@@ -19190,7 +19340,7 @@ fn resolve_spawn_pick_with_rule(
                         .is_err()
                 }) {
                     crate::models::check_engine(engine, rule).map_err(|e| (ErrorCode::InvalidParams, e))?;
-                    // A timed-out task lookup remains provisional on restore.
+                    // Record that the task lookup timed out.
                     let source = if task.timed_out { crate::models::ModelSource::LookupTimeout }
                         else { crate::models::ModelSource::StaffingRule };
                     return setting.resolve(engine, None, Some((rule, source)))
@@ -19341,7 +19491,8 @@ pub(crate) fn resolve_respawn(
 type Resolved2 = Result<Resolved, (ErrorCode, String)>;
 
 /// A session's recorded value, if it still stands: valid for the engine
-/// and not provisional (a `lookup_timeout` stand-in is resolved again).
+/// including a value used after a task lookup timed out. It was used by
+/// the session and must remain pinned on respawn.
 fn recorded_slot(
     setting: crate::models::Setting,
     engine: &str,
@@ -19350,9 +19501,6 @@ fn recorded_slot(
     use crate::models::ModelSource;
     let (v, source) = recorded?;
     let source = source.and_then(ModelSource::parse).unwrap_or(ModelSource::Recorded);
-    if source.is_provisional() {
-        return None;
-    }
     Some((setting.validate(engine, v).ok()?, source))
 }
 
@@ -28953,6 +29101,42 @@ while True:
         }
     }
 
+    #[test]
+    fn review_152_shell_positional_flags_do_not_reach_codex() {
+        let argv = ["/bin/sh", "-c", "exec codex", "--", "-m", "gpt-6.1-terra", "-c", "model_reasoning_effort=\"xhigh\""]
+            .into_iter().map(str::to_string).collect::<Vec<_>>();
+        assert!(start_session_model("codex", Some("gpt-6.1-terra"), &argv).is_err());
+        assert!(start_session_effort("codex", Some("xhigh"), &argv).is_err());
+    }
+
+    #[test]
+    fn argv_gate_accepts_supported_engine_segments_and_rejects_wrappers_and_terminators() {
+        let words = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let effort = "model_reasoning_effort=\"high\"";
+        for argv in [
+            words(&["codex", "-m", "gpt-6-luna", "-c", effort]),
+            words(&["systemd-run", "--user", "--scope", "--quiet", "--unit=cm-sess-x", "-p", "MemoryHigh=1", "-p", "MemoryMax=2", "-p", "MemorySwapMax=0", "--", "codex", "-m", "gpt-6-luna", "-c", effort]),
+        ] {
+            assert_eq!(start_session_model("codex", None, &argv).unwrap().as_deref(), Some("gpt-6-luna"));
+            assert_eq!(start_session_effort("codex", None, &argv).unwrap().as_deref(), Some("high"));
+        }
+        for argv in [
+            words(&["codex", "--", "-m", "gpt-6-luna", "-c", effort]),
+            words(&["/bin/sh", "-c", "exec codex", "--", "-m", "gpt-6-luna", "-c", effort]),
+            words(&["systemd-run", "--user", "--", "/bin/sh", "-c", "exec codex", "--", "-m", "gpt-6-luna", "-c", effort]),
+            words(&["env", "codex", "-m", "gpt-6-luna", "-c", effort]),
+            words(&["codex", "-m", "gpt-6-luna", "-m", "gpt-6-astra", "-c", effort, "-c", "model_reasoning_effort=low"]),
+        ] {
+            assert!(start_session_model("codex", None, &argv).is_err(), "{argv:?}");
+            assert!(start_session_effort("codex", None, &argv).is_err(), "{argv:?}");
+        }
+        let native = words(&["/usr/bin/python3", "/trusted/mcp_server/native_codex.py", "--session-uid", "ts-1-0", "--cm-env", "{}", "--", "resume", "-m", "gpt-6-luna", "-c", effort, "thread"]);
+        let trusted = Some((std::path::Path::new("/trusted/mcp_server/native_codex.py"), "/usr/bin/python3"));
+        assert_eq!(start_session_model_with_context("codex", None, &native, trusted, None).unwrap().as_deref(), Some("gpt-6-luna"));
+        assert_eq!(start_session_effort_with_context("codex", None, &native, trusted, None).unwrap().as_deref(), Some("high"));
+        assert!(start_session_model("codex", None, &native).is_err(), "untrusted Python wrapper");
+    }
+
     fn explicit(v: &str) -> Resolved {
         Some((v.to_string(), crate::models::ModelSource::Explicit))
     }
@@ -29001,6 +29185,16 @@ while True:
                 e.effort = Some("medium".into());
                 let v = compose_restore_params(&state, "ws", &wt, &e).unwrap();
                 check("restore/revive, recorded", engine, &v, "recorded-1", "medium");
+                e.model_source = Some("lookup_timeout".into());
+                e.effort_source = Some("lookup_timeout".into());
+                let v = compose_restore_params(&state, "ws", &wt, &e).unwrap();
+                check("restore/revive, timeout stamp remains pinned", engine, &v, "recorded-1", "medium");
+                if engine == "codex" {
+                    e.model = Some("gpt-6.1-terra".into());
+                    e.model_source = Some("capacity_downgrade".into());
+                    let v = compose_restore_params(&state, "ws", &wt, &e).unwrap();
+                    check("restore/revive, capacity downgrade remains pinned", engine, &v, "gpt-6.1-terra", "medium");
+                }
 
                 let v = compose_continuous_spawn_params(
                     &state, &fresh_test_uid(), "ws", "l", engine, &wt, None, "ct-unknown", None, 80, 24,
@@ -29045,6 +29239,11 @@ while True:
                     crate::mcp_config::Launch::Fork("0b4f7c9e-1d2a-4c3b-8e5f-6a7b8c9d0e1f"),
                 ] {
                     let uid = fresh_test_uid();
+                    let (_, tail, _) = crate::mcp_config::build_launch_args(
+                        engine, &uid, None, None, launch, Some("pinned-model"), Some("medium"),
+                    ).unwrap();
+                    assert_eq!(crate::models::argv_model(engine, &tail), Some("pinned-model"), "{launch:?}");
+                    assert_eq!(crate::models::argv_effort(engine, &tail).as_deref(), Some("medium"), "{launch:?}");
                     let err = crate::mcp_config::build_launch_args(engine, &uid, None, None, launch, None, Some("high"))
                         .expect_err("an agent argv without a model");
                     assert!(err.to_string().contains("model"), "{err}");
@@ -29063,15 +29262,19 @@ while True:
                 assert!(matches!(err.0, ErrorCode::InvalidParams) && err.1.contains("must name its model"), "{err:?}");
                 let mut with_model = base.clone();
                 with_model["model"] = json!("m");
+                with_model["argv"] = json!([if engine == "codex" { "codex" } else { "claude" }, if engine == "codex" { "-m" } else { "--model" }, "m"]);
                 with_model["uid"] = json!(fresh_test_uid());
                 let err = start_session(&state, &with_model).unwrap_err();
                 assert!(matches!(err.0, ErrorCode::InvalidParams) && err.1.contains("must name its effort"), "{err:?}");
                 let flag = if engine == "codex" { "-m" } else { "--model" };
-                let argv = vec!["x".to_string(), flag.to_string(), "a".to_string()];
+                let argv = vec![if engine == "codex" { "codex" } else { "claude" }.to_string(), flag.to_string(), "a".to_string()];
                 assert!(start_session_model(engine, Some("b"), &argv).is_err(), "declared vs argv mismatch");
                 assert_eq!(start_session_model(engine, None, &argv).unwrap().as_deref(), Some("a"));
+                assert!(start_session_model(engine, Some("m"), &[]).is_err(), "a declaration without argv cannot pin the engine");
+                assert!(start_session_effort(engine, Some("high"), &[]).is_err(), "a declaration without argv cannot pin the effort");
                 assert!(start_session_model(engine, Some("bad model"), &[]).is_err());
-                let argv = crate::models::effort_args(engine, "low");
+                let mut argv = vec![if engine == "codex" { "codex" } else { "claude" }.to_string()];
+                argv.extend(crate::models::effort_args(engine, "low"));
                 assert!(start_session_effort(engine, Some("high"), &argv).is_err(), "declared vs argv mismatch");
                 assert_eq!(start_session_effort(engine, None, &argv).unwrap().as_deref(), Some("low"));
                 assert!(start_session_effort(engine, Some("extreme"), &[]).is_err());
@@ -29121,6 +29324,9 @@ while True:
             }
         }
         sites.sort();
+        // The workflow fixture invokes the real builder to capture argv
+        // before replacing the executable; count its function only once.
+        sites.dedup();
         assert_eq!(
             sites,
             [
@@ -29373,10 +29579,10 @@ while True:
 
     /// The default step says why a config default applied: a task value
     /// the engine can't take (codex `max`) is `task_invalid_fallback`; a
-    /// timed-out lookup is `lookup_timeout`, which a later respawn resolves
-    /// again instead of reusing.
+    /// timed-out lookup is `lookup_timeout`; a later respawn keeps the value
+    /// actually used by the session.
     #[test]
-    fn task_default_fallbacks_are_recorded_and_provisional_ones_re_resolve() {
+    fn task_default_fallbacks_are_recorded_and_respawns_keep_them() {
         use crate::models::{ModelSource as S, Setting};
         let codex_max = TaskDefaults { effort: Some("max".into()), ..TaskDefaults::default() };
         let pick = |task: TaskDefaults, recorded: Option<(&str, Option<&str>)>| {
@@ -29388,9 +29594,9 @@ while True:
             resolve_respawn(Setting::Effort, "u", "codex", None, None, Some(None), &mut || codex_max.clone()).unwrap().unwrap();
         assert_eq!(resumed.1, S::TaskInvalidFallback);
         let ok = TaskDefaults { effort: Some("low".into()), ..TaskDefaults::default() };
-        // A recorded lookup_timeout stand-in is looked up again…
-        assert_eq!(pick(ok.clone(), Some(("xhigh", Some("lookup_timeout")))), ("low".into(), S::Task));
-        // …while any other recorded value stands.
+        // A value actually used at launch stays pinned even if lookup timed out.
+        assert_eq!(pick(ok.clone(), Some(("xhigh", Some("lookup_timeout")))), ("xhigh".into(), S::LookupTimeout));
+        // Other recorded values stand too.
         assert_eq!(pick(ok.clone(), Some(("high", Some("engine_default")))), ("high".into(), S::Engine));
         assert_eq!(pick(ok, Some(("high", None))), ("high".into(), S::Recorded));
         let timed_out = TaskDefaults { timed_out: true, ..TaskDefaults::default() };
@@ -29440,6 +29646,7 @@ while True:
             }
             set_spawn_program_override_for_test(Some(("/bin/sleep".to_string(), vec!["120".to_string()])));
             set_disable_workflow_detector_for_test(true);
+            arm_composed_argv();
             start_workflow(&state, &Caller::operator("op"), &json!({
                 "workflow_name": "models",
                 "goal": "g",
@@ -29450,6 +29657,12 @@ while True:
             })).expect("start_workflow ok");
             set_spawn_program_override_for_test(None);
             set_disable_workflow_detector_for_test(false);
+            let composed = take_composed_argv();
+            assert_eq!(composed.len(), 3);
+            for (engine, argv) in composed {
+                assert!(crate::models::argv_model(&engine, &argv).is_some());
+                assert!(crate::models::argv_effort(&engine, &argv).is_some());
+            }
             let mut s = state.lock().unwrap();
             let by_role: BTreeMap<String, (Option<String>, Option<String>, Option<String>, Option<String>)> = s
                 .sessions
@@ -33447,8 +33660,13 @@ while True:
                 }
                 resp.map(|r| (r, seen.unwrap()))
             };
+            arm_composed_argv();
             let (explicit, (_, explicit_row)) =
                 spawn(json!({"type": "codex", "label": "a", "model": "gpt-6-astra", "effort": "LOW"})).unwrap();
+            let composed = take_composed_argv();
+            assert_eq!(composed.len(), 1);
+            assert_eq!(crate::models::argv_model("codex", &composed[0].1), Some("gpt-6-astra"));
+            assert_eq!(crate::models::argv_effort("codex", &composed[0].1).as_deref(), Some("low"));
             let (task, (task_recorded, _)) = spawn(json!({"type": "codex", "label": "b"})).unwrap();
             let (engine, _) = spawn(json!({"type": "codex", "label": "c", "task_id": "task-2",
                                       "allow_shared_workspace": true})).unwrap();
@@ -37402,6 +37620,10 @@ while True:
             assert_eq!(captured.len(), 1, "one bootstrap spawn");
             assert_eq!(captured[0]["continuous_task_id"], json!("ct-persistent"));
             assert_eq!(captured[0]["uid"].as_str().unwrap(), new_uid);
+            let argv: Vec<String> = captured[0]["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+            assert_eq!(crate::models::argv_model("claude-code", &argv), captured[0]["model"].as_str());
+            assert_eq!(crate::models::argv_effort("claude-code", &argv).as_deref(), captured[0]["effort"].as_str());
+            assert!(captured[0]["model"].is_string() && captured[0]["effort"].is_string());
 
             let reloaded = crate::continuous::task::load_one("ct-persistent").unwrap();
             assert_eq!(reloaded.run_count, 1);
@@ -41283,6 +41505,12 @@ while True:
             std::fs::write(repo.join("dirty.txt"), "uncommitted").unwrap();
             let state = make_state_arc();
             seed_fork_source(&state, &repo, name);
+            {
+                let mut state = state.lock().unwrap();
+                let source = state.sessions.get_mut("ts-src").unwrap();
+                source.model = Some("claude-sonnet-5-5".into());
+                source.effort = Some("low".into());
+            }
             let source_path_before =
                 state.lock().unwrap().sessions["ts-src"].transcript_path.clone();
 
@@ -41409,6 +41637,8 @@ while True:
                 "engine-native fork argv: {}",
                 argv
             );
+            assert!(argv.contains("--model claude-sonnet-5-5"), "source model: {}", argv);
+            assert!(argv.contains("--effort low"), "source effort: {}", argv);
             assert!(argv.contains("--mcp-config"), "MCP injected: {}", argv);
             assert!(
                 !home.join(".cm/agent-memories").exists(),
@@ -42138,8 +42368,13 @@ while True:
                 s.sessions.get_mut("ts-orch").unwrap().session_type = "codex".into();
             }
             set_spawn_program_override_for_test(Some(("/bin/sleep".into(), vec!["120".into()])));
+            arm_composed_argv();
             let result = create_subtask(&state, &json!({"name":"child", "prompt":"brief", "worktree_mode":"branch", "launch":true}), Some("ts-orch")).unwrap();
             set_spawn_program_override_for_test(None);
+            let composed = take_composed_argv();
+            assert_eq!(composed.len(), 1);
+            assert_eq!(crate::models::argv_model("codex", &composed[0].1), Some("gpt-6.1-sol"));
+            assert_eq!(crate::models::argv_effort("codex", &composed[0].1).as_deref(), Some("high"));
             assert_eq!(result["task_id"], "child");
             assert_eq!(result["item"], json!({"board":"work","n":7}));
             assert_eq!(result["launched"], true);
