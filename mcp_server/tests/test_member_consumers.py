@@ -410,11 +410,26 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         pool = await asyncpg.create_pool(DSN, min_size=1, max_size=1, init=db._init_connection)
         try:
             await asyncio.wait_for(asyncio.gather(db.init_db(pool), db.init_db(pool)), timeout=10)
-            async with pool.acquire() as conn:
+            async with self.pool.acquire() as conn:
                 self.assertTrue(await conn.fetchval("SELECT pg_try_advisory_lock(hashtext('cm_schema_init'))"))
                 await conn.execute("SELECT pg_advisory_unlock(hashtext('cm_schema_init'))")
         finally:
             await pool.close()
+
+    async def test_claimed_main_push_waits_until_its_process_is_in_the_heartbeat(self):
+        await self.seed()
+        await self.claim('staging', 'd2')
+        async with self.pool.acquire() as conn:
+            route = await conn.fetchval('SELECT superseded_by FROM item_pushes WHERE id=$1', self.push_id)
+        # CAS can precede staging/spawn. A beat before registry insertion
+        # must not hand this push to a daemon that would discard an unknown UID.
+        before_spawn = await self.beat('d2')
+        self.assertEqual(before_spawn['pushes'], [])
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT attempts FROM item_pushes WHERE id=$1', route), 0)
+            self.assertIsNone(await conn.fetchval('SELECT delivered_at FROM item_pushes WHERE id=$1', route))
+        after_spawn = await self.beat('d2', [actor('staging', 'd2') | {'state': 'working', 'engine': 'codex'}])
+        self.assertEqual([p['id'] for p in after_spawn['pushes']], [route])
 
     async def test_old_daemon_is_unchanged_off_and_refused_before_mutation_on(self):
         await self.seed()

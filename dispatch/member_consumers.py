@@ -256,7 +256,9 @@ def delivery_filter(alias: str) -> str:
         return 'TRUE'
     return f"""({alias}.main_member_id IS NULL OR EXISTS(
         SELECT 1 FROM incarnations i WHERE i.member_id={alias}.main_member_id
-          AND i.role='main' AND i.ended_at IS NULL AND i.pid={alias}.pid))"""
+          AND i.role='main' AND i.ended_at IS NULL AND i.pid={alias}.pid
+          AND EXISTS(SELECT 1 FROM session_states s WHERE s.pid=i.pid
+                     AND s.exited_at IS NULL AND s.state<>'exited')))"""
 
 
 async def reconcile(pool):
