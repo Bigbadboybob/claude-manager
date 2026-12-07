@@ -1275,6 +1275,7 @@ enum DeployAction {
 pub fn restart_brain_flow(
     state_arc: &Arc<Mutex<DaemonState>>,
     binary_path: Option<&str>,
+    force: bool,
 ) -> Result<serde_json::Value, (crate::control::protocol::ErrorCode, String)> {
     use crate::control::protocol::ErrorCode;
     let client = global().ok_or((
@@ -1297,7 +1298,7 @@ pub fn restart_brain_flow(
          then arming restart_brain (this brain exits; the holder execs the pin)",
         target.path.display()
     );
-    spawn_deploy_thread(state_arc, client, DeployAction::NewPin(pin));
+    spawn_deploy_thread(state_arc, client, DeployAction::NewPin(pin), force);
     Ok(serde_json::json!({
         "accepted": true,
         "mode": "split",
@@ -1311,6 +1312,7 @@ pub fn restart_brain_flow(
 /// the answer to a bad-but-not-crashing brain.
 pub fn rollback_brain_flow(
     state_arc: &Arc<Mutex<DaemonState>>,
+    force: bool,
 ) -> Result<serde_json::Value, (crate::control::protocol::ErrorCode, String)> {
     use crate::control::protocol::ErrorCode;
     let client = global().ok_or((
@@ -1333,7 +1335,7 @@ pub fn rollback_brain_flow(
         "cm-daemon: daemon.rollback_brain — quiescing then arming rollback \
          (this brain exits; the holder execs the previous pin)"
     );
-    spawn_deploy_thread(state_arc, client, DeployAction::UsePrevious);
+    spawn_deploy_thread(state_arc, client, DeployAction::UsePrevious, force);
     Ok(serde_json::json!({
         "accepted": true,
         "mode": "split",
@@ -1426,6 +1428,7 @@ fn spawn_deploy_thread(
     state_arc: &Arc<Mutex<DaemonState>>,
     client: &'static Arc<HolderClient>,
     action: DeployAction,
+    force: bool,
 ) {
     let state = Arc::clone(state_arc);
     let _ = std::thread::Builder::new()
@@ -1453,10 +1456,10 @@ fn spawn_deploy_thread(
                 guard.abort();
                 return;
             }
-            let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(Duration::from_secs(15)) {
+            let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(Duration::from_secs(15), force) {
                 Ok(fence) => fence,
                 Err(pending) => {
-                    eprintln!("cm-daemon: brain deploy ABORTED: accepted input failed or still delivering for {pending:?}; inspect the composer before retrying");
+                    eprintln!("cm-daemon: brain deploy ABORTED: accepted input still delivering for {pending:?}; see daemon.health.restart_input or use explicit force");
                     guard.abort();
                     return;
                 }
@@ -1630,6 +1633,7 @@ fn spawn_deploy_thread(
 pub fn split_rollback_flow(
     state_arc: &Arc<Mutex<DaemonState>>,
     monolith_path: &str,
+    force: bool,
 ) -> Result<serde_json::Value, (crate::control::protocol::ErrorCode, String)> {
     use crate::control::protocol::ErrorCode;
     let client = global().ok_or((
@@ -1684,7 +1688,7 @@ pub fn split_rollback_flow(
          exits; the holder execs the monolith: single-process again)",
         path.display()
     );
-    spawn_deploy_thread(state_arc, client, DeployAction::SplitRollback(pin));
+    spawn_deploy_thread(state_arc, client, DeployAction::SplitRollback(pin), force);
     Ok(serde_json::json!({
         "accepted": true,
         "mode": "split",

@@ -2450,7 +2450,7 @@ pub fn send_input(
     // invariant in one place so future input paths can't skip
     // it. Also read the session_type so we can pick the right
     // SUBMIT encoding below (see the agent/bash branch).
-    let (handle, fanout, is_agent, accepted_pid, accepted_incarnation, pending, input_root) = {
+    let (handle, fanout, is_agent, accepted_pid, accepted_incarnation, mut pending, input_root) = {
         let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         if state.restarting {
             return Err((ErrorCode::Conflict, "daemon restart in progress; retry input".into()));
@@ -2521,9 +2521,10 @@ pub fn send_input(
     //   - BASH: `\n` IS the submit (a raw shell line). Keep the original
     //     synchronous single write so the echo-back contract (and tests) hold.
     if is_agent {
-        let receipt = super::input_receipt::create(&input_root, &p.session_uid, caller_uid, accepted_pid as i64, accepted_incarnation)
+        let receipt_id = super::input_receipt::allocate_id();
+        pending.as_mut().unwrap().bind_delivery(&receipt_id);
+        let receipt = super::input_receipt::create(&input_root, &p.session_uid, &receipt_id, caller_uid, accepted_pid as i64, accepted_incarnation)
             .map_err(|e| (ErrorCode::Internal, format!("cannot persist input receipt; input not queued: {e}")))?;
-        let receipt_id = receipt["id"].as_str().unwrap().to_owned();
         let mut spawn_failure_receipt = receipt.clone();
         let failure_root = input_root.clone();
         // Input was delivered NOW — flip idle false synchronously even though
@@ -2568,17 +2569,48 @@ pub fn send_input(
     }
 }
 
-pub fn input_receipt(state: &Arc<Mutex<DaemonState>>, params: &Value, caller_uid: Option<&str>) -> MethodResult {
+pub fn input_receipt(state_arc: &Arc<Mutex<DaemonState>>, params: &Value, caller_uid: Option<&str>) -> MethodResult {
     let uid = params["session_uid"].as_str().filter(|s| !s.is_empty())
         .ok_or((ErrorCode::InvalidParams, "session_uid is required".into()))?;
     let id = params["delivery_id"].as_str().ok_or((ErrorCode::InvalidParams, "delivery_id is required".into()))?;
-    let state = state.lock().unwrap_or_else(|p| p.into_inner());
+    let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(caller) = caller_uid {
         let decision = crate::control::auth::check_session_caller(&state, caller, uid);
         return_auth_error_if_denied_with_state(decision, caller, uid, Some(&state))?;
     }
-    super::input_receipt::read(&state.messaging_root, uid, id)
-        .map_err(|e| (ErrorCode::NotFound, format!("input receipt unavailable: {e}")))
+    let identity = state.sessions.get(uid).map(|s| (s.pid, s.holder_incarnation));
+    let root = state.messaging_root.clone();
+    drop(state);
+    let receipt = super::input_receipt::read(&root, uid, id)
+        .map_err(|e| (ErrorCode::NotFound, format!("input receipt unavailable: {e}")))?;
+    let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+    if identity != state.sessions.get(uid).map(|s| (s.pid, s.holder_incarnation)) {
+        return Err((ErrorCode::Conflict, "session incarnation changed; retry".into()));
+    }
+    if let Some(caller) = caller_uid {
+        let decision = crate::control::auth::check_session_caller(&state, caller, uid);
+        return_auth_error_if_denied_with_state(decision, caller, uid, Some(&state))?;
+    }
+    Ok(receipt)
+}
+
+/// An operator explicitly records having inspected an ambiguous delivery.
+/// No PTY input or replay is performed by this acknowledgement.
+pub fn resolve_input_receipt(state: &Arc<Mutex<DaemonState>>, params: &Value) -> MethodResult {
+    let uid = params["session_uid"].as_str().filter(|v| !v.is_empty()).ok_or((ErrorCode::InvalidParams, "session_uid is required".into()))?;
+    let id = params["delivery_id"].as_str().ok_or((ErrorCode::InvalidParams, "delivery_id is required".into()))?;
+    let pid = params["expected_pid"].as_i64().ok_or((ErrorCode::InvalidParams, "expected_pid is required".into()))?;
+    if params.get("expected_incarnation").is_none() { return Err((ErrorCode::InvalidParams, "expected_incarnation is required (null for monolith)".into())); }
+    if params["inspected"] != true { return Err((ErrorCode::InvalidParams, "inspected=true is required".into())); }
+    if crate::claude_recovery::has_pending_delivery(id) { return Err((ErrorCode::Conflict, "delivery worker is still active".into())); }
+    let root = state.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+    let mut receipt = super::input_receipt::read(&root, uid, id).map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    if receipt["status"] != "uncertain" || receipt["pid"] != pid || receipt["incarnation"] != params["expected_incarnation"] {
+        return Err((ErrorCode::Conflict, "uncertainty or process binding does not match".into()));
+    }
+    receipt["resolved_at"] = json!(now_unix_f64());
+    super::input_receipt::update(&root, uid, &mut receipt, "resolved").map_err(|e| (ErrorCode::Internal, e.to_string()))?;
+    Ok(receipt)
 }
 
 #[cfg(test)]
@@ -3311,7 +3343,6 @@ pub fn list_sessions(
             "idle": idle,
             "pty_idle": pty_idle,
             "agent_state": agent_state,
-            "uncertain_inputs": super::input_receipt::uncertain(&state.messaging_root, uid),
             "reported_done": report.is_some(),
             "reported_done_at": report.as_ref().map(|r| r.at_unix),
             "report_reason": report.as_ref().and_then(|r| r.reason.clone()),
@@ -3391,6 +3422,9 @@ pub fn list_sessions(
         sessions.sort_by(|a, b| {
             a["session_uid"].as_str().unwrap_or("").cmp(b["session_uid"].as_str().unwrap_or(""))
         });
+        let input_root = state.messaging_root.clone();
+        drop(state);
+        annotate_uncertain_inputs(&mut sessions, &input_root);
         return Ok(Value::Array(sessions));
     }
     for (uid, snap) in state.tui_sessions.iter() {
@@ -3509,10 +3543,21 @@ pub fn list_sessions(
     sessions.sort_by(|a, b| {
         a["session_uid"].as_str().unwrap_or("").cmp(b["session_uid"].as_str().unwrap_or(""))
     });
+    let input_root = state.messaging_root.clone();
+    drop(state);
+    annotate_uncertain_inputs(&mut sessions, &input_root);
     // Top-level array, NOT `{sessions: [...]}` — Python MCP tool
     // contract (`mcp_server/server.py:660` iterates the response
     // as a list).
     Ok(Value::Array(sessions))
+}
+
+fn annotate_uncertain_inputs(sessions: &mut [Value], root: &std::path::Path) {
+    for row in sessions {
+        if let Some(uid) = row["session_uid"].as_str().map(str::to_owned) {
+            row["uncertain_inputs"] = super::input_receipt::uncertain(root, &uid);
+        }
+    }
 }
 
 // ============================================================
@@ -3708,7 +3753,6 @@ pub fn resolve_authorized_session(
             "agent_state": agent_state,
             "prompt_delivery": session.prompt_delivery.as_ref().map(|ticket|
                 ticket.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            "uncertain_inputs": super::input_receipt::uncertain(&state.messaging_root, &p.session_uid),
             // Hook-derived turn-boundary signal (S3): null = no hook
             // data, true = last turn-end postdates last input (at the
             // prompt regardless of PTY spinner noise), false = a turn
@@ -5060,6 +5104,7 @@ pub fn daemon_health(state_arc: &Arc<Mutex<DaemonState>>) -> MethodResult {
         // on `restart_coordinator::begin` but only `draining` is
         // operator-settable on its own via `daemon.drain`.
         "restarting": state.restarting,
+        "restart_input": crate::claude_recovery::restart_input_health(),
         "sessions_mid_turn": mid_turn,
         // DESIGN_SEAMLESS_RESTART phase 2e (R14): is the fail-closed
         // strong-operator gate satisfiable on this daemon? False when
@@ -8552,19 +8597,8 @@ const AGENT_PAINT_MIN_BYTES: usize = 500;
 /// reports the paint bytes seen so a miss is diagnosable.
 const AGENT_RENDER_SETTLE_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Post-Enter verification window: a successful submit makes the agent
-/// redraw immediately (input echo + spinner). A PTY still quiet this long
-/// after the Enter means the submit didn't take — re-send Enter.
+/// PTY redraw is only a hint; a quiet terminal does not justify another Enter.
 const AGENT_SUBMIT_VERIFY: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// How many extra Enters a quiet PTY earns. Each is a no-op against an
-/// empty composer (a real submit ends the loop by producing output), so
-/// the only cost of retrying is latency on an already-failed delivery.
-/// The second retry flips the encoding: claude-code enables the kitty
-/// protocol on some hosts and not others (cm-manager's does NOT — it
-/// takes raw CR), so if the observed encoding was wrong, the other one
-/// is right.
-const AGENT_SUBMIT_RETRIES: usize = 2;
 
 /// Gap between the body and the trailing Enter, so the agent consumes the
 /// paste and treats the Enter as a distinct keystroke (not paste tail).
@@ -9113,8 +9147,7 @@ fn reserve_detached_delivery(
 /// back to assume-kitty — correct for every live agent (bash never comes
 /// here).
 ///
-/// Either way, a post-Enter verification re-sends Enter once if the PTY
-/// stayed quiet (a real submit echoes + redraws immediately).
+/// A quiet PTY is ambiguous, so this path never sends a second Enter.
 fn spawn_agent_prompt_delivery(
     handle: crate::session::InputHandle,
     fanout: std::sync::Arc<crate::session::PtyByteFanout>,
@@ -9206,15 +9239,32 @@ fn spawn_initial_prompt_delivery(
     use super::prompt_delivery::{self as delivery, Baseline, Check, LaunchWrite};
     let antigravity = state.lock().unwrap_or_else(|p| p.into_inner()).sessions.get(&uid)
         .is_some_and(|s| s.session_type == "antigravity");
-    let pending = match reserve_detached_delivery(&state, &handle, &uid) {
+    let mut pending = match reserve_detached_delivery(&state, &handle, &uid) {
         Ok(pending) => pending,
         Err(reason) => { delivery::finish(&ticket, Err("session_unavailable")); eprintln!("cm-daemon: initial prompt for {uid} not queued: {reason}"); return; }
     };
+    let (input_root, pid, incarnation) = {
+        let state = state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = state.sessions.get(&uid) else { delivery::finish(&ticket, Err("session_unavailable")); return; };
+        (state.messaging_root.clone(), session.pid as i64, session.holder_incarnation)
+    };
+    let id = super::input_receipt::allocate_id();
+    pending.bind_delivery(&id);
+    let mut durable = match super::input_receipt::create(&input_root, &uid, &id, None, pid, incarnation) {
+        Ok(receipt) => receipt,
+        Err(e) => { delivery::finish(&ticket, Err("receipt_unavailable")); eprintln!("cm-daemon: initial input receipt for {uid}: {e}"); return; }
+    };
+    ticket.lock().unwrap_or_else(|p| p.into_inner()).id = id;
     let result_ticket = Arc::clone(&ticket);
     let spawned = std::thread::Builder::new()
         .name(format!("cm-launch-confirm-{uid}"))
         .spawn(move || {
             let _pending = pending;
+            if let Err(e) = super::input_receipt::update(&input_root, &uid, &mut durable, "submitting") {
+                eprintln!("cm-daemon: initial input receipt for {uid}: {e}; not writing");
+                delivery::finish(&ticket, Err("receipt_unavailable"));
+                return;
+            }
             #[cfg(test)]
             test_pause_queued_input(&uid);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -9259,10 +9309,14 @@ fn spawn_initial_prompt_delivery(
                     Some(&mut launch),
                     Some(&mut before_delivery),
                 ) {
+                    let _ = super::input_receipt::update(&input_root, &uid, &mut durable, "uncertain");
                     if ticket.lock().unwrap_or_else(|p| p.into_inner()).reason.is_none() {
                         delivery::finish(&ticket, Err("write_failed_or_cancelled"));
                     }
                     return;
+                }
+                if let Err(e) = super::input_receipt::update(&input_root, &uid, &mut durable, "written") {
+                    eprintln!("cm-daemon: initial input completion receipt for {uid}: {e}");
                 }
                 let Some((pid, generation, baseline)) = captured else {
                     delivery::finish(&ticket, Err("session_gone"));
@@ -9319,26 +9373,14 @@ fn spawn_initial_prompt_delivery(
                 delivery::confirm(
                     &ticket,
                     &check,
-                    || {
-                        match check() {
-                            Check::Pending => {}
-                            other => return other,
-                        }
-                        // Keep the observed encoding. Never type a new
-                        // escape sequence into a composer using raw Enter.
-                        let since = launch.written_at.expect("body was written");
-                        match handle.write_recovery_enter(&launch.enter, since) {
-                            Ok(true) => Check::Pending,
-                            Ok(false) => Check::Deferred,
-                            Err(_) => Check::Stop("retry_write_failed"),
-                        }
-                    },
-                    delivery::RETRY_AFTER,
+                    || Check::Deferred,
+                    delivery::CONFIRM_MAX,
                     delivery::CONFIRM_MAX.saturating_sub(launch.written_at.unwrap().elapsed()),
                     std::time::Duration::from_millis(200),
                 );
             }));
             if result.is_err() {
+                let _ = super::input_receipt::update(&input_root, &uid, &mut durable, "uncertain");
                 delivery::finish(&ticket, Err("confirmation_worker_failed"));
             }
             let receipt = ticket.lock().unwrap_or_else(|p| p.into_inner());
@@ -9376,12 +9418,7 @@ pub(crate) const CODEX_CONFIRM_ENTER_RETRIES: [std::time::Duration; 2] = [
     std::time::Duration::from_secs(8), std::time::Duration::from_secs(18),
 ];
 pub(crate) const CODEX_CONFIRM_REDELIVER_AT: std::time::Duration = std::time::Duration::from_secs(32);
-const CODEX_DELIVERY_ENTER_RETRIES: [std::time::Duration; 4] = [
-    std::time::Duration::from_secs(8),
-    std::time::Duration::from_secs(18),
-    std::time::Duration::from_secs(32),
-    std::time::Duration::from_secs(50),
-];
+
 
 fn deliver_agent_body_confirmed(
     state: &Arc<Mutex<DaemonState>>,
@@ -9425,7 +9462,6 @@ fn confirm_codex_prompt_delivery(
 ) {
     use super::codex_delivery::Observation;
     let started = std::time::Instant::now();
-    let mut retries = 0;
     loop {
         // Any human input after our paste ends recovery, even if they have
         // since gone quiet. Never submit an Owner's draft or answer a modal.
@@ -9438,7 +9474,7 @@ fn confirm_codex_prompt_delivery(
         match observation {
             Observation::Gone => return,
             Observation::Accepted => {
-                eprintln!("cm-daemon: codex prompt for {uid} CONFIRMED by new matching rollout receipt ({retries} extra Enter(s))");
+                eprintln!("cm-daemon: codex prompt for {uid} CONFIRMED by new matching rollout receipt");
                 return;
             }
             Observation::Active => {
@@ -9449,22 +9485,11 @@ fn confirm_codex_prompt_delivery(
         }
         let elapsed = started.elapsed();
         if elapsed >= CODEX_CONFIRM_MAX {
-            let message = format!("Codex prompt for session {uid} is unconfirmed after {}s and {retries} extra Enter(s). Inspect the composer/startup state; CM retained the session and claimed work without clearing or replaying the prompt.", elapsed.as_secs());
+            let message = format!("Codex prompt for session {uid} is unconfirmed after {}s. Inspect the composer/startup state; CM retained the session and claimed work without clearing or replaying the prompt.", elapsed.as_secs());
             eprintln!("cm-daemon: WARNING {message}");
             let notify = state.lock().unwrap_or_else(|p| p.into_inner()).config.notify_command.clone();
             crate::notify::notify_operator(notify.as_deref(), "prompt-unconfirmed", &message);
             return;
-        }
-        if observation == Observation::Pending && retries < CODEX_DELIVERY_ENTER_RETRIES.len()
-            && elapsed >= CODEX_DELIVERY_ENTER_RETRIES[retries] {
-            // Recheck directly before a recovery write, including operator
-            // input during filesystem observation.
-            if evidence.observe(state, uid, body) == Observation::Pending
-                && !handle.operator_quiet_for().is_some_and(|q| q < evidence.started.elapsed()) {
-                retries += 1;
-                eprintln!("cm-daemon: codex prompt for {uid} unconfirmed at +{}s — re-sending Enter ({retries}/{})", elapsed.as_secs(), CODEX_DELIVERY_ENTER_RETRIES.len());
-                if !matches!(handle.write_recovery_enter(AGENT_KITTY_ENTER, evidence.started), Ok(true)) { return; }
-            }
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
@@ -9494,23 +9519,8 @@ fn confirm_codex_prompt_delivery(
 /// from a byte window is safe in either direction: a window that holds a
 /// disable without its enable reads as "off" and takes the fallback.
 ///
-/// Either way a post-Enter verification re-sends Enter once if the PTY
-/// stayed quiet: a real submit echoes + redraws immediately, so this
-/// cannot double-fire on success, and it recovers the dropped-submit case
-/// (which on the `/compact` path used to leave the command sitting in the
-/// composer for the next fire's prompt to be appended to).
-///
-/// **Restart quiescence (DESIGN_SEAMLESS_RESTART phase 4h, R10)**: the
-/// body → gap → Enter sequence is one indivisible delivery unit under
-/// `crate::writer_gate` — a `unit_permit` is taken at the last instant
-/// before the first byte and held until the delivery returns, so a
-/// re-exec freeze can never land between the body and its Enter. Under a
-/// pause request the delivery finishes promptly (short Enter gap, verify
-/// windows skipped) rather than parking mid-prompt: a quiesce may wait up
-/// to one in-progress step (~3s), never tear a unit. All the pre-body
-/// waiting happens BEFORE the permit, so a still-settling delivery never
-/// delays a restart — it parks unwritten and either proceeds post-abort
-/// or dies never-started at exec (retry is the caller's contract).
+/// A quiet PTY is ambiguous and never triggers another Enter. The restart
+/// input fence drains accepted deliveries before the writer gate freezes.
 fn deliver_agent_body(
     handle: &crate::session::InputHandle,
     fanout: &std::sync::Arc<crate::session::PtyByteFanout>,
@@ -9787,68 +9797,17 @@ fn deliver_agent_body_inner_with(
         return false;
     }
     handle.note_agent_submitted();
-    // Initial launches use engine evidence and exactly one guarded retry.
+    // Initial launches use engine evidence without retrying an ambiguous Enter.
     // PTY output can be a startup redraw, so it cannot acknowledge this prompt.
     if launch.is_some() { return true; }
-    // Verify: a PTY still quiet a full window after the Enter means the
-    // submit didn't take (mode flipped inside the gap, byte swallowed
-    // mid-redraw, ...). Re-send Enter once with a freshly-read mode.
-    let mut retries = 0usize;
-    // Whether the agent was ever seen REACTING to an Enter. Every attempt
-    // — including the last retry — is followed by a verification window,
-    // so this is a real outcome rather than "we wrote the bytes". Read it
-    // as a strong hint, not proof: it infers submission from the agent
-    // redrawing, so an agent that submits and then emits nothing for
-    // AGENT_SUBMIT_VERIFY would read as a miss. claude-code and codex
-    // both paint a spinner immediately, so that case is theoretical.
+    // PTY redraw is only a hint. A quiet terminal cannot prove Enter was
+    // missed, so never send a second Enter into a possibly new composer.
+    let retries = 0usize;
+    let verify_skipped_for_quiesce = crate::writer_gate::pause_requested();
     let mut submitted = false;
-    // Whether the verify loop was cut short by a restart pause (phase
-    // 4h, R10). The Enter has landed — the unit is COMPLETE — so under
-    // a pause the delivery releases its permit promptly instead of
-    // holding a quiescing restart through up to three 3s verify
-    // windows. Cost: the rare dropped-Enter goes unrecovered this once
-    // (verification is best-effort robustness, not part of the unit);
-    // the outcome log says so instead of warning "may NOT have
-    // submitted".
-    let mut verify_skipped_for_quiesce = false;
-    loop {
-        // Step boundary: the unit's bytes are all written. A pause
-        // request ends the verify phase promptly (never parks between
-        // body and Enter — those already landed above).
-        if crate::writer_gate::pause_requested() {
-            verify_skipped_for_quiesce = true;
-            break;
-        }
+    if !verify_skipped_for_quiesce {
         drain_for(&mut tracker, &mut bytes_seen, AGENT_SUBMIT_VERIFY);
-        if !tracker.quiet_for(AGENT_SUBMIT_VERIFY, Instant::now()) {
-            submitted = true; // the agent reacted — the submit took
-            break;
-        }
-        if retries >= AGENT_SUBMIT_RETRIES {
-            break;
-        }
-        // Flip the encoding on the LAST attempt: whichever of kitty /
-        // raw-CR we have been sending is evidently not this agent's
-        // Enter, so try the other one before giving up.
-        let last = retries + 1 == AGENT_SUBMIT_RETRIES;
-        let enter_retry: &'static [u8] = if last {
-            if enter == AGENT_KITTY_ENTER {
-                b"\r"
-            } else {
-                AGENT_KITTY_ENTER
-            }
-        } else {
-            enter
-        };
-        retries += 1;
-        if let Err(e) = handle.write_and_stamp(enter_retry) {
-            eprintln!(
-                "cm-daemon: agent {} Enter retry write failed for {}: {}",
-                what, session_uid, e
-            );
-            return false;
-        }
-        handle.note_agent_submitted();
+        submitted = !tracker.quiet_for(AGENT_SUBMIT_VERIFY, Instant::now());
     }
     // Positive delivery log (the failure mode this path exists for is
     // "writes succeed but the agent never submits" — invisible without
@@ -9892,8 +9851,7 @@ fn deliver_agent_body_inner_with(
     } else if !submitted {
         eprintln!(
             "cm-daemon: WARNING agent {} for {} may NOT have submitted — the PTY \
-             stayed quiet through {} Enter attempt(s); the body is likely sitting \
-             in the composer unsent",
+             stayed quiet through {} Enter attempt(s); inspect composer and transcript",
             what,
             session_uid,
             retries + 1,
@@ -23089,6 +23047,7 @@ mod tests {
     /// requires — slice-10c-c review fix #2).
     fn state_with_workspace(ws_id: &str, dir: &TempDir) -> Arc<Mutex<DaemonState>> {
         let mut s = DaemonState::new();
+        s.messaging_root = dir.path().join("cm-messaging");
         s.workspaces.insert(
             ws_id.into(),
             ManifestWorkspace {
@@ -26951,14 +26910,11 @@ mod tests {
     /// it only under `include_exited=true`. The bug this guards: the daemon
     /// evicted exited sessions with no tombstone, so the MCP read-after-exit
     /// contract returned not_found.
-    /// Real PTY regression for the incident: old conversation history exists,
-    /// startup repaints swallow the first Enter, and the 40KB batch remains in
-    /// the composer. All three production entry points must retry only Enter.
+    /// A repaint or silent engine does not prove the first Enter was missed.
     #[test]
-    fn initial_prompt_confirmation_retries_once_and_ignores_repaint() {
-        // Real PTYs swallow the first submit while repainting; only the
-        // identical Enter is accepted. One case never starts a turn; slash
-        // commands are delivered without requiring a model turn.
+    fn initial_prompt_confirmation_never_retries_ambiguous_enter() {
+        // One case never starts a turn; slash commands are written without
+        // requiring a model turn. None of the cases may send a second Enter.
         for (engine, accept, command) in [("claude-code", true, false), ("codex", true, false),
             ("codex", false, false), ("claude-code", false, true)] {
             let _serial = crate::writer_gate::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -26988,7 +26944,7 @@ while True:
             enters+=1;encodings.append(marker.hex());buf=buf.replace(marker,b'',1)
     text=buf.replace(b'\x1b[200~',b'').replace(b'\x1b[201~',b'').decode()
     writes.write_text(json.dumps({'enters':enters,'text':text,'encodings':encodings}))
-    if accept and enters==2 and not rollout.exists():
+    if accept and enters==1 and not rollout.exists():
         stamp=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
         row={'timestamp':stamp,'type':'user','message':{'content':'expanded '+text}} if engine=='claude-code' else {'timestamp':stamp,'type':'event_msg','payload':{'type':'user_message','message':text}}
         rollout.write_text(json.dumps(row)+'\n')
@@ -27019,28 +26975,32 @@ while True:
                         session.generation += 1;
                     }
                 }
+                if !accept && !command {
+                    if std::fs::read_to_string(&writes).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some_and(|v| v["enters"] == 1) {
+                        state.lock().unwrap().restarting = true;
+                    }
+                }
                 if ticket.lock().unwrap().status != "pending" { break; }
                 assert!(std::time::Instant::now() < deadline, "{engine}: confirmation hung");
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             let receipt = ticket.lock().unwrap().clone();
             assert_eq!(receipt.submitted, accept || command, "{engine}: {receipt:?}");
-            assert_eq!(receipt.attempts, if command {1} else {2});
+            assert_eq!(receipt.attempts, 1);
             assert_eq!(receipt.confirmed_by, if command {Some("write")} else if accept {Some("transcript")} else {None});
-            assert_eq!(receipt.reason, if accept || command {None} else {Some("no_engine_turn")});
+            assert_eq!(receipt.reason, if accept || command {None} else {Some("restart_before_confirmation")});
             if command { assert_eq!(receipt.status, "delivered"); }
             let input: Value = loop {
                 if let Ok(text) = std::fs::read_to_string(&writes) {
                     if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                        if v["enters"] == if command {1} else {2} { break v; }
+                        if v["enters"] == 1 { break v; }
                     }
                 }
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(std::time::Duration::from_millis(20));
             };
             assert_eq!(input["text"], body, "body must never be re-pasted");
-            if !command { assert_eq!(input["encodings"][0], input["encodings"][1]); }
-            assert_eq!(input["enters"], if command {1} else {2}, "only the allowed Enter attempts");
+            assert_eq!(input["enters"], 1, "only one Enter is sent");
             let resolved = resolve_authorized_session(&state, &json!({"session_uid":uid}), None).unwrap();
             assert_eq!(resolved["prompt_delivery"]["id"], receipt.id);
             assert_eq!(resolved["prompt_delivery"]["submitted"], accept || command);
@@ -27053,7 +27013,7 @@ while True:
     }
 
     #[test]
-    fn codex_delivery_recovers_parked_prompt_on_all_agent_entry_points() {
+    fn codex_delivery_never_retries_ambiguous_enter_on_agent_entry_points() {
         for route in ["fresh", "persistent", "send_input"] {
             let dir = TempDir::new().unwrap();
             let state = state_with_workspace("ws-delivery", &dir);
@@ -27083,15 +27043,10 @@ while True:
     marker=b'\x1b[13u'
     if marker not in buf:continue
     enters+=buf.count(marker);buf=buf.replace(marker,b'')
-    if enters==1:
-        paint_until=time.monotonic()+4
-        continue
     if not accepted:
         text=buf.replace(b'\x1b[200~',b'').replace(b'\x1b[201~',b'').decode()
-        stamp=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
-        with rollout.open('a') as f:f.write(json.dumps({'timestamp':stamp,'type':'event_msg','payload':{'type':'user_message','message':text}})+'\n')
-        receipt.write_text(json.dumps({'enters':enters,'text':text,'ctrl_c':buf.count(b'\x03')}))
-        os.write(1,b'\rWorking on batch\r\n');accepted=True
+        accepted=True
+    receipt.write_text(json.dumps({'enters':enters,'text':text,'ctrl_c':buf.count(b'\x03')}))
 "#).unwrap();
             let mut sp = crate::session::SpawnParams::new(&uid, "composer", "/usr/bin/python3");
             sp.args = vec!["-u".into(), script.display().to_string(), rollout.display().to_string(), receipt.display().to_string()];
@@ -27113,15 +27068,17 @@ while True:
                     if let Ok(v) = serde_json::from_str::<Value>(&text) {
                         assert_eq!(v["text"], body.trim_end_matches(['\r', '\n']), "{route}: body sent exactly once");
                         assert_eq!(v["ctrl_c"], 0, "{route}: never clear active context");
-                        assert_eq!(v["enters"], 2, "{route}: startup ate initial Enter, recovery supplied one");
+                        assert_eq!(v["enters"], 1, "{route}: only one Enter is sent");
                         break;
                     }
                 }
                 assert!(std::time::Instant::now() < deadline, "{route}: nonempty old rollout must not suppress recovery");
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            // Let the receipt confirmation finish before dropping the fake PTY.
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            // Outlast the old eight-second confirmation retry threshold.
+            std::thread::sleep(std::time::Duration::from_secs(12));
+            let final_receipt: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+            assert_eq!(final_receipt["enters"], 1, "{route}: no later Enter");
             kill_all_sessions(&state);
         }
     }

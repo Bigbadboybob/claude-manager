@@ -59,6 +59,7 @@ pub fn perform_migrate_split(
     state: &Arc<Mutex<DaemonState>>,
     holder_path: &Path,
     brain_path: &Path,
+    force: bool,
 ) -> anyhow::Error {
     // ---- Refusals, before any side effect. ----
     if crate::holder_mode::global().is_some() {
@@ -118,9 +119,9 @@ pub fn perform_migrate_split(
         guard.abort();
         return err;
     }
-    let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(std::time::Duration::from_secs(15)) {
+    let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(std::time::Duration::from_secs(15), force) {
         Ok(fence) => fence,
-        Err(pending) => { guard.abort(); return anyhow::anyhow!("accepted input failed or still delivering for {pending:?}; migration aborted; inspect the composer before retrying"); }
+        Err(pending) => { guard.abort(); return anyhow::anyhow!("accepted input still delivering for {pending:?}; migration aborted; see daemon.health.restart_input or use explicit force"); }
     };
     let _audit_drain = crate::items::task_object_audit::checkpoint(state);
     let writer_pause = crate::writer_gate::request_pause();

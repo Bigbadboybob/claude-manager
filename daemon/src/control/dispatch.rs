@@ -714,6 +714,16 @@ pub fn dispatch_request_with_peer_pid(
                 Err((code, message)) => DispatchOutcome::Done(Response::err(req.id.clone(), code, message)),
             }
         },
+        "session.resolve_input_receipt" => {
+            if let Err((code, message)) = operator::require_strong_operator(&req.caller) {
+                DispatchOutcome::Done(Response::err(req.id.clone(), code, message))
+            } else {
+                match methods::resolve_input_receipt(state, &req.params) {
+                    Ok(value) => DispatchOutcome::Done(Response::ok(req.id.clone(), value)),
+                    Err((code, message)) => DispatchOutcome::Done(Response::err(req.id.clone(), code, message)),
+                }
+            }
+        },
 
         "session.resume_many" => DispatchOutcome::Done(dispatch_session_resume_many(state, req)),
         "session.resume_status" => DispatchOutcome::Done(dispatch_session_resume_status(state, req)),
@@ -3001,7 +3011,8 @@ fn dispatch_daemon_restart_split(
             );
         }
     };
-    match crate::holder_mode::restart_brain_flow(state, binary_path) {
+    let force = match restart_force(req) { Ok(v) => v, Err(r) => return r };
+    match crate::holder_mode::restart_brain_flow(state, binary_path, force) {
         Ok(v) => Response::ok(req.id.clone(), v),
         Err((code, message)) => Response::err(req.id.clone(), code, message),
     }
@@ -3014,9 +3025,18 @@ fn dispatch_daemon_rollback_brain(
     if let Err((code, message)) = operator::require_strong_operator(&req.caller) {
         return Response::err(req.id.clone(), code, message);
     }
-    match crate::holder_mode::rollback_brain_flow(state) {
+    let force = match restart_force(req) { Ok(v) => v, Err(r) => return r };
+    match crate::holder_mode::rollback_brain_flow(state, force) {
         Ok(v) => Response::ok(req.id.clone(), v),
         Err((code, message)) => Response::err(req.id.clone(), code, message),
+    }
+}
+
+fn restart_force(req: &Request) -> Result<bool, Response> {
+    match req.params.get("force") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        _ => Err(Response::err(req.id.clone(), ErrorCode::InvalidParams, "force must be a boolean")),
     }
 }
 
@@ -3065,10 +3085,12 @@ fn dispatch_daemon_migrate_split(
         Ok(p) => p,
         Err(r) => return r,
     };
+    let force = match restart_force(req) { Ok(v) => v, Err(r) => return r };
     let err = crate::migrate::perform_migrate_split(
         state,
         std::path::Path::new(&holder_path),
         std::path::Path::new(&brain_path),
+        force,
     );
     Response::err(
         req.id.clone(),
@@ -3089,7 +3111,8 @@ fn dispatch_daemon_split_rollback(
             Ok(p) => p,
             Err(r) => return r,
         };
-    match crate::holder_mode::split_rollback_flow(state, &monolith_path) {
+    let force = match restart_force(req) { Ok(v) => v, Err(r) => return r };
+    match crate::holder_mode::split_rollback_flow(state, &monolith_path, force) {
         Ok(v) => Response::ok(req.id.clone(), v),
         Err((code, message)) => Response::err(req.id.clone(), code, message),
     }
@@ -3183,7 +3206,8 @@ fn dispatch_daemon_restart(
     // docs). Success never reaches the line below — the exec replaces
     // the process image mid-call. `skip_preflight` is hard-wired
     // false: the production method cannot reach the escape hatch.
-    let err = crate::reexec::perform_reexec(state, &target.path, false);
+    let force = match restart_force(req) { Ok(v) => v, Err(r) => return r };
+    let err = crate::reexec::perform_reexec(state, &target.path, false, force);
     Response::err(
         req.id.clone(),
         ErrorCode::Internal,
@@ -3280,6 +3304,7 @@ fn dispatch_daemon_reexec_dev(
         state,
         std::path::Path::new(&binary_path),
         skip_preflight,
+        false,
     );
     Response::err(
         req.id.clone(),

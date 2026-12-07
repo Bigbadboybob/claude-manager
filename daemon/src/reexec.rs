@@ -262,6 +262,7 @@ pub fn perform_reexec(
     state: &Arc<Mutex<DaemonState>>,
     target: &Path,
     skip_preflight: bool,
+    force: bool,
 ) -> anyhow::Error {
     // ---- Step (a0): refuse under [tls] (phase 4g, audit gap 8). ----
     // TLS listener handoff is unimplemented: the exec side writes
@@ -352,9 +353,9 @@ pub fn perform_reexec(
         guard.abort();
         return err;
     }
-    let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(Duration::from_secs(15)) {
+    let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(Duration::from_secs(15), force) {
         Ok(fence) => fence,
-        Err(pending) => { guard.abort(); return anyhow::anyhow!("accepted input failed or still delivering for {pending:?}; restart aborted; inspect the composer before retrying"); }
+        Err(pending) => { guard.abort(); return anyhow::anyhow!("accepted input still delivering for {pending:?}; restart aborted; see daemon.health.restart_input or use explicit force"); }
     };
     let _audit_drain = crate::items::task_object_audit::checkpoint(state);
     crate::messaging::startup::checkpoint_for_restart(state);
@@ -3962,6 +3963,7 @@ mod tests {
             &state,
             Path::new("/nonexistent/cm-daemon-target"),
             true,
+            false,
         );
         let msg = err.to_string();
         assert!(
@@ -4027,7 +4029,7 @@ mod tests {
         // writer freeze, several steps later); /bin/true is a real
         // executable everywhere this suite runs. skip_preflight: the
         // preflight is 4c's concern and needs a real cm-daemon target.
-        let err = perform_reexec(&state, Path::new("/bin/true"), true);
+        let err = perform_reexec(&state, Path::new("/bin/true"), true, false);
         let msg = err.to_string();
         assert!(
             msg.contains("restart_busy"),

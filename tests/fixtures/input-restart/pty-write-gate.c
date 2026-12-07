@@ -11,7 +11,27 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <sys/prctl.h>
 #include <unistd.h>
+
+/* Hold a queued delivery during its operator-quiet sleep, before it owns
+ * the PTY writer. This exercises the drain timeout and explicit force path. */
+int nanosleep(const struct timespec *request, struct timespec *remaining) {
+    static __thread int held;
+    const char *dir = getenv("CM_AGY_TEST_PTY_GATE");
+    const char *force = getenv("CM_PLAIN_FORCE_TEST");
+    char name[16] = {0};
+    if (!held && dir && force && !strcmp(force,"1") && prctl(PR_GET_NAME, name)==0 && !strncmp(name,"cm-daemon-agent",15)) {
+        char ready[PATH_MAX], release[PATH_MAX]; held = 1;
+        snprintf(ready,sizeof(ready),"%s/worker-held",dir);
+        snprintf(release,sizeof(release),"%s/release",dir);
+        int out=(int)syscall(SYS_openat,AT_FDCWD,ready,O_WRONLY|O_CREAT|O_EXCL,0600);
+        if(out>=0){syscall(SYS_write,out,"held",4);syscall(SYS_close,out);}
+        struct timespec delay={.tv_sec=0,.tv_nsec=10000000};
+        for(int i=0;i<6000&&access(release,F_OK)!=0;i++) syscall(SYS_nanosleep,&delay,NULL);
+    }
+    return (int)syscall(SYS_nanosleep, request, remaining);
+}
 
 ssize_t write(int fd, const void *buf, size_t len) {
     static ssize_t (*real_write)(int, const void *, size_t);

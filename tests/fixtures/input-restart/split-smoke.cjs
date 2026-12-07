@@ -4,12 +4,15 @@ const {ownedProcesses,stopProcesses,removeScratch}=require('../../../scripts/ant
 const engine=process.env.CM_PLAIN_ENGINE||'claude-code', mode=process.env.CM_PLAIN_MODE||'queued';
 const fault=process.env.CM_PLAIN_FAULT||'';
 const crash=process.env.CM_PLAIN_CRASH==='1';
+const forceTest=process.env.CM_PLAIN_FORCE_TEST==='1';
+const quietTest=process.env.CM_PLAIN_QUIET==='1';
 const model=engine==='codex'?'gpt-6.1-sol':'claude-opus-4-6';
 const root=process.cwd(), ev=process.env.CM_AGY_EVIDENCE, tmp=fs.mkdtempSync(path.join(process.env.XDG_RUNTIME_DIR,'plain-'));
 const home=path.join(tmp,'home'), work=path.join(tmp,'work');fs.mkdirSync(path.join(home,'.cm'),{recursive:true});fs.mkdirSync(work);
 const sock=path.join(home,'.cm/daemon.sock'), token='fake-operator', records=path.join(ev,'fake-submissions.jsonl');
 const base={HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',TERM:'xterm-256color',XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR,TMPDIR:process.env.TMPDIR,CM_DAEMON_SOCKET:sock,CM_TUI_SOCKET:sock,CM_OPERATOR_TOKEN:token};
-if(mode==='mid') { base.LD_PRELOAD=process.env.CM_PLAIN_GATE_SO; base.CM_AGY_TEST_PTY_GATE=ev; if(fault) base.CM_PLAIN_FAULT=fault; }
+if(quietTest)base.CM_FAKE_QUIET='1';
+if(mode==='mid'||forceTest) { base.LD_PRELOAD=process.env.CM_PLAIN_GATE_SO; base.CM_AGY_TEST_PTY_GATE=ev; if(fault) base.CM_PLAIN_FAULT=fault; if(forceTest)base.CM_PLAIN_FORCE_TEST='1'; }
 fs.writeFileSync(path.join(home,'.cm/daemon.toml'),`api_url = ""\napi_token = ""\nmcp_server_path = ${JSON.stringify(path.join(root,'mcp_server/server.py'))}\nmcp_proxy = false\n[scheduler]\nenabled = false\n`);
 const log=fs.openSync(path.join(ev,'daemon.log'),'w');const holder=spawn(process.env.CM_AGY_HOLDER_BINARY,['--brain',process.env.CM_AGY_CM_BINARY],{env:base,stdio:['ignore',log,log],detached:true});fs.closeSync(log);
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -35,6 +38,7 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
  } else accepted=await ok('send_input',{session_uid:'ts-fade-1',text:note});
  assert.ok(accepted.delivery_id,JSON.stringify(accepted));const t1=Date.now();
  if(mode==='mid')await until(()=>fs.existsSync(path.join(ev,'body-written')),'body paused before Enter',30);
+ if(forceTest)await until(()=>fs.existsSync(path.join(ev,'worker-held')),'worker held before PTY write',30);
  const bodyAt=Date.now();
  const control=process.env.CM_PLAIN_CONTROL==='1';
  const restart=control?{control:true}:crash?(process.kill(before.brain_pid,'SIGKILL'),{crash:'SIGKILL'}):await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY});const t2=Date.now();
@@ -52,11 +56,24 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
    assert.equal(interrupt.ok,false,JSON.stringify(interrupt));assert.match(JSON.stringify(interrupt),/retry interrupt/);
    duringRestart={key,input,interrupt};
  }
- if(mode==='mid')fs.writeFileSync(path.join(ev,'release'),'continue');
+ let timeoutHealth=null, forceRestart=null;
+ if(forceTest){
+   timeoutHealth=await until(async()=>{const h=await ok('daemon.health');return !h.restarting&&h.restart_input?.last_timeout_sessions?.includes('ts-fade-1')&&h;},'drain timeout reported by daemon.health',35);
+   forceRestart=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY,force:true});
+   assert.equal(forceRestart.accepted,true);
+ }
+ if(mode==='mid'&&!forceTest)fs.writeFileSync(path.join(ev,'release'),'continue');
  const h=control?before:await until(async()=>{const r=await rpc('daemon.health');return r.ok&&r.result.holder_epoch===before.holder_epoch+1&&r.result;},'new brain',90);
  if(!control){assert.notEqual(h.brain_pid,before.brain_pid);process.kill(holder.pid,0);process.kill(pid,0);}
- const initial={old_brain:before.brain_pid,new_brain:h.brain_pid,holder:holder.pid,fake_pid:pid,start,accepted,restart,duringRestart,times:{send_started:t0,send_accepted:t1,restart_accepted:t2,body_written:mode==='mid'?bodyAt:null},uid:'ts-fade-1',note,engine,mode};
+ const initial={old_brain:before.brain_pid,new_brain:h.brain_pid,holder:holder.pid,fake_pid:pid,start,accepted,restart,duringRestart,timeoutHealth,forceRestart,times:{send_started:t0,send_accepted:t1,restart_accepted:t2,body_written:mode==='mid'?bodyAt:null},uid:'ts-fade-1',note,engine,mode};
  fs.writeFileSync(path.join(ev,'plain-receipt.json'),JSON.stringify(initial,null,2));
+ if(forceTest){
+   const receipt=await ok('session.input_receipt',{session_uid:'ts-fade-1',delivery_id:accepted.delivery_id});
+   assert.equal(receipt.status,'uncertain');
+   assert.equal(fs.existsSync(records),false,'forced restart must not replay queued body');
+   fs.writeFileSync(path.join(ev,'force-receipt.json'),JSON.stringify({...initial,receipt},null,2));
+   console.log('PASS timeout visible in health; forced restart retains uncertainty without replay');return;
+ }
  if(fault||crash){
    await wait(4000);
    const chunks=fs.readFileSync(records+'.bytes.jsonl','utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
@@ -78,13 +95,31 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
      secondRestart={accepted:accepted2,brain:health2.brain_pid,receipt:receipt2};
    }
    const listing=await ok('list_sessions',{}),row=listing.find(x=>x.session_uid==='ts-fade-1');
-   assert.ok(row.uncertain_inputs.some(x=>x.id===accepted.delivery_id&&x.status==='uncertain'));
+   assert.ok(row.uncertain_inputs.items.some(x=>x.id===accepted.delivery_id&&x.status==='uncertain'));
+   let resolution=null;
+   if(fault&&!control){
+     const args={session_uid:'ts-fade-1',delivery_id:accepted.delivery_id,expected_pid:receipt.pid,expected_incarnation:receipt.incarnation,inspected:true};
+     const refused=await rpc('session.resolve_input_receipt',{...args,expected_pid:receipt.pid+1});assert.equal(refused.ok,false);
+     const resolved=await ok('session.resolve_input_receipt',args);assert.equal(resolved.status,'resolved');
+     const after=(await ok('list_sessions',{})).find(x=>x.session_uid==='ts-fade-1');
+     assert.equal(after.uncertain_inputs.items.some(x=>x.id===accepted.delivery_id),false);
+     resolution={refused,resolved};
+   }
    let monitor=null;
    if(crash){monitor=await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'sender monitor uncertainty',45);assert.equal(monitor.result.input_delivery.id,accepted.delivery_id);assert.equal(monitor.result.input_delivery.status,'uncertain');}
-   fs.writeFileSync(path.join(ev,'fault-receipt.json'),JSON.stringify({...initial,fault,crash,chunks,submissions:lines,receipt,secondRestart,listing:row,monitor},null,2));
+   fs.writeFileSync(path.join(ev,'fault-receipt.json'),JSON.stringify({...initial,fault,crash,chunks,submissions:lines,receipt,secondRestart,listing:row,resolution,monitor},null,2));
    console.log('OBSERVED '+(crash?'brain crash':fault)+': uncertain receipt retained; no replay observed');return;
  }
  const submitted=await until(()=>{try{const lines=fs.readFileSync(records,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);return lines.filter(x=>x.body.includes(note));}catch{return false}},'fake Claude submission',30);
+ if(quietTest){
+   await wait(12000);
+   const chunks=fs.readFileSync(records+'.bytes.jsonl','utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+   const bytes=Buffer.concat(chunks.map(x=>Buffer.from(x.hex,'hex')));
+   const enters=bytes.toString('latin1').split('\x1b[13u').length-1;
+   assert.equal(enters,1,`quiet PTY received ${enters} Enter sequences`);
+   fs.writeFileSync(path.join(ev,'quiet-receipt.json'),JSON.stringify({...initial,chunks,enters},null,2));
+   console.log('PASS quiet PTY received one Enter without retry');return;
+ }
  await wait(3000);const lines=fs.readFileSync(records,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse), matches=lines.filter(x=>x.body.includes(note));
  assert.equal(matches.length,1,JSON.stringify(matches));assert.equal(matches[0].pid,pid);
  const receipt=await until(async()=>{const r=await ok('session.input_receipt',{session_uid:'ts-fade-1',delivery_id:accepted.delivery_id});return r.status==='written'&&r;},'PTY write receipt',20);

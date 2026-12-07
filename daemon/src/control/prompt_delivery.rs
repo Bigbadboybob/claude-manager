@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) const CONFIRM_MAX: Duration = Duration::from_secs(90);
-pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Receipt {

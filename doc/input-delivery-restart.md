@@ -7,9 +7,21 @@ delivery_id)` retrieves it, subject to the usual session authorization.
 `written` means only that the PTY body and Enter writes completed; it is not
 engine confirmation. `uncertain` means the delivery may have partially or
 fully reached the composer. Inspect the composer and transcript before any
-retry. CM never automatically replays an uncertain body. Uncertain receipts
+retry. A quiet PTY is not evidence that Enter was missed; CM does not send a
+second Enter or automatically replay an uncertain body. Initial launch prompts
+also receive durable IDs, and their launch monitors report uncertainty after a
+brain crash. Uncertain receipts
 also appear in the target's `list_sessions` entry and are sent through the
 sender's automatic monitor when it is enabled.
+After inspecting the composer and transcript, a strong operator may call
+`session.resolve_input_receipt` with `session_uid`, `delivery_id`, the receipt's
+`expected_pid` and `expected_incarnation`, and `inspected: true`. This records
+the acknowledgement and sends no input. An active worker cannot be resolved.
+Unresolved receipts are retained until explicitly resolved;
+the session listing returns at most 100 inspected unresolved records and a
+`truncated` flag. Completed PTY-write receipts expire after at least seven
+days, pruned opportunistically on later input for that session. Direct lookup
+of a completed delivery can therefore stop working after that retention period.
 
 Before a planned brain restart, CM rejects new input, key and interrupt
 requests with a retryable result and waits for already accepted asynchronous
@@ -19,3 +31,8 @@ restart may continue and preserves that per-session receipt. If the brain
 crashes before the write completes, its replacement reads the unfinished
 receipt as uncertain. This does not establish whether an engine processed the
 input, and does not repair a partial composer. Shell input remains synchronous.
+After an input-drain timeout, `daemon.health.restart_input` lists the blocked
+session UIDs. An authenticated operator can use `cm-redeploy --force` (or
+`force: true` on the restart RPC) to skip the input drain; ordinary PTY writer
+and reader safety gates still apply. Any unfinished accepted delivery can
+become uncertain, and no body is automatically replayed.

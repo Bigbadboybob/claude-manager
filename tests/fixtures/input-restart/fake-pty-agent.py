@@ -26,4 +26,5 @@ while True:
             stream.write(json.dumps({'pid': os.getpid(), 'at': time.time(), 'body': body.decode('utf-8', 'replace')}) + '\n')
             stream.flush()
             os.fsync(stream.fileno())
-        os.write(1, b'submitted\r\n')
+        if os.environ.get('CM_FAKE_QUIET') != '1':
+            os.write(1, b'submitted\r\n')

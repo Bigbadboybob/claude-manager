@@ -278,6 +278,10 @@ def register_monitor(
         for m in _active_monitors():
             if set(m["watching"]) != set(uids):
                 continue
+            # Each accepted input owns an independent receipt; a later send
+            # must not cancel the only watch for an earlier uncertainty.
+            if m["source"] == "auto" and m.get("input_delivery_id") and input_delivery_id != m["input_delivery_id"]:
+                continue
             # Another AUTO watch on the same target is always stale — this
             # new prompt is what the caller is waiting on now — so it is
             # replaced whatever its `until` was. An EXPLICIT watch is only
@@ -639,7 +643,7 @@ def _format_fire_message(record: dict, result: dict) -> str:
         uncertainty = (
             " The daemon lost the confirmation receipt after a restart or session change; "
             "delivery is unknown, not failed."
-            if receipt.get("reason") == "confirmation_lost_or_session_replaced" else ""
+            if receipt.get("reason") in ("confirmation_lost_or_session_replaced", "input_uncertain", "pty_write_not_engine_confirmed") else ""
         )
         return (f"{head} Initial prompt submission unconfirmed for "
                 f"{', '.join(record['watching'])}: {receipt.get('reason')}. "

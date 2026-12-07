@@ -44,3 +44,35 @@ def test_send_input_attaches_delivery_id_to_auto_monitor():
         assert result['delivery_id'] == 'delivery-1'
         assert register.call_args.kwargs['input_delivery_id'] == 'delivery-1'
     asyncio.run(scenario())
+
+
+def test_distinct_input_receipts_keep_both_auto_monitors():
+    async def scenario():
+        async_monitor._MONITORS.clear()
+        release = asyncio.Event()
+        async def watch(uid, delivery_id):
+            if delivery_id == 'first':
+                await release.wait()
+                return {'id': delivery_id, 'session_uid': uid, 'status': 'uncertain'}
+            await asyncio.Event().wait()
+        async def deliver(*args):
+            return True
+        with mock.patch.dict('os.environ', {'CM_TUI_SESSION_ID': 'ts-sender'}), \
+             mock.patch.object(async_monitor, 'monitor_admission'), \
+             mock.patch.object(async_monitor, '_capture_baseline', return_value=(None, False, None)), \
+             mock.patch.object(async_monitor, 'persist_state'), \
+             mock.patch.object(async_monitor, '_watch_input_receipt', side_effect=watch), \
+             mock.patch.object(async_monitor, '_deliver_to_caller', side_effect=deliver):
+            first = async_monitor.register_monitor(['ts-target'], source='auto', input_delivery_id='first')
+            second = async_monitor.register_monitor(['ts-target'], source='auto', input_delivery_id='second')
+            assert async_monitor._MONITORS[first['monitor_id']]['state'] == 'watching'
+            assert async_monitor._MONITORS[second['monitor_id']]['state'] == 'watching'
+            release.set()
+            await asyncio.wait_for(async_monitor._MONITORS[first['monitor_id']]['task'], 5)
+            assert async_monitor._MONITORS[first['monitor_id']]['result']['input_delivery']['id'] == 'first'
+            assert async_monitor._MONITORS[second['monitor_id']]['state'] == 'watching'
+            tasks = [v['task'] for v in async_monitor._MONITORS.values()]
+            for task in tasks: task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            async_monitor._MONITORS.clear()
+    asyncio.run(scenario())
