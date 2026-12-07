@@ -180,10 +180,12 @@ pub(crate) fn launch_lock(state: &Arc<Mutex<DaemonState>>, uid: &str) -> Arc<Mut
 /// Both the holder signal and pidfd signal run outside the state mutex.
 fn stop_spawned(state: &Arc<Mutex<DaemonState>>, uid: &str) -> Result<()> {
     let signal = {
-        let s = state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
         let Some(session) = s.sessions.get(uid) else { return Ok(()); };
         session.last_exit.mark_operator_kill_requested();
-        (session.holder_incarnation, session.s4_pidfd())
+        let signal = (session.holder_incarnation, session.s4_pidfd());
+        s.record_kill_request(uid, "occupancy admission failed", crate::agent_state::unix_now());
+        signal
     };
     if let Some(incarnation) = signal.0 {
         let holder = crate::holder_mode::global().ok_or((ErrorCode::Internal, "cannot stop admitted holder process: holder unavailable".into()))?;
@@ -194,10 +196,17 @@ fn stop_spawned(state: &Arc<Mutex<DaemonState>>, uid: &str) -> Result<()> {
         crate::session::send_sigkill_via_pidfd(&pidfd)
             .map_err(|e| (ErrorCode::Internal, format!("stop admitted process: {e}")))?;
     }
-    let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
-    s.record_kill_request(uid, "occupancy admission failed", crate::agent_state::unix_now());
-    crate::control::methods::handle_session_exit(&mut s, uid);
-    Ok(())
+    // Let the actual reaper/holder exit event preserve its incarnation,
+    // tombstone and acknowledgement. Do not synthesize an exit before the
+    // holder has delivered it. A timeout retains the claim for safety.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if !state.lock().unwrap_or_else(|p|p.into_inner()).sessions.contains_key(uid) { return Ok(()); }
+        if std::time::Instant::now() >= until {
+            return Err((ErrorCode::Internal, "admitted process exit was not confirmed; central claim retained".into()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 fn persist(state: &Arc<Mutex<DaemonState>>) -> Result<()> {
