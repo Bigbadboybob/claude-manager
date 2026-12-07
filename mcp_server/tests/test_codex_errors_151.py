@@ -139,7 +139,13 @@ class QuotaStormTests(unittest.IsolatedAsyncioTestCase):
             park_path = queue.path / "codex-park"
             park_path.write_text(json.dumps({"thread_id": "thread-a", "turn_id": "turn-a", "failed_at": failed_at,
                                              "allowed_event": "ready-1"}))
-            relay.call = AsyncMock(return_value={"turn": {"id": "resume-1"}})
+            async def start_turn(method, params):
+                turn = {"id": "resume-1", "status": "inProgress"}
+                # Relay.call observes a correlated turn/start response before
+                # returning it; keep that behavior when replacing the RPC.
+                relay.observe({"result": {"turn": turn}}, method=method, params=params)
+                return {"turn": turn}
+            relay.call = AsyncMock(side_effect=start_turn)
             event = {"id": "ready-1", "source": "codex-reconcile", "text": "marked reconciliation",
                      "binding": {"thread_id": "thread-a"},
                      "codex_scope": {"thread_id": "thread-a", "relay_turn_seq": relay.state.turn_seq, "failed_at": failed_at}}
