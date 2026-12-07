@@ -81,6 +81,8 @@ pub enum FinalizeStep {
     /// Waiting on a precondition (PTY quiet, or the deferred Enter gap). The
     /// caller should retry on a later tick.
     Blocked,
+    /// Confirmation was not obtained; the activation requires inspection.
+    Uncertain,
     /// Advanced to the given phase this call.
     Advanced(ActivationPhase),
     /// Finalization complete (record cleared).
@@ -132,6 +134,20 @@ where W: FnMut(&[u8]) -> std::io::Result<()>,
         *active = None;
         return Ok(FinalizeStep::Blocked);
     }
+    // An older daemon may have persisted a retry just before upgrade. Do not
+    // finish that blind re-paste or its Enter, even when it has no receipt.
+    if pa.codex_delivery.as_ref().is_some_and(|d| d.redelivered)
+        && matches!(&pa.phase, ActivationPhase::Appended | ActivationPhase::BodySent)
+    {
+        run::modify(ctx.run_id, |r| {
+            if r.pending_activation.as_ref().is_some_and(|p| p.activation_id == pa.activation_id) { r.paused = true; }
+        })?;
+        if let Some(mut delivery) = active.take() {
+            delivery.receipt["reason"] = serde_json::json!("legacy_retry_requires_inspection");
+            input_receipt::update(target.root, target.uid, &mut delivery.receipt, "uncertain")?;
+        }
+        return Ok(FinalizeStep::Uncertain);
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _existing_scope = active.as_ref().map(|delivery| {
             crate::writer_gate::receipt_scope(target.uid, delivery.receipt["id"].as_str().unwrap(), "workflow_activation")
@@ -176,6 +192,13 @@ where W: FnMut(&[u8]) -> std::io::Result<()>,
             }
             Ok(FinalizeStep::Done)
         }
+        Ok(Ok(FinalizeStep::Uncertain)) => {
+            if let Some(mut delivery) = active.take() {
+                delivery.receipt["reason"] = serde_json::json!("workflow_confirmation_timeout");
+                input_receipt::update(target.root, target.uid, &mut delivery.receipt, "uncertain")?;
+            }
+            Ok(FinalizeStep::Uncertain)
+        }
         Ok(Err(e)) => { *active = None; Err(e) }
         Err(panic) => { *active = None; std::panic::resume_unwind(panic) }
         Ok(other) => other,
@@ -216,10 +239,8 @@ where
     let role = pa.target_role.clone();
     let engine = engine_for(ctx, &role);
 
-    // /clear may still be rebooting MCP when the first activation prompt is
-    // sent. A NEW process-owned rollout is the ground truth that input reached
-    // the new chat. Check it before every retry, including after the composer
-    // clear gap, so late successful input is never replayed.
+    // /clear may still be rebooting MCP when the activation prompt is sent.
+    // A NEW process-owned rollout confirms input reached the new chat.
     if engine == Engine::Codex && pa.needs_fresh_reset
         && (pa.phase == ActivationPhase::RebindPending || pa.codex_delivery.is_some())
     {
@@ -340,13 +361,6 @@ where
             // Step 5 (body): deliver the frozen prompt body, gated on PTY-quiet,
             // framed for the live mode. Persist the Enter deadline + phase.
             if !tracker.quiet_for(ctx.quiet_window, ctx.now_instant) {
-                return Ok(FinalizeStep::Blocked);
-            }
-            // One bounded full redelivery clears the composer first. Keep the
-            // clear/body gap durable, just like the normal body/Enter gap.
-            if pa.codex_delivery.as_ref().map_or(false, |d| d.redelivered)
-                && ctx.now_ms < pa.enter_fire_at_ms.unwrap_or(0)
-            {
                 return Ok(FinalizeStep::Blocked);
             }
             // Bound-session readiness + baseline (existing-session binding): the
@@ -525,7 +539,7 @@ where
 
         ActivationPhase::RebindPending => {
             if engine == Engine::Codex && pa.needs_fresh_reset {
-                return retry_codex_fresh_delivery(ctx, &pa, tracker, &mut write);
+                return await_codex_fresh_delivery(ctx, &pa);
             }
             // Step 6 (fresh): discovery rebinds current_session_id, then patch
             // the appended entry's session_id and clear the record.
@@ -557,17 +571,12 @@ where
     }
 }
 
-/// Same bounded recovery policy as fresh Codex session delivery, but persisted
-/// on the workflow activation and checked against its post-clear owned rollout.
-fn retry_codex_fresh_delivery<W>(
+/// Wait for the process-owned rollout without sending any more PTY input.
+fn await_codex_fresh_delivery(
     ctx: &FinalizeCtx,
     pa: &run::PendingActivation,
-    tracker: &PtyModeTracker,
-    write: &mut W,
-) -> Result<FinalizeStep, PersistError>
-where W: FnMut(&[u8]) -> std::io::Result<()>,
-{
-    use crate::control::methods::{CODEX_CONFIRM_ENTER_RETRIES, CODEX_CONFIRM_MAX, CODEX_CONFIRM_REDELIVER_AT};
+) -> Result<FinalizeStep, PersistError> {
+    use crate::control::methods::CODEX_CONFIRM_MAX;
     let Some(delivery) = pa.codex_delivery.as_ref() else {
         // Upgrade of an already-pending activation: start a fresh bounded
         // observation window; never assume elapsed time or replay immediately.
@@ -584,31 +593,11 @@ where W: FnMut(&[u8]) -> std::io::Result<()>,
     if elapsed >= CODEX_CONFIRM_MAX.as_millis() as u64 {
         // Keep the frozen prompt and evidence for an operator; no endless
         // input loop into a startup modal, quota screen or changed CLI.
-        run::modify(ctx.run_id, |r| r.paused = true)?;
-        eprintln!("cm-daemon: workflow {} activation {} paused: post-clear Codex prompt unconfirmed after bounded retries", ctx.run_id, pa.activation_id);
-        return Ok(FinalizeStep::Blocked);
-    }
-    if let Some(deadline) = CODEX_CONFIRM_ENTER_RETRIES.get(delivery.enter_retries) {
-        if elapsed >= deadline.as_millis() as u64 {
-            let _unit = crate::writer_gate::unit_permit();
-            write(pty_tracker::enter_bytes_for_mode(tracker.term_mode())).map_err(PersistError::Io)?;
-            run::modify(ctx.run_id, |r| {
-                if let Some(d) = r.pending_activation.as_mut().and_then(|p| p.codex_delivery.as_mut()) {
-                    d.enter_retries += 1;
-                }
-            })?;
-        }
-    } else if !delivery.redelivered && elapsed >= CODEX_CONFIRM_REDELIVER_AT.as_millis() as u64 {
-        let _unit = crate::writer_gate::unit_permit();
-        write(b"\x03").map_err(PersistError::Io)?;
         run::modify(ctx.run_id, |r| {
-            if let Some(p) = r.pending_activation.as_mut() {
-                if let Some(d) = p.codex_delivery.as_mut() { d.redelivered = true; }
-                p.enter_fire_at_ms = Some(ctx.now_ms.saturating_add(300));
-                p.phase = ActivationPhase::Appended;
-            }
+            if r.pending_activation.as_ref().is_some_and(|p| p.activation_id == pa.activation_id) { r.paused = true; }
         })?;
-        return Ok(FinalizeStep::Advanced(ActivationPhase::Appended));
+        eprintln!("cm-daemon: workflow {} activation {} paused: post-clear Codex prompt unconfirmed; receipt uncertain", ctx.run_id, pa.activation_id);
+        return Ok(FinalizeStep::Uncertain);
     }
     Ok(FinalizeStep::Blocked)
 }
@@ -1258,12 +1247,45 @@ to = "manager"
                 |b| { writes.push(b.to_vec()); Ok(()) }).unwrap();
         }
         assert_eq!(writes, initial, "missing confirmation must not resend Enter, interrupt, or paste the prompt");
+        let link = run::load_one(id).unwrap().pending_activation.unwrap().input_delivery.unwrap();
+        assert_eq!(advance_receipted(&make_ctx(76_000), &tracker, &target, &mut active,
+            |b| { writes.push(b.to_vec()); Ok(()) }).unwrap(), FinalizeStep::Uncertain);
+        assert!(run::load_one(id).unwrap().paused);
+        let receipt = crate::control::input_receipt::read(home.path(), target.uid, &link.id).unwrap();
+        assert_eq!(receipt["status"], "uncertain");
+        assert_eq!(receipt["reason"], "workflow_confirmation_timeout");
+        assert_eq!(writes, initial);
+        std::env::remove_var("HOME");
+    }
+
+    #[test]
+    fn legacy_codex_redelivery_is_paused_before_any_more_input() {
+        let _g = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let wt = home.path().join("wt");
+        let wf = workflow();
+        let tracker = PtyModeTracker::new();
+        for (id, phase) in [("wf-old-redelivery-body", ActivationPhase::Appended), ("wf-old-redelivery-enter", ActivationPhase::BodySent)] {
+            seed_run(id, &wt, "reviewer", 2, TriggerKind::Initial,
+                "frozen prompt", true, &[("reviewer", None)], vec![hist("reviewer", 2, None, 0)]);
+            run::modify(id, |r| {
+                let p = r.pending_activation.as_mut().unwrap();
+                p.phase = phase;
+                p.codex_delivery = Some(run::CodexDeliveryConfirmation { started_at_ms: 0, enter_retries: 2, redelivered: true });
+            }).unwrap();
+            let target = DeliveryTarget { root: home.path(), uid: "uid-reviewer", pid: 42, incarnation: Some(1) };
+            let mut active = None;
+            assert_eq!(advance_receipted(&ctx(id, &wf, &wt, 50_000, 0), &tracker, &target, &mut active,
+                |_| panic!("legacy retry must not write")).unwrap(), FinalizeStep::Uncertain);
+            assert!(run::load_one(id).unwrap().paused);
+        }
         std::env::remove_var("HOME");
     }
 
 
     #[test]
-    fn codex_fresh_delivery_retries_once_and_binds_only_owned_new_rollout() {
+    fn codex_fresh_delivery_waits_and_binds_only_owned_new_rollout() {
         let _g = env_guard();
         let home = tempfile::tempdir().unwrap();
         std::env::set_var("HOME", home.path());
@@ -1295,24 +1317,21 @@ to = "manager"
         let mut writes = Vec::new();
         let mut tick = |now, owned| advance_finalization(&make_ctx(now, owned), &tracker,
             |b| { writes.push(b.to_vec()); Ok(()) }).unwrap();
-        // Legacy activation initializes a durable observation window. Its old
-        // owned rollout cannot confirm the new chat. Each call reloads disk,
-        // exercising the same retry budget across a daemon restart.
+        // A legacy activation initializes a durable observation window. Its
+        // old owned rollout cannot confirm the new chat. No retry input is safe.
         assert_eq!(tick(0, Some("old-review")), FinalizeStep::Blocked);
         assert_eq!(tick(8000, Some("old-review")), FinalizeStep::Blocked);
         assert_eq!(tick(8000, Some("old-review")), FinalizeStep::Blocked);
-        assert_eq!(run::load_one(id).unwrap().pending_activation.unwrap().codex_delivery.unwrap().enter_retries, 1);
+        assert_eq!(run::load_one(id).unwrap().pending_activation.unwrap().codex_delivery.unwrap().enter_retries, 0);
         assert_eq!(tick(18000, None), FinalizeStep::Blocked);
-        assert_eq!(tick(32000, None), FinalizeStep::Advanced(ActivationPhase::Appended));
+        assert_eq!(tick(32000, None), FinalizeStep::Blocked);
         assert_eq!(tick(32299, None), FinalizeStep::Blocked);
-        assert_eq!(tick(32300, None), FinalizeStep::Advanced(ActivationPhase::BodySent));
-        assert_eq!(tick(33300, None), FinalizeStep::Advanced(ActivationPhase::RebindPending));
+        assert_eq!(tick(32300, None), FinalizeStep::Blocked);
+        assert_eq!(tick(33300, None), FinalizeStep::Blocked);
         assert_eq!(tick(40000, None), FinalizeStep::Blocked);
         assert_eq!(tick(41000, Some("new-review")), FinalizeStep::Done);
         drop(tick);
-        assert_eq!(writes.iter().filter(|b| b.as_slice() == b"\x03").count(), 1);
-        assert_eq!(writes.iter().filter(|b| String::from_utf8_lossy(b).contains("frozen review prompt")).count(), 1);
-        assert!(!writes.iter().any(|b| b.as_slice() == b"/clear"), "recovery must not clear the chat a second time");
+        assert!(writes.is_empty(), "waiting for confirmation must not send more input");
         let r = run::load_one(id).unwrap();
         assert!(r.pending_activation.is_none());
         assert_eq!(r.role_sessions["reviewer"].current_session_id.as_deref(), Some("new-review"));
@@ -1321,7 +1340,7 @@ to = "manager"
     }
 
     #[test]
-    fn codex_fresh_delivery_pauses_after_retry_budget_without_more_input() {
+    fn codex_fresh_delivery_pauses_when_confirmation_times_out() {
         let _g = env_guard();
         let home = tempfile::tempdir().unwrap();
         std::env::set_var("HOME", home.path());
@@ -1343,13 +1362,12 @@ to = "manager"
             role_engines: [("reviewer".into(), Engine::Codex)].into_iter().collect(),
             ..ctx(id, &wf, &wt, 75000, 1000)
         };
-        assert_eq!(advance_finalization(&c, &tracker, |_| panic!("retry budget exhausted")).unwrap(), FinalizeStep::Blocked);
+        assert_eq!(advance_finalization(&c, &tracker, |_| panic!("unconfirmed delivery must not retry")).unwrap(), FinalizeStep::Uncertain);
         let r = run::load_one(id).unwrap();
         assert!(r.paused);
         assert!(r.pending_activation.is_some());
         assert_eq!(advance_finalization(&c, &tracker, |_| panic!("paused workflow must not receive input")).unwrap(), FinalizeStep::Blocked);
-        // A late successful submit at the full-retry boundary must win over
-        // Ctrl+C recovery; it must never interrupt an already-started turn.
+        // An observed owned rollout wins before the timeout is evaluated.
         run::modify(id, |r| {
             r.paused = false;
             let d = r.pending_activation.as_mut().unwrap().codex_delivery.as_mut().unwrap();
