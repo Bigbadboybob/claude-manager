@@ -475,13 +475,17 @@ async def _push_owner_transitions(conn, board: dict, tx: BoardTx, now: datetime)
         else:
             parts.append(f"#{n} \"{it.title}\" is no longer blocked on Owner ({who}; now {it.status})")
     text = f"[cm-board {board['slug']}] " + "; ".join(parts) + f". board(board=\"{board['slug']}\")"
-    await conn.execute(
-        """INSERT INTO item_pushes (board_id, daemon_id, session_uid, pid, kind, text, dedupe,
-                                    created_at)
-           VALUES ($1, $2, $3, $4, 'owner_blocked', $5, $6, $7) ON CONFLICT (dedupe) DO NOTHING""",
-        uuid.UUID(board["id"]), orch["daemon_id"], orch["session_uid"], orch["pid"],
-        text[:1000], f"owner_blocked:{board['id']}:{now.isoformat()}:{tx.owner_transitions}", now,
-    )
+    from dispatch import member_handover
+    for target in await member_handover.alert_targets(conn, board['id'], orch):
+        suffix = ':handover:'+target['pid'] if target is not orch else ''
+        await conn.execute(
+            """INSERT INTO item_pushes (board_id, daemon_id, session_uid, pid, kind, text, dedupe,
+                                        created_at,owner_alert)
+               VALUES ($1, $2, $3, $4, 'owner_blocked', $5, $6, $7,$8) ON CONFLICT (dedupe) DO NOTHING""",
+            uuid.UUID(board["id"]), target["daemon_id"], target["session_uid"], target["pid"],
+            text[:1000], f"owner_blocked:{board['id']}:{now.isoformat()}:{tx.owner_transitions}"+suffix, now,
+            target.get('owner_alert', False),
+        )
 
 
 def _write_reply(tx: BoardTx, ns) -> dict:

@@ -129,28 +129,30 @@ impl Store {
         let mut memberships = self.memberships.clone();
         let mut member_channels = self.member_channels.clone();
         let mut sources = self.member_channel_sources.clone();
+        let mut retiring: BTreeMap<String,BTreeSet<String>> = BTreeMap::new();
         let current: BTreeMap<String,String> = records.iter().filter_map(|r|
             Some((r["pid"].as_str()?.to_owned(),r["id"].as_str()?.to_owned()))).collect();
         // Capture every source before changing any PID set. This also handles
         // two members exchanging PIDs across an OFF interval.
         for record in records {
             let member = required(record,"id")?;
+            let mut source_pids = BTreeSet::new();
+            if let Some(old) = self.member_channel_sources.get(&member) { source_pids.insert(old.clone()); }
             if !self.member_continuity_enabled() || !member_channels.contains_key(&member) {
-                let mut source_pids: BTreeSet<String> = record["pid"].as_str().map(str::to_owned).into_iter().collect();
-                if let Some(old) = self.member_channel_sources.get(&member) {
-                    source_pids.insert(old.clone());
-                } else {
-                    source_pids.extend(record["main_history"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
-                }
+                source_pids.extend(record["pid"].as_str().map(str::to_owned));
+                source_pids.extend(record["main_history"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
                 source_pids.retain(|pid| current.get(pid).is_none_or(|m| m==&member));
                 let channels = self.memberships.iter().filter(|(_,ms)| source_pids.iter().any(|p|ms.contains(p))).map(|(id,_)|id.clone()).collect();
-                member_channels.insert(member,channels);
+                member_channels.insert(member.clone(),channels);
             }
+            source_pids.retain(|pid| current.get(pid).is_none_or(|m|m==&member));
+            retiring.insert(member,source_pids);
         }
-        for (member, source) in &self.member_channel_sources {
-            if current.get(source).is_some_and(|m| m!=member) { continue; }
-            for channel in member_channels.get(member).into_iter().flatten() {
-                if let Some(members) = memberships.get_mut(channel) { members.remove(source); }
+        for (member, old_sources) in &retiring {
+            for source in old_sources {
+                for channel in member_channels.get(member).into_iter().flatten() {
+                    if let Some(members) = memberships.get_mut(channel) { members.remove(source); }
+                }
             }
         }
         for record in records {
@@ -518,5 +520,31 @@ mod tests {
         delayed[0]["occupancy_id"] = json!(2);
         store.absorb_private_member_preferences(&delayed).unwrap();
         assert_eq!(serde_json::to_value(store.personal_state(&people[2].id)).unwrap(), newer);
+    }
+
+    #[test]
+    fn first_activation_removes_off_period_historical_mains_from_inherited_channels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let people = people(&mut store);
+        store.channel_action(&people[1].id,&json!({"action":"create","path":"work","request_id":"off-channel"}),&people).unwrap();
+        store.channel_action(&people[0].id,&json!({"action":"join","path":"work","request_id":"off-join"}),&people).unwrap();
+        store.publish_member_routes(&projection(&people,1,false)).unwrap();
+        let enabled = projection(&people,2,true);
+        store.publish_member_routes(&enabled).unwrap();
+        let work = store.channels["work"].clone();
+        assert!(!store.joined(&people[1].id,&work),"the old live main is removed on first enable");
+        assert!(store.joined(&people[2].id,&work));
+        let here = store.send(&people[0].id,"sender","agent",&json!({"channel":"work","body":"new main only",
+            "mention_here":true,"request_id":"first-enable-here"}),&people).unwrap();
+        let recipients = here["event"]["data"]["mention_recipients"].as_array().unwrap();
+        assert!(!recipients.contains(&json!(people[1].id)));
+        assert!(recipients.contains(&json!(people[2].id)));
+        let before = store.memberships.clone();
+        store.publish_member_routes(&enabled).unwrap();
+        store.save_startup_checkpoint().unwrap();
+        drop(store);
+        let store = Store::open(tmp.path()).unwrap();
+        assert_eq!(store.memberships,before,"activation is idempotent across a cached restart");
     }
 }

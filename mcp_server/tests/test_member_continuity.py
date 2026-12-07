@@ -514,3 +514,41 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             saved = await conn.fetchrow("SELECT member_id,path,state FROM member_workspaces WHERE id='stream'")
             self.assertEqual(dict(saved), {'member_id': 'mem_subject', 'path': '/tracked/checkout', 'state': 'ready'})
+
+    async def test_main_replacement_preserves_assistant_checklist_and_null_bound_push_until_handback(self):
+        from .test_member_consumers import OWNER
+        await self.seed(authorities=False)
+        helper = await self.incoming_assistant()
+        moved = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1], 'owner': helper})
+        self.assertEqual(moved.status_code, 200, moved.text)
+        assistant = (await self.checklist(helper))[-1]
+        push_entry = next(e for e in assistant['entries'] if e['kind'] == 'push')
+        async with self.pool.acquire() as conn:
+            before_push = await conn.fetchrow('SELECT * FROM item_pushes WHERE id=$1', int(push_entry['resource_key']))
+            self.assertIsNone(before_push['main_member_id'])
+        successor = await self.session()
+        await self.claim()
+        self.assertEqual((await self.checklist(helper))[-1], assistant)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchrow('SELECT * FROM item_pushes WHERE id=$1', before_push['id']), before_push)
+        await self.decide(helper, next(e for e in assistant['entries'] if e['kind'] == 'item'), 'release')
+        await self.decide(helper, push_entry, 'release')
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT pid FROM item_holders WHERE item_id=$1 AND role='owner'", self.iid), successor['pid'])
+            self.assertIsNotNone(await conn.fetchval('SELECT superseded_by FROM item_pushes WHERE id=$1', before_push['id']))
+
+    async def test_third_party_owner_blocked_alert_uses_handover_manager_and_off_keeps_orchestrator(self):
+        from .test_member_consumers import OWNER, actor
+        await self.seed()
+        successor = await self.session()
+        await self.claim()
+        blocked = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1],
+            'set': {'status': 'blocked_on_owner', 'blocked_on': 'approve the dependency'}})
+        self.assertEqual(blocked.status_code, 200, blocked.text)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT pid FROM item_pushes WHERE kind='owner_blocked' ORDER BY id DESC LIMIT 1"), actor('mgr')['pid'])
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
+            clear = await self.http.patch('/boards/work/items', json={'actor': OWNER, 'ns': [1], 'set': {'status': 'active'}})
+        self.assertEqual(clear.status_code, 200, clear.text)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT pid FROM item_pushes WHERE kind='owner_blocked' ORDER BY id DESC LIMIT 1"), successor['pid'])

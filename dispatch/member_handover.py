@@ -34,21 +34,28 @@ async def begin_locked(conn, actor, member_id, target, *, source_pid, kind, key,
     # Keep old checklist decisions as history, with explicit supersession.
     if kind == 'replacement':
         previous = await conn.fetch("""SELECT e.* FROM member_handover_entries e JOIN member_handovers h ON h.id=e.handover_id
-            WHERE h.member_id=$1 AND h.id<>$2 AND h.phase<>'ready' AND e.disposition='pending'
-            ORDER BY e.id FOR UPDATE OF e""", member_id, hid)
+            WHERE h.member_id=$1 AND h.id<>$2 AND h.target_pid=$3
+              AND h.phase<>'ready' AND e.disposition='pending'
+            ORDER BY e.id FOR UPDATE OF e""", member_id, hid, source_pid)
+        continued = []
         for entry in previous:
             if entry['kind'] == 'push':
+                binding = await conn.fetchrow('SELECT main_member_id FROM item_pushes WHERE id=$1', int(entry['resource_key']))
+                if binding and binding['main_member_id'] is None:
+                    continue  # delegated deliveries retain their own checklist and pause
                 tail = await _pending_push(conn, int(entry['resource_key']))
                 if tail and tail['main_member_id'] == member_id and not tail['owner_alert']:
                     await _entry(conn, hid, 'push', tail['id'], {**entry['detail'], 'push_id': tail['id']}, tail['item_id'])
             else:
                 await _entry(conn, hid, entry['kind'], entry['resource_key'], entry['detail'], entry['item_id'])
+            continued.append(entry['id'])
         await conn.execute("""UPDATE member_handover_entries e SET disposition='superseded',decided_at=now(),
-            decided_by=$3,reason='continued in handover '||$2::text FROM member_handovers h
-            WHERE e.handover_id=h.id AND h.member_id=$1 AND h.id<>$2 AND h.phase<>'ready'
-              AND e.disposition='pending'""", member_id, hid, actor['pid'])
+            decided_by=$3,reason='continued in handover '||$2::bigint::text
+            WHERE e.id=ANY($1::bigint[]) AND e.disposition='pending'""", continued, hid, actor['pid'])
         await conn.execute("""UPDATE member_handovers SET phase='ready',ready_at=now()
-            WHERE member_id=$1 AND id<>$2 AND phase<>'ready'""", member_id, hid)
+            WHERE member_id=$1 AND id<>$2 AND target_pid=$3 AND phase<>'ready'
+              AND NOT EXISTS(SELECT 1 FROM member_handover_entries e
+                WHERE e.handover_id=member_handovers.id AND e.disposition='pending')""", member_id, hid, source_pid)
     holds = await conn.fetch("""SELECT i.id,i.board_id,i.number,i.title,i.job,i.eta_at,h.role
         FROM items i JOIN item_holders h ON h.item_id=i.id
         WHERE i.closed_at IS NULL AND i.archived_at IS NULL AND i.link_archived_at IS NULL
