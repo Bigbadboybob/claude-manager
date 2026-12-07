@@ -34,6 +34,8 @@
 #   scripts/cm-redeploy --hard     # legacy kill-everything flow
 #   scripts/cm-redeploy --yes      # skip confirms (CI / autonomous use)
 #   scripts/cm-redeploy --dry      # show what would happen, change nothing
+#   scripts/cm-redeploy --force    # permit restart with unfinished input;
+#                                  # inspect uncertain receipts, never replay
 #   scripts/cm-redeploy --manager  # ALSO deploy the built daemon to
 #                                  # cm-manager (restarts the prod daemon;
 #                                  # confirms unless --yes)
@@ -97,12 +99,14 @@ YES=0
 DRY=0
 MANAGER=0
 HARD=0
+FORCE=0
 for arg in "$@"; do
     case "$arg" in
         --yes|-y) YES=1 ;;
         --dry|--dry-run) DRY=1 ;;
         --manager|-m) MANAGER=1 ;;
         --hard) HARD=1 ;;
+        --force) FORCE=1 ;;
         --help|-h)
             sed -n '/^# cm-redeploy/,/^set -euo/p' "$0" | sed '$d;s/^# \{0,1\}//'
             exit 0
@@ -114,6 +118,8 @@ for arg in "$@"; do
             ;;
     esac
 done
+FORCE_JSON=false
+if [ "$FORCE" -eq 1 ]; then FORCE_JSON=true; fi
 
 step() { printf '\n=== %s ===\n' "$1"; }
 
@@ -595,7 +601,7 @@ if [ "$SPLIT_MODE" = "True" ]; then
     OLD_EPOCH=$(resp_field "$HEALTH_RESP" "(d.get('result') or {}).get('holder_epoch')")
     OLD_SESS=$(resp_field "$HEALTH_RESP" "(d.get('result') or {}).get('sessions')")
     echo "  holder_epoch: $OLD_EPOCH, sessions: $OLD_SESS"
-    RESTART_RESP=$(cm_op_call daemon.restart '{}' || true)
+    RESTART_RESP=$(cm_op_call daemon.restart "{\"force\": $FORCE_JSON}" || true)
     R_OK=$(resp_field "$RESTART_RESP" "d.get('ok')")
     if [ "$R_OK" != "True" ]; then
         R_ERR=$(resp_field "$RESTART_RESP" "(d.get('error') or {}).get('message')")
@@ -695,7 +701,7 @@ echo "sessions:          $OLD_SESSIONS (all survive a seamless restart)"
 
 if [ "$DRY" = "1" ]; then
     step "dry-run complete — would call daemon.restart"
-    echo "would fire: daemon.restart {\"binary_path\": \"$DAEMON_BINARY\"}"
+    echo "would fire: daemon.restart {\"binary_path\": \"$DAEMON_BINARY\", \"force\": $FORCE_JSON}"
     echo "then poll daemon.health (~30s) until reexec_generation > $OLD_GEN,"
     echo "assert sessions == $OLD_SESSIONS survived, and report the build_id change."
     echo "No TUI kill on this path — attach streams auto-reattach."
@@ -709,7 +715,7 @@ if [ "$YES" != "1" ]; then
 fi
 
 step "firing daemon.restart"
-FIRE_RESP=$(cm_op_fire daemon.restart "{\"binary_path\": \"$DAEMON_BINARY\"}" || true)
+FIRE_RESP=$(cm_op_fire daemon.restart "{\"binary_path\": \"$DAEMON_BINARY\", \"force\": $FORCE_JSON}" || true)
 if [ -z "$FIRE_RESP" ]; then
     echo "ERROR: could not send daemon.restart (socket refused mid-flight?)." >&2
     echo "       The daemon was NOT restarted. Check: ss -lx | grep daemon.sock" >&2

@@ -17,7 +17,7 @@ async def await_launch_confirmation(
     """Poll the receipt on the exact daemon that spawned this process.
 
     A missing/replaced receipt (including brain adoption) is not confirmation.
-    The daemon owns the one guarded retry; the MCP layer never re-pastes.
+    The MCP layer never re-pastes or retries an ambiguous Enter.
     """
     receipt = dict(receipt)
     receipt_id = receipt.get("id")
@@ -77,7 +77,21 @@ async def await_launch_confirmation(
             return result
         current = resolved.get("prompt_delivery")
         if not isinstance(current, dict) or current.get("id") != receipt_id:
-            return failed("confirmation_lost_or_session_replaced")
+            try:
+                durable = await asyncio.to_thread(
+                    control_client.call, "session.input_receipt",
+                    {"session_uid": session_uid, "delivery_id": receipt_id},
+                    socket_path=socket_path, timeout=min(5.0, remaining),
+                )
+            except (control_client.TransportError, control_client.ControlError):
+                return failed("confirmation_lost_or_session_replaced")
+            if (not isinstance(durable, dict) or durable.get("id") != receipt_id
+                    or durable.get("session_uid") != session_uid
+                    or durable.get("status") not in ("uncertain", "written", "resolved", "not_sent")):
+                return failed("confirmation_lost_or_session_replaced")
+            reason = ("input_uncertain" if durable.get("status") == "uncertain"
+                      else "pty_write_not_engine_confirmed")
+            return {**failed(reason), "input_delivery": durable}
         receipt = dict(current)
         if receipt.get("status") == "pending":
             await asyncio.sleep(min(interval, max(0.0, deadline - time.monotonic())))

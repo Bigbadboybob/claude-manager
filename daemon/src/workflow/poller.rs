@@ -946,6 +946,7 @@ impl WorkflowPoller {
                 // is held here (cloned handle, see above) — that is
                 // load-bearing for the exec sequence's deadlock
                 // freedom, not just latency.
+                let _writer_scope = crate::writer_gate::writer_scope(&w.uid, "workflow_activation");
                 let step = crate::workflow::finalize::advance_finalization(
                     &ctx,
                     &guard,

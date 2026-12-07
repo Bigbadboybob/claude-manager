@@ -28,8 +28,9 @@
 //! and a delivery that wrote its prompt body but not its deferred
 //! Enter leaves the prompt frozen unsubmitted in the composer —
 //! corrupted terminal input no rehydrate can repair (R10). The
-//! design's decision was quiescence over journaling: PTY writes are
-//! not idempotent, so they must be *fenced*, not replayed.
+//! PTY writes are not idempotent. Normal restarts fence them; accepted
+//! agent input has a durable receipt so an interrupted delivery is exposed
+//! as uncertain and is never automatically replayed.
 //!
 //! ## The unit model
 //!
@@ -58,9 +59,8 @@
 //! units check [`pause_requested`] at each step boundary and finish
 //! PROMPTLY — after the body, prefer completing the Enter on a short
 //! floor over parking mid-prompt; after the Enter, skip the
-//! best-effort verify windows. The documented trade: **a quiesce may
-//! wait up to one in-progress delivery step (~3s worst case), never
-//! tear a unit.**
+//! best-effort verify windows. A timed-out underlying PTY worker remains
+//! registered even after its caller returns, until the worker exits.
 //!
 //! ## The freeze protocol (what [`perform_reexec`] does)
 //!
@@ -73,23 +73,24 @@
 //!    released, bounded by a caller timeout — a wedged `write_all`
 //!    (a child that stopped draining its stdin fills the ~64KiB
 //!    kernel input buffer and blocks the writer indefinitely) must
-//!    ABORT the restart with `restart_busy`, never hang it. The
+//!    ABORT an ordinary restart with `restart_busy`, never hang it. An
+//!    explicit forced restart may cross any active writer after the timeout;
+//!    receipted input stays uncertain and unreceipted bytes may be lost.
+//!    The force snapshot is persisted and exposed by daemon health. The
 //!    freeze takes `&PauseGuard` by parameter: polling `try_write`
 //!    does not queue as a writer, so WITHOUT the door a steady stream
 //!    of fresh permits could starve the poll forever.
 //!
-//! While the freeze lives, **no thread is between the first and last
-//! byte of any delivery unit**: every unit either fully landed or
-//! never started. [`write_permit`]/[`unit_permit`] callers arriving
+//! While an ordinary freeze lives, no registered job or delivery unit is
+//! active. A timed-out caller does not imply its worker has stopped.
+//! [`write_permit`]/[`unit_permit`] callers arriving
 //! under the freeze park (door or read-acquisition) and either
 //! proceed after an abort or die with the old image at exec —
 //! never-started, never torn. Whether a never-started delivery is
 //! retried is its caller's contract: workflow activations re-drive
 //! from the durable `PendingActivation.phase` record (the poller
 //! re-drives them post-swap), while plain `send_input` auto-prompts
-//! and continuous fires lean on their existing monitor/notify
-//! timeout handling — the gate deliberately does NOT invent a
-//! redelivery journal (PTY writes are not idempotent).
+//! and continuous fires use their own receipt and monitor handling; the gate never replays prompt bytes.
 //!
 //! ## Lock ordering / deadlock-freedom
 //!
@@ -124,13 +125,11 @@
 //! - manifest.watch / attach-stream *outbound* frames — daemon→client
 //!   socket writes, not PTY input; connections drop at exec by
 //!   contract.
-//! - The workflow drainer's *between*-write windows (body persisted
-//!   as `BodySent`, Enter deadline pending): covered by the durable
-//!   phase record, not by holding a permit across poller ticks —
-//!   pinned by `finalize::tests::restart_at_body_sent_resumes_without_duplicate_body`
-//!   and `activation_cut_before_first_byte_redrives_body_from_persisted_phase`.
+//! - Workflow activation replay across a crash between a PTY write and
+//!   phase persistence is a separate known issue, outside this gate change.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
@@ -144,31 +143,357 @@ static GATE: RwLock<()> = RwLock::new(());
 /// freeze's `try_write` poll cannot be starved by fresh permits.
 /// `usize` because tests (and, defensively, overlapping restart
 /// attempts) may nest pause requests.
-static DOOR: Mutex<usize> = Mutex::new(0);
+#[derive(Clone)]
+struct WriterInfo { uid: Option<String>, path: String, kind: String, receipt: Option<String>, started: Instant }
+impl WriterInfo {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({"uid":self.uid,"path":self.path,"kind":self.kind,"delivery_id":self.receipt,"age_ms":self.started.elapsed().as_millis() as u64})
+    }
+}
+struct DoorState { pauses: usize, force_sealed: bool, next: u64, active: HashMap<u64, WriterInfo>, last_timeout: Vec<WriterInfo> }
+static DOOR: std::sync::LazyLock<Mutex<DoorState>> = std::sync::LazyLock::new(|| Mutex::new(DoorState { pauses: 0, force_sealed: false, next: 0, active: HashMap::new(), last_timeout: Vec::new() }));
 static DOOR_CV: Condvar = Condvar::new();
 
 thread_local! {
-    /// Depth of unit permits held by THIS thread. Nested
-    /// [`write_permit`] calls inside a held unit are no-ops — the
-    /// unit's own read guard already covers them, and a second
-    /// `GATE.read()` on the same thread could deadlock against a
-    /// queued writer on a write-preferring rwlock.
     static UNIT_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static WRITE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static RECEIPT: RefCell<Option<(String, Option<String>, String)>> = const { RefCell::new(None) };
+    static ACTIVE_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
 }
-
-fn door_paused() -> bool {
-    *DOOR.lock().unwrap_or_else(|p| p.into_inner()) > 0
+/// A delivery worker sets this only after its receipt is durably created.
+pub(crate) struct ReceiptScope(Option<(String, Option<String>, String)>);
+pub(crate) fn receipt_scope(uid: &str, id: &str, path: &str) -> ReceiptScope {
+    ReceiptScope(RECEIPT.with(|slot| slot.replace(Some((uid.to_owned(), Some(id.to_owned()), path.to_owned())))))
 }
-
-/// Block while a pause is in effect. Leaf lock: released before any
-/// other acquisition. A thread parked here has written NOTHING of its
-/// unit — on abort it proceeds and delivers; at exec it dies with the
-/// old image (never-started, the caller's retry contract applies).
-fn await_door() {
-    let mut n = DOOR.lock().unwrap_or_else(|p| p.into_inner());
-    while *n > 0 {
-        n = DOOR_CV.wait(n).unwrap_or_else(|p| p.into_inner());
+pub(crate) fn writer_scope(uid: &str, path: &str) -> ReceiptScope {
+    ReceiptScope(RECEIPT.with(|slot| slot.replace(Some((uid.to_owned(), None, path.to_owned())))))
+}
+pub(crate) fn current_receipt() -> Option<String> { RECEIPT.with(|slot| slot.borrow().as_ref().and_then(|x| x.1.clone())) }
+impl Drop for ReceiptScope {
+    fn drop(&mut self) { RECEIPT.with(|slot| { slot.replace(self.0.take()); }); }
+}
+fn info(uid: Option<&str>, path: &str, kind: &str) -> WriterInfo {
+    let context = RECEIPT.with(|slot| slot.borrow().clone());
+    WriterInfo { uid: uid.map(str::to_owned).or_else(|| context.as_ref().map(|x|x.0.clone())),
+        path: context.as_ref().map(|x| x.2.clone()).unwrap_or_else(|| path.to_owned()),
+        kind: kind.to_owned(), receipt: context.and_then(|x|x.1), started: Instant::now() }
+}
+fn insert(state: &mut DoorState, writer: WriterInfo) -> u64 {
+    state.next = state.next.wrapping_add(1); let id = state.next; state.active.insert(id, writer); id
+}
+fn door_paused() -> bool { DOOR.lock().unwrap_or_else(|p| p.into_inner()).pauses > 0 }
+fn await_door(uid: Option<&str>, path: &str, kind: &str) -> u64 {
+    let mut state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    while state.pauses > 0 { state = DOOR_CV.wait(state).unwrap_or_else(|p| p.into_inner()); }
+    insert(&mut state, info(uid, path, kind))
+}
+fn leave_door(id: Option<u64>) {
+    if let Some(id) = id { DOOR.lock().unwrap_or_else(|p| p.into_inner()).active.remove(&id); }
+}
+/// Registered before a job is queued and removed only after the actual
+/// BoundedWriter thread exits write_all, even when its caller times out.
+pub(crate) fn begin_job(uid: &str) -> u64 {
+    let path = ACTIVE_PATH.with(|slot| slot.borrow().clone()).unwrap_or_else(|| std::thread::current().name().unwrap_or("unknown-input-path").to_owned());
+    let mut state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    let has_permit = UNIT_DEPTH.with(|d| d.get()) > 0 || WRITE_DEPTH.with(|d| d.get()) > 0;
+    while state.force_sealed || (state.pauses > 0 && !has_permit) {
+        state = DOOR_CV.wait(state).unwrap_or_else(|p| p.into_inner());
     }
+    insert(&mut state, info(Some(uid), &path, "pty_job"))
+}
+pub(crate) fn finish_job(id: u64) { leave_door(Some(id)); }
+pub(crate) fn active_writers() -> Vec<serde_json::Value> {
+    let state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    state.active.values().map(WriterInfo::json).collect()
+}
+/// The pause is held: atomically stop even existing units from starting a new
+/// job and snapshot every writer crossed by force. Drop of the pause reopens
+/// the door if persistence or a later restart stage aborts.
+pub(crate) fn seal_for_force() -> Vec<serde_json::Value> {
+    let mut state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    state.force_sealed = true;
+    state.active.values().map(WriterInfo::json).collect()
+}
+pub(crate) fn persist_force_report(state: &std::sync::Arc<Mutex<crate::state::DaemonState>>, holder_epoch: Option<u64>) -> std::io::Result<Vec<serde_json::Value>> {
+    let writers = seal_for_force();
+    let root = state.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+    let report = serde_json::json!({"writers":writers,"forced_at":crate::messaging::now(),"holder_epoch":holder_epoch});
+    crate::messaging::atomic_replace(&root.join("restart-writer-report.json"), &report)?;
+    for writer in &writers { eprintln!("cm-daemon: force crossing writer uid={} path={} kind={} age_ms={}", writer["uid"], writer["path"], writer["kind"], writer["age_ms"]); }
+    Ok(writers)
+}
+pub(crate) fn last_force_report(root: &std::path::Path) -> Option<serde_json::Value> {
+    let path = root.join("restart-writer-report.json");
+    let data = std::fs::read(path).ok()?;
+    if data.len() > 1024 * 1024 { return None; }
+    serde_json::from_slice(&data).ok()
+}
+/// One forced split attempt owns this report until the old brain exits. A
+/// normal return means the attempt aborted; process::exit skips Drop, leaving
+/// a pending outcome for the next brain to classify. A superseded attempt
+/// never overwrites a newer report.
+static FORCE_REPORT_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) struct ForceAttemptReport {
+    root: std::path::PathBuf,
+    report: serde_json::Value,
+}
+impl ForceAttemptReport {
+    pub(crate) fn start(root: std::path::PathBuf, id: &str, epoch: Option<u64>,
+        old_sha: Option<String>, target_sha: Option<String>) -> std::io::Result<Self> {
+        let report = serde_json::json!({"attempt_id":id, "holder_epoch":epoch,
+            "old_sha256":old_sha, "target_sha256":target_sha,
+            "old_brain_pid":std::process::id(), "crossed":false,
+            "writers":[], "mutations":[], "unpaused_subsystems":[],
+            "outcome":"pending", "forced_at":crate::messaging::now()});
+        let result = Self { root, report };
+        let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        result.save()?;
+        if let Some(startup) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut().filter(|v| v.root == result.root) {
+            startup.superseded = true;
+        }
+        Ok(result)
+    }
+    fn save_value(&self, report: &serde_json::Value) -> std::io::Result<()> {
+        crate::messaging::atomic_replace(&self.root.join("restart-writer-report.json"), report)
+    }
+    fn save(&self) -> std::io::Result<()> { self.save_value(&self.report) }
+    fn ensure_current(&self) -> std::io::Result<()> {
+        if last_force_report(&self.root).as_ref().and_then(|r| r["attempt_id"].as_str())
+            != self.report["attempt_id"].as_str() {
+            return Err(std::io::Error::other("force report superseded by another attempt"));
+        }
+        Ok(())
+    }
+    pub(crate) fn record_admission(&mut self, snapshot: &[serde_json::Value]) -> std::io::Result<()> {
+        let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.ensure_current()?;
+        let mut next = self.report.clone();
+        next["admission_snapshot"] = serde_json::json!(snapshot);
+        self.save_value(&next)?;
+        self.report = next;
+        Ok(())
+    }
+    pub(crate) fn cross_mutations(&mut self, mutations: Vec<serde_json::Value>, subsystems: Vec<String>) -> std::io::Result<()> {
+        let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.ensure_current()?;
+        let mut next = self.report.clone();
+        next["crossed"] = true.into();
+        next["mutations"] = mutations.into();
+        next["unpaused_subsystems"] = subsystems.into();
+        self.save_value(&next)?;
+        self.report = next;
+        Ok(())
+    }
+    pub(crate) fn cross_writers(&mut self) -> std::io::Result<()> {
+        let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.ensure_current()?;
+        let writers = seal_for_force();
+        let mut next = self.report.clone();
+        next["crossed"] = true.into();
+        next["writers"] = writers.clone().into();
+        self.save_value(&next)?;
+        self.report = next;
+        for writer in &writers {
+            eprintln!("cm-daemon: force crossing writer uid={} path={} kind={} age_ms={}", writer["uid"], writer["path"], writer["kind"], writer["age_ms"]);
+        }
+        Ok(())
+    }
+}
+impl Drop for ForceAttemptReport {
+    fn drop(&mut self) {
+        // Check under the same lock as start/update so a late failed attempt
+        // cannot erase a newer one.
+        let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        if last_force_report(&self.root).as_ref().and_then(|r| r["attempt_id"].as_str())
+            == self.report["attempt_id"].as_str() {
+            self.report["outcome"] = "aborted".into();
+            if let Err(e) = self.save() { eprintln!("cm-daemon: cannot record aborted force attempt: {e}"); }
+        }
+    }
+}
+
+pub(crate) fn executable_sha256(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        hash.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+struct StartupOutcome {
+    root: std::path::PathBuf,
+    report: Option<serde_json::Value>,
+    current: bool,
+    read_error: Option<String>,
+    persist_error: Option<String>,
+    superseded: bool,
+}
+static STARTUP_OUTCOME: Mutex<Option<StartupOutcome>> = Mutex::new(None);
+
+fn read_startup_report(root: &std::path::Path) -> std::io::Result<Option<serde_json::Value>> {
+    let path = root.join("restart-writer-report.json");
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() > 1024 * 1024 => return Err(std::io::Error::other("force report exceeds size limit")),
+        Ok(_) => {},
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    #[cfg(feature = "restart-test-hooks")]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FAILURES: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
+        let failures = FAILURES.get_or_init(|| AtomicUsize::new(
+            std::env::var("CM_TEST_OUTCOME_READ_FAILURES").ok().and_then(|v| v.parse().ok()).unwrap_or(0)));
+        let released = std::env::var_os("CM_TEST_OUTCOME_READ_RELEASE").is_some_and(|p| std::path::Path::new(&p).exists());
+        if !released && failures.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)).is_ok() {
+            return Err(std::io::Error::other("injected outcome read failure"));
+        }
+    }
+    let bytes = std::fs::read(path)?;
+    serde_json::from_slice(&bytes).map(Some).map_err(std::io::Error::other)
+}
+
+fn classify_startup(mut report: serde_json::Value, epoch: Option<u64>, sha: Option<&str>, attempt: Option<&str>) -> (serde_json::Value, bool) {
+    let current = match epoch {
+        Some(epoch) => report["holder_epoch"].as_u64() == Some(epoch),
+        None => attempt.is_some() && report["attempt_id"].as_str() == attempt,
+    };
+    report["outcome"] = force_outcome(&report, epoch, sha, attempt).into();
+    report["observed_holder_epoch"] = serde_json::json!(epoch);
+    report["observed_sha256"] = serde_json::json!(sha);
+    (report, current)
+}
+
+/// Capture process identity once, then retry unreadable report and outcome
+/// persistence with bounded backoff. Later attempts supersede this worker.
+pub(crate) fn finalize_force_report(root: &std::path::Path, epoch: Option<u64>, attempt: Option<&str>) -> std::io::Result<()> {
+    let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let initial = read_startup_report(root);
+    if matches!(&initial, Ok(None)) { return Ok(()); }
+    if matches!(&initial, Ok(Some(r)) if r["outcome"] != "pending") { return Ok(()); }
+    let sha = executable_sha256(std::path::Path::new("/proc/self/exe")).ok();
+    let attempt = attempt.map(str::to_owned);
+    let root = root.to_path_buf();
+    let (initial_report, current, read_error) = match initial {
+        Ok(Some(report)) => { let (r, c) = classify_startup(report, epoch, sha.as_deref(), attempt.as_deref()); (Some(r), c, None) },
+        Err(e) => (None, false, Some(e.to_string())),
+        Ok(None) => unreachable!(),
+    };
+    *STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()) = Some(StartupOutcome {
+        root: root.clone(), report: initial_report.clone(), current, read_error, persist_error: None, superseded: false,
+    });
+    let spawn = std::thread::Builder::new().name("cm-force-report-save".into()).spawn(move || {
+        let mut report = initial_report;
+        if report.is_none() {
+            for attempt_no in 1..5 {
+                std::thread::sleep(Duration::from_secs(1 << (attempt_no - 1)));
+                let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                if STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|v| v.superseded) { return; }
+                match read_startup_report(&root) {
+                    Ok(Some(value)) if value["outcome"] == "pending" => {
+                        let (value, current) = classify_startup(value, epoch, sha.as_deref(), attempt.as_deref());
+                        if let Some(slot) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                            slot.report = Some(value.clone()); slot.current = current; slot.read_error = None;
+                        }
+                        report = Some(value); break;
+                    }
+                    Ok(_) => {
+                        if let Some(slot) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { slot.read_error = None; }
+                        return;
+                    }
+                    Err(e) => {
+                        if let Some(slot) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { slot.read_error = Some(e.to_string()); }
+                    }
+                }
+            }
+            if report.is_none() {
+                let error = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|v| v.read_error.clone()).unwrap_or_else(|| "outcome read failed".into());
+                eprintln!("cm-daemon: force outcome read failed after retries: {error}");
+                return;
+            }
+        }
+        let report = report.expect("classified report");
+        #[cfg(feature = "restart-test-hooks")]
+        let mut injected_failures: usize = std::env::var("CM_TEST_OUTCOME_PERSIST_FAILURES").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut last_error = None;
+        for attempt_no in 0..5 {
+            if attempt_no > 0 { std::thread::sleep(Duration::from_secs(1 << (attempt_no - 1))); }
+            let result = {
+                let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                if STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|v| v.superseded) { return; }
+                let read_current = std::fs::read(root.join("restart-writer-report.json"))
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other));
+                match read_current {
+                    Err(error) => Err(error),
+                    Ok(current) => {
+                        if current["attempt_id"] != report["attempt_id"] { return; }
+                        if current["outcome"] != "pending" && current["outcome"] != report["outcome"] { return; }
+                        #[cfg(feature = "restart-test-hooks")]
+                        if injected_failures > 0 {
+                            injected_failures -= 1;
+                            Err(std::io::Error::other("injected outcome persistence failure"))
+                        } else { crate::messaging::atomic_replace(&root.join("restart-writer-report.json"), &report) }
+                        #[cfg(not(feature = "restart-test-hooks"))]
+                        { crate::messaging::atomic_replace(&root.join("restart-writer-report.json"), &report) }
+                    }
+                }
+            };
+            match result { Ok(()) => return, Err(e) => last_error = Some(e.to_string()) }
+        }
+        let message = last_error.unwrap_or_else(|| "outcome persistence failed".into());
+        eprintln!("cm-daemon: force outcome persistence failed after retries: {message}");
+        let mut slot = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(current) = slot.as_mut().filter(|v| v.root == root && v.report.as_ref().is_some_and(|r| r["attempt_id"] == report["attempt_id"])) {
+            current.persist_error = Some(message);
+        }
+    });
+    if let Err(e) = spawn {
+        let message = format!("cannot spawn outcome recovery worker: {e}");
+        eprintln!("cm-daemon: {message}");
+        if let Some(slot) = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { slot.persist_error = Some(message); }
+    }
+    Ok(())
+}
+
+/// Use only the classification captured by this startup; report read errors
+/// even if the disk record is temporarily unavailable.
+pub(crate) fn force_report_health(root: &std::path::Path) -> (Option<serde_json::Value>, Option<String>, Option<String>) {
+    let disk = last_force_report(root);
+    let slot = STARTUP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner());
+    let startup = slot.as_ref().filter(|v| v.root == root && !v.superseded);
+    let matches = startup.and_then(|v| v.report.as_ref()).is_some_and(|v| disk.as_ref().map_or(true, |r| r["attempt_id"] == v["attempt_id"]));
+    let mut report = if matches { startup.and_then(|v| v.report.clone()) } else { disk };
+    if let Some(value) = report.as_mut() { value["current"] = (matches && startup.is_some_and(|v| v.current)).into(); }
+    let read_error = startup.and_then(|v| v.read_error.clone());
+    let persist_error = if matches { startup.and_then(|v| v.persist_error.clone()) } else { None };
+    (report, read_error, persist_error)
+}
+
+fn force_outcome(report: &serde_json::Value, epoch: Option<u64>, current: Option<&str>, attempt: Option<&str>) -> &'static str {
+    let target = report["target_sha256"].as_str();
+    let old = report["old_sha256"].as_str();
+    let identity_matches = match epoch {
+        Some(epoch) => report["holder_epoch"].as_u64() == Some(epoch),
+        None => report["holder_epoch"].is_null() && attempt.is_some() && report["attempt_id"].as_str() == attempt,
+    };
+    if identity_matches && target.is_some() && old.is_some() && target != old && current == target { "committed" } else { "uncertain" }
+}
+
+pub(crate) fn note_timeout() {
+    let mut state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    state.last_timeout = state.active.values().cloned().collect();
+}
+pub(crate) fn clear_timeout() { DOOR.lock().unwrap_or_else(|p| p.into_inner()).last_timeout.clear(); }
+pub(crate) fn health() -> serde_json::Value {
+    let state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
+    serde_json::json!({"active":state.active.values().map(WriterInfo::json).collect::<Vec<_>>(),
+        "last_timeout":state.last_timeout.iter().map(WriterInfo::json).collect::<Vec<_>>()})
 }
 
 fn read_gate() -> RwLockReadGuard<'static, ()> {
@@ -202,15 +527,16 @@ pub struct PauseGuard {
 /// and the exec attempt.
 pub fn request_pause() -> PauseGuard {
     let mut n = DOOR.lock().unwrap_or_else(|p| p.into_inner());
-    *n += 1;
+    n.pauses += 1;
     PauseGuard { _private: () }
 }
 
 impl Drop for PauseGuard {
     fn drop(&mut self) {
         let mut n = DOOR.lock().unwrap_or_else(|p| p.into_inner());
-        *n = n.saturating_sub(1);
-        if *n == 0 {
+        n.pauses = n.pauses.saturating_sub(1);
+        if n.pauses == 0 {
+            n.force_sealed = false;
             DOOR_CV.notify_all();
         }
     }
@@ -221,6 +547,8 @@ impl Drop for PauseGuard {
 /// calling thread already holds a [`unit_permit`] (see `UNIT_DEPTH`).
 pub struct WritePermit {
     _guard: Option<RwLockReadGuard<'static, ()>>,
+    registration: Option<u64>,
+    previous_path: Option<String>,
 }
 
 /// Acquire a single-write permit. Parks at the door while a pause is
@@ -228,12 +556,29 @@ pub struct WritePermit {
 /// the point — the write waits out the handoff window, then either
 /// proceeds post-abort or dies with the old image at exec).
 pub fn write_permit() -> WritePermit {
+    write_permit_for(None, "single_write")
+}
+pub(crate) fn write_permit_for(uid: Option<&str>, path: &str) -> WritePermit {
     if UNIT_DEPTH.with(|d| d.get()) > 0 {
-        return WritePermit { _guard: None };
+        return WritePermit { _guard: None, registration: None, previous_path: None };
     }
-    await_door();
+    let registration = await_door(uid, path, "permit");
+    let guard = read_gate();
+    WRITE_DEPTH.with(|d| d.set(d.get() + 1));
+    let previous_path = ACTIVE_PATH.with(|slot| slot.replace(Some(path.to_owned())));
     WritePermit {
-        _guard: Some(read_gate()),
+        _guard: Some(guard),
+        registration: Some(registration),
+        previous_path,
+    }
+}
+impl Drop for WritePermit {
+    fn drop(&mut self) {
+        if self.registration.is_some() {
+            WRITE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            ACTIVE_PATH.with(|slot| { slot.replace(self.previous_path.take()); });
+        }
+        drop(self._guard.take()); leave_door(self.registration.take());
     }
 }
 
@@ -242,6 +587,8 @@ pub fn write_permit() -> WritePermit {
 /// [`write_permit`] acquisitions on the same thread become no-ops.
 pub struct WriterUnitPermit {
     _guard: Option<RwLockReadGuard<'static, ()>>,
+    registration: Option<u64>,
+    previous_path: Option<String>,
 }
 
 /// Acquire a delivery-unit permit. Same door/freeze semantics as
@@ -252,21 +599,30 @@ pub struct WriterUnitPermit {
 /// boundary and finish the unit promptly under a pause — never park
 /// between the first and last byte (see `deliver_agent_body`).
 pub fn unit_permit() -> WriterUnitPermit {
+    unit_permit_for(None, "delivery_unit")
+}
+pub(crate) fn unit_permit_for(uid: Option<&str>, path: &str) -> WriterUnitPermit {
     if UNIT_DEPTH.with(|d| d.get()) > 0 {
         UNIT_DEPTH.with(|d| d.set(d.get() + 1));
-        return WriterUnitPermit { _guard: None };
+        return WriterUnitPermit { _guard: None, registration: None, previous_path: None };
     }
-    await_door();
+    let registration = await_door(uid, path, "unit");
     let guard = read_gate();
     UNIT_DEPTH.with(|d| d.set(d.get() + 1));
+    let previous_path = ACTIVE_PATH.with(|slot| slot.replace(Some(path.to_owned())));
     WriterUnitPermit {
         _guard: Some(guard),
+        registration: Some(registration),
+        previous_path,
     }
 }
 
 impl Drop for WriterUnitPermit {
     fn drop(&mut self) {
         UNIT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if self.registration.is_some() { ACTIVE_PATH.with(|slot| { slot.replace(self.previous_path.take()); }); }
+        drop(self._guard.take());
+        leave_door(self.registration.take());
     }
 }
 
@@ -332,11 +688,18 @@ pub fn freeze(
     let start = Instant::now();
     loop {
         match GATE.try_write() {
-            Ok(g) => return Ok(WriterFreeze { _guard: g }),
+            Ok(g) => {
+                if DOOR.lock().unwrap_or_else(|p| p.into_inner()).active.is_empty() {
+                    return Ok(WriterFreeze { _guard: g });
+                }
+                drop(g);
+            },
             Err(TryLockError::Poisoned(p)) => {
-                return Ok(WriterFreeze {
-                    _guard: p.into_inner(),
-                })
+                let g = p.into_inner();
+                if DOOR.lock().unwrap_or_else(|p| p.into_inner()).active.is_empty() {
+                    return Ok(WriterFreeze { _guard: g });
+                }
+                drop(g);
             }
             Err(TryLockError::WouldBlock) => {}
         }
@@ -356,6 +719,117 @@ mod tests {
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn startup_health_serves_once_classified_outcome_until_persisted() {
+        let root = tempfile::tempdir().unwrap();
+        let pending = serde_json::json!({"attempt_id":"startup-a", "outcome":"pending"});
+        crate::messaging::atomic_replace(&root.path().join("restart-writer-report.json"), &pending).unwrap();
+        let mut classified = pending.clone(); classified["outcome"] = "committed".into();
+        let previous = STARTUP_OUTCOME.lock().unwrap().replace(StartupOutcome {
+            root: root.path().to_owned(), report: Some(classified), current: true, read_error: None, persist_error: Some("injected".into()), superseded: false,
+        });
+        let (shown, _, error) = force_report_health(root.path());
+        assert_eq!(shown.as_ref().unwrap()["outcome"], "committed");
+        assert_eq!(shown.unwrap()["current"], true);
+        assert_eq!(error.as_deref(), Some("injected"));
+        let later = serde_json::json!({"attempt_id":"later", "outcome":"aborted"});
+        crate::messaging::atomic_replace(&root.path().join("restart-writer-report.json"), &later).unwrap();
+        let (shown, _, error) = force_report_health(root.path());
+        assert_eq!(shown.as_ref().unwrap()["outcome"], "aborted");
+        assert_eq!(shown.unwrap()["current"], false);
+        assert!(error.is_none());
+        *STARTUP_OUTCOME.lock().unwrap() = previous;
+    }
+
+    #[test]
+    fn force_outcome_requires_distinct_target_sha_and_matching_epoch() {
+        let mut r = serde_json::json!({"holder_epoch": 2, "old_sha256":"old", "target_sha256":"new"});
+        assert!(classify_startup(r.clone(), Some(2), Some("new"), None).1);
+        assert!(!classify_startup(r.clone(), Some(3), Some("new"), None).1);
+        assert_eq!(force_outcome(&r, Some(2), Some("new"), None), "committed");
+        assert_eq!(force_outcome(&r, Some(2), Some("old"), None), "uncertain");
+        assert_eq!(force_outcome(&r, Some(3), Some("new"), None), "uncertain");
+        r["old_sha256"] = "new".into();
+        assert_eq!(force_outcome(&r, Some(2), Some("new"), None), "uncertain");
+    }
+
+    #[test]
+    fn startup_read_distinguishes_missing_from_malformed_report() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(read_startup_report(root.path()).unwrap().is_none());
+        std::fs::write(root.path().join("restart-writer-report.json"), b"not-json").unwrap();
+        assert!(read_startup_report(root.path()).is_err());
+    }
+
+    #[test]
+    fn review146_split_orphan_must_be_historical() {
+        let report = serde_json::json!({"attempt_id":"a", "holder_epoch":2, "old_sha256":"old", "target_sha256":"new"});
+        let (result, current) = classify_startup(report, Some(3), Some("new"), None);
+        assert_eq!(result["outcome"], "uncertain");
+        assert!(!current, "later split brain must label orphan historical");
+    }
+
+    #[test]
+    fn monolith_outcome_requires_matching_one_shot_attempt() {
+        let r = serde_json::json!({"attempt_id":"attempt-a", "holder_epoch": null, "old_sha256":"old", "target_sha256":"new"});
+        assert_eq!(force_outcome(&r, None, Some("new"), Some("attempt-a")), "committed");
+        assert_eq!(force_outcome(&r, None, Some("new"), None), "uncertain");
+        assert_eq!(force_outcome(&r, None, Some("new"), Some("different")), "uncertain");
+        let (_, current) = classify_startup(r, None, Some("new"), None);
+        assert!(!current);
+    }
+
+    #[test]
+    fn force_report_abort_preserves_crossing_and_attempt_identity() {
+        let root = tempfile::tempdir().unwrap();
+        {
+            let mut report = ForceAttemptReport::start(root.path().to_owned(), "attempt-a", Some(2), Some("old".into()), Some("new".into())).unwrap();
+            report.cross_mutations(vec![serde_json::json!({"uid":"ts-a", "method":"send_key", "kind":"mutation", "age_ms":42})], vec![]).unwrap();
+        }
+        let report = last_force_report(root.path()).unwrap();
+        assert_eq!(report["attempt_id"], "attempt-a");
+        assert_eq!(report["outcome"], "aborted");
+        assert_eq!(report["crossed"], true);
+        assert_eq!(report["mutations"][0]["uid"], "ts-a");
+    }
+
+    #[test]
+    fn late_aborted_attempt_does_not_overwrite_newer_report() {
+        let root = tempfile::tempdir().unwrap();
+        let mut a = ForceAttemptReport::start(root.path().to_owned(), "a", Some(2), None, None).unwrap();
+        let b = ForceAttemptReport::start(root.path().to_owned(), "b", Some(2), None, None).unwrap();
+        assert!(a.cross_mutations(vec![], vec![]).is_err());
+        drop(a);
+        assert_eq!(last_force_report(root.path()).unwrap()["attempt_id"], "b");
+        assert_eq!(last_force_report(root.path()).unwrap()["outcome"], "pending");
+        drop(b);
+        assert_eq!(last_force_report(root.path()).unwrap()["outcome"], "aborted");
+    }
+
+    #[test]
+    fn forced_snapshot_reports_receipted_and_unreceipted_units() {
+        let _serial = serial();
+        for tracked in [false, true] {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _scope = tracked.then(|| receipt_scope("ts-fixture", "durable-fixture", "send_input"));
+                let _unit = unit_permit_for(Some("ts-fixture"), "attach_input");
+                ready_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            ready_rx.recv().unwrap();
+            let pause = request_pause();
+            let writers = seal_for_force();
+            let entry = writers.iter().find(|w| w["uid"] == "ts-fixture").unwrap();
+            assert_eq!(entry["kind"], "unit");
+            assert_eq!(entry["delivery_id"].is_string(), tracked);
+            release_tx.send(()).unwrap();
+            worker.join().unwrap();
+            drop(pause);
+        }
     }
 
     /// Permits are shared: concurrent units/writes never serialize

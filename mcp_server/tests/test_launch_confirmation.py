@@ -88,13 +88,21 @@ class LaunchConfirmationTests(unittest.IsolatedAsyncioTestCase):
         for resolved, reason in cases:
             with (
                 self.subTest(reason=reason),
-                patch.object(control_client, "call", side_effect=[resolved]),
+                patch.object(control_client, "call", side_effect=[resolved, control_client.ControlError("not_found", "no receipt")]),
             ):
                 result = await server._await_launch_confirmation(
                     "worker", receipt(), socket_path=None
                 )
                 self.assertFalse(result["submitted"])
                 self.assertEqual(result["reason"], reason)
+
+    async def test_adopted_launch_recovers_uncertain_durable_receipt(self):
+        durable = {"id": "launch-1", "session_uid": "worker", "status": "uncertain"}
+        with patch.object(control_client, "call", side_effect=[{"state": "ready"}, durable]):
+            result = await server._await_launch_confirmation("worker", receipt(), socket_path=None)
+        self.assertFalse(result["submitted"])
+        self.assertEqual(result["reason"], "input_uncertain")
+        self.assertEqual(result["input_delivery"], durable)
 
     async def test_startup90_failed_launch_keeps_only_its_bound_diagnostics(self):
         for matching in [True, False]:

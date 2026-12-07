@@ -37,7 +37,7 @@ FIELDS = frozenset({
     # Enough to resume the watch in a successor after an MCP activation
     # (doc/mcp-managed-activation.md §5): the ORIGINAL edge, not a new one.
     "caller", "baselines", "report_anchors", "deadline_at", "interim_turn_ends",
-    "launch_receipt", "launch_socket_path", "adopted_from", "adopted_by",
+    "launch_receipt", "launch_socket_path", "input_delivery_id", "adopted_from", "adopted_by",
 })
 # Unfinished states a successor producer takes over.
 ADOPTABLE = frozenset({"watching", "fired", "interrupted"})

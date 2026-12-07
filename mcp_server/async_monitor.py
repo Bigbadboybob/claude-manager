@@ -180,6 +180,7 @@ def register_monitor(
     edge: bool = True,
     launch_receipt: dict | None = None,
     launch_socket_path=None,
+    input_delivery_id: str | None = None,
 ) -> dict:
     """Start a background watch on `session_uids`; returns immediately.
 
@@ -277,6 +278,14 @@ def register_monitor(
         for m in _active_monitors():
             if set(m["watching"]) != set(uids):
                 continue
+            # A launch confirmation is its own delivery obligation. A later
+            # input cannot replace the watch that reports its uncertainty.
+            if m["source"] == "auto" and m.get("launch_receipt"):
+                continue
+            # Each accepted input owns an independent receipt; a later send
+            # must not cancel the only watch for an earlier uncertainty.
+            if m["source"] == "auto" and m.get("input_delivery_id") and input_delivery_id != m["input_delivery_id"]:
+                continue
             # Another AUTO watch on the same target is always stale — this
             # new prompt is what the caller is waiting on now — so it is
             # replaced whatever its `until` was. An EXPLICIT watch is only
@@ -331,6 +340,7 @@ def register_monitor(
         "report_anchors": report_anchors,
         "launch_receipt": launch_receipt,
         "launch_socket_path": launch_socket_path,
+        "input_delivery_id": input_delivery_id,
         "task": None,
     }
     _MONITORS[monitor_id] = record
@@ -396,6 +406,20 @@ def register_monitor(
     }
 
 
+async def _watch_input_receipt(uid: str, delivery_id: str) -> dict:
+    """Watch the sender's durable receipt across a brain reconnect."""
+    while True:
+        try:
+            receipt = await asyncio.to_thread(control_client.call, "session.input_receipt", {
+                "session_uid": uid, "delivery_id": delivery_id,
+            })
+            if receipt.get("status") in ("uncertain", "written", "not_sent"):
+                return receipt
+        except (control_client.ControlError, control_client.TransportError):
+            pass
+        await asyncio.sleep(1)
+
+
 async def _run_monitor(record: dict, *, timeout_s: float) -> None:
     """Watch → format → deliver → verify. Never raises (logs instead);
     always leaves the record with a terminal state + retained result."""
@@ -424,6 +448,18 @@ async def _run_monitor(record: dict, *, timeout_s: float) -> None:
                 result = {"completed": [], "still_running": record["watching"],
                           "timed_out": False, "submitted": False,
                           "prompt_delivery": launch}
+        receipt_id = record.get("input_delivery_id")
+        if result is None and receipt_id:
+            try:
+                receipt = await asyncio.wait_for(
+                    _watch_input_receipt(record["watching"][0], receipt_id),
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
+                if receipt.get("status") != "written":
+                    result = {"completed": [], "still_running": record["watching"],
+                              "timed_out": False, "input_delivery": receipt}
+            except asyncio.TimeoutError:
+                result = {"completed": [], "still_running": record["watching"], "timed_out": True}
         while result is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -600,6 +636,10 @@ def _format_fire_message(record: dict, result: dict) -> str:
     marker (also used for delivery verification)."""
     lines: list[str] = []
     head = f"[cm-monitor {record['monitor_id']} fired]"
+    if result.get("input_delivery"):
+        receipt = result["input_delivery"]
+        return (f"{head} Input delivery {receipt.get('id')} to {receipt.get('session_uid')} is uncertain. "
+                "It may have been partially or fully submitted. Inspect the composer and transcript before any retry; no replay was attempted.")
     if result.get("error"):
         return f"{head} Watch refused: {result.get('message', result['error'])}"
     if result.get("submitted") is False and result.get("prompt_delivery"):
@@ -607,7 +647,7 @@ def _format_fire_message(record: dict, result: dict) -> str:
         uncertainty = (
             " The daemon lost the confirmation receipt after a restart or session change; "
             "delivery is unknown, not failed."
-            if receipt.get("reason") == "confirmation_lost_or_session_replaced" else ""
+            if receipt.get("reason") in ("confirmation_lost_or_session_replaced", "input_uncertain", "pty_write_not_engine_confirmed") else ""
         )
         return (f"{head} Initial prompt submission unconfirmed for "
                 f"{', '.join(record['watching'])}: {receipt.get('reason')}. "

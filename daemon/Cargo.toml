@@ -15,6 +15,9 @@ edition = "2021"
 name = "cm_daemon"
 path = "src/lib.rs"
 
+[features]
+restart-test-hooks = []
+
 [[bin]]
 name = "cm-daemon"
 path = "src/main.rs"

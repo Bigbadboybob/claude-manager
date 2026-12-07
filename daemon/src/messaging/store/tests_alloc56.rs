@@ -489,3 +489,37 @@ fn alloc56_coverage_flush_precedes_checkpoint_and_failure_publishes_no_claim() {
         assert!(s.replication.last_reconciled.is_none());
     }
 }
+
+#[test]
+fn review146_failed_crossing_save_must_not_claim_crossed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut attempt = crate::writer_gate::ForceAttemptReport::start(
+        root.path().to_path_buf(), "review-146", Some(2),
+        Some("old".into()), Some("new".into())).unwrap();
+    let error = with_fault(root.path().join("restart-writer-report.json"), "before_rename", || {
+        attempt.cross_mutations(vec![json!({"uid":"ts-a","method":"send_key"})], vec![])
+    });
+    assert!(error.is_err());
+    drop(attempt);
+    let report = crate::writer_gate::last_force_report(root.path()).unwrap();
+    assert_eq!(report["outcome"], "aborted");
+    assert_eq!(report["crossed"], false, "failed crossing save must not claim the barrier was crossed");
+}
+
+#[test]
+fn review146_failed_writer_crossing_save_keeps_prior_report() {
+    let _serial = crate::writer_gate::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let mut attempt = crate::writer_gate::ForceAttemptReport::start(
+        root.path().to_path_buf(), "review-writer", Some(2),
+        Some("old".into()), Some("new".into())).unwrap();
+    let pause = crate::writer_gate::request_pause();
+    let error = with_fault(root.path().join("restart-writer-report.json"), "before_rename", || attempt.cross_writers());
+    assert!(error.is_err());
+    drop(attempt);
+    drop(pause);
+    let report = crate::writer_gate::last_force_report(root.path()).unwrap();
+    assert_eq!(report["outcome"], "aborted");
+    assert_eq!(report["crossed"], false);
+    assert_eq!(report["writers"], json!([]));
+}

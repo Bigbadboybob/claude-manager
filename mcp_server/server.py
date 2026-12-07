@@ -3436,6 +3436,18 @@ async def fork_session(
     return res
 
 
+@mcp.tool()
+async def input_receipt(session_uid: str, delivery_id: str) -> dict:
+    """Inspect a send_input receipt. Written means PTY bytes were written, not engine confirmation; uncertain must not be replayed blindly."""
+    return await asyncio.to_thread(control_client.call, "session.input_receipt", {"session_uid": session_uid, "delivery_id": delivery_id})
+
+
+@mcp.tool()
+async def input_uncertain(session_uid: str, cursor: int | None = None) -> dict:
+    """Page through retained uncertain input receipts; concurrent changes may require restarting from the first page."""
+    return await asyncio.to_thread(control_client.call, "session.input_uncertain", {"session_uid": session_uid, "cursor": cursor})
+
+
 FORK_SESSION_TIMEOUT_S = 180.0
 ITEM_SPAWN_UNSUPPORTED_MESSAGE = (
     "The host daemon is too old for item-first spawning; it needs a brain deploy "
@@ -3518,6 +3530,7 @@ async def send_input(
                     else f"reply to your send_input to {session_uid}"
                 ),
                 source="auto",
+                input_delivery_id=res.get("delivery_id"),
             )
         except async_monitor.RegistrationError as e:
             if e.code == "agent_only":

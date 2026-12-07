@@ -102,6 +102,9 @@ fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_ui
                 _ => return outcome(uid, "unauthorized", "session is outside the caller's scope"),
             }
         }
+        if state.restarting {
+            return outcome(uid, "retry", "daemon restart in progress; retry key");
+        }
         let Some(session) = state.sessions.get_mut(uid) else {
             return gone(&state);
         };
@@ -136,6 +139,7 @@ pub fn send_bound_escape(state_arc: &Arc<Mutex<DaemonState>>, params: &Value, ca
     }
     let (handle, fanout) = {
         let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        if state.restarting { return Err((ErrorCode::Conflict, "daemon restart in progress; retry escape".into())); }
         let session = state.sessions.get_mut(uid).ok_or((ErrorCode::NotFound, "session not found".into()))?;
         if session.pid as i64 != pid || session.holder_incarnation != incarnation || session.try_wait().is_some() {
             return Err((ErrorCode::Conflict, "session incarnation changed".into()));
@@ -211,6 +215,16 @@ mod tests {
             .iter()
             .map(|r| (r["session_uid"].as_str().unwrap().to_owned(), r["status"].as_str().unwrap().to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn key_refuses_with_retry_during_restart() {
+        let state = Arc::new(Mutex::new(DaemonState::new()));
+        state.lock().unwrap().restarting = true;
+        let response = send_key(&state, &json!({"session_uids":"ts-fade-1","key":"left"}), None).unwrap();
+        assert_eq!(response["results"][0]["status"], "retry");
+        let bound = send_bound_escape(&state, &json!({"session_uid":"ts-fade-1","pid":1}), Some("ts-fade-1")).unwrap_err();
+        assert_eq!(bound.0, ErrorCode::Conflict);
     }
 
     /// The bytes that reach the program are exactly the key: for a bash

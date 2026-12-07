@@ -262,6 +262,7 @@ pub fn perform_reexec(
     state: &Arc<Mutex<DaemonState>>,
     target: &Path,
     skip_preflight: bool,
+    force: bool,
 ) -> anyhow::Error {
     // ---- Step (a0): refuse under [tls] (phase 4g, audit gap 8). ----
     // TLS listener handoff is unimplemented: the exec side writes
@@ -341,17 +342,43 @@ pub fn perform_reexec(
         Ok(g) => g,
         Err(busy) => return anyhow::anyhow!("{}", busy),
     };
+    let force_attempt_id = force.then(|| uuid::Uuid::new_v4().to_string());
+    let mut force_report = if force {
+        let root = state.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+        let old_sha = crate::writer_gate::executable_sha256(Path::new("/proc/self/exe")).ok();
+        let target_sha = crate::writer_gate::executable_sha256(Path::new(&format!("/proc/self/fd/{}", target_fd.as_raw_fd()))).ok();
+        match crate::writer_gate::ForceAttemptReport::start(root, force_attempt_id.as_deref().expect("force attempt id"), None, old_sha, target_sha) {
+            Ok(report) => Some(report),
+            Err(e) => { guard.abort(); return anyhow::anyhow!("cannot persist force attempt: {e}"); }
+        }
+    } else { None };
+    if let Some(report) = force_report.as_mut() {
+        if let Err(e) = report.record_admission(guard.admission_snapshot()) {
+            guard.abort(); return anyhow::anyhow!("cannot persist admission snapshot: {e}");
+        }
+    }
     let _deploy_notice = match crate::maintenance::begin_deploy(state) {
         Ok(n) => n,
         Err(e) => return anyhow::anyhow!("deploy notice persist: {e}"),
     };
     if let Err(timeout) = guard.wait_quiesced(QUIESCE_TIMEOUT) {
-        let err = anyhow::anyhow!("{}", timeout);
-        // Guard drop (abort) un-drains and clears `restarting`;
-        // nothing else has been touched yet.
-        guard.abort();
-        return err;
+        if let Some(report) = force_report.as_mut() {
+            let mutations = guard.active_mutations();
+            for mutation in &mutations { eprintln!("cm-daemon: force crossing mutation uid={} method={} kind={} age_ms={}", mutation["uid"], mutation["method"], mutation["kind"], mutation["age_ms"]); }
+            if let Err(e) = report.cross_mutations(mutations, timeout.unpaused_subsystems.clone()) {
+                guard.abort(); return anyhow::anyhow!("cannot persist force barrier report: {e}");
+            }
+            eprintln!("cm-daemon: forcing re-exec past quiescence timeout: {timeout}");
+        } else {
+            let err = anyhow::anyhow!("{}", timeout);
+            guard.abort();
+            return err;
+        }
     }
+    let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(Duration::from_secs(15), force) {
+        Ok(fence) => fence,
+        Err(pending) => { guard.abort(); return anyhow::anyhow!("accepted input still delivering for {pending:?}; restart aborted; see daemon.health.restart_input or use explicit force"); }
+    };
     let _audit_drain = crate::items::task_object_audit::checkpoint(state);
     crate::messaging::startup::checkpoint_for_restart(state);
 
@@ -380,8 +407,13 @@ pub fn perform_reexec(
     let writer_pause = crate::writer_gate::request_pause();
     let writer_freeze =
         match crate::writer_gate::freeze(&writer_pause, WRITER_FREEZE_TIMEOUT) {
-            Ok(f) => f,
+            Ok(f) => { crate::writer_gate::clear_timeout(); Some(f) },
+            Err(timeout) if force => match force_report.as_mut().expect("force report exists").cross_writers() {
+                Ok(()) => { eprintln!("cm-daemon: forcing restart past active PTY writers ({timeout}); unreceipted bytes may be lost"); None }
+                Err(error) => { drop(writer_pause); guard.abort(); return anyhow::anyhow!("cannot persist force writer report: {error}"); }
+            },
             Err(timeout) => {
+                crate::writer_gate::note_timeout();
                 let err = anyhow::anyhow!("{}", timeout);
                 drop(writer_pause);
                 guard.abort();
@@ -399,7 +431,7 @@ pub fn perform_reexec(
     // rewritten `daemon-sessions.json` — a valid, current snapshot,
     // the same file every lifecycle event rewrites; not a mutation to
     // undo.)
-    let err = exec_stage(state, target, &target_fd, &rollback_fd, dry_schema_version);
+    let err = exec_stage(state, target, &target_fd, &rollback_fd, dry_schema_version, force_attempt_id.as_deref());
     drop(reader_freeze);
     drop(reap_freeze);
     drop(writer_freeze);
@@ -425,6 +457,7 @@ fn exec_stage(
     target_fd: &OwnedFd,
     rollback_fd: &OwnedFd,
     dry_schema_version: Option<u32>,
+    force_attempt_id: Option<&str>,
 ) -> anyhow::Error {
     // ---- Step (c2): checked, durable persistence pass (4c, R15). ----
     // AFTER the freezes (quiescence means this snapshot is the frozen
@@ -532,7 +565,7 @@ fn exec_stage(
         manifest_fd.as_raw_fd(),
     );
 
-    let err = do_execveat(target_fd, target, manifest_fd.as_raw_fd());
+    let err = do_execveat(target_fd, target, manifest_fd.as_raw_fd(), force_attempt_id);
 
     // ---- Step (g): execveat returned — failure. Restore. ----
     eprintln!(
@@ -1522,14 +1555,17 @@ pub(crate) fn session_record_for(
 /// bootstrap pointer `CM_REEXEC_MANIFEST_FD=<fd>`. Note `CM_REEXEC`
 /// itself (the dev flag, no trailing underscore) deliberately
 /// survives: the new image needs it to keep serving the dev method.
+pub(crate) const ENV_ATTEMPT_ID: &str = "CM_REEXEC_ATTEMPT_ID";
+
 fn do_execveat(
     target_fd: &OwnedFd,
     target: &Path,
     manifest_fd_num: RawFd,
+    force_attempt_id: Option<&str>,
 ) -> anyhow::Error {
     let mut argv: Vec<std::ffi::OsString> = vec![target.as_os_str().to_owned()];
     argv.extend(std::env::args_os().skip(1));
-    do_execveat_with_argv(target_fd, &argv, manifest_fd_num)
+    do_execveat_with_argv_and_attempt(target_fd, &argv, manifest_fd_num, force_attempt_id)
 }
 
 /// [`do_execveat`] with an EXPLICIT argv (phase 7's migration exec:
@@ -1539,6 +1575,15 @@ pub(crate) fn do_execveat_with_argv(
     target_fd: &OwnedFd,
     argv: &[std::ffi::OsString],
     manifest_fd_num: RawFd,
+) -> anyhow::Error {
+    do_execveat_with_argv_and_attempt(target_fd, argv, manifest_fd_num, None)
+}
+
+fn do_execveat_with_argv_and_attempt(
+    target_fd: &OwnedFd,
+    argv: &[std::ffi::OsString],
+    manifest_fd_num: RawFd,
+    force_attempt_id: Option<&str>,
 ) -> anyhow::Error {
     let mut argv_c: Vec<CString> = Vec::new();
     for arg in argv {
@@ -1581,6 +1626,13 @@ pub(crate) fn do_execveat_with_argv(
         ))
         .expect("fd number formatting contains no NUL"),
     );
+
+    if let Some(id) = force_attempt_id {
+        let Ok(entry) = CString::new(format!("{ENV_ATTEMPT_ID}={id}")) else {
+            return anyhow::anyhow!("reexec attempt id contains NUL");
+        };
+        envp_c.push(entry);
+    }
 
     let mut argv_ptrs: Vec<*mut libc::c_char> = argv_c
         .iter()
@@ -3211,7 +3263,7 @@ fn rollback_exec(escrow: &HandoffEscrow, next_attempt: u8) -> anyhow::Error {
         new_manifest_fd.as_raw_fd(),
     );
 
-    let err = do_execveat(&escrow.rollback_fd, &argv0, new_manifest_fd.as_raw_fd());
+    let err = do_execveat(&escrow.rollback_fd, &argv0, new_manifest_fd.as_raw_fd(), None);
 
     // ---- execveat returned — failure. Restore for the terminal path. ----
     eprintln!(
@@ -3958,6 +4010,7 @@ mod tests {
             &state,
             Path::new("/nonexistent/cm-daemon-target"),
             true,
+            false,
         );
         let msg = err.to_string();
         assert!(
@@ -4023,7 +4076,7 @@ mod tests {
         // writer freeze, several steps later); /bin/true is a real
         // executable everywhere this suite runs. skip_preflight: the
         // preflight is 4c's concern and needs a real cm-daemon target.
-        let err = perform_reexec(&state, Path::new("/bin/true"), true);
+        let err = perform_reexec(&state, Path::new("/bin/true"), true, false);
         let msg = err.to_string();
         assert!(
             msg.contains("restart_busy"),

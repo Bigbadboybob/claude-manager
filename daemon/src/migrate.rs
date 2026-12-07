@@ -59,6 +59,7 @@ pub fn perform_migrate_split(
     state: &Arc<Mutex<DaemonState>>,
     holder_path: &Path,
     brain_path: &Path,
+    force: bool,
 ) -> anyhow::Error {
     // ---- Refusals, before any side effect. ----
     if crate::holder_mode::global().is_some() {
@@ -118,14 +119,23 @@ pub fn perform_migrate_split(
         guard.abort();
         return err;
     }
+    let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(std::time::Duration::from_secs(15), force) {
+        Ok(fence) => fence,
+        Err(pending) => { guard.abort(); return anyhow::anyhow!("accepted input still delivering for {pending:?}; migration aborted; see daemon.health.restart_input or use explicit force"); }
+    };
     let _audit_drain = crate::items::task_object_audit::checkpoint(state);
     let writer_pause = crate::writer_gate::request_pause();
     let writer_freeze = match crate::writer_gate::freeze(
         &writer_pause,
         reexec::WRITER_FREEZE_TIMEOUT,
     ) {
-        Ok(f) => f,
+        Ok(f) => { crate::writer_gate::clear_timeout(); Some(f) },
+        Err(timeout) if force => match crate::writer_gate::persist_force_report(state, None) {
+            Ok(_) => { eprintln!("cm-daemon: forcing migration past active PTY writers ({timeout}); unreceipted bytes may be lost"); None }
+            Err(error) => { drop(writer_pause); guard.abort(); return anyhow::anyhow!("cannot persist force writer report: {error}"); }
+        },
         Err(timeout) => {
+            crate::writer_gate::note_timeout();
             let err = anyhow::anyhow!("{timeout}");
             drop(writer_pause);
             guard.abort();
