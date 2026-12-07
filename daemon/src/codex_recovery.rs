@@ -1,6 +1,9 @@
 //! Same-pane recovery for lost Codex continuations and capacity refusals.
 //! The daemon is the sole owner (no viewer is required). Persist the attempt
 //! BEFORE typing native /fork; an uncertain write is never replayed on restart.
+//! Receipts retain the v6 three-attempt field for older brains; the optional
+//! persistent count carries later attempts. On rollback the older brain accepts
+//! the receipt but stops after its third-attempt budget on the next failure.
 use crate::agent_state::{AgentState, Source, State, TurnStatus};
 use crate::state::DaemonState;
 use crate::workflow::pty_tracker::PtyModeTracker;
@@ -39,6 +42,7 @@ const FORK_BIND_SECS: f64 = 30.0;
 const CAPACITY_FAILURE_WINDOW_SECS: f64 = 1800.0;
 const CAPACITY_FAILURES_FOR_DOWNGRADE: usize = 2;
 const PERSISTENT_RETRY_SECS: u64 = 600;
+const PERSISTENT_ALERT_ATTEMPT: u32 = 6;
 const MAX_CANCELS_PER_FAILURE: u32 = 3;
 
 /// Every cancellation is proof that no PTY bytes were written. I/O errors
@@ -190,6 +194,8 @@ struct Receipt {
     target_transcript: Option<String>,
     #[serde(default = "first_attempt")]
     attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    persistent_attempts: Option<u32>,
     #[serde(default)]
     cancel_count: u32,
     #[serde(default)]
@@ -204,6 +210,8 @@ struct Receipt {
     alert_reason: Option<String>,
     #[serde(default)]
     alert_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    persistent_alert_id: Option<String>,
     /// The stop itself can follow the attempted turn (budget exhausted on the
     /// fork's next failure). Keep that boundary separate from write identity.
     #[serde(default)]
@@ -280,6 +288,8 @@ fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
             let mut receipt: Receipt = serde_json::from_slice(&bytes)?;
             if !matches!(receipt.version, 1..=7) || !receipt.claimed_at.is_finite()
                 || (receipt.attempts > 3 && (receipt.version < 7 || receipt.reason != Reason::Capacity))
+                || receipt.persistent_attempts.is_some_and(|n| receipt.version != 6
+                    || receipt.reason != Reason::Capacity || receipt.attempts != 3 || n <= 3)
                 || (receipt.attempts == 0 && receipt.version < 6)
                 || receipt.failure_at.is_some_and(|at| !at.is_finite())
                 || receipt.stopped_at.is_some_and(|at| !at.is_finite())
@@ -287,6 +297,9 @@ fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
                 || receipt.capacity_window_counted_failures.iter().any(|at| !at.is_finite())
             {
                 return Err(std::io::Error::other("unsupported Codex recovery receipt"));
+            }
+            if let Some(attempts) = receipt.persistent_attempts {
+                receipt.attempts = attempts;
             }
             // Old receipts charged a provably unwritten command to the attempt
             // budget. Normalize only that phase, once; ambiguous writes retain
@@ -315,7 +328,14 @@ fn load(path: &Path) -> std::io::Result<Option<Receipt>> {
 }
 
 fn save(path: &Path, receipt: &Receipt) -> std::io::Result<()> {
-    crate::state::write_json_atomic(path, &serde_json::to_string(receipt)?, true)
+    let mut wire = receipt.clone();
+    if wire.version >= 6 {
+        wire.version = 6;
+        wire.persistent_attempts = (wire.reason == Reason::Capacity && wire.attempts > 3)
+            .then_some(wire.attempts);
+        if wire.persistent_attempts.is_some() { wire.attempts = 3; }
+    }
+    crate::state::write_json_atomic(path, &serde_json::to_string(&wire)?, true)
 }
 
 /// Small durable receipt summary for authorized transcript reads.
@@ -324,6 +344,7 @@ pub(crate) fn status(base: &Path, uid: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({"phase": receipt.phase, "attempts": receipt.attempts,
         "stopped_at":receipt.stopped_at, "stopped_turn":receipt.stopped_turn,
         "cancel_count":receipt.cancel_count, "cancel_cause":receipt.cancel_cause,
+        "persistent_alert_id":receipt.persistent_alert_id,
         "reason": receipt.reason, "error_kind": receipt.error_kind,
         "current_model":receipt.current_model, "starting_model":receipt.starting_model,
         "requested_model":receipt.requested_model, "model_phase":receipt.model_phase,
@@ -541,6 +562,30 @@ fn stop_and_alert(target: &Target, receipt: &mut Receipt, why: &str) -> std::io:
     Ok(())
 }
 
+/// Escalate once per episode without stopping retries. The stable message lets
+/// a later tick reconcile a crash between queue persistence and receipt save.
+fn alert_persistent_capacity(target: &Target, receipt: &mut Receipt) -> std::io::Result<()> {
+    if receipt.reason != Reason::Capacity || receipt.attempts < PERSISTENT_ALERT_ATTEMPT
+        || receipt.persistent_alert_id.is_some()
+        || !matches!(receipt.phase.as_str(), "submitted" | "forked" | "resume_queued")
+    { return Ok(()); }
+    let Some(state) = target.state.upgrade() else { return Ok(()); };
+    let st = state.lock().unwrap_or_else(|p| p.into_inner());
+    if st.restarting { return Ok(()); }
+    let message = format!("Codex session {} has reached 6 capacity recovery attempts. Automatic recovery continues every 600 seconds; check provider capacity and the session.", target.uid);
+    let pending = crate::owner_attention::snapshot(&st).map_err(std::io::Error::other)?;
+    let id = if let Some(alert) = pending.get(&target.uid).filter(|a| a.message == message) {
+        Some(alert.id.clone())
+    } else {
+        crate::owner_attention::raise_system(&st, &target.uid, &message).map_err(std::io::Error::other)?
+    };
+    if let Some(id) = id {
+        receipt.persistent_alert_id = Some(id);
+        save(&target.receipt, receipt)?;
+    }
+    Ok(())
+}
+
 fn save_cancel(target: &Target, receipt: &mut Receipt) -> std::io::Result<()> {
     if receipt.cancel_count >= MAX_CANCELS_PER_FAILURE {
         let why = format!("cancelled {} times on the same failure; last cancel cause: {}",
@@ -606,7 +651,7 @@ fn mark_same_model_fork_verified(receipt: &mut Receipt, transcript: &str) -> boo
     false
 }
 
-fn model_notice(receipt: &Receipt, _limit: u32) -> String {
+fn model_notice(receipt: &Receipt) -> String {
     let current = receipt.current_model.as_deref().unwrap_or("unknown");
     let starting = receipt.starting_model.as_deref().unwrap_or("unknown");
     let change = receipt.model_changes.last().filter(|c|
@@ -644,6 +689,12 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
     let mut model_changes = Vec::new();
     let mut capacity_failures = Vec::new();
     if let Some(mut receipt) = load(&target.receipt)? {
+        // Convert receipts written by the earlier persistent implementation
+        // before waiting out any backoff, so rollback is safe during the wait.
+        if receipt.version == 7 {
+            receipt.version = 6;
+            save(&target.receipt, &receipt)?;
+        }
         // Late ancestry proof may establish an uncertain same-model fork even
         // after its bind timeout. Preserve the stopped state and never replay it.
         if receipt.phase == "stopped" && receipt.reason == Reason::Capacity
@@ -684,7 +735,7 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
                 Reason::Capacity => "a provider capacity refusal; the conversation is retained",
             };
             let model = if receipt.reason == Reason::Capacity {
-                model_notice(&receipt, target.config.limit())
+                model_notice(&receipt)
             } else { String::new() };
             let body = format!("{marker} CM automatically ran native /fork after {cause} (attempt {}).{model} Your CM identity, task and workspace are unchanged. Reconcile the retained conversation, board, inbox and any in-flight work, then continue the interrupted request. Verify prior side effects before repeating them.", receipt.attempts);
             crate::notifications::publish(&target.messaging_root, &target.uid, &id,
@@ -702,6 +753,10 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
                     let st = state.lock().unwrap_or_else(|p| p.into_inner());
                     crate::owner_attention::clear_system(&st, &target.uid, id).map_err(std::io::Error::other)?;
                 }
+                if let (Some(state), Some(id)) = (target.state.upgrade(), receipt.persistent_alert_id.as_deref()) {
+                    let st = state.lock().unwrap_or_else(|p| p.into_inner());
+                    crate::owner_attention::clear_system(&st, &target.uid, id).map_err(std::io::Error::other)?;
+                }
                 receipt.phase = "rearmed".into();
                 save(&target.receipt, &receipt)?;
                 if later_stopped_failure {
@@ -712,6 +767,9 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         model_changes = receipt.model_changes.clone();
         capacity_failures = receipt.capacity_failures.clone();
         if receipt.phase != "rearmed" {
+            if let Err(error) = alert_persistent_capacity(&target, &mut receipt) {
+                eprintln!("cm-daemon: Codex recovery {} persistent alert deferred: {error}", target.uid);
+            }
             if receipt.phase == "stopped" {
                 stop_and_alert(&target, &mut receipt, "recovery stopped")?;
                 return Ok(());
@@ -907,12 +965,14 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         else if candidate.is_some() { "same_model_window" }
         else { "unchanged_floor" };
     let cancelled = previous.as_ref().filter(|r| same_failure(&target, r));
-    let mut receipt = Receipt { version: 7, source_transcript: target.transcript.clone(),
+    let mut receipt = Receipt { version: 6, source_transcript: target.transcript.clone(),
         claimed_at: now, phase: "claimed".into(), target_transcript: None,
         attempts: attempts.saturating_add(1), reason: cause, error_kind: target.agent.detail.error_kind.clone(),
+        persistent_attempts: None,
         cancel_count:cancelled.map_or(0, |r| r.cancel_count),
         cancel_cause:cancelled.and_then(|r| r.cancel_cause),
         failure_at: target.agent.last_turn.ended_at, alert_reason: None, alert_id: None,
+        persistent_alert_id: previous.as_ref().and_then(|r| r.persistent_alert_id.clone()),
         stopped_at: None, stopped_turn: None,
         model_request_id:requested_model.as_ref().map(|_|format!("capacity-{}-{}",target.uid,(now*1e6) as u64)),
         requested_model, model_phase:model_phase.into(), current_model:target.model.clone(),
@@ -983,6 +1043,9 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         } else { save(&path, &receipt) };
         if let Err(e) = saved {
             eprintln!("cm-daemon: Codex recovery receipt update failed for {uid}: {e}");
+        } else if let Err(error) = alert_persistent_capacity(&target, &mut receipt) {
+            // Keep recovery running; a later tick can retry the Owner alert.
+            eprintln!("cm-daemon: Codex recovery {uid} persistent alert deferred: {error}");
         }
         if let Ok(ForkWriteOutcome::Cancelled(cause)) = result {
             eprintln!("cm-daemon: Codex recovery {uid}: {} ({} cancels; {} attempts; cancel cause: {})",
@@ -1152,7 +1215,7 @@ mod tests {
         assert_eq!(r.current_model.as_deref(), Some("gpt-6.1-sol"));
         assert!(confirm_model(&target, &mut r).unwrap()); assert_eq!(r.model_changes.len(), 1);
         r.target_transcript = Some(target.transcript.clone());
-        let notice = model_notice(&r, 3);
+        let notice = model_notice(&r);
         assert!(notice.contains("attempt 1 (persistent)"));
         assert!(notice.contains("gpt-6-astra → gpt-6.1-sol"));
         server.join().unwrap();
@@ -1190,7 +1253,7 @@ mod tests {
         assert!(receipt.capacity_window_counted_failures.is_empty());
         assert_eq!(receipt.capacity_failures.len(), 1);
         assert!(!receipt.capacity_failures[0].same_model_fork_verified);
-        assert!(model_notice(&receipt, 3).contains("0 earlier verified same-model"));
+        assert!(model_notice(&receipt).contains("0 earlier verified same-model"));
         assert!(receipt.model_changes.is_empty(), "unavailable is not a confirmed model change");
         assert_eq!(writes.lock().unwrap().len(), 2);
     }
@@ -1471,7 +1534,7 @@ mod tests {
                     assert!(verified.capacity_failures.is_empty());
                     assert!(verified.capacity_window_reset);
                     assert_eq!(verified.capacity_window_counted_failures.len(),2);
-                    assert!(model_notice(&verified,3).contains("Window cleared"));
+                    assert!(model_notice(&verified).contains("Window cleared"));
                     model="gpt-6.1-terra".into();
                 } else {
                     assert!(verified.capacity_failures.iter().any(|entry|
@@ -1569,7 +1632,7 @@ mod tests {
             if index == 2 {
                 assert_eq!(receipt.capacity_window_counted_failures.len(), expected_window);
                 assert!(receipt.capacity_final_attempt_downgrade);
-                assert!(model_notice(&receipt, 3).contains("Initial downgrade threshold requested an eligible downgrade"));
+                assert!(model_notice(&receipt).contains("Initial downgrade threshold requested an eligible downgrade"));
             }
             assert_eq!(writes.lock().unwrap().len(), 2);
             std::fs::write(&paths[index + 1], json!({"type":"session_meta","payload":{
@@ -1857,6 +1920,116 @@ mod tests {
         assert_eq!(state.detail.recovery_max_attempts, None);
     }
 
+    #[test]
+    fn persistent_receipt_remains_readable_by_the_previous_brain() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("receipt.json");
+        for attempts in [1, 3, 4, 7] {
+            let mut receipt = capacity_receipt("resume_queued", attempts, 100.0);
+            receipt.version = 7;
+            save(&path, &receipt).unwrap();
+            let wire: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            // The previous loader accepts versions 1..=6 and attempts <= 3,
+            // and serde ignores the extension fields it does not recognize.
+            assert_eq!(wire["version"], 6);
+            assert_eq!(wire["attempts"], attempts.min(3));
+            if attempts > 3 { assert_eq!(wire["persistent_attempts"], attempts); }
+            else { assert!(wire.get("persistent_attempts").is_none()); }
+            assert_eq!(load(&path).unwrap().unwrap().attempts, attempts);
+        }
+        // Receipts already emitted by the earlier implementation still load
+        // and are rewritten into the backward-compatible representation.
+        let mut old_v7 = capacity_receipt("resume_queued", 5, 100.0);
+        old_v7.version = 7;
+        std::fs::write(&path, serde_json::to_vec(&old_v7).unwrap()).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.attempts, 5);
+        save(&path, &loaded).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(wire["version"], 6);
+        assert_eq!(wire["attempts"], 3);
+        assert_eq!(wire["persistent_attempts"], 5);
+
+        // A ticker observing an old v7 receipt migrates it even while the
+        // next retry is still in backoff, before any new attempt is written.
+        let failure = crate::agent_state::unix_now();
+        old_v7.claimed_at = failure - 10.0;
+        std::fs::write(&path, serde_json::to_vec(&old_v7).unwrap()).unwrap();
+        let (mut pending, _) = capacity_fixture(d.path(), "migrate-v7-pending");
+        pending.config = Config::default();
+        failure_at(&mut pending, failure);
+        step_at(pending, failure).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(wire["version"], 6);
+        assert_eq!(wire["attempts"], 3);
+        assert_eq!(wire["persistent_attempts"], 5);
+    }
+
+    #[test]
+    fn persistent_capacity_alerts_once_at_six_across_retries_ack_and_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let uid = "persistent-alert-once";
+        let mut daemon = DaemonState::new();
+        daemon.daemon_sessions_path = Some(d.path().join("daemon-sessions.json"));
+        daemon.messaging_root = d.path().into();
+        let state = Arc::new(Mutex::new(daemon));
+        let failure = crate::agent_state::unix_now();
+        let mut fifth = persistent_fixture(d.path(), uid, 5, failure);
+        fifth.state = Arc::downgrade(&state);
+        step_at(fifth, failure).unwrap();
+        assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
+
+        // Admit attempt six, then observe its submitted receipt on the next tick.
+        let (mut sixth, _) = capacity_fixture(d.path(), uid);
+        sixth.config = Config::default();
+        failure_at(&mut sixth, failure);
+        step_at(sixth, failure + 600.0).unwrap();
+        assert_eq!(submitted(d.path()).attempts, 6);
+        let (mut observe, _) = capacity_fixture(d.path(), uid);
+        observe.state = Arc::downgrade(&state);
+        step_at(observe, failure + 601.0).unwrap();
+        let alerts = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap();
+        assert_eq!(alerts.len(), 1);
+        let alert_id = alerts[uid].id.clone();
+        assert!(alerts[uid].message.contains("6 capacity recovery attempts"));
+        assert!(alerts[uid].message.contains("continues"));
+        assert_eq!(load(&d.path().join("receipt.json")).unwrap().unwrap().persistent_alert_id.as_deref(), Some(alert_id.as_str()));
+        crate::owner_attention::clear_system(&state.lock().unwrap(), uid, &alert_id).unwrap();
+
+        for attempt in [7, 8] {
+            let mut previous = load(&d.path().join("receipt.json")).unwrap().unwrap();
+            previous.phase = "resume_queued".into();
+            save(&d.path().join("receipt.json"), &previous).unwrap();
+            let next_failure = previous.claimed_at + 10.0;
+            let (mut retry, _) = capacity_fixture(d.path(), uid);
+            retry.config = Config::default();
+            failure_at(&mut retry, next_failure);
+            step_at(retry, next_failure + 600.0).unwrap();
+            let receipt = submitted(d.path());
+            assert_eq!(receipt.attempts, attempt);
+            assert_eq!(receipt.persistent_alert_id.as_deref(), Some(alert_id.as_str()));
+            // Fresh input/state cell simulates restart after acknowledgement.
+            let (mut restart, _) = capacity_fixture(d.path(), uid);
+            restart.state = Arc::downgrade(&state);
+            step_at(restart, next_failure + 601.0).unwrap();
+            assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
+        }
+        let last = load(&d.path().join("receipt.json")).unwrap().unwrap();
+        let (mut success, _) = capacity_fixture(d.path(), uid);
+        success.state = Arc::downgrade(&state);
+        success.agent.state = State::Idle;
+        success.agent.last_turn.status = Some(TurnStatus::Completed);
+        success.agent.last_turn.ended_at = Some(last.claimed_at + 1.0);
+        step_at(success, last.claimed_at + 1.0).unwrap();
+        assert_eq!(load(&d.path().join("receipt.json")).unwrap().unwrap().phase, "rearmed");
+        let mut next_episode = persistent_fixture(d.path(), uid, 6, last.claimed_at + 5.0);
+        next_episode.state = Arc::downgrade(&state);
+        step_at(next_episode, last.claimed_at + 5.0).unwrap();
+        let alerts = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_ne!(alerts[uid].id, alert_id);
+    }
+
     fn cancel_after_capture(target: &mut Target) {
         let now = Instant::now();
         target.captured = now - std::time::Duration::from_secs(4);
@@ -2124,7 +2297,7 @@ mod tests {
         failure_at(&mut retry, failure); retry.config = Config::default();
         step_at(retry, failure + 180.0).unwrap();
         let receipt = submitted(d.path());
-        assert_eq!(receipt.version, 7);
+        assert_eq!(receipt.version, 6);
         assert_eq!(receipt.attempts, 1);
         assert_eq!(receipt.cancel_count, 1);
         assert_eq!(writes.lock().unwrap().len(), 2);
