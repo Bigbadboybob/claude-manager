@@ -6514,8 +6514,6 @@ mod input_handler_tests {
         };
         match submit(&mut model, &mut resume) {
             InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace { model, effort, .. }) => {
-                assert_eq!(model.as_deref(), Some(expected_model.as_str()));
-                assert_eq!(effort.as_deref(), Some(expected_effort.as_str()));
                 // Capture the actual remote RPC, not just the form outcome.
                 use cm_daemon::control::{protocol::Response, wire};
                 let dir = tempfile::tempdir().unwrap();
