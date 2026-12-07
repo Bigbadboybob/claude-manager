@@ -1802,8 +1802,13 @@ try:
     freed = 0
     def remove(directory, top=False):
         global freed
-        owned(os.fstat(directory))
+        st_dir = os.fstat(directory)
+        owned(st_dir)
         if mount_id(directory) != lease_mount: raise RuntimeError('purge crosses a mount boundary')
+        # Tools such as Go's module cache leave read-only directories; an
+        # entry cannot be unlinked from them even by their owner.
+        if stat.S_IMODE(st_dir.st_mode) & 0o700 != 0o700:
+            os.fchmod(directory, stat.S_IMODE(st_dir.st_mode) | 0o700)
         # Keep the root marker until all other entries have been removed.
         for entry in sorted(os.listdir(directory), key=lambda n: top and n == 'OWNER.md'):
             st = os.stat(entry, dir_fd=directory, follow_symlinks=False)
@@ -1861,14 +1866,25 @@ def purge(ident, cfg):
         raise Refused('purge requires an OWNER.md identity from release')
     command = ['/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/python3', '-c',
                PURGE_IO, str(path)]
+
+    def purge_io(mode):
+        try:
+            return json.loads(run(*command, mode, json.dumps(marker), ident))
+        except subprocess.CalledProcessError as exc:
+            # Name the payload's own error; a bare "exit status 1" left
+            # operators guessing after a half-done remove.
+            stderr = exc.stderr.strip() if isinstance(exc.stderr, str) else ''
+            reason = stderr.splitlines()[-1] if stderr else 'exit status %s' % exc.returncode
+            raise Refused('purge %s failed: %s' % (mode, reason[:500])) from exc
+
     if not prior:
-        json.loads(run(*command, 'inspect', json.dumps(marker), ident))
+        purge_io('inspect')
     receipt = {'lease_id': ident, 'workdir': str(path), 'purged': False,
                'purge_bytes_freed': 0, 'purge_accounting_complete': not bool(prior)}
     job['purge'] = receipt
     save_cleanup(ident, job)  # durable intent before any deletion
     audit('purge-start', ident, receipt)
-    deleted = json.loads(run(*command, 'remove', json.dumps(marker), ident))
+    deleted = purge_io('remove')
     if deleted.get('complete') is not True:
         raise Refused('node did not confirm purge completion')
     receipt.update(purged=True, purged_at=int(time.time()),

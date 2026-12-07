@@ -1156,6 +1156,28 @@ def test_purge_deletes_only_released_directory_and_keeps_durable_receipt(context
     assert (path / 'new').read_text() == 'keep'
 
 
+def test_purge_removes_read_only_directories_left_by_tools(context, monkeypatch):
+    # Go's module cache is 0555 dirs of 0444 files; unlink needs the dir writable.
+    cfg, path = _released_for_purge(context, monkeypatch)
+    cache = path / 'go' / 'pkg' / 'mod' / 'golang.org' / 'x@v1'
+    cache.mkdir(parents=True)
+    (cache / 'go.mod').write_text('module x\n')
+    (cache / 'go.mod').chmod(0o444)
+    for d in (cache, cache.parent, cache.parent.parent):
+        d.chmod(0o555)
+    result = node.purge(LEASE, cfg)
+    assert result['purged'] and not path.exists()
+
+
+def test_purge_failure_names_the_payload_error(context, monkeypatch):
+    cfg, path = _released_for_purge(context, monkeypatch)
+    monkeypatch.setattr(node, 'PURGE_IO', "import sys\nif sys.argv[2] == 'remove': raise RuntimeError('boom inside')\n"
+                        "print('{}')\n")
+    with pytest.raises(node.Refused, match='purge remove failed: RuntimeError: boom inside'):
+        node.purge(LEASE, cfg)
+    assert node.load_cleanup(LEASE)['purge']['purged'] is False
+
+
 def test_purge_refuses_active_or_unknown_lease(context):
     cfg, args, _ = context
     with pytest.raises(node.Refused, match='released lease receipt'):
@@ -1184,9 +1206,8 @@ def mount_open(name, *args, **kwargs):
 builtins.open = mount_open
 '''
     monkeypatch.setattr(node, 'PURGE_IO', prefix + node.PURGE_IO)
-    with pytest.raises(subprocess.CalledProcessError) as exc:
+    with pytest.raises(node.Refused, match='purge inspect failed: .*mount boundary'):
         node.purge(LEASE, cfg)
-    assert 'mount boundary' in exc.value.stderr
     assert (foreign / 'keep').read_text() == 'must survive'
     assert (path / 'evidence.log').is_file()
 
