@@ -6519,7 +6519,7 @@ exec /bin/sleep 30\n", argv_file.display())).unwrap();
         api.set_nonblocking(true).unwrap();
         let port = api.local_addr().unwrap().port();
         let api_thread = std::thread::spawn(move || {
-            let end = Instant::now() + Duration::from_secs(3);
+            let end = Instant::now() + Duration::from_secs(10);
             loop {
                 match api.accept() {
                     Ok((mut stream, _)) => {

@@ -850,7 +850,9 @@ fn start_session_with_origin(
         let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         (crate::mcp_config::resolve_server_path(Some(&st.config.mcp_server_path)), st.config.antigravity.binary.clone())
     };
-    let native = server.as_deref().map(|server| (server.with_file_name("native_codex.py"), crate::mcp_config::resolve_python_interpreter(server)));
+    let native = server.as_deref().filter(|_| p.session_type == "codex" && p.argv.iter().any(|arg| {
+        std::path::Path::new(arg).file_name().and_then(|s| s.to_str()).is_some_and(|name| name.starts_with("python"))
+    })).map(|server| (server.with_file_name("native_codex.py"), crate::mcp_config::resolve_python_interpreter(server)));
     let native = native.as_ref().map(|(script, python)| (script.as_path(), python.as_str()));
     let model = start_session_model_with_context(&p.session_type, p.model.as_deref(), &p.argv, native, Some(&antigravity))?;
     let effort = start_session_effort_with_context(&p.session_type, p.effort.as_deref(), &p.argv, native, Some(&antigravity))?;
