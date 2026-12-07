@@ -69,8 +69,8 @@ fn prune_completed(root: &Path, uid: &str, today: u64) -> io::Result<()> {
     }
     Ok(())
 }
-pub(super) fn allocate_id() -> String { format!("{}-{}", day(), uuid::Uuid::new_v4()) }
-pub(super) fn create(root: &Path, uid: &str, id: &str, sender: Option<&str>, pid: i64, incarnation: Option<u64>) -> io::Result<Value> {
+pub(crate) fn allocate_id() -> String { format!("{}-{}", day(), uuid::Uuid::new_v4()) }
+pub(crate) fn create(root: &Path, uid: &str, id: &str, sender: Option<&str>, pid: i64, incarnation: Option<u64>) -> io::Result<Value> {
     let lock = session_lock(root, uid);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let today = day();
@@ -81,7 +81,7 @@ pub(super) fn create(root: &Path, uid: &str, id: &str, sender: Option<&str>, pid
     crate::messaging::atomic_replace(&paths(root, uid, id)?.0, &receipt)?;
     Ok(receipt)
 }
-pub(super) fn update(root: &Path, uid: &str, receipt: &mut Value, status: &str) -> io::Result<()> {
+pub(crate) fn update(root: &Path, uid: &str, receipt: &mut Value, status: &str) -> io::Result<()> {
     let lock = session_lock(root, uid);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     receipt["status"] = json!(status);
@@ -98,7 +98,7 @@ pub(super) fn update(root: &Path, uid: &str, receipt: &mut Value, status: &str) 
         Ok(())
     } else { crate::messaging::atomic_replace(&unresolved, receipt) }
 }
-pub(super) fn read(root: &Path, uid: &str, id: &str) -> io::Result<Value> {
+pub(crate) fn read(root: &Path, uid: &str, id: &str) -> io::Result<Value> {
     let (unresolved, completed) = paths(root, uid, id)?;
     let bytes = match std::fs::read(completed) {
         Ok(v) => v,

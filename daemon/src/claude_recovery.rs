@@ -227,6 +227,7 @@ fn active() -> &'static Mutex<HashSet<String>> {
 #[derive(Default)]
 struct PendingInputs {
     entries: std::collections::HashMap<String, usize>,
+    workflow_entries: std::collections::HashMap<String, usize>,
     delivery_ids: std::collections::HashSet<String>,
     sealed: bool,
     last_restart_timeout: Vec<String>,
@@ -235,7 +236,7 @@ fn pending_inputs() -> &'static Mutex<PendingInputs> {
     static PENDING: OnceLock<Mutex<PendingInputs>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(PendingInputs::default()))
 }
-pub(crate) struct PendingInput { uid: String, delivery_id: Option<String> }
+pub(crate) struct PendingInput { uid: String, delivery_id: Option<String>, counted: bool }
 impl PendingInput {
     pub(crate) fn bind_delivery(&mut self, id: &str) {
         pending_inputs().lock().unwrap_or_else(|p| p.into_inner()).delivery_ids.insert(id.to_owned());
@@ -246,9 +247,10 @@ impl Drop for PendingInput {
     fn drop(&mut self) {
         let mut pending = pending_inputs().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(id) = self.delivery_id.as_ref() { pending.delivery_ids.remove(id); }
-        if let Some(count) = pending.entries.get_mut(&self.uid) {
+        let entries = if self.counted { &mut pending.entries } else { &mut pending.workflow_entries };
+        if let Some(count) = entries.get_mut(&self.uid) {
             *count -= 1;
-            if *count == 0 { pending.entries.remove(&self.uid); }
+            if *count == 0 { entries.remove(&self.uid); }
         }
     }
 }
@@ -256,13 +258,22 @@ pub(crate) fn reserve_pending_input(uid: &str) -> Result<PendingInput, &'static 
     let mut pending = pending_inputs().lock().unwrap_or_else(|p| p.into_inner());
     if pending.sealed { return Err("daemon restart in progress; retry input"); }
     *pending.entries.entry(uid.to_string()).or_default() += 1;
-    Ok(PendingInput { uid: uid.to_string(), delivery_id: None })
+    Ok(PendingInput { uid: uid.to_string(), delivery_id: None, counted: true })
+}
+/// Workflow deliveries span deferred ticks. Their actual PTY writes are
+/// writer-gated, but the observation period must not hold the restart drain.
+pub(crate) fn reserve_workflow_delivery(uid: &str) -> Result<PendingInput, &'static str> {
+    let mut pending = pending_inputs().lock().unwrap_or_else(|p| p.into_inner());
+    if pending.sealed { return Err("daemon restart in progress; retry input"); }
+    *pending.workflow_entries.entry(uid.to_string()).or_default() += 1;
+    Ok(PendingInput { uid: uid.to_string(), delivery_id: None, counted: false })
 }
 pub(crate) fn has_pending_delivery(id: &str) -> bool {
     pending_inputs().lock().unwrap_or_else(|p| p.into_inner()).delivery_ids.contains(id)
 }
 pub(crate) fn has_pending_input(uid: &str) -> bool {
-    pending_inputs().lock().unwrap_or_else(|p| p.into_inner()).entries.contains_key(uid)
+    let pending = pending_inputs().lock().unwrap_or_else(|p| p.into_inner());
+    pending.entries.contains_key(uid) || pending.workflow_entries.contains_key(uid)
 }
 /// Once the dispatch/subsystem barrier is quiet, seal detached input
 /// admission and wait for every previously accepted worker to finish. The

@@ -34,9 +34,10 @@
 //!      stays inert (`NoTranscriptId`) until then.
 //!
 //! The state machine advances one [`ActivationPhase`] per [`advance_finalization`]
-//! call, persisting each step, so a restart mid-finalization resumes exactly
-//! once: the body/Enter are guarded by the phase, and the history append's
-//! per-iteration idempotency guard (`run.rs`) absorbs a re-append.
+//! call, persisting each step. A durable input receipt fences the write and
+//! observation window; after a lost owner the drainer leaves it uncertain
+//! instead of re-driving input. The history append's per-iteration guard
+//! (`run.rs`) absorbs a re-append.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -92,10 +93,93 @@ fn engine_for(ctx: &FinalizeCtx, role: &str) -> Engine {
     ctx.role_engines.get(role).cloned().unwrap_or(Engine::ClaudeCode)
 }
 
-#[cfg(test)]
-fn advance_delivery_regression<W>(ctx: &FinalizeCtx, tracker: &PtyModeTracker, write: W) -> Result<FinalizeStep, PersistError>
-where W: FnMut(&[u8]) -> std::io::Result<()> {
-    advance_finalization(ctx, tracker, write)
+/// Live ownership of an activation's durable receipt. Dropping this after a
+/// crash or failed write makes the submitting receipt uncertain to readers.
+pub(crate) struct ActiveDelivery {
+    receipt: serde_json::Value,
+    _pending: crate::claude_recovery::PendingInput,
+}
+
+pub(crate) struct DeliveryTarget<'a> {
+    pub root: &'a Path,
+    pub uid: &'a str,
+    pub pid: i64,
+    pub incarnation: Option<u64>,
+}
+
+/// Keep one receipt across the body, deferred Enter, and confirmation steps.
+/// A persisted link without its original live owner is never re-driven.
+pub(crate) fn advance_receipted<W>(
+    ctx: &FinalizeCtx, tracker: &PtyModeTracker, target: &DeliveryTarget<'_>,
+    active: &mut Option<ActiveDelivery>, mut write: W,
+) -> Result<FinalizeStep, PersistError>
+where W: FnMut(&[u8]) -> std::io::Result<()>,
+{
+    use crate::control::input_receipt;
+    let Some(pa) = run::load_one(ctx.run_id).and_then(|r| r.pending_activation) else {
+        *active = None;
+        return Ok(FinalizeStep::NoPending);
+    };
+    if let Some(link) = &pa.input_delivery {
+        let owned = active.as_ref().is_some_and(|a|
+            a.receipt["id"] == link.id && a.receipt["session_uid"] == link.uid
+                && a.receipt["pid"] == target.pid && a.receipt["incarnation"] == serde_json::json!(target.incarnation));
+        if !owned || link.uid != target.uid {
+            *active = None;
+            return Ok(FinalizeStep::Blocked);
+        }
+    } else if active.is_some() {
+        *active = None;
+        return Ok(FinalizeStep::Blocked);
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _existing_scope = active.as_ref().map(|delivery| {
+            crate::writer_gate::receipt_scope(target.uid, delivery.receipt["id"].as_str().unwrap(), "workflow_activation")
+        });
+        advance_finalization(ctx, tracker, |bytes| {
+            let _input_unit = crate::continuous::retirement::input_unit(target.uid);
+            if active.is_none() {
+                let mut pending = crate::claude_recovery::reserve_workflow_delivery(target.uid)
+                    .map_err(std::io::Error::other)?;
+                let id = input_receipt::allocate_id();
+                pending.bind_delivery(&id);
+                let mut receipt = input_receipt::create(target.root, target.uid, &id, None, target.pid, target.incarnation)?;
+                receipt["source"] = serde_json::json!("workflow_activation");
+                receipt["workflow_run_id"] = serde_json::json!(ctx.run_id);
+                receipt["activation_id"] = serde_json::json!(pa.activation_id);
+                input_receipt::update(target.root, target.uid, &mut receipt, "submitting")?;
+                let linked = run::modify_durable(ctx.run_id, |r| {
+                    let can_deliver = matches!(r.status, run::RunStatus::Running) && !r.paused
+                        && r.role_sessions.get(&pa.target_role)
+                            .and_then(|b| b.daemon_session_uid.as_deref()) == Some(target.uid);
+                    if let Some(p) = r.pending_activation.as_mut() {
+                        if can_deliver && p.activation_id == pa.activation_id && p.input_delivery.is_none() {
+                            p.input_delivery = Some(run::ActivationDelivery { id: id.clone(), uid: target.uid.to_owned() });
+                        }
+                    }
+                }).map_err(|e| std::io::Error::other(e.to_string()))?;
+                if !linked.pending_activation.as_ref().and_then(|p| p.input_delivery.as_ref()).is_some_and(|v| v.id == id) {
+                    return Err(std::io::Error::other("activation changed before receipt link"));
+                }
+                *active = Some(ActiveDelivery { receipt, _pending: pending });
+            }
+            let receipt = &active.as_ref().unwrap().receipt;
+            let _scope = crate::writer_gate::receipt_scope(target.uid, receipt["id"].as_str().unwrap(), "workflow_activation");
+            let _unit = crate::writer_gate::unit_permit_for(Some(target.uid), "workflow_activation");
+            write(bytes)
+        })
+    }));
+    match result {
+        Ok(Ok(FinalizeStep::Done)) => {
+            if let Some(mut delivery) = active.take() {
+                input_receipt::update(target.root, target.uid, &mut delivery.receipt, "written")?;
+            }
+            Ok(FinalizeStep::Done)
+        }
+        Ok(Err(e)) => { *active = None; Err(e) }
+        Err(panic) => { *active = None; std::panic::resume_unwind(panic) }
+        Ok(other) => other,
+    }
 }
 
 /// Advance the run's pending activation by one phase, persisting the step.
@@ -780,7 +864,7 @@ to = "manager"
             phase: ActivationPhase::Queued,
             rendered_prompt: None,
             pre_clear_snapshot: None,
-            enter_fire_at_ms: None, codex_delivery: None,
+            enter_fire_at_ms: None, codex_delivery: None, input_delivery: None,
         });
         run::save(&run).unwrap();
     }
@@ -939,7 +1023,7 @@ to = "manager"
             raw_prompt: "implement {{ roles.worker.last_message }} literally".into(),
             verbatim: true, needs_fresh_reset: false, is_initial: true,
             phase: ActivationPhase::Queued, rendered_prompt: None,
-            pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None,
+            pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None, input_delivery: None,
         });
         run::save(&run).unwrap();
         let _ = advance_finalization(&ctx("wf-verbatim", &wf, &wt, 1, 0), &PtyModeTracker::new(), |_| Ok(())).unwrap();
@@ -1278,7 +1362,7 @@ to = "manager"
             trigger: TriggerKind::Initial, raw_prompt: "the goal".into(),
             verbatim: true, needs_fresh_reset: false, is_initial: true,
             phase: ActivationPhase::Queued, rendered_prompt: None,
-            pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None,
+            pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None, input_delivery: None,
         });
         run::save(&run).unwrap();
 
@@ -1359,7 +1443,7 @@ to = "manager"
             trigger: TriggerKind::Initial, raw_prompt: "the goal".into(),
             verbatim: true, needs_fresh_reset: false, is_initial: true,
             phase: ActivationPhase::Queued, rendered_prompt: None,
-            pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None,
+            pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None, input_delivery: None,
         });
         run::save(&run).unwrap();
 
@@ -1550,21 +1634,104 @@ to = "manager"
         );
         let tracker = PtyModeTracker::new();
         let c = ctx("wf-write-error", &wf, &wt, 5_000, 0);
+        let target = DeliveryTarget { root: home.path(), uid: "uid-manager", pid: 42, incarnation: Some(1) };
+        let mut active = None;
         loop {
-            let step = advance_delivery_regression(&c, &tracker, |_| Ok(())).unwrap();
+            let step = advance_receipted(&c, &tracker, &target, &mut active, |_| Ok(())).unwrap();
             if step == FinalizeStep::Advanced(ActivationPhase::Appended) { break; }
             assert!(matches!(step, FinalizeStep::Advanced(_)));
         }
         let mut writes = Vec::new();
         // Model a brain lost immediately after the bytes reach the PTY.
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = advance_delivery_regression(&c, &tracker, |b| {
+            let _ = advance_receipted(&c, &tracker, &target, &mut active, |b| {
                 writes.push(b.to_vec());
                 panic!("simulated brain loss after PTY write");
             });
         })).is_err());
-        let _ = advance_delivery_regression(&c, &tracker, |b| { writes.push(b.to_vec()); Ok(()) });
+        let link = run::load_one("wf-write-error").unwrap().pending_activation.unwrap().input_delivery.unwrap();
+        assert_eq!(crate::control::input_receipt::read(home.path(), target.uid, &link.id).unwrap()["status"], "uncertain");
+        let step = advance_receipted(&c, &tracker, &target, &mut active, |b| { writes.push(b.to_vec()); Ok(()) }).unwrap();
+        assert_eq!(step, FinalizeStep::Blocked);
         assert_eq!(writes, vec![b"deliver me".to_vec()], "an uncertain write must not be replayed");
+        std::env::remove_var("HOME");
+    }
+
+    #[test]
+    fn activation_crash_during_enter_gap_retains_uncertain_receipt() {
+        let _g = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let wt = home.path().join("wt");
+        let dir = claude_dir(home.path(), &wt);
+        write_transcript(&dir, "mgr", &[(true, "ok")]);
+        let wf = workflow();
+        seed_run(
+            "wf-gap-crash", &wt, "manager", 2,
+            TriggerKind::McpTransition { from_role: "reviewer".into(), prompt: "deliver me".into(), event_id: "e".into() },
+            "deliver me", false, &[("manager", Some("mgr"))],
+            vec![hist("worker", 1, Some("wkr"), 0)],
+        );
+        let tracker = PtyModeTracker::new();
+        let c = ctx("wf-gap-crash", &wf, &wt, 5_000, 10_000);
+        let target = DeliveryTarget { root: home.path(), uid: "uid-manager", pid: 42, incarnation: Some(1) };
+        let mut active = None;
+        let mut writes = Vec::new();
+        loop {
+            let step = advance_receipted(&c, &tracker, &target, &mut active, |b| { writes.push(b.to_vec()); Ok(()) }).unwrap();
+            if step == FinalizeStep::Advanced(ActivationPhase::BodySent) { break; }
+            assert!(matches!(step, FinalizeStep::Advanced(_)));
+        }
+        let link = run::load_one("wf-gap-crash").unwrap().pending_activation.unwrap().input_delivery.unwrap();
+        // Losing the brain drops its ownership while the durable phase remains.
+        drop(active.take());
+        assert_eq!(crate::control::input_receipt::read(home.path(), target.uid, &link.id).unwrap()["status"], "uncertain");
+        let later = ctx("wf-gap-crash", &wf, &wt, 20_000, 10_000);
+        assert_eq!(advance_receipted(&later, &tracker, &target, &mut active, |b| { writes.push(b.to_vec()); Ok(()) }).unwrap(), FinalizeStep::Blocked);
+        assert_eq!(writes, vec![b"deliver me".to_vec()]);
+        std::env::remove_var("HOME");
+    }
+
+    #[test]
+    fn successful_activation_finishes_its_receipt() {
+        let _g = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let wt = home.path().join("wt");
+        let dir = claude_dir(home.path(), &wt);
+        write_transcript(&dir, "mgr", &[(true, "ok")]);
+        let wf = workflow();
+        seed_run(
+            "wf-success-receipt", &wt, "manager", 2,
+            TriggerKind::McpTransition { from_role: "reviewer".into(), prompt: "deliver me".into(), event_id: "e".into() },
+            "deliver me", false, &[("manager", Some("mgr"))],
+            vec![hist("worker", 1, Some("wkr"), 0)],
+        );
+        let tracker = PtyModeTracker::new();
+        let c = ctx("wf-success-receipt", &wf, &wt, 5_000, 0);
+        let target = DeliveryTarget { root: home.path(), uid: "uid-manager", pid: 42, incarnation: Some(1) };
+        let mut active = None;
+        let mut writes = Vec::new();
+        let mut writer_ids = Vec::new();
+        let id = loop {
+            let step = advance_receipted(&c, &tracker, &target, &mut active, |b| {
+                writer_ids.push(crate::writer_gate::current_receipt().unwrap());
+                writes.push(b.to_vec()); Ok(())
+            }).unwrap();
+            if step == FinalizeStep::Advanced(ActivationPhase::BodySent) {
+                break run::load_one("wf-success-receipt").unwrap().pending_activation.unwrap().input_delivery.unwrap().id;
+            }
+            assert!(matches!(step, FinalizeStep::Advanced(_)));
+        };
+        assert!(crate::claude_recovery::has_pending_input(target.uid));
+        assert_eq!(advance_receipted(&c, &tracker, &target, &mut active, |b| {
+            writer_ids.push(crate::writer_gate::current_receipt().unwrap());
+            writes.push(b.to_vec()); Ok(())
+        }).unwrap(), FinalizeStep::Done);
+        assert_eq!(writes, vec![b"deliver me".to_vec(), b"\r".to_vec()]);
+        assert_eq!(writer_ids, vec![id.clone(), id.clone()]);
+        assert_eq!(crate::control::input_receipt::read(home.path(), target.uid, &id).unwrap()["status"], "written");
+        assert!(!crate::claude_recovery::has_pending_delivery(&id));
         std::env::remove_var("HOME");
     }
 

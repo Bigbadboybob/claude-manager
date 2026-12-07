@@ -289,6 +289,8 @@ pub struct WorkflowPoller {
     /// it. Keyed by session uid.
     finalize_trackers:
         Mutex<std::collections::HashMap<String, Arc<Mutex<crate::workflow::pty_tracker::PtyModeTracker>>>>,
+    /// Ownership of receipts across the deferred Enter and confirmation ticks.
+    finalize_deliveries: Mutex<std::collections::HashMap<String, Option<crate::workflow::finalize::ActiveDelivery>>>,
     /// Phase 3: deferred-Enter gap (ms) the delivery drainer uses between a
     /// body write and its Enter. Production = `DEFAULT_ENTER_GAP_MS`; tests set
     /// 0 for instant delivery.
@@ -384,6 +386,7 @@ impl WorkflowPoller {
             disable_apply_for_test: AtomicBool::new(false),
             pre_apply_hook: Mutex::new(None),
             finalize_trackers: Mutex::new(std::collections::HashMap::new()),
+            finalize_deliveries: Mutex::new(std::collections::HashMap::new()),
             finalize_gap_ms: AtomicU64::new(crate::workflow::finalize::DEFAULT_ENTER_GAP_MS),
             finalize_quiet_ms: AtomicU64::new(2_000),
             file_snapshots: Mutex::new(snapshots::RunSnapshots::default()),
@@ -904,6 +907,11 @@ impl WorkflowPoller {
         let gap_ms = self.finalize_gap_ms.load(Ordering::SeqCst);
         let quiet_ms = self.finalize_quiet_ms.load(Ordering::SeqCst);
 
+        // A paused, stopped or unbound run no longer has a live delivery
+        // owner; its unfinished receipt must become uncertain.
+        let mut deliveries = self.finalize_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+        deliveries.retain(|id, _| work.iter().any(|w| &w.run_id == id));
+
         for w in work {
             // Clone the input handle + fanout out of state, drop the state lock
             // before any PTY write (the lock contract from `DaemonSession`).
@@ -912,9 +920,9 @@ impl WorkflowPoller {
                 state
                     .sessions
                     .get(&w.uid)
-                    .map(|s| (s.input_handle(), Arc::clone(&s.fanout), s.pid as u32, s.session_type.clone()))
+                    .map(|s| (s.input_handle(), Arc::clone(&s.fanout), s.pid as u32, s.session_type.clone(), s.holder_incarnation, state.messaging_root.clone()))
             };
-            let Some((handle, fanout, pid, session_type)) = handle_fanout else {
+            let Some((handle, fanout, pid, session_type, incarnation, input_root)) = handle_fanout else {
                 continue;
             };
             let tracker = self.tracker_for(&w.uid, &fanout);
@@ -935,22 +943,22 @@ impl WorkflowPoller {
                     quiet_window: Duration::from_millis(quiet_ms),
                 };
                 let guard = tracker.lock().unwrap_or_else(|p| p.into_inner());
-                // Restart quiescence (DESIGN_SEAMLESS_RESTART phase 4h,
-                // R10): each write below takes a `writer_gate` permit
-                // inside `write_and_stamp`, so a re-exec freeze never
-                // tears a `write_all`. Cross-write recovery is the
-                // durable `PendingActivation.phase` record — a write
-                // parked at the gate when the exec lands (this thread
-                // dies mid-tick, phase NOT yet advanced) is re-driven
-                // by the new image's drainer from disk. NO state lock
-                // is held here (cloned handle, see above) — that is
-                // load-bearing for the exec sequence's deadlock
-                // freedom, not just latency.
-                let _writer_scope = crate::writer_gate::writer_scope(&w.uid, "workflow_activation");
-                let step = crate::workflow::finalize::advance_finalization(
+                let target = crate::workflow::finalize::DeliveryTarget {
+                    root: &input_root, uid: &w.uid, pid: pid as i64, incarnation,
+                };
+                let step = crate::workflow::finalize::advance_receipted(
                     &ctx,
                     &guard,
-                    |b| handle.write_and_stamp(b),
+                    &target,
+                    deliveries.entry(w.run_id.clone()).or_default(),
+                    |b| {
+                        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        let current = !state.restarting && state.sessions.get(&w.uid).is_some_and(|s|
+                            s.pid as u32 == pid && s.holder_incarnation == incarnation && !s.last_exit.kernel_set());
+                        drop(state);
+                        if !current { return Err(std::io::Error::other("workflow target changed or daemon restarting")); }
+                        handle.write_and_stamp(b)
+                    },
                 );
                 drop(guard);
                 match step {
@@ -2871,7 +2879,7 @@ mod tests {
                 raw_prompt: String::new(), verbatim: false, needs_fresh_reset: true,
                 is_initial: false,
                 phase: ActivationPhase::Queued, rendered_prompt: None,
-                pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None,
+                pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None, input_delivery: None,
             });
             r.set_paused(true);
         })
@@ -5273,7 +5281,7 @@ to = "reviewer"
                 phase: crate::workflow::run::ActivationPhase::Queued,
                 rendered_prompt: None,
                 pre_clear_snapshot: None,
-                enter_fire_at_ms: None, codex_delivery: None,
+                enter_fire_at_ms: None, codex_delivery: None, input_delivery: None,
             });
         })
         .unwrap();
@@ -5410,7 +5418,7 @@ to = "reviewer"
                 raw_prompt: "the goal".to_string(), verbatim: true,
                 needs_fresh_reset: false, is_initial: true,
                 phase: crate::workflow::run::ActivationPhase::Queued,
-                rendered_prompt: None, pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None,
+                rendered_prompt: None, pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None, input_delivery: None,
             });
         })
         .unwrap();
@@ -5545,7 +5553,7 @@ to = "reviewer"
                 raw_prompt: "the goal".to_string(), verbatim: true,
                 needs_fresh_reset: false, is_initial: true,
                 phase: crate::workflow::run::ActivationPhase::Queued,
-                rendered_prompt: None, pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None,
+                rendered_prompt: None, pre_clear_snapshot: None, enter_fire_at_ms: None, codex_delivery: None, input_delivery: None,
             });
         })
         .unwrap();
