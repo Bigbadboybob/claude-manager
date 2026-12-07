@@ -168,6 +168,14 @@ fn c1b_cancel_between_preparation_and_spawn_never_starts_a_process() {
         assert_eq!(c.claims.len(), 1);
         assert!(!c.releases.is_empty());
         assert!(c.live.is_none());
+        drop(c);
+        std::fs::remove_dir(fixture.state.lock().unwrap().messaging_root.join("occupancy-launches.json.tmp")).unwrap();
+        let old_uid = fixture.central.lock().unwrap().claims[0]["session_uid"].clone();
+        let retry = mcp_start_session(&fixture.state, &c1b_params("commit-failure"), Some("ts-caller")).unwrap();
+        assert_eq!(retry["session_uid"], old_uid);
+        assert_eq!(retry["member"]["occupancy_generation"], 3);
+        assert_eq!(fixture.central.lock().unwrap().claims.len(), 2);
+        assert_eq!(fixture.state.lock().unwrap().sessions.len(), 2);
     });
 }
 
@@ -268,6 +276,20 @@ fn c1b_failed_holder_stop_retains_the_claim_even_after_deadline() {
         let record = s.occupancy_launches.values().find(|r| r.kind == "member").unwrap();
         assert_eq!(record.state, "running");
         assert!(!record.release_pending);
+        assert!(record.cleanup_pending);
+        let uid=record.uid.clone();
+        let pid=s.sessions[&uid].pid;
+        drop(s);
+        fixture.state.lock().unwrap().sessions.get_mut(&uid).unwrap().kill().unwrap();
+        c1b_wait_stopped(pid);
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while fixture.state.lock().unwrap().sessions.contains_key(&uid) {
+            assert!(std::time::Instant::now()<until);
+            std::thread::yield_now();
+        }
+        crate::occupancy::tick(&fixture.state);
+        assert!(fixture.central.lock().unwrap().live.is_none());
+        assert!(!fixture.state.lock().unwrap().occupancy_launches[&uid].cleanup_pending);
     });
 }
 
@@ -325,6 +347,125 @@ fn c1b_continuous_deferred_raw_spawn_cancels_standby_and_compensates_cas() {
         let task = crate::continuous::task::load_one("ct-c1b-deferred").unwrap();
         assert!(task.in_flight.is_none());
         assert_eq!(task.run_count, 0);
+    });
+}
+
+#[test]
+fn c1b_continuous_heartbeat_commit_wins_deferred_cancel_and_keeps_seat() {
+    with_temp_home(|| {
+        let fixture=c1b_fixture();
+        fixture.central.lock().unwrap().observation_down=true;
+        let wt=fixture.state.lock().unwrap().workspaces["ws-1"].worktree_path.clone().unwrap();
+        let task=continuous_task("ct-c1b-race",crate::continuous::task::Engine::Claude,
+            crate::continuous::task::RunMode::Fresh,&wt);
+        crate::continuous::task::save(&task).unwrap();
+        let state=Arc::clone(&fixture.state);
+        let central=Arc::clone(&fixture.central);
+        c1b_hook("continuous_deferred",move || {
+            central.lock().unwrap().observation_down=false;
+            {
+                let mut s=state.lock().unwrap();
+                let r=s.occupancy_launches.values_mut().find(|r|r.kind=="raw").unwrap();
+                r.params["argv"]=json!(["/bin/sleep","60"]);
+            }
+            crate::occupancy::tick(&state); // the actual heartbeat retry commits
+            let s=state.lock().unwrap();
+            let r=s.occupancy_launches.values().find(|r|r.kind=="raw").unwrap();
+            assert_eq!(r.state,"running");
+            assert!(s.sessions.contains_key(&r.uid));
+        });
+        let response=trigger(&fixture.state,&Caller::operator("op-token"),&json!({"task_id":"ct-c1b-race"})).unwrap();
+        assert_eq!(response["fired"],true);
+        let uid=response["session_uid"].as_str().unwrap();
+        assert!(fixture.state.lock().unwrap().sessions.contains_key(uid));
+        let c=fixture.central.lock().unwrap();
+        assert_eq!(c.claims.len(),1);
+        assert!(c.releases.is_empty());
+        assert!(c.live.is_some());
+        let task=crate::continuous::task::load_one("ct-c1b-race").unwrap();
+        assert_eq!(task.run_count,1);
+        assert_eq!(task.current_session_uid.as_deref(),Some(uid));
+    });
+}
+
+#[test]
+fn c1b_detector_failure_compensates_and_same_key_retry_readmits() {
+    with_temp_home(|| {
+        let fixture=c1b_fixture();
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(),vec!["60".into()])));
+        let failure=crate::transcript_detect::set_force_spawn_failure_for_test(true);
+        let params=c1b_params("detector-failure-retry");
+        let error=mcp_start_session(&fixture.state,&params,Some("ts-caller")).unwrap_err();
+        drop(failure);
+        assert!(error.1.contains("failed to spawn transcript detector"),"{error:?}");
+        let uid=fixture.central.lock().unwrap().claims[0]["session_uid"].as_str().unwrap().to_owned();
+        assert!(!fixture.state.lock().unwrap().sessions.contains_key(&uid));
+        assert!(fixture.state.lock().unwrap().exited_tombstone(&uid).is_some());
+        assert!(fixture.central.lock().unwrap().live.is_none());
+        let retry=mcp_start_session(&fixture.state,&params,Some("ts-caller")).unwrap();
+        assert_eq!(retry["session_uid"],uid);
+        assert_eq!(retry["member"]["occupancy_generation"],3);
+        assert!(fixture.state.lock().unwrap().sessions.contains_key(&uid));
+        assert_eq!(fixture.central.lock().unwrap().claims.len(),2);
+    });
+}
+
+#[test]
+fn c1b_unwind_after_registry_insertion_stops_process_before_claim_release() {
+    with_temp_home(|| {
+        let fixture=c1b_fixture();
+        let state=Arc::clone(&fixture.state);
+        let spawned=Arc::new(Mutex::new(None));
+        let pid_result=Arc::clone(&spawned);
+        c1b_hook("after_spawn",move || {
+            let pid=state.lock().unwrap().sessions.values().find(|s|s.uid!="ts-caller").unwrap().pid;
+            *pid_result.lock().unwrap()=Some(pid);
+            panic!("injected unwind after registry insertion");
+        });
+        set_spawn_program_override_for_test(Some(("/bin/sleep".into(),vec!["60".into()])));
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+            mcp_start_session(&fixture.state,&c1b_params("unwind-after-spawn"),Some("ts-caller"))));
+        assert!(result.is_err());
+        c1b_wait_stopped(spawned.lock().unwrap().unwrap());
+        assert_eq!(fixture.state.lock().unwrap().sessions.len(),1);
+        let c=fixture.central.lock().unwrap();
+        assert!(!c.releases.is_empty());
+        assert!(c.live.is_none());
+    });
+}
+
+#[test]
+fn c1b_cancel_and_tick_wait_for_store_slot_before_taking_launch_lock() {
+    with_temp_home(|| {
+        let fixture=c1b_fixture();
+        for kind in ["cancel","tick"] {
+            let plan=c1b_plan(&fixture,kind);
+            let uid=plan.claim_guard.uid().to_owned();
+            if kind=="tick" {
+                fixture.state.lock().unwrap().occupancy_launches.get_mut(&uid).unwrap().deadline=crate::agent_state::unix_now()-1.0;
+            }
+            let handle=fixture.state.lock().unwrap().messaging.clone();
+            let slot=handle.lock().unwrap();
+            let lock=crate::occupancy::launch_lock(&fixture.state,&uid);
+            let state=Arc::clone(&fixture.state);
+            let worker_uid=uid.clone();
+            let (started_tx,started_rx)=std::sync::mpsc::channel();
+            let (done_tx,done_rx)=std::sync::mpsc::channel();
+            let worker=std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                if kind=="cancel" {crate::occupancy::cancel(&state,&worker_uid,Some("ts-caller")).unwrap();}
+                else {crate::occupancy::tick(&state);}
+                done_tx.send(()).unwrap();
+            });
+            started_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            assert!(done_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+            assert!(lock.try_lock().is_ok(),"{kind} acquired launch_lock while waiting for store slot");
+            drop(slot);
+            done_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            worker.join().unwrap();
+            assert!(fixture.central.lock().unwrap().live.is_none());
+            drop(plan);
+        }
     });
 }
 
