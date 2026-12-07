@@ -59,7 +59,7 @@ mod tests {
             kind: "member".into(), params: json!({}), created_at: 0.0,
             deadline: crate::agent_state::unix_now() + 60.0, state: "cancelled".into(),
             reason: "cancelled".into(), claim: Some(json!({"occupancy_id": 9, "occupancy_generation": 2})),
-            result: None, claim_request: None, worktree_path: None, release_pending: true,
+            result: None, claim_request: None, worktree_path: None, release_pending: true, cleanup_pending: false,
         });
         let admission = Admission { key: "cancel-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone(), api_context: None };
         assert!(!admission.finish(&state, json!({"session_uid": uid})).unwrap());
@@ -75,7 +75,7 @@ mod tests {
             kind: "member".into(), params: json!({}), created_at: 0.0,
             deadline: crate::agent_state::unix_now() - 1.0, state: "admitting".into(),
             reason: "expired".into(), claim: Some(json!({"occupancy_id": 10, "occupancy_generation": 3})),
-            result: None, claim_request: None, worktree_path: None, release_pending: true,
+            result: None, claim_request: None, worktree_path: None, release_pending: true, cleanup_pending: false,
         });
         let admission = Admission { key: "deadline-test".into(), record: state.lock().unwrap().occupancy_launches[uid].clone(), api_context: None };
         assert!(!admission.finish(&state, json!({"session_uid": uid})).unwrap());
@@ -122,6 +122,8 @@ pub struct Launch {
     pub worktree_path: Option<PathBuf>,
     #[serde(default)]
     pub release_pending: bool,
+    #[serde(default)]
+    pub cleanup_pending: bool,
 }
 
 impl Launch {
@@ -206,6 +208,54 @@ fn stop_spawned(state: &Arc<Mutex<DaemonState>>, uid: &str) -> Result<()> {
             return Err((ErrorCode::Internal, "admitted process exit was not confirmed; central claim retained".into()));
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn retain_until_exit(state: &Arc<Mutex<DaemonState>>, uid: &str) {
+    {
+        let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
+        if let Some(r)=s.occupancy_launches.get_mut(uid) {
+            r.state="running".into();
+            r.reason="process stop was not confirmed; central claim retained until exit".into();
+            r.cleanup_pending=true;
+            r.release_pending=false;
+        }
+    }
+    let _=persist(state);
+}
+
+/// Armed immediately after insertion, declared before the state guard so an
+/// unwind drops state first. It never releases a claim before confirmed exit.
+pub(crate) struct ProcessCleanup {
+    state: Arc<Mutex<DaemonState>>,
+    uid: String,
+    armed: bool,
+}
+
+impl ProcessCleanup {
+    pub(crate) fn new(state: &Arc<Mutex<DaemonState>>, uid: &str) -> Self {
+        Self { state: Arc::clone(state), uid: uid.into(), armed: true }
+    }
+    pub(crate) fn disarm(&mut self) { self.armed=false; }
+}
+
+impl Drop for ProcessCleanup {
+    fn drop(&mut self) {
+        if !self.armed {return;}
+        if let Err((_,message))=stop_spawned(&self.state,&self.uid) {
+            eprintln!("cm occupancy {}: {message}",self.uid);
+            retain_until_exit(&self.state,&self.uid);
+        } else {
+            {
+                let mut s=self.state.lock().unwrap_or_else(|p|p.into_inner());
+                if let Some(r)=s.occupancy_launches.get_mut(&self.uid) {
+                    if r.state!="cancelled" {r.state="failed".into();}
+                    r.result=None;
+                    r.cleanup_pending=false;
+                }
+            }
+            let _=persist(&self.state);
+        }
     }
 }
 
@@ -301,13 +351,14 @@ pub(crate) struct ClaimGuard {
     admission: Option<Admission>,
     committed: bool,
     api_context: Option<(Api, String)>,
+    initializing: bool,
 }
 
 impl ClaimGuard {
     pub(crate) fn continuous(state: &Arc<Mutex<DaemonState>>, claim: Value,
                              uid: &str, request_id: &str, reason: &str) -> Self {
         Self { state: Arc::clone(state), uid: uid.into(), request_id: request_id.into(),
-            claim, reason: reason.into(), admission: None, committed: false, api_context: api(state).ok() }
+            claim, reason: reason.into(), admission: None, committed: false, api_context: api(state).ok(), initializing: false }
     }
 
     pub(crate) fn member(state: &Arc<Mutex<DaemonState>>, mut admission: Admission,
@@ -317,7 +368,7 @@ impl ClaimGuard {
         let request_id = admission.record.request_id.clone();
         let api_context = admission.api_context.clone();
         Self { state: Arc::clone(state), uid, request_id, claim,
-            reason: "spawn_failed".into(), admission: Some(admission), committed: false, api_context }
+            reason: "spawn_failed".into(), admission: Some(admission), committed: false, api_context, initializing: true }
     }
 
     /// Called at the raw spawn boundary while holding the per-UID launch lock.
@@ -330,6 +381,7 @@ impl ClaimGuard {
     pub(crate) fn request_id(&self) -> &str { &self.request_id }
     pub(crate) fn claim_value(&self) -> &Value { &self.claim }
     pub(crate) fn set_reason(&mut self, reason: &str) { self.reason = reason.to_owned(); }
+    pub(crate) fn finish_initialization(&mut self) { self.initializing=false; }
     pub(crate) fn deferred(&self) -> Value {
         self.admission.as_ref().and_then(|a| {
             self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -363,6 +415,7 @@ impl ClaimGuard {
                             if let Some(r) = s.occupancy_launches.get_mut(&self.uid) {
                                 r.state = "running".into();
                                 r.reason = "process could not be stopped after completion failure; central claim retained".into();
+                                r.cleanup_pending = true;
                                 r.release_pending = false;
                             }
                         }
@@ -370,6 +423,7 @@ impl ClaimGuard {
                     };
                     if retained {
                         self.committed = true;
+                        self.initializing = false;
                         let _ = persist(&self.state);
                     }
                     return Err(error);
@@ -392,7 +446,16 @@ impl ClaimGuard {
     }
 
     fn compensate(&mut self) {
-        if self.committed { return; }
+        if self.committed && !self.initializing { return; }
+        let lock=launch_lock(&self.state,&self.uid);
+        let _launch=lock.lock().unwrap_or_else(|p|p.into_inner());
+        if let Err((_,message))=stop_spawned(&self.state,&self.uid) {
+            eprintln!("cm occupancy {}: {message}",self.uid);
+            retain_until_exit(&self.state,&self.uid);
+            self.committed=true;
+            self.initializing=false;
+            return;
+        }
         if let Some(admission) = &self.admission {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(record) = state.occupancy_launches.get_mut(&admission.record.uid) {
@@ -400,6 +463,8 @@ impl ClaimGuard {
                 record.reason = self.reason.clone();
                 record.release_pending = true;
                 record.claim = Some(self.claim.clone());
+                record.result = None;
+                record.cleanup_pending = false;
             }
             drop(state);
             let _ = persist(&self.state);
@@ -413,7 +478,7 @@ impl ClaimGuard {
                 kind: "release".into(), params: json!({}), created_at: crate::agent_state::unix_now(),
                 deadline: crate::agent_state::unix_now() + TIMEOUT_SECS, state: "failed".into(),
                 reason: self.reason.clone(), claim: Some(self.claim.clone()), claim_request: None, result: None,
-                worktree_path: None, release_pending: true,
+                worktree_path: None, release_pending: true, cleanup_pending: false,
             });
             drop(state);
             let _ = persist(&self.state);
@@ -488,7 +553,7 @@ impl Admission {
                 r.state="failed".into(); r.reason="cancelled: admission deadline elapsed".into();
                 r.release_pending=r.claim.as_ref().is_some_and(|c| c["occupancy_id"].is_number());
             } else {
-                r.state="running".into(); r.result=Some(result); r.reason="admitted and launched".into();
+                r.state="running".into(); r.result=Some(result); r.reason="admitted and launched".into(); r.cleanup_pending=false;
             }
         }
         persist(state)?;
@@ -574,7 +639,7 @@ pub(crate) fn begin(state:&Arc<Mutex<DaemonState>>, uid:&str, request_id:&str,
             if !matches!(prior.state.as_str(),"standby"|"admitting") && !compensated {return Ok(Begin::Existing(prior.public(now)))};
         }
         let record=prior.unwrap_or_else(||Launch {uid:uid.into(),request_id:request_id.into(),caller_uid:caller.map(str::to_owned),
-            kind:kind.into(),params:params.clone(),created_at:now,deadline:now+TIMEOUT_SECS,state:"standby".into(),reason:REASON.into(),claim:None,claim_request:None,result:None,worktree_path:None,release_pending:false});
+            kind:kind.into(),params:params.clone(),created_at:now,deadline:now+TIMEOUT_SECS,state:"standby".into(),reason:REASON.into(),claim:None,claim_request:None,result:None,worktree_path:None,release_pending:false,cleanup_pending:false});
         let key=format!("{}:{}",s.messaging_root.display(),record.uid);
         if !flights().lock().unwrap_or_else(|p|p.into_inner()).insert(key.clone()) {
             return Ok(Begin::Existing(record.public(now)));
@@ -816,6 +881,23 @@ pub(crate) fn member_plan(state:&Arc<Mutex<DaemonState>>, params:&Value, caller_
 pub(crate) fn tick(state:&Arc<Mutex<DaemonState>>) {
     if let Err((_,message))=load(state){eprintln!("cm occupancy queue: {message}");return;}
     let api_context=api(state).ok(); // capture store slot before any launch lock
+    let cleanup:Vec<String>={let s=state.lock().unwrap_or_else(|p|p.into_inner());
+        s.occupancy_launches.values().filter(|r|r.cleanup_pending).map(|r|r.uid.clone()).collect()};
+    for uid in cleanup {
+        let lock=launch_lock(state,&uid);
+        let Ok(_launch)=lock.try_lock() else {continue};
+        let changed={
+            let mut s=state.lock().unwrap_or_else(|p|p.into_inner());
+            if s.sessions.contains_key(&uid) {false} else if let Some(r)=s.occupancy_launches.get_mut(&uid) {
+                r.cleanup_pending=false;
+                r.state="failed".into();
+                r.result=None;
+                r.release_pending=r.claim.as_ref().is_some_and(|c|c["occupancy_id"].is_number());
+                true
+            } else {false}
+        };
+        if changed {let _=persist(state);}
+    }
     let now=crate::agent_state::unix_now();
     let candidates:Vec<String>={let s=state.lock().unwrap_or_else(|p|p.into_inner());
         s.occupancy_launches.values().filter(|r|matches!(r.state.as_str(),"standby"|"admitting"))

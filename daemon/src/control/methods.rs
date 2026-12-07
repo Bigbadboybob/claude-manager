@@ -1439,6 +1439,7 @@ fn start_session_with_origin(
     // The critical property: arm_reaper must NOT be called
     // before the lock is held. (Calling it before would let the
     // reaper fire before insert.)
+    let mut process_cleanup: Option<crate::occupancy::ProcessCleanup> = None;
     let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
 
     // Slice 10c-e-3b-fix6: lock-held uid collision check.
@@ -1521,6 +1522,9 @@ fn start_session_with_origin(
         session.title = name.name.clone();
     }
     state.sessions.insert(session_uid.clone(), session);
+    if launch_lock.is_some() {
+        process_cleanup=Some(crate::occupancy::ProcessCleanup::new(state_arc,&session_uid));
+    }
     // O5: the spawn succeeded, so an assistant's ephemeral checkout becomes a
     // `stream` of its member's office (a failed spawn leaves it as it was).
     let claim = state.sessions.get(&session_uid)
@@ -1659,6 +1663,8 @@ fn start_session_with_origin(
     if !completed {
         response["launched"] = json!(false);
         response["occupancy_warning"] = json!("admission expired or was cancelled; spawned process was stopped");
+    } else if let Some(cleanup)=process_cleanup.as_mut() {
+        cleanup.disarm();
     }
     Ok(response)
 }
@@ -11543,9 +11549,10 @@ fn start_agent_with_context(
                  review-11)",
                 session_uid, e,
             );
-            let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = state.sessions.remove(&session_uid);
-            drop(state);
+            if member_plan.is_none() {
+                let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = state.sessions.remove(&session_uid);
+            }
             return Err((ErrorCode::Internal, err_msg));
         }
     }
@@ -11634,10 +11641,12 @@ fn start_agent_with_context(
     if let (Some(grant), Some(uid)) = (&launch_grant, caller_uid) {
         crate::items::grants::log_use(grant, uid);
     }
-    if let Some(plan)=member_plan {
+    if let Some(mut plan)=member_plan {
         response["member"]=Value::Object(plan.org.clone());response["launched"]=json!(true);
         response["request_id"]=json!(plan.claim_guard.request_id());
         // The raw spawn boundary committed while holding its launch lock.
+        // Only now can Drop stop rolling back detector/setup failures.
+        plan.claim_guard.finish_initialization();
     }
     Ok(response)
 }
@@ -29503,7 +29512,7 @@ while True:
                     kind: "release".into(), params: json!({}), created_at: 0.0, deadline: 0.0,
                     state: "failed".into(), reason: "spawn_failed".into(),
                     claim: Some(json!({"occupancy_id":7,"occupancy_generation":2})),
-                    result: None, claim_request: None, worktree_path: None, release_pending: true,
+                    result: None, claim_request: None, worktree_path: None, release_pending: true, cleanup_pending: false,
                 });
             }
             let _host = seed_occupancy_test_host(&state);
