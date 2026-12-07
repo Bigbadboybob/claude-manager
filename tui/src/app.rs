@@ -425,7 +425,8 @@ pub struct App {
     /// Cached Task-sidebar tree. The model is immutable between data/fold
     /// changes; keeping it across draws avoids rebuilding the full forest on
     /// every frame when a large group is expanded.
-    pub(crate) task_tree_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<tree::TaskTree>)>>,
+    pub(crate) task_tree_cache: std::cell::RefCell<[Option<(u64, std::rc::Rc<tree::TaskTree>)>; 2]>,
+    sidebar_plan_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<sidebar_plan::SidebarPlan>)>>,
     /// The cursor at the last sidebar draw: a draw reveals the cursor's row
     /// only when the cursor moved since (a jump, spawn, fork, restore or an
     /// event), never against Owner's own filter or folds.
@@ -1117,6 +1118,7 @@ impl App {
             folded_org,
             attach_cache: Default::default(),
             task_tree_cache: Default::default(),
+            sidebar_plan_cache: Default::default(),
             last_drawn_cursor: None,
             sections,
             workspace_sections,

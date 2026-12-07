@@ -355,7 +355,7 @@ impl App {
     /// a closed workspace without sessions (the laptop keeps thousands for
     /// A-O) costs one check: it draws nothing and the tree reads nothing
     /// from it.
-    fn task_tree_cache_key(&self, folds: bool) -> u64 {
+    pub(super) fn task_tree_cache_key(&self, folds: bool) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         folds.hash(&mut h);
@@ -384,6 +384,7 @@ impl App {
             hash_unordered(&snap.host_daemons, &mut h);
             for member in &snap.members {
                 member.id.hash(&mut h);
+                member.kind.hash(&mut h);
                 member.status.hash(&mut h);
                 member.manager_member_id.hash(&mut h);
                 member.primary_team_id.hash(&mut h);
@@ -596,7 +597,6 @@ impl App {
             if let Some(sec) = self.sections.iter_mut().find(|s| s.id == sid && s.folded) {
                 sec.folded = false;
                 changed = true;
-                self.save_session_manifest();
             }
         }
         if changed {
@@ -620,7 +620,6 @@ impl App {
             };
         }
         if changed {
-            self.save_session_manifest();
             self.needs_redraw = true;
         }
         changed
@@ -633,12 +632,13 @@ impl App {
 
     fn task_tree_shared_with(&self, folds: bool) -> std::rc::Rc<TaskTree> {
         let cache_key = self.task_tree_cache_key(folds);
-        if let Some((key, cached)) = self.task_tree_cache.borrow().as_ref() {
+        let slot = usize::from(folds);
+        if let Some((key, cached)) = self.task_tree_cache.borrow()[slot].as_ref() {
             if *key == cache_key { return cached.clone(); }
         }
         let out = self.emit_sidebar_plan(&self.sidebar_plan(), folds);
         let cached = std::rc::Rc::new(out);
-        *self.task_tree_cache.borrow_mut() = Some((cache_key, cached.clone()));
+        self.task_tree_cache.borrow_mut()[slot] = Some((cache_key, cached.clone()));
         cached
     }
 
@@ -1604,5 +1604,17 @@ mod task_command_tests {
         let id = app.workspaces[0].id.clone();
         app.folded_workspaces.insert(id);
         assert!(!std::rc::Rc::ptr_eq(&reopened, &app.task_tree_shared()));
+    }
+
+    #[test]
+    fn folded_and_unfolded_tree_caches_coexist_and_invalidate() {
+        let mut app = org_app();
+        let folded = app.task_tree_shared();
+        let unfolded = app.task_tree_unfolded();
+        assert!(std::rc::Rc::ptr_eq(&folded, &app.task_tree_shared()));
+        assert!(std::rc::Rc::ptr_eq(&unfolded, &app.task_tree_unfolded()));
+        app.workspaces[0].is_closed = true;
+        assert!(!std::rc::Rc::ptr_eq(&folded, &app.task_tree_shared()));
+        assert!(!std::rc::Rc::ptr_eq(&unfolded, &app.task_tree_unfolded()));
     }
 }

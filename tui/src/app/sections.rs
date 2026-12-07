@@ -125,7 +125,7 @@ impl App {
             }
         }
         if plan.anchors == old_anchors && self.folded_workspaces == old_folds && self.folded_org == old_org_folds { return; }
-        self.workspace_display_anchors.replace(plan.anchors);
+        self.workspace_display_anchors.replace(plan.anchors.clone());
         if !self.try_save_session_manifest() {
             self.workspace_display_anchors.replace(old_anchors);
             self.folded_workspaces = old_folds;
@@ -223,8 +223,8 @@ impl App {
     }
 
     pub(crate) fn section_lookup(&self) -> SectionLookup {
-        SectionLookup { sections: self.sidebar_plan().workspaces.into_iter()
-            .filter_map(|(wi, p)| Some((wi, p.section?))).collect() }
+        SectionLookup { sections: self.sidebar_plan().workspaces.iter()
+            .filter_map(|(&wi, p)| Some((wi, p.section.clone()?))).collect() }
     }
 
     /// The section the cursor is "inside": the header itself, or the

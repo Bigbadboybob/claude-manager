@@ -10,14 +10,48 @@ type Receipts = HashMap<String, cm_daemon::sidebar::Receipt>;
 struct Completion {
     value: Option<Value>,
     receipts: Option<Receipts>,
+    field_bytes: Option<Vec<(String, usize)>>,
     result: std::io::Result<bool>,
 }
-#[derive(Default)]
+struct PersistDebug {
+    since: Instant,
+    pending: HashSet<String>,
+    in_flight: HashSet<String>,
+    dirty: HashMap<String, u64>,
+    writes: HashMap<String, u64>,
+    write_count: u64,
+    field_bytes: Vec<(String, usize)>,
+    initial_fields: Option<std::sync::mpsc::Receiver<Vec<(String, usize)>>>,
+}
+impl PersistDebug {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let fields = dirs::home_dir().and_then(|p| std::fs::read(p.join(".cm/tui-sessions.json")).ok())
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|value| field_sizes(&value)).unwrap_or_default();
+            let _ = tx.send(fields);
+        });
+        Self { since: Instant::now(), pending: HashSet::new(), in_flight: HashSet::new(),
+            dirty: HashMap::new(), writes: HashMap::new(), write_count: 0, field_bytes: Vec::new(), initial_fields: Some(rx) }
+    }
+}
+fn field_sizes(value: &Value) -> Option<Vec<(String, usize)>> {
+    value.as_object().map(|fields| fields.iter().map(|(key, value)|
+        (key.clone(), serde_json::to_vec(value).map_or(0, |v| v.len()))).collect())
+}
 pub(super) struct ManifestWriter {
     flight: Option<JoinHandle<Completion>>,
     last_started: Option<Instant>,
     value: Option<Value>,
     pub receipts: Receipts,
+    debug: Option<PersistDebug>,
+}
+impl Default for ManifestWriter {
+    fn default() -> Self {
+        Self { flight: None, last_started: None, value: None, receipts: Receipts::new(),
+            debug: std::env::var_os("CM_TUI_PERSIST_DEBUG").filter(|v| v == "1").map(|_| PersistDebug::new()) }
+    }
 }
 impl ManifestWriter {
     pub fn new(receipts: Receipts) -> Self {
@@ -32,6 +66,27 @@ impl ManifestWriter {
                 .last_started
                 .is_none_or(|t| now.duration_since(t) >= SAVE_INTERVAL)
     }
+    pub fn note_dirty(&mut self, location: &'static std::panic::Location<'static>) {
+        if let Some(debug) = &mut self.debug {
+            let cause = format!("{}:{}", location.file(), location.line());
+            *debug.dirty.entry(cause.clone()).or_default() += 1;
+            debug.pending.insert(cause);
+        }
+    }
+    pub fn report_debug(&mut self) {
+        let Some(debug) = &mut self.debug else { return; };
+        if debug.since.elapsed() < Duration::from_secs(60) { return; }
+        if let Some(rx) = debug.initial_fields.take() {
+            if let Ok(fields) = rx.try_recv() { if debug.field_bytes.is_empty() { debug.field_bytes = fields; } }
+            else { debug.initial_fields = Some(rx); }
+        }
+        eprintln!("CM_TUI_PERSIST_DEBUG elapsed_s={:.1} writes={} dirty_calls={:?} writes_by_cause={:?} top_value_bytes={:?}",
+            debug.since.elapsed().as_secs_f64(), debug.write_count, debug.dirty, debug.writes, debug.field_bytes);
+        debug.since = Instant::now();
+        debug.write_count = 0;
+        debug.dirty.clear();
+        debug.writes.clear();
+    }
     pub fn start(&mut self, path: PathBuf, manifest: Manifest, now: Instant) {
         self.start_with(path, manifest, now, App::atomic_write_manifest);
     }
@@ -44,6 +99,8 @@ impl ManifestWriter {
     ) {
         assert!(self.flight.is_none());
         self.last_started = Some(now);
+        let collect_debug = self.debug.is_some();
+        if let Some(debug) = &mut self.debug { debug.in_flight = std::mem::take(&mut debug.pending); }
         let previous = self.value.take();
         self.flight = Some(
             std::thread::Builder::new()
@@ -57,6 +114,7 @@ impl ManifestWriter {
                     let mut completion = Completion {
                         value: previous,
                         receipts: None,
+                        field_bytes: None,
                         result: Ok(false),
                     };
                     let result = (|| {
@@ -64,6 +122,9 @@ impl ManifestWriter {
                         // random iteration order, which must never manufacture changes.
                         let value =
                             serde_json::to_value(&manifest).map_err(std::io::Error::other)?;
+                        if collect_debug {
+                            completion.field_bytes = field_sizes(&value);
+                        }
                         let changed = completion.value.as_ref() != Some(&value);
                         if changed {
                             let bytes =
@@ -91,8 +152,22 @@ impl ManifestWriter {
         let flight = self.flight.take()?;
         let done = match flight.join() {
             Ok(done) => done,
-            Err(_) => return Some(Err(std::io::Error::other("manifest writer panicked"))),
+            Err(_) => {
+                if let Some(debug) = &mut self.debug { debug.pending.extend(debug.in_flight.drain()); }
+                return Some(Err(std::io::Error::other("manifest writer panicked")));
+            }
         };
+        if let Some(debug) = &mut self.debug {
+            if let Some(fields) = done.field_bytes { debug.field_bytes = fields; }
+            match &done.result {
+                Ok(true) => {
+                    debug.write_count += 1;
+                    for cause in debug.in_flight.drain() { *debug.writes.entry(cause).or_default() += 1; }
+                }
+                Ok(false) => debug.in_flight.clear(),
+                Err(_) => debug.pending.extend(debug.in_flight.drain()),
+            }
+        }
         self.value = done.value;
         if let Some(receipts) = done.receipts {
             self.receipts = receipts;
@@ -142,6 +217,25 @@ mod tests {
         let manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         restarted.start(path, manifest, Instant::now());
         assert!(!restarted.poll(true).unwrap().unwrap());
+    }
+
+    #[test]
+    fn diagnostics_count_only_physical_writes_and_keep_dirty_causes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let mut writer = ManifestWriter::default();
+        writer.debug = Some(PersistDebug::new());
+        writer.note_dirty(std::panic::Location::caller());
+        writer.start(path.clone(), snapshot("task"), Instant::now());
+        assert!(writer.poll(true).unwrap().unwrap());
+        writer.note_dirty(std::panic::Location::caller());
+        writer.start(path, snapshot("task"), Instant::now());
+        assert!(!writer.poll(true).unwrap().unwrap());
+        let debug = writer.debug.as_ref().unwrap();
+        assert_eq!(debug.write_count, 1);
+        assert_eq!(debug.writes.values().sum::<u64>(), 1);
+        assert_eq!(debug.dirty.values().sum::<u64>(), 2);
+        assert!(debug.field_bytes.iter().any(|(key, n)| key == "view" && *n > 0));
     }
 
     #[test]

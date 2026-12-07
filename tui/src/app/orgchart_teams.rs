@@ -1717,7 +1717,7 @@ mod tests {
         let uncached_tree_ms = {
             let t = Instant::now();
             for _ in 0..frames {
-                *app.task_tree_cache.borrow_mut() = None;
+                *app.task_tree_cache.borrow_mut() = Default::default();
                 let _ = app.task_tree();
             }
             t.elapsed().as_secs_f64() * 1000.0 / frames as f64

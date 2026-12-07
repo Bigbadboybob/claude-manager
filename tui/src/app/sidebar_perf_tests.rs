@@ -105,6 +105,97 @@ fn big_app(closed: usize) -> (App, Vec<crate::api::Task>) {
     (app, api)
 }
 
+/// A realistic live sidebar: 120 workspaces, 300 sessions, 120 org members
+/// and three sections. Unlike the history benchmark this measures interaction
+/// through the actual key and frame paths with an active org snapshot.
+fn navigation_app() -> App {
+    use super::org_model::fixtures::{member, owner, snapshot, team};
+    let mut app = test_app();
+    app.sidebar_view = SidebarView::Task;
+    app.sessions_restored = true;
+    let host = cm_daemon::host_id::HostId::new("sessions");
+    for i in 0..3 {
+        app.sections.push(cm_daemon::manifest::SidebarSection {
+            id: format!("sec-{i}"), name: format!("Section {i}"), ..Default::default()
+        });
+    }
+    let mut members = vec![owner()];
+    for i in 0..120 {
+        let id = format!("ws-{i}");
+        let tid = format!("task-{i}");
+        let uid = format!("main-{i}");
+        let mut ws = bare_ws(&id);
+        ws.host_id = host.clone();
+        ws.sessions.push(live_session(&uid, &tid, &host));
+        ws.sessions.push(live_session(&format!("assistant-{i}"), &tid, &host));
+        if i < 60 { ws.sessions.push(live_session(&format!("shell-{i}"), &tid, &host)); }
+        app.workspaces.push(ws);
+        app.tasks.push(task(&tid, &id, None));
+        let mid = format!("member-{i}");
+        let mut m = member(&mid, &mid, Some("mem-owner"), Some("team"), Some(&uid));
+        m["main"]["daemon_id"] = serde_json::json!("d1");
+        m["assistants"] = serde_json::json!([{ "daemon_id": "d1", "session_uid": format!("assistant-{i}"), "acting_as": "assistant" }]);
+        members.push(m);
+        app.member_sections.insert(mid, format!("sec-{}", i % 3));
+    }
+    let mut org = snapshot(1, members, vec![team("team", "Team", None, Some("member-0"), &[])]);
+    org["host_daemons"] = serde_json::json!({"sessions":"d1"});
+    app.org.accept(org);
+    app.cursor = Cursor::Session(0, 0);
+    app.member_section_migration_tick();
+    app
+}
+
+#[test]
+fn navigation_and_redraw_do_not_write_the_manifest() {
+    let _lock = crate::test_support::home_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let previous = std::env::var_os("HOME");
+    unsafe { std::env::set_var("HOME", dir.path()); }
+    let mut app = navigation_app();
+    app.save_session_manifest();
+    app.flush_session_manifest().unwrap();
+    let path = dir.path().join(".cm/tui-sessions.json");
+    let before = std::fs::read(&path).unwrap();
+    #[cfg(unix)]
+    let inode = { use std::os::unix::fs::MetadataExt; std::fs::metadata(&path).unwrap().ino() };
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
+    for i in 0..60 {
+        let key = ['j', 'k', 'h', 'l', 'v', ';'][i % 6];
+        app.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)));
+        app.handle_event(&Event::FocusLost);
+        app.handle_event(&Event::FocusGained);
+        app.member_section_migration_tick();
+        app.tick_session_manifest();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(!app.manifest_save_pending.get(), "navigation key {key} marked manifest dirty");
+    }
+    app.complete_manifest_write(true).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    #[cfg(unix)]
+    { use std::os::unix::fs::MetadataExt; assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode); }
+    drop(app);
+    unsafe { match previous { Some(v) => std::env::set_var("HOME", v), None => std::env::remove_var("HOME") } }
+}
+
+#[test]
+#[ignore = "run in release mode on a compute lease for a meaningful timing budget"]
+fn sidebar_navigation_key_to_frame_budget() {
+    let mut app = navigation_app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
+    let key = Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+    for _ in 0..3 {
+        app.handle_event(&key);
+        terminal.draw(|f| app.draw(f)).unwrap();
+    }
+    let elapsed = mean_ms(100, || {
+        app.handle_event(&key);
+        terminal.draw(|f| app.draw(f)).unwrap();
+    });
+    eprintln!("PERF key + full frame: {elapsed:.3} ms (120 workspaces, 300 sessions, org + sections)");
+    assert!(elapsed < 5.0, "navigation key + frame took {elapsed:.3} ms");
+}
+
 fn mean_ms(n: usize, mut f: impl FnMut()) -> f64 {
     let started = Instant::now();
     for _ in 0..n {
@@ -124,7 +215,7 @@ fn measure(closed: usize) -> [f64; 5] {
     // A key after anything that changes the tree (agent activity, a
     // session, a task) rebuilds it.
     let key_rebuild = mean_ms(20, || {
-        *app.task_tree_cache.borrow_mut() = None;
+        *app.task_tree_cache.borrow_mut() = Default::default();
         app.handle_event(&alt_j);
     });
     let mut terminal =
@@ -153,7 +244,7 @@ fn breakdown(closed: usize) {
         ("section_lookup", mean_ms(20, || drop(app.section_lookup()))),
         ("all_leads", mean_ms(20, || drop(app.all_leads()))),
         ("tree rebuild", mean_ms(10, || {
-            *app.task_tree_cache.borrow_mut() = None;
+            *app.task_tree_cache.borrow_mut() = Default::default();
             drop(app.task_tree_shared());
         })),
     ];

@@ -86,14 +86,17 @@ impl App {
 
     /// Mark a mutation dirty. Snapshot at most once per second in the tick;
     /// equality checks, serialization and durable IO run on the worker.
+    #[track_caller]
     pub(crate) fn save_session_manifest(&self) { self.try_save_session_manifest(); }
 
     /// True means accepted for persistence, not durable. Sidebar acknowledgments
     /// are gated separately on the writer's completed receipt set.
+    #[track_caller]
     pub(crate) fn try_save_session_manifest(&self) -> bool {
         // Full replacement is safe only after startup hydrated every saved
         // workspace, including remote entries skipped by this viewer.
         if !self.sessions_restored { return false; }
+        self.manifest_writer.borrow_mut().note_dirty(std::panic::Location::caller());
         self.manifest_save_pending.set(true);
         true
     }
@@ -172,7 +175,7 @@ impl App {
             folded_org: self.folded_org.iter().cloned().collect(),
             sections: self.sections.clone(),
             workspace_sections: self.workspace_sections.clone(),
-            workspace_display_anchors: self.sidebar_plan().anchors,
+            workspace_display_anchors: self.sidebar_plan().anchors.clone(),
             member_sections: self.member_sections.clone(),
             member_section_migration_done: self.member_section_migration_done,
             member_section_migration_issues: self.member_section_migration_issues.clone(),
@@ -206,6 +209,7 @@ impl App {
         if let Err(e) = self.complete_manifest_write(false) {
             eprintln!("failed to write session manifest: {e}");
         }
+        self.manifest_writer.borrow_mut().report_debug();
         let now = Instant::now();
         if !self.sessions_restored || self.defer_manifest_save.get()
             || !self.manifest_save_pending.get() || !self.manifest_writer.borrow().ready(now) { return; }

@@ -3443,7 +3443,6 @@ impl App {
                             self.org_refresh_soon();
                         }
                         self.clamp_cursor();
-                        self.save_session_manifest();
                         return true;
                     }
                     KeyCode::Char('s') => {
