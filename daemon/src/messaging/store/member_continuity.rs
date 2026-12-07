@@ -504,7 +504,7 @@ mod tests {
         let people = people(&mut store);
         store.publish_member_routes(&projection(&people, 2, true)).unwrap();
         let old = json!([{"member_id":"mem_ep","pid":people[2].id,"occupancy_id":1,
-            "follows":{"rules":{"stale":{"scope":{"dms":true},"inbox":true,"wake":false,"muted":false,"since":0}}}}]);
+            "follows":{"rules":{"stale":{"scope":{"dms":true,"include_children":false},"inbox":true,"wake":false,"muted":false,"since":0}}}}]);
         let before = serde_json::to_value(store.personal_state(&people[2].id)).unwrap();
         store.absorb_private_member_preferences(&old).unwrap();
         assert_eq!(serde_json::to_value(store.personal_state(&people[2].id)).unwrap(), before);

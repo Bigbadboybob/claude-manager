@@ -298,6 +298,17 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
             await board_engine._push(conn, str(self.bid), who, 'board', 'ready target alert', items_db.utcnow())
             self.assertEqual(await conn.fetchval("SELECT pid FROM item_pushes WHERE text='ready target alert'"), who['pid'])
 
+    async def test_off_ignores_a_loaded_pending_checklist_when_delivering_pushes(self):
+        await self.seed(authorities=False)
+        who = await self.session()
+        await self.claim()
+        self.assertTrue((await self.checklist(who))[-1]['entries'])
+        with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
+            reply = await self.beat('d2', [who | {'state': 'working', 'engine': 'codex'}])
+        self.assertTrue(reply['pushes'])
+        self.assertNotIn('handover', reply['org']['members']['next'])
+        self.assertNotIn('member_private_preferences', reply['org'])
+
     async def test_old_brain_heartbeat_cannot_ack_or_change_state_until_continuity_is_off(self):
         from .test_member_consumers import actor
         await self.seed(authorities=False)
