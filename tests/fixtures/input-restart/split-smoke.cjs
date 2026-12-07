@@ -95,6 +95,13 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
    assert.equal(forceRestart.accepted,true);
  }
  if(mode==='mid'&&!forceTest&&!forceInside)fs.writeFileSync(path.join(ev,'release'),'continue');
+ let earlyMonitor=null, startupInput=null;
+ if(crash&&slowPreflight&&maxWakeMs){
+   earlyMonitor=await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'early sender monitor',90);
+   startupInput=await rpc('send_input',{session_uid:'ts-fade-1',text:'MUST-NOT-BE-ACCEPTED'});
+   assert.equal(startupInput.ok,false,JSON.stringify(startupInput));
+   assert.equal(startupInput.error.code,'conflict');assert.match(startupInput.error.message,/startup in progress/);
+ }
  const h=control?before:await until(async()=>{const r=await rpc('daemon.health');return r.ok&&r.result.holder_epoch===before.holder_epoch+1&&r.result;},'new brain',90);
  if(!control){assert.notEqual(h.brain_pid,before.brain_pid);process.kill(holder.pid,0);process.kill(pid,0);}
  const initial={writerForceReport:h.restart_writer?.last_forced,old_brain:before.brain_pid,new_brain:h.brain_pid,holder:holder.pid,fake_pid:pid,start,accepted,restart,duringRestart,timeoutHealth,forceRestart,times:{send_started:t0,send_accepted:t1,restart_accepted:t2,body_written:mode==='mid'?bodyAt:null},uid:'ts-fade-1',note,engine,mode};
@@ -146,8 +153,8 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
      resolution={refused,resolved};
    }
    let monitor=null;
-   if(crash){monitor=await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'sender monitor uncertainty',90);assert.equal(monitor.result.input_delivery.id,accepted.delivery_id);assert.equal(monitor.result.input_delivery.status,'uncertain');assert.equal(monitor.event.id,'monitor:'+accepted.monitor.monitor_id);console.log('uncertain wake publication latency_ms='+(monitor.observed_at_ms-t2));}
-   fs.writeFileSync(path.join(ev,'fault-receipt.json'),JSON.stringify({...initial,fault,crash,chunks,submissions:lines,receipt,secondRestart,listing:row,resolution,monitor},null,2));
+   if(crash){monitor=earlyMonitor||await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'sender monitor uncertainty',90);assert.equal(monitor.result.input_delivery.id,accepted.delivery_id);assert.equal(monitor.result.input_delivery.status,'uncertain');assert.equal(monitor.event.id,'monitor:'+accepted.monitor.monitor_id);console.log('uncertain wake publication latency_ms='+(monitor.observed_at_ms-t2));}
+   fs.writeFileSync(path.join(ev,'fault-receipt.json'),JSON.stringify({...initial,fault,crash,chunks,submissions:lines,receipt,secondRestart,listing:row,resolution,monitor,startupInput},null,2));
    if(crash&&maxWakeMs)assert.ok(monitor.observed_at_ms-t2<=maxWakeMs,`wake publication took ${monitor.observed_at_ms-t2}ms (limit ${maxWakeMs}ms)`);
    console.log('OBSERVED '+(crash?'brain crash':fault)+': uncertain receipt retained; no replay observed');return;
  }
