@@ -7092,6 +7092,22 @@ mod tests {
         assert_eq!(changed["sessions"][0]["cols"], 120);
     }
 
+    #[test]
+    fn list_sessions_projects_saved_color_for_viewer_adoption() {
+        let state = state_with_session("ts-live");
+        {
+            let s = state.lock().unwrap();
+            crate::resume_identity::save_preferences(&s, vec![crate::resume_identity::Preferences {
+                uid: "ts-live".into(), color: Some("orange".into()), ..Default::default()
+            }]).unwrap();
+        }
+        let resp = dispatch_request(&state, &operator_request("list_sessions", serde_json::json!({
+            "daemon_owned_only": true, "fields": ["color"], "etag": ""
+        }))).into_response();
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(resp.result.unwrap()["sessions"][0]["color"], "orange");
+    }
+
     /// 5d: TUI-owned rows carry `workspace_id` + `worktree_path` so an
     /// agent can tell that a TUI-launched sibling shares its checkout.
     /// Pre-5d these rows reported `workspace_id: null` and omitted

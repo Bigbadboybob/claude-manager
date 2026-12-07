@@ -2668,7 +2668,7 @@ impl App {
             value["session_uid"] = serde_json::json!(uid);
             value["type"] = serde_json::json!(session_type);
             if let Some(summary) = crate::client_session::parse_daemon_session_summary(&value) {
-                let manifest_entry = Self::manifest_entry_from_summary(&summary, host);
+                let manifest_entry = self.manifest_entry_for_adoption(&summary, host, &ws_id);
                 self.pending_remote_reattach.push(PendingRemoteReattach::new(ws_id, manifest_entry));
                 self.needs_redraw = true;
             }
@@ -3986,9 +3986,13 @@ mod apply_manifest_diff_tests {
     fn snapshot_keeps_live_rows_and_ignores_other_hosts() {
         let remote = cm_daemon::host_id::HostId::new("manager");
         let mut app = build_app_with_session("ts-snap-live");
+        app.workspaces[0].color = Some("blue".into());
+        app.workspaces[0].sessions[0].color = Some("orange".into());
         age_agent_row(&mut app, 0, 0, remote.clone());
         app.apply_manifest_snapshot(snapshot_payload(remote.clone(), &["ts-snap-live"], &[]));
         assert_eq!(app.workspaces[0].sessions.len(), 1, "listed live → kept");
+        assert_eq!(app.workspaces[0].color.as_deref(), Some("blue"));
+        assert_eq!(app.workspaces[0].sessions[0].color.as_deref(), Some("orange"));
 
         let mut app = build_app_with_session("ts-snap-other");
         age_agent_row(&mut app, 0, 0, remote);

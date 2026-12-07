@@ -3256,9 +3256,15 @@ pub fn list_sessions(
         // tell "delivered its final report" from "idle mid-workflow" without
         // reading the transcript and pattern-matching for a verdict line.
         let report = session.reported_done();
+        // The TUI's adoption poll requests this explicitly. Its viewer
+        // preferences are otherwise absent from the live session registry.
+        let color = params.get("fields").and_then(Value::as_array)
+            .filter(|fields| fields.iter().any(|field| field.as_str() == Some("color")))
+            .and_then(|_| crate::resume_identity::entry(&state, session).color);
         sessions.push(json!({
             "session_uid": uid,
             "label": session.title,
+            "color": color,
             "name_revision": state.messaging_names.get(uid).map(|n|n.revision),
             "type": session.session_type,
             "transcript_path": session.transcript_path,

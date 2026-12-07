@@ -1662,6 +1662,7 @@ pub fn rpc_list_session_uids(
 pub struct DaemonSessionSummary {
     pub session_uid: String,
     pub label: String,
+    pub color: Option<String>,
     /// Wire session type ("claude-code" / "codex" / "bash").
     pub session_type: String,
     /// `Some` = agent-spawned via mcp_start_session; `None` = TUI-/
@@ -1721,6 +1722,7 @@ pub fn parse_daemon_session_summary(entry: &serde_json::Value) -> Option<DaemonS
     Some(DaemonSessionSummary {
         session_uid,
         label: str_field("label").unwrap_or_default(),
+        color: str_field("color"),
         session_type: str_field("type").unwrap_or_default(),
         managed_by_uid: str_field("managed_by_uid"),
         workspace_id: str_field("workspace_id"),
@@ -1774,11 +1776,11 @@ pub fn rpc_list_daemon_sessions(
 /// The `list_sessions` row fields [`parse_daemon_session_summary`] reads.
 /// Asking for only these drops `agent_state` (three quarters of the reply;
 /// the TUI gets it from `manifest.watch`). Older daemons ignore the list.
-const SUMMARY_FIELDS: [&str; 21] = [
+const SUMMARY_FIELDS: [&str; 22] = [
     "session_uid", "label", "type", "managed_by_uid", "workspace_id", "task_id",
     "workflow_run_id", "workflow_role", "worktree_path", "continuous_task_id", "cols",
     "rows", "global_perms", "model", "model_source", "effort", "effort_source", "org",
-    "transcript_bytes", "starting_model", "capacity_downgrade_owner_locked",
+    "transcript_bytes", "starting_model", "capacity_downgrade_owner_locked", "color",
 ];
 
 /// [`rpc_list_daemon_sessions`] for a poller: pass the etag of the list it

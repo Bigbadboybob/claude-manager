@@ -1880,6 +1880,52 @@ mod remote_reconnect_tests {
         }
     }
 
+    #[test]
+    fn reconnect_adopts_preserved_display_settings_from_skipped_manifest_entry() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, requests, results) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let host = manager_host();
+        let (old, _, _) = session_with_injected_exit("accented", host.clone(), false);
+        let mut ws = workspace_with(old);
+        ws.color = Some("blue".into());
+        ws.worktree_path = Some(home.path().to_path_buf());
+        let mut saved = ws.sessions.remove(0).to_manifest_entry();
+        saved.color = Some("orange".into());
+        saved.hidden = true;
+        app.skipped_manifest_entries.insert(ws.id.clone(), vec![saved]);
+        app.workspaces.push(ws);
+        app.sessions_restored = true;
+
+        // A watch diff rediscovers the unreachable entry, whose daemon
+        // summary does not include viewer display settings.
+        app.apply_manifest_diff_from_host(host.clone(), cm_daemon::manifest::ManifestDiff::Added {
+            uid: "accented".into(),
+            entry: serde_json::json!({"workspace_id": "ws-remote", "label": "worker", "session_type": "codex"}),
+        });
+        app.dispatch_deferred_remote_attaches();
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request.entry.color.as_deref(), Some("orange"));
+        let (attached, _, _) = session_with_injected_exit("accented", host, false);
+        results.send(crate::attach_worker::AttachResult {
+            request_id: request.request_id, ws_id: request.ws_id, entry: request.entry,
+            attempts: 0, session: Some(attached.session), failure: None, tunnel_generation: Some(0),
+        }).unwrap();
+        app.drain_attach_results();
+        assert_eq!(app.workspaces[0].color.as_deref(), Some("blue"));
+        assert_eq!(app.workspaces[0].sessions[0].color.as_deref(), Some("orange"));
+        assert!(app.workspaces[0].sessions[0].hidden);
+        assert!(!app.skipped_manifest_entries.contains_key("ws-remote"));
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
     /// THE freeze→recovery regression. RED without the fix (the
     /// detection branch in `drain_terminal_events`): the slot would be
     /// marked `exited` and never requeued. GREEN with it: the slot is
@@ -2271,6 +2317,7 @@ mod remote_reconnect_tests {
         let rendered: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
         assert!(rendered.contains("unfinished scraper"), "sessionless workspace must render in the main sidebar");
         let summary = crate::client_session::DaemonSessionSummary {
+            color: None,
             transcript_bytes: None,
             org: None,
             model: None,
@@ -4389,6 +4436,8 @@ mod remote_reconnect_tests {
             cm_daemon::host_id::HostId::local(),
             session,
         ));
+        ws.color = Some("blue".into());
+        ws.sessions[0].color = Some("orange".into());
         ws.worktree_path = Some(wt.clone());
         app.workspaces.push(ws);
         app.sessions_restored = false;
@@ -4514,8 +4563,10 @@ mod remote_reconnect_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(app.pending_remote_reattach.is_empty());
+        assert_eq!(app.workspaces[0].color.as_deref(), Some("blue"));
         {
             let slot = &app.workspaces[0].sessions[0];
+            assert_eq!(slot.color.as_deref(), Some("orange"));
             assert_eq!(slot.uid, uid, "same slot, same uid — rebind, not re-add");
             assert!(!slot.session.exited);
             assert_eq!(slot.status, SessionStatus::Running);

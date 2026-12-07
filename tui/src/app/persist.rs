@@ -1103,7 +1103,7 @@ impl App {
                     continue;
                 }
                 let (target_ws_id, _worktree) = self.resolve_adopt_workspace(&s, &host);
-                let entry = Self::manifest_entry_from_summary(&s, &host);
+                let entry = self.manifest_entry_for_adoption(&s, &host, &target_ws_id);
                 self.pending_remote_reattach
                     .push(PendingRemoteReattach::new(target_ws_id, entry));
             }
@@ -1238,7 +1238,7 @@ impl App {
             capacity_downgrade_owner_locked: s.capacity_downgrade_owner_locked,
             effort: s.effort.clone().or_else(|| session.spawn_effort.clone()),
             effort_source: s.effort_source.clone().or_else(|| session.spawn_effort_source.clone()),
-            color: None,
+            color: s.color.clone(),
             uid: s.session_uid.clone(),
             label: s.label.clone(),
             session_type: normalize_session_type_to_internal(&s.session_type).to_string(),
@@ -1291,7 +1291,7 @@ impl App {
             transcript_path: None,
             reported_done_at: None,
             report_reason: None,
-            color: None,
+            color: s.color.clone(),
             memory_cap_soft_bytes: None,
             memory_cap_hard_bytes: None,
             cgroup_prefix: None,
@@ -1314,6 +1314,28 @@ impl App {
             last_exit: None,
             host_id: host.clone(),
         }
+    }
+
+    /// A previously unreachable restore entry may be rediscovered by a poll
+    /// or watch diff. The local manifest is authoritative for viewer settings,
+    /// including a deliberately cleared color, until attach replaces it.
+    pub(super) fn manifest_entry_for_adoption(
+        &self,
+        s: &crate::client_session::DaemonSessionSummary,
+        host: &cm_daemon::host_id::HostId,
+        ws_id: &str,
+    ) -> cm_daemon::manifest::ManifestEntry {
+        let mut entry = Self::manifest_entry_from_summary(s, host);
+        if let Some(saved) = self.skipped_manifest_entries.get(ws_id).and_then(|entries| {
+            entries.iter().find(|e| e.uid == s.session_uid && &e.host_id == host)
+        }) {
+            entry.color = saved.color.clone();
+            entry.hidden = saved.hidden;
+            entry.idle_timeout_secs = saved.idle_timeout_secs;
+            entry.burst_threshold = saved.burst_threshold;
+            entry.notify_on_idle = saved.notify_on_idle;
+        }
+        entry
     }
 
     /// Gate for the REMOTE deferred-adopt path: a summary is adopted iff it's
@@ -1851,6 +1873,7 @@ mod adopt_daemon_session_tests {
 
     fn summary(uid: &str, managed_by_uid: Option<&str>) -> DaemonSessionSummary {
         DaemonSessionSummary {
+            color: None,
             transcript_bytes: None,
             org: None,
             model: None,
@@ -1925,14 +1948,30 @@ mod adopt_daemon_session_tests {
     #[test]
     fn adopted_summary_keeps_the_org_object() {
         let mut s = summary("agent-org", Some("ts-parent"));
+        s.color = Some("orange".into());
         s.org = serde_json::json!({"member_id": "m-7", "later": [1]}).as_object().cloned();
         let entry = App::manifest_entry_from_summary(&s, &cm_daemon::host_id::HostId::local());
         assert_eq!(entry.org, s.org);
+        assert_eq!(entry.color.as_deref(), Some("orange"));
         let parsed = crate::client_session::parse_daemon_session_summary(&serde_json::json!({
-            "session_uid": "u", "org": {"member_id": "m-7"},
+            "session_uid": "u", "color": "orange", "org": {"member_id": "m-7"},
         }))
         .unwrap();
+        assert_eq!(parsed.color.as_deref(), Some("orange"));
         assert_eq!(parsed.org.unwrap()["member_id"], "m-7");
+    }
+
+    #[test]
+    fn adoption_prefers_saved_clear_over_stale_daemon_color() {
+        let host = cm_daemon::host_id::HostId::new("remote");
+        let mut s = summary("agent", Some("parent"));
+        s.color = Some("orange".into());
+        let mut app = super::super::sections::layout_tests::test_app();
+        let mut saved = App::manifest_entry_from_summary(&s, &host);
+        saved.color = None;
+        app.skipped_manifest_entries.insert("ws".into(), vec![saved]);
+        assert_eq!(app.manifest_entry_for_adoption(&s, &host, "ws").color, None);
+        assert_eq!(app.manifest_entry_for_adoption(&s, &host, "other").color.as_deref(), Some("orange"));
     }
 
     #[test]
