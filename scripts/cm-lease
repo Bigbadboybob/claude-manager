@@ -39,6 +39,8 @@ CGROUP = Path('/sys/fs/cgroup')
 # Executables need traversal by unit.user; lease records remain private in STATE.
 UNIT_STATE = Path('/run/cm-lease-unit')
 READER_STATE = Path('/run/cm-lease-readers')
+# Reader slot markers are named '<pid>-<uuid4 hex>' (see acquire_reader_slot).
+READER_SLOT_NAME = re.compile(r'[0-9]+-[0-9a-f]{32}')
 CREDENTIAL_ROOT = Path('/etc/cm-lease/credentials')
 LINGER_ROOT = Path('/var/lib/systemd/linger')
 USER_RUNTIME_ROOT = Path('/run/user')
@@ -1991,6 +1993,11 @@ def acquire_reader_slot(ident):
         fcntl.flock(lock, fcntl.LOCK_EX)
         active = []
         for slot in list(root.iterdir()):
+            # Only slot markers are ours to reap. Never touch the held lock
+            # file (or anything else): unlinking it would let a concurrent
+            # caller lock a fresh inode and exceed the reader caps.
+            if not READER_SLOT_NAME.fullmatch(slot.name):
+                continue
             try:
                 marker = json.loads(slot.read_text())
                 if _proc_starttime(int(marker['pid'])) != marker['starttime']:

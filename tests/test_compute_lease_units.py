@@ -1042,3 +1042,62 @@ def test_uncertain_start_cancels_and_retains_reservation(context, monkeypatch, v
     assert entry['state'] == ('cancelled' if verified else 'starting')
     assert ('/usr/bin/systemctl', 'stop', entry['unit']) in calls
     assert node.Path(entry['mount_dir']).exists()
+
+
+def test_reader_slot_scan_keeps_lock_and_enforces_caps_under_concurrency(tmp_path, monkeypatch):
+    # B5: the slot scan must never unlink the held lock file. If it did, a
+    # concurrent caller could lock a fresh inode and exceed the reader caps.
+    reader_state = tmp_path / 'reader-state'
+    monkeypatch.setattr(node, 'READER_STATE', reader_state)
+    first = node.acquire_reader_slot(LEASE)
+    lock = reader_state / '.lock'
+    assert lock.exists()
+    inode = lock.stat().st_ino
+    (reader_state / 'unrelated-file').write_text('not a slot')
+    node.acquire_reader_slot(LEASE)
+    assert lock.stat().st_ino == inode
+    assert (reader_state / 'unrelated-file').exists()
+    with pytest.raises(node.Refused, match='this lease'):
+        node.acquire_reader_slot(LEASE)
+    node.release_reader_slot(first)
+    for path in reader_state.iterdir():
+        if node.READER_SLOT_NAME.fullmatch(path.name):
+            path.unlink()
+    # Real concurrent allocation from separate live processes, each on its own
+    # lease: no more than the node cap may succeed.
+    contenders = node.UNIT_MAX_READERS_NODE + 4
+    read_end, write_end = os.pipe()
+    release_read, release_write = os.pipe()
+    children = []
+    for index in range(contenders):
+        pid = os.fork()
+        if pid == 0:
+            os.close(read_end); os.close(release_write)
+            try:
+                node.acquire_reader_slot('21da6f57-0000-4000-8000-%012d' % index)
+                outcome = b'1'
+            except node.Refused:
+                outcome = b'0'
+            except BaseException:
+                outcome = b'E'
+            os.write(write_end, outcome)
+            os.read(release_read, 1)  # stay alive so the marker counts as active
+            os._exit(0)
+        children.append(pid)
+    os.close(write_end); os.close(release_read)
+    outcomes = b''
+    while len(outcomes) < contenders:
+        chunk = os.read(read_end, contenders)
+        assert chunk, 'a contender exited without reporting'
+        outcomes += chunk
+    try:
+        assert b'E' not in outcomes
+        assert outcomes.count(b'1') == node.UNIT_MAX_READERS_NODE
+        markers = [p for p in reader_state.iterdir() if node.READER_SLOT_NAME.fullmatch(p.name)]
+        assert len(markers) == node.UNIT_MAX_READERS_NODE
+        assert lock.stat().st_ino == inode
+    finally:
+        os.close(release_write)
+        for pid in children:
+            os.waitpid(pid, 0)
+        os.close(read_end)
