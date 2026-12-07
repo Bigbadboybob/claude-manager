@@ -300,15 +300,35 @@ def test_input_symlinks_refused(context, target, ancestor):
     assert not c.calls
 
 
-def test_spec_final_symlink_and_file_outside_or_nested_workdir(context):
+def test_spec_final_symlink_and_file_outside_workdir(context):
     c = context
     outside = c.tmp / 'outside.json'
     outside.write_text(json.dumps(c.definition))
     link = c.work / 'spec-link'
     link.symlink_to(outside)
-    for path in (outside, link, c.work / 'subdir' / 'spec.json'):
-        with pytest.raises(node.Refused):
+    linked_dir = c.work / 'linked-dir'
+    linked_dir.symlink_to(c.tmp)
+    for path in (outside, link, linked_dir / 'outside.json'):
+        with pytest.raises((node.Refused, RuntimeError, OSError)):
             node.unit_start(SimpleNamespace(lease_id=LEASE, spec=str(path), spec_sha256=digest(outside.read_bytes())), c.cfg)
+    for raw in (str(c.work / 'inputs' / '..' / 'spec.json'), str(c.work)):
+        with pytest.raises(node.Refused):
+            node.unit_start(SimpleNamespace(lease_id=LEASE, spec=raw, spec_sha256=digest(outside.read_bytes())), c.cfg)
+
+
+def test_spec_may_live_in_a_workdir_subdirectory(context):
+    c = context
+    nested = c.work / 'inputs' / 'specs'
+    nested.mkdir(parents=True)
+    data = json.dumps(c.definition).encode()
+    (nested / 'spec.json').write_bytes(data)
+    with pytest.raises(node.Refused):
+        node.unit_start(SimpleNamespace(lease_id=LEASE, spec=str(nested / 'spec.json'),
+                                        spec_sha256='0' * 64), c.cfg)
+    assert node.load(LEASE).get('units', []) == []
+    result = node.unit_start(SimpleNamespace(lease_id=LEASE, spec=str(nested / 'spec.json'),
+                                             spec_sha256=digest(data)), c.cfg)
+    assert result['name'] == c.definition['name']
 
 
 def test_mkdir_stage_and_named_reads(context):

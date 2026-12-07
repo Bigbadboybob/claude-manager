@@ -1036,7 +1036,7 @@ def unit_start(args, cfg):
     if row.get('slice') != unit(args.lease_id):
         raise Refused('lease slice identity does not match the lease')
     helper_slice = row['slice']
-    data = unit_io(row['user'], {'op': 'read', 'path': work_file(args.spec, row, direct=True), 'limit': 1024 ** 2},
+    data = unit_io(row['user'], {'op': 'read', 'path': work_file(args.spec, row), 'limit': 1024 ** 2},
                    deadline=deadline, scope_slice=helper_slice)
     if hashlib.sha256(data).hexdigest() != expected:
         raise Refused('spec sha256 mismatch')
