@@ -1416,11 +1416,12 @@ pub(crate) fn handle_new_terminal_session(
             )
         }
         (KeyCode::Enter, _) => {
-            let model = match state.model.value() {
+            let resuming = state.resume_from.is_some();
+            let model = match if resuming { state.model.resume_value() } else { state.model.value() } {
                 Ok(m) => m,
                 Err(e) => return InputOutcome::Status(e),
             };
-            let effort = state.model.effort_value();
+            let effort = if resuming { state.model.resume_effort_value() } else { state.model.effort_value() };
             InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace {
                 workspace_id: state.workspace_id.to_string(),
                 session_type: state.session_type.clone(),
@@ -4123,6 +4124,7 @@ impl App {
         } else {
             Vec::new()
         };
+        let previous_parent = self.new_session_reports_to.parent_task_id().map(str::to_owned);
         let outcome = match &mut self.input_mode {
             InputMode::WorktreeCleanup(menu) => match event {
                 CrosstermEvent::Key(key) => menu.key(*key),
@@ -4392,6 +4394,15 @@ impl App {
                 )
             }
         };
+        if let InputMode::NewSession { engine, .. } = &self.input_mode {
+            let parent = self.new_session_reports_to.parent_task_id().map(str::to_owned);
+            if parent != previous_parent {
+                use cm_daemon::models::Setting;
+                let models = parent.as_deref().map(|p| self.task_defaults(p, Setting::Model)).unwrap_or_default();
+                let efforts = parent.as_deref().map(|p| self.task_defaults(p, Setting::Effort)).unwrap_or_default();
+                self.form_model.set_task_defaults(engine.as_session_type(), models, efforts);
+            }
+        }
         self.apply_input_outcome(outcome)
     }
 
@@ -6447,6 +6458,37 @@ mod input_handler_tests {
         );
         assert_consumed(&outcome);
         assert_eq!(session_type, "codex");
+    }
+
+    #[test]
+    fn add_session_submits_shown_defaults_but_resume_preserves_recorded_settings() {
+        let mut session_type = "codex".to_string();
+        let mut model = super::super::model_field::ModelField::new("codex");
+        let expected_model = model.text.clone();
+        let expected_effort = model.effort.clone();
+        let mut resume = None;
+        let mut submit = |model: &mut super::super::model_field::ModelField, resume: &mut Option<String>| {
+            handle_new_terminal_session(
+                NewTerminalSessionMut {
+                    model, workspace_id: "remote-ws", session_type: &mut session_type,
+                    task_id: &None, seed_from: &mut None, resume_from: resume, active_field: &mut 0,
+                }, ctx_no_repos(), &key(KeyCode::Enter),
+            )
+        };
+        match submit(&mut model, &mut resume) {
+            InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace { model, effort, .. }) => {
+                assert_eq!(model.as_deref(), Some(expected_model.as_str()));
+                assert_eq!(effort.as_deref(), Some(expected_effort.as_str()));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        resume = Some("existing-transcript".into());
+        match submit(&mut model, &mut resume) {
+            InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace { model, effort, .. }) => {
+                assert_eq!((model, effort), (None, None));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

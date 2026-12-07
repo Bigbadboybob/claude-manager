@@ -19341,7 +19341,8 @@ pub(crate) fn resolve_respawn(
 type Resolved2 = Result<Resolved, (ErrorCode, String)>;
 
 /// A session's recorded value, if it still stands: valid for the engine
-/// and not provisional (a `lookup_timeout` stand-in is resolved again).
+/// including a value used after a task lookup timed out. It was used by
+/// the session and must remain pinned on respawn.
 fn recorded_slot(
     setting: crate::models::Setting,
     engine: &str,
@@ -19350,9 +19351,6 @@ fn recorded_slot(
     use crate::models::ModelSource;
     let (v, source) = recorded?;
     let source = source.and_then(ModelSource::parse).unwrap_or(ModelSource::Recorded);
-    if source.is_provisional() {
-        return None;
-    }
     Some((setting.validate(engine, v).ok()?, source))
 }
 
@@ -29373,10 +29371,10 @@ while True:
 
     /// The default step says why a config default applied: a task value
     /// the engine can't take (codex `max`) is `task_invalid_fallback`; a
-    /// timed-out lookup is `lookup_timeout`, which a later respawn resolves
-    /// again instead of reusing.
+    /// timed-out lookup is `lookup_timeout`; a later respawn keeps the value
+    /// actually used by the session.
     #[test]
-    fn task_default_fallbacks_are_recorded_and_provisional_ones_re_resolve() {
+    fn task_default_fallbacks_are_recorded_and_respawns_keep_them() {
         use crate::models::{ModelSource as S, Setting};
         let codex_max = TaskDefaults { effort: Some("max".into()), ..TaskDefaults::default() };
         let pick = |task: TaskDefaults, recorded: Option<(&str, Option<&str>)>| {
@@ -29388,9 +29386,9 @@ while True:
             resolve_respawn(Setting::Effort, "u", "codex", None, None, Some(None), &mut || codex_max.clone()).unwrap().unwrap();
         assert_eq!(resumed.1, S::TaskInvalidFallback);
         let ok = TaskDefaults { effort: Some("low".into()), ..TaskDefaults::default() };
-        // A recorded lookup_timeout stand-in is looked up again…
-        assert_eq!(pick(ok.clone(), Some(("xhigh", Some("lookup_timeout")))), ("low".into(), S::Task));
-        // …while any other recorded value stands.
+        // A value actually used at launch stays pinned even if lookup timed out.
+        assert_eq!(pick(ok.clone(), Some(("xhigh", Some("lookup_timeout")))), ("xhigh".into(), S::LookupTimeout));
+        // Other recorded values stand too.
         assert_eq!(pick(ok.clone(), Some(("high", Some("engine_default")))), ("high".into(), S::Engine));
         assert_eq!(pick(ok, Some(("high", None))), ("high".into(), S::Recorded));
         let timed_out = TaskDefaults { timed_out: true, ..TaskDefaults::default() };

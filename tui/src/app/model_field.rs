@@ -56,6 +56,12 @@ impl ModelField {
     /// the host reuses the recorded ones.
     pub(crate) fn recorded(session_type: &str, model: Option<&str>, effort: Option<&str>) -> Self {
         let mut field = Self::new(session_type);
+        // Even when the local row lacks a stamp, the host may have one (or
+        // can read the transcript); don't override it with a viewer default.
+        if field.takes_model() {
+            field.origin = Some("source session");
+            field.effort_origin = Some("source session");
+        }
         if let Some(m) = model.filter(|_| field.takes_model()) {
             field.text = m.to_string();
             field.origin = Some("source session");
@@ -159,24 +165,45 @@ impl ModelField {
         self.effort_origin = None;
     }
 
-    /// The explicit effort to send: `None` for bash and for an untouched
-    /// prefill (the spawn resolves the same default the prefill showed).
+    /// Send engine defaults explicitly: the target host may use different defaults.
+    /// Task and source defaults can be resolved by the host.
     pub(crate) fn effort_value(&self) -> Option<String> {
-        (self.takes_model() && self.effort_origin.is_none() && !self.effort.is_empty()).then(|| self.effort.clone())
+        (self.takes_model() && !matches!(self.effort_origin, Some("task default" | "source session")) && !self.effort.is_empty()).then(|| self.effort.clone())
     }
 
     /// The explicit model to send, validated. `Ok(None)` for bash and for
-    /// an untouched or emptied field: the spawn then resolves the task
-    /// default, else the engine default (what the prefill showed), so a
-    /// parent's default still reaches a new subtask.
+    /// an untouched task/source prefill or an emptied field. Engine defaults
+    /// are sent because the target host's defaults may differ.
     pub(crate) fn value(&self) -> Result<Option<String>, String> {
         let text = self.text.trim();
-        if !self.takes_model() || self.origin.is_some() || text.is_empty() {
+        if !self.takes_model() || matches!(self.origin, Some("task default" | "source session")) || text.is_empty() {
             return Ok(None);
         }
         cm_daemon::models::validate_model(text)
             .map(Some)
             .map_err(|e| format!("Model: {e}"))
+    }
+
+    /// A picked transcript must keep its own settings unless the user edited
+    /// the form. The host resolves the recorded/transcript values on resume.
+    pub(crate) fn resume_value(&self) -> Result<Option<String>, String> {
+        if self.origin.is_some() { Ok(None) } else { self.value() }
+    }
+
+    pub(crate) fn resume_effort_value(&self) -> Option<String> {
+        if self.effort_origin.is_some() { None } else { self.effort_value() }
+    }
+
+    /// Change the inherited defaults when a reporting parent is selected,
+    /// preserving any value the user already edited.
+    pub(crate) fn set_task_defaults(&mut self, session_type: &str, models: std::collections::BTreeMap<String, String>, efforts: std::collections::BTreeMap<String, String>) {
+        let edited_model = self.origin.is_none().then(|| self.text.clone());
+        let edited_effort = self.effort_origin.is_none().then(|| self.effort.clone());
+        self.task_defaults = models;
+        self.task_efforts = efforts;
+        self.retarget(session_type);
+        if let Some(text) = edited_model { self.text = text; self.origin = None; }
+        if let Some(effort) = edited_effort { self.effort = effort; self.effort_origin = None; }
     }
 
     /// One form line: `   Model: gpt-6.1-terra  (engine default)`.
@@ -389,10 +416,28 @@ mod tests {
     }
 
     #[test]
+    fn inherited_and_recorded_values_leave_host_resolution_intact() {
+        let models = [("codex".into(), "gpt-6-luna".into())].into();
+        let efforts = [("codex".into(), "low".into())].into();
+        let mut field = ModelField::new("codex");
+        field.set_task_defaults("codex", models, efforts);
+        assert_eq!(field.text, "gpt-6-luna");
+        assert_eq!(field.effort, "low");
+        assert_eq!(field.value(), Ok(None));
+        assert_eq!(field.effort_value(), None);
+        let source = ModelField::recorded("codex", None, None);
+        assert_eq!(source.value(), Ok(None));
+        assert_eq!(source.effort_value(), None);
+        let prefill = ModelField::new("codex");
+        assert_eq!(prefill.resume_value(), Ok(None));
+        assert_eq!(prefill.resume_effort_value(), None);
+    }
+
+    #[test]
     fn model_field_prefills_cycles_edits_and_validates() {
         let f = ModelField::new("codex");
         assert_eq!(f.text, cm_daemon::models::DEFAULT_CODEX_MODEL);
-        assert_eq!(f.value(), Ok(None), "an untouched prefill leaves resolution to the spawn");
+        assert_eq!(f.value(), Ok(Some(f.text.clone())));
         let defaults = [("claude".to_string(), "claude-sonnet-5-5".to_string())].into_iter().collect();
         let mut t = ModelField::for_task("claude-code", defaults, Default::default());
         assert_eq!(t.text, "claude-sonnet-5-5");
@@ -446,7 +491,7 @@ mod tests {
         let shift = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
         let mut f = ModelField::new("codex");
         assert_eq!(f.effort, cm_daemon::models::DEFAULT_EFFORT);
-        assert_eq!(f.effort_value(), None, "an untouched prefill leaves resolution to the spawn");
+        assert_eq!(f.effort_value(), Some(f.effort.clone()));
         let model = f.text.clone();
         assert!(f.key(shift(KeyCode::Right)));
         assert_eq!(f.effort, "xhigh", "codex stops at xhigh");
@@ -462,7 +507,7 @@ mod tests {
         t.key(shift(KeyCode::Right));
         assert_eq!(t.effort, "max", "claude has max");
         t.retarget("codex");
-        assert_eq!((t.effort.as_str(), t.effort_value()), (cm_daemon::models::DEFAULT_EFFORT, None));
+        assert_eq!((t.effort.as_str(), t.effort_value()), (cm_daemon::models::DEFAULT_EFFORT, Some(cm_daemon::models::DEFAULT_EFFORT.into())));
         let r = ModelField::recorded("codex", Some("gpt-6-luna"), Some("medium"));
         assert_eq!((r.effort.as_str(), r.effort_value()), ("medium", None));
         t.retarget("bash");
@@ -487,7 +532,7 @@ mod tests {
             [("claude".to_string(), "max".to_string()), ("codex".to_string(), "max".to_string())].into();
         let mut f = ModelField::for_task("codex", Default::default(), efforts);
         assert_eq!((f.effort.as_str(), f.effort_origin), (cm_daemon::models::DEFAULT_EFFORT, Some("default")));
-        assert_eq!(f.effort_value(), None, "untouched: the host resolves it");
+        assert_eq!(f.effort_value(), Some(f.effort.clone()));
         f.retarget("claude-code");
         assert_eq!((f.effort.as_str(), f.effort_origin), ("max", Some("task default")));
     }
