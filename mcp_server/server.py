@@ -3028,8 +3028,8 @@ async def start_session(
         if item < 1 or task_id is not None or isolated or allow_shared_workspace or type == "bash":
             return {"error": "invalid_params", "message": "item requires a positive item number and cannot be combined with task_id, isolated, allow_shared_workspace or bash"}
         label = label or f"item-{item}"
-    if type == "antigravity" and (schema is not None or hire or poc_of):
-        return {"error": "invalid_params", "message": "antigravity schema and org setup are not supported"}
+    if type == "antigravity" and schema is not None:
+        return {"error": "invalid_params", "message": "antigravity schema is not supported"}
     if type == "bash" and schema is not None:
         return shell_refusal("start_session(schema=...)")
     if not label.strip():

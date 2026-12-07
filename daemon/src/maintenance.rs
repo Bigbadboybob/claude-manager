@@ -617,7 +617,7 @@ pub fn announce_targets(state: &State) -> Vec<String> {
         .sessions
         .iter()
         .filter(|(uid, sess)| {
-            matches!(sess.session_type.as_str(), "claude-code" | "claude" | "codex")
+            crate::org::is_agent_engine(&sess.session_type)
                 && s.last_chat_at.get(*uid).is_some_and(|t| t.elapsed() <= window)
                 && wakeable(crate::agent_state::current(sess).state, sess.reported_done().is_some())
         })

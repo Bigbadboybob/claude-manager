@@ -54,7 +54,7 @@ fn watch_once(
     let (root, sessions): (PathBuf, Vec<(String, PathBuf)>) = {
         let s = state.lock().unwrap_or_else(|p| p.into_inner());
         let sessions = s.sessions.values()
-            .filter(|v| matches!(v.session_type.as_str(), "claude-code" | "codex"))
+            .filter(|v| crate::org::is_agent_engine(&v.session_type))
             .filter_map(|v| {
                 let path = s.workspaces.get(&v.workspace_id)?.worktree_path.clone()?;
                 Some((v.uid.clone(), path))

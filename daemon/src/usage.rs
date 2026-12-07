@@ -225,7 +225,7 @@ fn capture(state: &Arc<Mutex<DaemonState>>) -> Captured {
     let agents = s
         .sessions
         .values()
-        .filter(|v| matches!(v.session_type.as_str(), "claude-code" | "codex"))
+        .filter(|v| crate::org::is_agent_engine(&v.session_type))
         .filter_map(|v| {
             let st = crate::agent_state::current(v);
             let state = st.state.as_str();
@@ -467,12 +467,12 @@ impl Sampler {
         let rows: Vec<(Agent, Option<String>, (usize, usize))> = agents
             .into_iter()
             .map(|a| {
-                let (model, subs) = match a.transcript.as_deref() {
-                    Some(t) => (
-                        self.models.model(t),
-                        if a.engine == "codex" { self.codex.count(t, now) } else { claude_subagents(t, now) },
-                    ),
-                    None => (None, (0, 0)),
+                // Only these engines have model and subagent transcript readers.
+                // Count other agents without interpreting their transcript as Claude.
+                let (model, subs) = match (a.engine.as_str(), a.transcript.as_deref()) {
+                    ("codex", Some(t)) => (self.models.model(t), self.codex.count(t, now)),
+                    ("claude" | "claude-code", Some(t)) => (self.models.model(t), claude_subagents(t, now)),
+                    _ => (None, (0, 0)),
                 };
                 (a, model, subs)
             })

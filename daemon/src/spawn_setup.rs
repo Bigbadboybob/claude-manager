@@ -58,8 +58,8 @@ fn authorize(state: &DaemonState, caller: &Caller, child: &str) -> RpcResult<()>
     let Some(sess) = state.sessions.get(child) else {
         return Err((ErrorCode::NotFound, format!("not_found: no live session '{child}' on this daemon")));
     };
-    if crate::assistants::is_shell(&sess.session_type) {
-        return Err(bad("agent_only: a shell has no chat name, board or items to set up"));
+    if !crate::org::is_agent_engine(&sess.session_type) {
+        return Err(bad("agent_only: only agent sessions have chat names, boards or items to set up"));
     }
     match caller {
         Caller::Operator(_) => Ok(()),
