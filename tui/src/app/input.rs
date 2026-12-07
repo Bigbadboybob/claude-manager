@@ -6499,6 +6499,80 @@ mod input_handler_tests {
     }
 
     #[test]
+    fn review_152_delta_displayed_task_settings_match_actual_launch() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        let _lock = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set("HOME", home.path().to_str().unwrap());
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let argv_file = home.path().join("argv.txt");
+        let fake = bin.join("claude");
+        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'
+exec /bin/sleep 30\n", argv_file.display())).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let _path = crate::test_support::EnvVarGuard::set("PATH", &path);
+        let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        api.set_nonblocking(true).unwrap();
+        let port = api.local_addr().unwrap().port();
+        let api_thread = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(2);
+            loop {
+                match api.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        let mut buf = [0; 4096];
+                        let n = stream.read(&mut buf).unwrap();
+                        assert!(String::from_utf8_lossy(&buf[..n]).contains("/tasks/missing/model?engine=claude"));
+                        let body = r#"{"model":"claude-sonnet-5-5","effort":"high"}"#;
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                        return true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+                    Err(e) => panic!("API listener: {e}"),
+                }
+            }
+        });
+        let (socket, _worktree, state, stop, daemon) = crate::client_session::tests::start_test_daemon("remote-ws");
+        { let mut st = state.lock().unwrap(); st.config.api_url = format!("http://127.0.0.1:{port}"); st.config.api_token = "test".into(); }
+        let app = App::new(crate::config::Config { api_url: String::new(), api_token: String::new(), gcp_project: String::new(), gcp_zone: String::new(), repos: Default::default() });
+        let mut field = super::super::model_field::ModelField::for_task(
+            "claude", [("claude".to_string(), "claude-opus-5-5".to_string())].into(),
+            [("claude".to_string(), "low".to_string())].into(), true);
+        let displayed_model = field.text.clone();
+        let displayed_effort = field.effort.clone();
+        let mut engine = "claude".to_string();
+        let task = Some("missing".to_string());
+        let result = handle_new_terminal_session(NewTerminalSessionMut {
+            model: &mut field, workspace_id: "remote-ws", session_type: &mut engine, task_id: &task,
+            seed_from: &mut None, resume_from: &mut None, active_field: &mut 0,
+        }, ctx_no_repos(), &key(KeyCode::Enter));
+        let (model, effort) = match result {
+            InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace { model, effort, .. }) => (model, effort),
+            other => panic!("unexpected form outcome: {other:?}"),
+        };
+        let uid = crate::client_session::tests::test_uid();
+        let launched = crate::client_session::rpc_add_session_with_resume(&socket, "op-test", &uid, "remote-ws", "agent", "claude-code", Some("missing"), 80, 24, None, None, model.as_deref(), effort.as_deref());
+        let used_api = api_thread.join().unwrap();
+        let launched = launched.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !argv_file.exists() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+        let argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
+        let _ = crate::client_session::rpc_kill_session(&socket, "op-test", &uid);
+        crate::client_session::tests::stop_test_daemon(&socket, stop, daemon);
+        assert_eq!(launched.model.as_deref(), Some(displayed_model.as_str()), "actual model differs from displayed task default");
+        assert_eq!(launched.effort.as_deref(), Some(displayed_effort.as_str()), "actual effort differs from displayed task default");
+        assert!(!used_api, "explicit displayed choices should not require a task lookup");
+        assert!(argv.contains("--model\nclaude-opus-5-5\n"), "{argv}");
+        assert!(argv.contains("--effort\nlow\n"), "{argv}");
+    }
+
+
+    #[test]
     fn review_152_missing_task_snapshot_uses_remote_task_defaults_end_to_end() {
         use std::io::{Read, Write};
         use std::os::unix::fs::PermissionsExt;
