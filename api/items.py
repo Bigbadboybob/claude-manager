@@ -237,7 +237,8 @@ async def held_items(request: Request, holder_pid: str = Query(..., min_length=1
 async def heartbeat(body: HeartbeatBody, request: Request,
                     daemon_id: str = Path(min_length=1, max_length=200)):
     from dispatch import member_consumers, member_continuity
-    missing_continuity = member_continuity.enabled() and member_continuity.CAPABILITY not in (body.capabilities or [])
+    continuity_on = member_continuity.enabled()
+    missing_continuity = continuity_on and member_continuity.CAPABILITY not in (body.capabilities or [])
     if (member_consumers.enabled() and 'occupancy_v1' not in (body.capabilities or [])) or missing_continuity:
         # A rollback must withdraw its old advertisement even though the
         # consumer heartbeat is refused. Future claims then fail closed.
@@ -247,29 +248,41 @@ async def heartbeat(body: HeartbeatBody, request: Request,
                 VALUES($1,$2) ON CONFLICT(daemon_id) DO UPDATE SET
                     capabilities=EXCLUDED.capabilities,seen_at=now()""", daemon_id,
                 sorted({c[:64] for c in (body.capabilities or []) if isinstance(c, str)})[:64])
-        if member_continuity.enabled():
+        if continuity_on:
             # Commit a disabled revision even though this host's ordinary
             # heartbeat is refused. Compatible hosts must learn withdrawal.
             await member_continuity.projection(_pool(request))
         raise HTTPException(409, detail={'code': 'member_continuity_unsupported' if missing_continuity else 'member_consumers_unsupported',
                             'message': ('CM_MEMBER_CONTINUITY=on requires member_continuity_v1 on this daemon'
                                         if missing_continuity else 'CM_MEMBER_CONSUMERS=on requires occupancy_v1 on this daemon')})
+    async def extras():
+        return await org_db.heartbeat_extras(
+            _pool(request), daemon_id, body.sessions, capabilities=body.capabilities,
+            acked_mark_ids=body.acked_mark_ids, reports=body.org_reports,
+            continuity_facts=body.member_continuity_facts)
+
+    required_org = None
+    if continuity_on:
+        # A failed required projection must not consume a delivery attempt or
+        # receipt. Complete it before the items heartbeat's pickup transaction.
+        try:
+            required_org = await extras()
+        except Exception:  # noqa: BLE001
+            logger.exception("required org heartbeat extras failed for %s", daemon_id)
+            raise HTTPException(503, detail={'code': 'member_continuity_unavailable',
+                'message': 'Could not establish current member continuity compatibility'}) from None
     reply = await _call(items_db.heartbeat(
         _pool(request), daemon_id, host_label=body.host_label,
         sessions=body.sessions, exited=body.exited,
         acked_push_ids=body.acked_push_ids, observed_lease_push_ids=body.observed_lease_push_ids))
-    # The org half (session facts, capabilities, home marks, the member
-    # cache for ping). Best-effort: it never fails the items beat.
+    if continuity_on:
+        reply['org'] = required_org
+        return reply
+    # OFF retains its existing pickup-then-best-effort-extras ordering.
     try:
-        reply["org"] = await org_db.heartbeat_extras(
-            _pool(request), daemon_id, body.sessions, capabilities=body.capabilities,
-            acked_mark_ids=body.acked_mark_ids, reports=body.org_reports,
-            continuity_facts=body.member_continuity_facts)
+        reply["org"] = await extras()
     except Exception:  # noqa: BLE001
         logger.exception("org heartbeat extras failed for %s", daemon_id)
-        if member_continuity.enabled():
-            raise HTTPException(503, detail={'code': 'member_continuity_unavailable',
-                'message': 'Could not establish current member continuity compatibility'}) from None
     return reply
 
 

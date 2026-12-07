@@ -586,3 +586,28 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
             with mock.patch.dict(os.environ, {'CM_MEMBER_CONTINUITY': 'off'}):
                 legacy = await self.http.post('/hosts/d1/heartbeat', json={'capabilities': ['occupancy_v1']})
             self.assertEqual(legacy.status_code, 200, legacy.text)
+
+    async def test_twelve_failed_extras_beats_leave_pending_push_untouched_then_deliver_once(self):
+        from .test_member_consumers import actor
+        await self.seed(authorities=False)
+        body = {'capabilities': ['occupancy_v1', 'member_continuity_v1'], 'sessions': [
+            actor(uid) | {'state': 'working', 'engine': 'codex'} for uid in ('subject', 'mgr')]}
+        async with self.pool.acquire() as conn:
+            before = await conn.fetchrow('SELECT * FROM item_pushes WHERE id=$1', self.push_id)
+        with mock.patch.object(member_continuity, 'projection', side_effect=RuntimeError('projection unavailable')):
+            for _ in range(12):
+                failed = await self.http.post('/hosts/d1/heartbeat', json=body)
+                self.assertEqual(failed.status_code, 503, failed.text)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchrow('SELECT * FROM item_pushes WHERE id=$1', self.push_id), before)
+        recovered = await self.http.post('/hosts/d1/heartbeat', json=body)
+        self.assertEqual(recovered.status_code, 200, recovered.text)
+        self.assertEqual([p['id'] for p in recovered.json()['pushes']], [self.push_id])
+        self.assertEqual(recovered.json()['pushes'][0]['attempts'], 1)
+        receipt = await self.http.post('/hosts/d1/heartbeat', json={**body, 'acked_push_ids': [self.push_id]})
+        self.assertEqual(receipt.status_code, 200, receipt.text)
+        self.assertEqual(receipt.json()['pushes'], [])
+        async with self.pool.acquire() as conn:
+            push = await conn.fetchrow('SELECT * FROM item_pushes WHERE id=$1', self.push_id)
+            self.assertIsNotNone(push['delivered_at'])
+            self.assertEqual(push['attempts'], 1)
