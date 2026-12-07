@@ -263,6 +263,9 @@ pub struct App {
     pub sidebar_view: SidebarView,
     /// Case-insensitive filter applied to the sessions/tasks sidebar.
     pub sidebar_filter: Option<String>,
+    /// A Workspaces/Team task-or-item filter keeps rows and dims unrelated
+    /// sessions. Legacy Status/search filters continue to hide nonmatches.
+    pub sidebar_filter_dim: bool,
     /// Whether the compact keybinding footer is visible in the main sidebar.
     pub keybinding_helper_visible: bool,
     sidebar_list_state: ListState,
@@ -1045,6 +1048,7 @@ impl App {
             saved_continuous_uid: None,
             sidebar_view,
             sidebar_filter: None,
+            sidebar_filter_dim: false,
             keybinding_helper_visible,
             sidebar_list_state: ListState::default(),
             continuous_list_state: ListState::default(),

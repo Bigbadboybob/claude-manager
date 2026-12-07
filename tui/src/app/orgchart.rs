@@ -215,6 +215,8 @@ pub(super) struct OrgCard {
     /// Kept by the prune with no session under it (teams, vacant members,
     /// guests).
     pub keep: bool,
+    /// Highlighted by the current `/topic` `who` result.
+    pub topic_match: bool,
 }
 
 impl OrgCard {
@@ -913,11 +915,13 @@ impl App {
             m.nodes[i].sessions = sessions;
         }
 
-        // Leads (the shared rule; an orchestrator without one falls back to
-        // its first session), leader marks exactly as the sidebar draws
-        // them, then sessions lead-first in spawn order.
+        // Leads determine chart geometry (stacks and navigation). Display
+        // marks are assigned separately below from org facts only.
         let org = self.org_index();
-        let marks = self.leader_marks(&org);
+        // Leadership marks come from org facts only. An old/offline daemon
+        // leaves the task chart unmarked rather than deriving authority from
+        // task depth or reports.
+        let marks: HashMap<String, &'static str> = HashMap::new();
         for node in &mut m.nodes {
             node.leader = match node.kind {
                 NodeKind::Task | NodeKind::Worker => node.task_id.as_deref().is_some_and(|t| org.has_reports(t)),
@@ -1070,6 +1074,7 @@ impl App {
 
     fn close_orgchart(&mut self) {
         self.chart_actions_close();
+        self.org_clear_topic();
         self.orgchart.visible = false;
         self.orgchart.opened_from = None;
         self.orgchart.bash_uid = None;
@@ -1247,11 +1252,17 @@ impl App {
                         self.orgchart.follow.set(true);
                     }
                     self.orgchart.status.clear();
+                    self.org_clear_topic();
                     return true;
                 }
                 KeyCode::Enter => {
                     self.orgchart.search_origin = None;
                     self.orgchart.last_query = (!query.is_empty()).then_some(query);
+                    if let Some(topic) = self.orgchart.last_query.clone() {
+                        self.org_topic_search(&topic);
+                    } else {
+                        self.org_clear_topic();
+                    }
                     return true;
                 }
                 KeyCode::Backspace => {
@@ -1696,7 +1707,7 @@ impl App {
     }
 
     fn draw_chart_body(&self, buf: &mut ratatui::buffer::Buffer, area: Rect, model: &ChartModel, lay: &ChartLayout, focus: usize) {
-        let owner_led = self.owner_leads();
+        let owner_led: HashMap<String, bool> = HashMap::new();
         let (ox, oy) = (self.orgchart.ox.get(), self.orgchart.oy.get());
         let put = |buf: &mut ratatui::buffer::Buffer, x: i32, y: i32, s: &str, style: Style| {
             let (vy, mut vx) = (y - oy, x - ox);
@@ -1772,7 +1783,9 @@ impl App {
                 }
                 Detail::Full => {
                     let greyed = node.card.as_ref().is_some_and(|c| c.greyed);
-                    let border = if focused {
+                    let border = if node.card.as_ref().is_some_and(|c| c.topic_match) {
+                        Style::default().fg(theme::ATTN).add_modifier(Modifier::BOLD)
+                    } else if focused {
                         Style::default().fg(theme::ATTN).add_modifier(Modifier::BOLD)
                     } else if greyed {
                         Style::default().fg(theme::DIM)
@@ -1942,7 +1955,7 @@ impl App {
         let reports = node.children.len();
         let boss = node.parent.map(|p| &model.nodes[p]);
         let boss_text = |b: &ChartNode| {
-            let lead = b.sessions.iter().find(|s| s.lead).and_then(|s| self.chart_ts(s)).map(|ts| ts.label.clone());
+            let lead = self.org_live().is_some().then(|| b.sessions.iter().find(|s| s.lead).and_then(|s| self.chart_ts(s)).map(|ts| ts.label.clone())).flatten();
             match lead {
                 Some(l) => format!("{} (lead {l})", b.title),
                 None => b.title.clone(),
@@ -1969,9 +1982,6 @@ impl App {
                 _ => "task (no session)",
             };
             lines.push(Line::from(vec![label("kind"), text(kind.into())]));
-            if let Some(stand_in) = self.chart_owner_lead(node, &self.owner_leads()) {
-                lines.push(Line::from(vec![label("lead"), Span::styled(format!("{} {}", symbols::OWNER, symbols::owner_label(stand_in)), symbols::owner_style())]));
-            }
             if let Some(b) = boss {
                 lines.push(Line::from(vec![label("reports"), text(format!("to {}", boss_text(b)))]));
             }
@@ -1984,8 +1994,9 @@ impl App {
         let now = Instant::now();
         let (g, gs) = self.chart_glyph(ts, now);
         let mut head = vec![Span::styled(format!("{g} "), gs), Span::styled(ts.label.clone(), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD))];
-        if s.lead {
-            // The leader mark only where the box has reports.
+        if s.lead && (self.org_live().is_some() || s.mark.is_some()) {
+            // A lead label is an org-facts display cue. Legacy task chart
+            // lead ordering remains structural for navigation only.
             let lead = s.mark.map_or_else(|| "  lead".to_string(), |g| format!("  {g} lead"));
             head.push(Span::styled(lead, Style::default().fg(theme::ATTN)));
         }
@@ -2048,9 +2059,6 @@ impl App {
         lines.push(Line::from(vec![label("activity"), text(last)]));
         let task = node.task_id.as_ref().or(ts.task_id.as_ref());
         lines.push(Line::from(vec![label("task"), text(task.map_or_else(|| "none (workspace session)".into(), |_| node.title.clone()))]));
-        if let Some(stand_in) = self.chart_owner_lead(node, &self.owner_leads()) {
-            lines.push(Line::from(vec![label("lead"), Span::styled(format!("{} {}", symbols::OWNER, symbols::owner_label(stand_in)), symbols::owner_style())]));
-        }
         if let Some(b) = boss {
             lines.push(Line::from(vec![label("boss"), text(boss_text(b))]));
         }
@@ -2333,18 +2341,19 @@ mod tests {
         app.handle_event(&key(KeyCode::F(6)));
         app.orgchart.hide_info = true;
         let s = screen(&mut app, 200, 40);
-        assert!(s.contains("\u{2654} Trader "), "division box title: {s}");
-        assert!(s.contains("\u{2654} Root lead "), "root box title: {s}");
-        assert!(s.contains("Owner (stand-in) \u{00b7} 1 r"), "{s}");
+        assert!(!s.contains("\u{2654} Trader "), "task-derived Owner mark leaked: {s}");
+        assert!(!s.contains("\u{2654} Root lead "), "task-derived Owner mark leaked: {s}");
+        assert!(!s.contains("Owner (stand-in) \u{00b7} 1 r"), "task-derived Owner lead leaked: {s}");
         assert!(s.contains("mid-1"), "the reports still show: {s}");
         let m = app.org_model(false);
         let div = m.find("div::div-1").unwrap();
         let info = app.orgchart_info_lines(&m, div, 60).iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
-        assert!(info.contains("lead     \u{2654} Owner (stand-in)"), "{info}");
-        // Pinned explicitly: plain "Owner".
+        assert!(!info.contains("Owner (stand-in)"), "task-derived Owner lead leaked: {info}");
+        // Pinned task metadata also cannot create an Owner mark without live
+        // org facts.
         app.tasks[0].metadata = Some(json!({"lead_session_uid": "owner"}));
         let s = screen(&mut app, 200, 40);
-        assert!(s.contains("Owner \u{00b7} 1 report") && !s.contains("stand-in"), "{s}");
+        assert!(!s.contains("Owner \u{00b7} 1 report") && !s.contains("stand-in"), "{s}");
     }
 
     #[test]
@@ -3387,7 +3396,7 @@ mod tests {
         app.orgchart.hide_info = true;
         let s = screen(&mut app, 200, 40);
         let row = |label: &str| s.lines().find(|l| l.contains(label)).unwrap_or_else(|| panic!("{label}:\n{s}")).to_owned();
-        assert!(row("root-a").contains("\u{2605}"), "lead star: {}", row("root-a"));
+        assert!(!row("root-a").contains("\u{2605}"), "task-derived lead star leaked: {}", row("root-a"));
         // Engines and hosts are one-cell symbols, not words.
         assert!(row("root-a").contains("\u{273b} \u{2302}"), "claude, local host: {}", row("root-a"));
         assert!(row("mid-1").contains("\u{2b21} s"), "codex, sessions host: {}", row("mid-1"));
@@ -3479,13 +3488,14 @@ mod tests {
         let m = app.org_model(false);
         let text: Vec<String> = app.orgchart_info_lines(&m, app.orgchart_focus(&m), 60).iter().map(|l| l.to_string()).collect();
         let joined = text.join("\n");
-        // mid-1 leads Middle (level 2, with reports): ☆, the sidebar's mark.
-        assert!(joined.contains("mid-1") && joined.contains("\u{2606} lead"), "{joined}");
+        // The legacy task chart keeps lead ordering for navigation but shows
+        // no task-derived leadership mark when org facts are unavailable.
+        assert!(joined.contains("mid-1") && !joined.contains("\u{2606} lead"), "{joined}");
         // The info pane keeps words beside the symbols.
         assert!(joined.contains("engine   \u{2b21} codex"), "{joined}");
         assert!(joined.contains("since spawn"), "{joined}");
         assert!(joined.contains("task     Middle"), "{joined}");
-        assert!(joined.contains("boss     Root lead (lead root-a)"), "{joined}");
+        assert!(joined.contains("boss     Root lead"), "{joined}");
         assert!(joined.contains("reports  1 direct"), "{joined}");
         assert!(joined.contains("host     s sessions"), "{joined}");
         assert!(joined.contains("worktree /wt/w-mid"), "{joined}");

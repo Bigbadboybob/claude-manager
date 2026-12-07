@@ -1,12 +1,12 @@
 # Tasks become board items only (S8)
 
 Status: design draft, 2026-11-25 (Swarm-Coord); re-checked against main
-55729fad on 2026-12-06 (S8-Lead, who owns it from now). Follows
+81133284 on 2026-12-06 (S8-Lead, who owns it from now). Follows
 [one-session-hierarchy.md §9](one-session-hierarchy.md#9-after-this-tasks-become-board-items-only)
 and closes org-model close-out piece 5 (S7–S8,
 [org-model.md](org-model.md) §13). Step 1 is built (edc64458; lifecycle fixes
 in 53d0fcb7), step 2 is built (22db8e5c), and step 4 is implemented in shadow
-(see below). Steps 3 and 5 are not built yet; §7 has the remaining plan and
+(see below). Step 3 is built in the laptop TUI; step 5 is not built yet; §7 has the remaining plan and
 its owner.
 
 ## 1. Where we are
@@ -143,14 +143,16 @@ Each step ships and rolls back on its own. Only step 5 is irreversible.
    warning. Rollout: API first (no new SQL), then brain + complete MCP
    payload, and laptop TUI for TUI-served creation. No parameters are
    removed or made required. Legacy task forks keep their existing behavior.
-3. **Task sub-view as filter.** The task layout itself is already gone (the
+3. **Task sub-view as filter (built).** The task layout itself is already gone (the
    Workspaces tree, 328b9ff7). What is left: a filter in the Workspaces and
    Team views, where `/` or a picker selects an item or task and dims every
    row that doesn't hold it or didn't work on it; the Alt+v label reads
    "Workspaces" instead of "Task" (the persisted `"task"` value stays, so old
    settings load); leader marks, Owner's ♔ and F6 leads read only org facts,
-   and the `OrgIndex` task-depth fallback is removed (§1). This is a laptop
-   TUI release only.
+   and the `OrgIndex` task-depth fallback is removed (§1). The filter matches
+   task bindings plus cached board item identity/title/links and holder
+   session/member records, keeps rows in place and dims unrelated rows; Esc
+   clears it. This is a laptop TUI release only.
 4. **Item-scoped auth.** `update_task`, `mark_subtask_done` and
    `set_subtask_status` authorize on item holder, manager chain or board admin,
    and log where the old task check would have answered differently (shadow).
