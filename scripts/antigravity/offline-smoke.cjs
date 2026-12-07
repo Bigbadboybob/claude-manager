@@ -90,6 +90,10 @@ function launch(program,args,env,log){
     daemonEnv.LD_PRELOAD=process.env.CM_AGY_GATE_SO;
     daemonEnv.CM_AGY_TEST_PTY_GATE=evidence;
   }
+  if(process.env.CM_AGY_OSC_GATE_SO){
+    daemonEnv.LD_PRELOAD=process.env.CM_AGY_OSC_GATE_SO;
+    daemonEnv.CM_AGY_OSC_GATE=evidence;
+  }
   const split=Boolean(process.env.CM_AGY_HOLDER_BINARY);
   let daemon=split
     ? launch(process.env.CM_AGY_HOLDER_BINARY,['--brain',process.env.CM_AGY_CM_BINARY],daemonEnv,'daemon.log')
@@ -220,6 +224,53 @@ asyncio.run(main())`;
   const interruptMonitor=await until(()=>{try{return JSON.parse(watchOutput.trim());}catch{return false;}},'interrupt monitor registered',15);
   await ok('send_input',{session_uid:interrupted.session_uid,text:'Delayed turn to interrupt'},caller);
   await until(()=>fs.existsSync(delayFlag),'interrupt delayed model');
+  if(process.env.CM_AGY_OSC_GATE_SO){
+    assert.ok(split, 'OSC restart boundary requires holder/brain split');
+    const before=(await ok('list_sessions',{})).find(s=>s.session_uid===interrupted.session_uid);
+    const oldHealth=await ok('daemon.health',{});
+    const identity=await ok('session.antigravity_restart_preflight',{uid:interrupted.session_uid});
+    const startTicks=fs.readFileSync('/proc/'+identity.pid+'/stat','utf8').split(') ').slice(1).join(') ').split(' ')[19];
+    const ptyPath=path.join(evidence,interrupted.session_uid+'.pty');
+    const captureOffset=fs.statSync(ptyPath).size;
+    const eventPath=path.join(home,'.cm/notifications',hash(interrupted.session_uid),hash('monitor:'+interruptMonitor.monitor_id)+'.json');
+    assert.equal(before.agent_state.state,'working');
+    fs.writeFileSync(path.join(evidence,'osc-arm'),'armed');
+    const key=await ok('send_key',{session_uids:interrupted.session_uid,key:'escape'});
+    assert.equal(key.sent,1);
+    const held=await until(()=>{try{return fs.readFileSync(path.join(evidence,'osc-held'),'utf8').trim();}catch{return false;}},'idle OSC prefix held in old brain',30);
+    await until(()=>fs.readFileSync(ptyPath).subarray(captureOffset).includes(Buffer.from('\x1b]7501;state=id')),'prefix delivered to old fanout',20);
+    await wait(500);
+    const heldState=(await ok('list_sessions',{})).find(s=>s.session_uid===interrupted.session_uid).agent_state;
+    check('idle OSC prefix is held while the turn remains working',()=>{
+      assert.equal(heldState.state,'working');assert.equal(heldState.turn_seq,before.agent_state.turn_seq);
+      assert.ok(!fs.existsSync(eventPath));
+    });
+    const restart=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY});
+    assert.equal(restart.accepted,true);
+    const next=await until(async()=>{try{const h=await ok('daemon.health',{});return h.split&&h.holder_epoch===oldHealth.holder_epoch+1&&h;}catch{return false;}},'OSC boundary new brain',90);
+    const adopted=(await ok('list_sessions',{})).find(s=>s.session_uid===interrupted.session_uid);
+    const adoptedIdentity=await ok('session.antigravity_restart_preflight',{uid:interrupted.session_uid});
+    const adoptedStartTicks=fs.readFileSync('/proc/'+adoptedIdentity.pid+'/stat','utf8').split(') ').slice(1).join(') ').split(' ')[19];
+    check('split idle prefix and live identity survive brain swap',()=>{
+      assert.notEqual(next.brain_pid,oldHealth.brain_pid);assert.equal(adoptedIdentity.pid,identity.pid);assert.equal(adoptedStartTicks,startTicks);
+      assert.equal(adopted.transcript_id,interrupted.transcript_id);assert.equal(adopted.workspace_id,interrupted.workspace_id);
+      assert.equal(adopted.worktree_path,work);
+      assert.equal(adopted.agent_state.state,'working');assert.equal(adopted.agent_state.turn_seq,before.agent_state.turn_seq);
+      assert.ok(!fs.existsSync(eventPath));
+    });
+    fs.writeFileSync(path.join(evidence,'osc-release'),'release');
+    const idle=await until(async()=>{const row=(await ok('list_sessions',{})).find(s=>s.session_uid===interrupted.session_uid);return row?.agent_state?.state==='idle'&&row.agent_state;},'adopted split idle edge',30);
+    check('split idle closes interrupted turn without another prompt or Stop hook',()=>{
+      assert.equal(idle.turn_seq,before.agent_state.turn_seq);assert.equal(idle.last_turn.status,'interrupted');
+    });
+    const event=await until(()=>{try{const e=JSON.parse(fs.readFileSync(eventPath));return e.status==='observed'&&e;}catch{return false;}},'split idle monitor observed',65);
+    check('pre-armed monitor fires once after split idle',()=>{
+      assert.equal(event.recipient,interrupted.session_uid);
+      assert.equal(fs.readFileSync(interrupted.transcript_path,'utf8').split(event.marker).length-1,1);
+    });
+    fs.writeFileSync(path.join(evidence,'split-idle-restart.json'),JSON.stringify({holder_pid:daemon.pid,old_brain_pid:oldHealth.brain_pid,new_brain_pid:next.brain_pid,old_epoch:oldHealth.holder_epoch,new_epoch:next.holder_epoch,uid:interrupted.session_uid,conversation:interrupted.transcript_id,workspace:interrupted.workspace_id,worktree:work,agy_pid:identity.pid,agy_start_ticks:startTicks,monitor_id:interruptMonitor.monitor_id,held_pty:held,before:before.agent_state,held:heldState,adopted:adopted.agent_state,idle,event},null,2));
+    return;
+  }
   const interruptRequest={session_uid:interrupted.session_uid,note:'stop delayed work',request_id:'offline-interrupt-once'};
   const interruptResult=await until(async()=>{
     const response=await rpc('session.interrupt',interruptRequest,caller);
