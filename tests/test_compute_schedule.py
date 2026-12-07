@@ -58,7 +58,7 @@ def test_listener_drains_at_start_and_only_after_notifications():
             notifications.append(callback)
             started.set()
         conn.add_listener.side_effect = add_listener
-        async def drain(_):
+        async def drain(_conn, _delivered=None):
             finished.set()
         with patch.object(api.asyncpg, 'connect', return_value=conn):
             with patch.object(api, 'deliver_pending', new_callable=AsyncMock, side_effect=drain) as deliver:
