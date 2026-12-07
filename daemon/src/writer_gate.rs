@@ -360,7 +360,10 @@ fn read_startup_report(root: &std::path::Path) -> std::io::Result<Option<serde_j
 }
 
 fn classify_startup(mut report: serde_json::Value, epoch: Option<u64>, sha: Option<&str>, attempt: Option<&str>) -> (serde_json::Value, bool) {
-    let current = epoch.is_some() || (attempt.is_some() && report["attempt_id"].as_str() == attempt);
+    let current = match epoch {
+        Some(epoch) => report["holder_epoch"].as_u64() == Some(epoch),
+        None => attempt.is_some() && report["attempt_id"].as_str() == attempt,
+    };
     report["outcome"] = force_outcome(&report, epoch, sha, attempt).into();
     report["observed_holder_epoch"] = serde_json::json!(epoch);
     report["observed_sha256"] = serde_json::json!(sha);
@@ -743,6 +746,8 @@ mod tests {
     #[test]
     fn force_outcome_requires_distinct_target_sha_and_matching_epoch() {
         let mut r = serde_json::json!({"holder_epoch": 2, "old_sha256":"old", "target_sha256":"new"});
+        assert!(classify_startup(r.clone(), Some(2), Some("new"), None).1);
+        assert!(!classify_startup(r.clone(), Some(3), Some("new"), None).1);
         assert_eq!(force_outcome(&r, Some(2), Some("new"), None), "committed");
         assert_eq!(force_outcome(&r, Some(2), Some("old"), None), "uncertain");
         assert_eq!(force_outcome(&r, Some(3), Some("new"), None), "uncertain");
@@ -756,6 +761,14 @@ mod tests {
         assert!(read_startup_report(root.path()).unwrap().is_none());
         std::fs::write(root.path().join("restart-writer-report.json"), b"not-json").unwrap();
         assert!(read_startup_report(root.path()).is_err());
+    }
+
+    #[test]
+    fn review146_split_orphan_must_be_historical() {
+        let report = serde_json::json!({"attempt_id":"a", "holder_epoch":2, "old_sha256":"old", "target_sha256":"new"});
+        let (result, current) = classify_startup(report, Some(3), Some("new"), None);
+        assert_eq!(result["outcome"], "uncertain");
+        assert!(!current, "later split brain must label orphan historical");
     }
 
     #[test]

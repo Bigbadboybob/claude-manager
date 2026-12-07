@@ -118,6 +118,7 @@ function attachOpen(){return new Promise((resolve,reject)=>{const s=net.connect(
      const later=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY});assert.equal(later.accepted,true);
      historical=await until(async()=>{const h=await ok('daemon.health');return h.holder_epoch===after.holder_epoch+1&&h;},'later brain after read failure',90);
      assert.equal(historical.restart_writer.last_forced.outcome,'uncertain');
+     assert.equal(historical.restart_writer.last_forced.current,false);
      persistence={initial,failed};
    }
  }
@@ -126,7 +127,7 @@ function attachOpen(){return new Promise((resolve,reject)=>{const s=net.connect(
    const later=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY});assert.equal(later.accepted,true);
    historical=await until(async()=>{const h=await ok('daemon.health');return h.holder_epoch===after.holder_epoch+1&&h;},'later ordinary brain',90);
    assert.equal(historical.restart_writer.last_forced.attempt_id,forced.attempt_id);
-   if(scenario==='persistfail'){assert.equal(historical.restart_writer.last_forced.outcome,'uncertain');}
+   if(scenario==='persistfail'){assert.equal(historical.restart_writer.last_forced.outcome,'uncertain');assert.equal(historical.restart_writer.last_forced.current,false);}
    else {assert.equal(historical.restart_writer.last_forced.current,false);assert.equal(historical.restart_writer.last_forced.outcome,'committed');}
  }
  let reopened=null;

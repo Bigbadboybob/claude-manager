@@ -55,8 +55,9 @@ and target and old SHA differ. Split mode uses the holder epoch; monolith
 requires the one-shot attempt ID carried through the verified re-exec and
 consumed at startup. A same-image restart or mismatch is uncertain. An orphaned
 monolith record without the matching attempt ID is historical and uncertain.
-`current` means this brain classified the attempt at its own startup; an older
-record is historical. Health exposes `outcome_read_error` while a bounded
+`current` means this brain classified the attempt at its own startup and is
+the intended target: its holder epoch matches in split mode, or its consumed
+attempt ID matches in monolith mode. An orphan is historical. Health exposes `outcome_read_error` while a bounded
 background worker retries an unreadable report. It serves the one-time startup
 classification while that worker retries persistence, and exposes
 `outcome_persist_error` if all writes fail. An orphaned pending record on a
