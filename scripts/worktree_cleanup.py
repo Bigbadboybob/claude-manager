@@ -3,23 +3,36 @@
 from __future__ import annotations
 
 import dataclasses
+import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
+import traceback
 import uuid
 
-try:
-    from scripts import worktree_lineage as lineage, worktree_reaper as reaper
-except ModuleNotFoundError:
-    import worktree_lineage as lineage
-    import worktree_reaper as reaper
+
+def load_project_modules() -> None:
+    global lineage, reaper
+    try:
+        from scripts import worktree_lineage as lineage, worktree_reaper as reaper
+    except ModuleNotFoundError as exc:
+        if exc.name != 'scripts':
+            raise
+        import worktree_lineage as lineage
+        import worktree_reaper as reaper
+
+
+if __name__ != '__main__':
+    load_project_modules()
 
 
 def home() -> Path:
-    return lineage.cm_home()
+    return Path(os.environ.get('CM_LINEAGE_HOME', str(Path.home() / '.cm')))
 
 
 def job_path(ident: str) -> Path:
@@ -33,7 +46,29 @@ def read_job(ident: str) -> dict:
 
 def write_job(job: dict) -> None:
     job['updated_at'] = time.time()
-    lineage.atomic_json(job_path(job['id']), job)
+    path = job_path(job['id'])
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(job, stream)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+@contextlib.contextmanager
+def startup_lock(ident: str):
+    path = job_path(ident).with_suffix('.startup-lock')
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with path.open('a') as stream:
+        os.chmod(path, 0o600)
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
 
 
 def task_family(tasks: dict[str, reaper.TaskFacts], root: str | None) -> set[str]:
@@ -537,15 +572,48 @@ def apply(job: dict) -> None:
     write_job(job)
 
 
+STARTUP_TIMEOUT = 10.0
+
+
+def worker_log_tail(ident: str, offset: int = 0) -> str:
+    try:
+        with job_path(ident).with_suffix('.log').open('rb') as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(offset, stream.tell() - 4000))
+            return stream.read().decode(errors='replace').strip()
+    except OSError as exc:
+        return f'cannot read worker log: {exc}'
+
+
 def spawn(ident: str) -> None:
     log = job_path(ident).with_suffix('.log')
+    token = str(uuid.uuid4())
+    started = job_path(ident).with_suffix(f'.{token}.started')
+    cancelled = job_path(ident).with_suffix(f'.{token}.cancelled')
     with log.open('ab') as stream:
-        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'worker', ident, '--cleanup-v3'],
+        offset = stream.tell()
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'worker', ident, '--cleanup-v3', token],
                                  stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, start_new_session=True,
                                  cwd=str(home()), env={**os.environ, 'PATH': str(Path.home() / '.local/bin') + ':' + os.environ.get('PATH', '/usr/bin:/bin')})
-        # Reaped by a tiny daemon-side waiter when invoked through the RPC;
-        # the detached worker keeps running if this launcher exits.
-        del child
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    while True:
+        rc = child.poll()
+        if rc in (None, 0) and started.exists():
+            started.unlink(missing_ok=True)
+            return
+        if rc is not None or time.monotonic() >= deadline:
+            # A delayed worker checks this both before and after publishing its
+            # handshake. No signal or unbounded wait on its startup lock.
+            cancelled.touch(mode=0o600)
+            if rc is None and started.exists():
+                started.unlink(missing_ok=True)
+                return
+            started.unlink(missing_ok=True)
+            tail = worker_log_tail(ident, offset)
+            why = f'cleanup worker startup failed: exit code {rc if rc is not None else "still running (timeout)"}; stderr tail: {tail}'
+            mark_job_error(ident, RuntimeError(why))
+            raise RuntimeError(why)
+        time.sleep(0.05)
 
 
 def mark_job_error(ident: str, exc: BaseException) -> None:
@@ -649,13 +717,27 @@ def request(params: dict) -> dict:
     raise ValueError('unknown cleanup action')
 
 
-def worker(ident: str) -> None:
+def worker(ident: str, token: str | None = None) -> bool:
     try:
+        with startup_lock(ident):
+            cancelled = job_path(ident).with_suffix(f'.{token}.cancelled') if token is not None else None
+            if cancelled is not None and cancelled.exists():
+                raise RuntimeError(f'cleanup worker startup failed: exit code still running (timeout); stderr tail: {worker_log_tail(ident)}')
+            job = read_job(ident)
+            if job.get('phase') not in ('scanning', 'queued', 'running'):
+                return True
+            job.update(worker_pid=os.getpid(), worker_start_token=token)
+            write_job(job)
+            if token is not None:
+                job_path(ident).with_suffix(f'.{token}.started').touch(mode=0o600)
+                if cancelled.exists():
+                    raise RuntimeError(f'cleanup worker startup failed: exit code still running (timeout); stderr tail: {worker_log_tail(ident)}')
+        load_project_modules()
         path = job_path(ident)
         with lineage.locked(path.with_suffix('.worker-lock')):
             job = read_job(ident)
             if job['phase'] not in ('scanning', 'queued', 'running'):
-                return
+                return True
             if job.get('worker_protocol') != 3:
                 raise ValueError('superseded by upgrade; re-run cleanup')
             if job['phase'] == 'scanning':
@@ -669,10 +751,13 @@ def worker(ident: str) -> None:
                     job.update(phase='running')
                     write_job(job)
                     apply(job)
+        return True
     except BaseException as exc:
         mark_job_error(ident, exc)
+        traceback.print_exc()
         if not isinstance(exc, Exception):
             raise
+        return False
 
 
 def bootstrap() -> None:
@@ -696,16 +781,18 @@ if __name__ == '__main__':
     os.umask(0o077)
     if sys.argv[1:2] == ['rpc']:
         try:
+            load_project_modules()
             print(json.dumps(request(json.loads(sys.argv[2]))))
         except Exception as exc:
             print(json.dumps({'error': str(exc)}))
             sys.exit(1)
     elif sys.argv[1:2] == ['worker']:
-        if sys.argv[3:] != ['--cleanup-v3']:
+        if len(sys.argv) != 5 or sys.argv[3] != '--cleanup-v3':
             if len(sys.argv) > 2:
                 mark_job_error(sys.argv[2], ValueError('superseded by upgrade; re-run cleanup'))
             print('superseded by upgrade; re-run cleanup', file=sys.stderr)
             sys.exit(1)
-        worker(sys.argv[2])
+        sys.exit(0 if worker(sys.argv[2], sys.argv[4]) else 1)
     elif sys.argv[1:2] == ['bootstrap']:
+        load_project_modules()
         bootstrap()

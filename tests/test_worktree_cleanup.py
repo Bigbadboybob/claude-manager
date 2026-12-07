@@ -376,6 +376,69 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(result['phase'], 'error')
         self.assertIn('Upgrade the TUI', result['message'])
 
+    def test_round5_incomplete_runtime_actual_spawn_records_error(self):
+        tools = self.base / 'incomplete-runtime'
+        tools.mkdir()
+        helper = tools / 'worktree_cleanup.py'
+        helper.write_text(Path(cleanup.__file__).read_text())
+        (tools / 'worktree_lineage.py').write_text(Path(lineage.__file__).read_text())
+        ident = str(uuid.uuid4())
+        real_popen = subprocess.Popen
+        children = []
+        def capture(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            children.append(child)
+            return child
+        with patch.object(cleanup, '__file__', str(helper)), \
+             patch.object(cleanup.subprocess, 'Popen', side_effect=capture), \
+             patch.dict(os.environ, {'PYTHONPATH': ''}):
+            try:
+                cleanup.request({'action': 'preview', 'id': ident, 'task_id': 'task-1', 'confirmation_version': 2})
+            except RuntimeError:
+                pass
+            children[0].wait(timeout=10)
+            job = cleanup.read_job(ident)
+        self.assertEqual(job['phase'], 'error')
+        self.assertIn('worktree_reaper', job['message'])
+
+    def test_round5_worker_exit_before_handshake_records_exit_and_stderr(self):
+        helper = self.base / 'early_exit.py'
+        helper.write_text('import sys\nprint("startup diagnostic", file=sys.stderr)\nsys.exit(7)\n')
+        job = self.job()
+        job['phase'] = 'scanning'
+        cleanup.write_job(job)
+        with patch.object(cleanup, '__file__', str(helper)):
+            with self.assertRaisesRegex(RuntimeError, 'exit code 7'):
+                cleanup.spawn_or_error(job['id'])
+        result = cleanup.read_job(job['id'])
+        self.assertEqual(result['phase'], 'error')
+        self.assertIn('startup diagnostic', result['message'])
+
+    def test_round5_late_worker_cannot_start_after_timeout(self):
+        helper = self.base / 'delayed.py'
+        real_helper = str(Path(cleanup.__file__).resolve())
+        helper.write_text('import os, sys, time\ntime.sleep(0.4)\nos.execv(sys.executable, [sys.executable, '
+                          + repr(real_helper) + '] + sys.argv[1:])\n')
+        job = self.job()
+        job['phase'] = 'scanning'
+        cleanup.write_job(job)
+        children = []
+        real_popen = subprocess.Popen
+        def capture(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            children.append(child)
+            return child
+        with patch.object(cleanup, '__file__', str(helper)), patch.object(cleanup, 'STARTUP_TIMEOUT', 0.1), \
+             patch.object(cleanup.subprocess, 'Popen', side_effect=capture):
+            with self.assertRaisesRegex(RuntimeError, 'timeout'):
+                cleanup.spawn_or_error(job['id'])
+            children[0].wait(timeout=10)
+        result = cleanup.read_job(job['id'])
+        self.assertEqual(result['phase'], 'error')
+        self.assertNotIn('worker_pid', result)
+        self.assertIn('exit code still running (timeout)', result['message'])
+        self.assertIn('stderr tail:', result['message'])
+
     def test_round4_startup_failure_marks_own_job_error(self):
         job = self.job()
         job['phase'] = 'scanning'

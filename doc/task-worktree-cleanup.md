@@ -238,30 +238,58 @@ import json, os, sys
 from pathlib import Path
 cm = Path.home() / '.cm'
 directory = cm / 'worktree-cleanup'
-helper = (cm / 'worktree-tools' / 'worktree_cleanup.py').resolve()
 found = []
-for path in directory.glob('*.json'):
+try:
+    helper = (cm / 'worktree-tools' / 'worktree_cleanup.py').resolve()
+except (OSError, RuntimeError) as exc:
+    helper = None
+    found.append(f'cannot verify cleanup helper path: {exc}')
+try:
+    entries = os.scandir(directory)
+except FileNotFoundError:
+    # A dangling symlink is not an absent directory.
     try:
-        job = json.loads(path.read_text())
-        if job.get('phase') in ('scanning', 'queued', 'running'):
-            found.append(f"pending job {path.name}: {job.get('phase')}")
-    except (OSError, ValueError) as exc:
-        found.append(f'cannot inspect {path}: {exc}')
-for proc in Path('/proc').iterdir():
-    if not proc.name.isdigit():
-        continue
+        directory.lstat()
+    except FileNotFoundError:
+        entries = None
+    except OSError as exc:
+        entries = None
+        found.append(f'cannot verify {directory}: {exc}')
+    else:
+        entries = None
+        found.append(f'cannot verify {directory}: directory target is missing')
+except OSError as exc:
+    entries = None
+    found.append(f'cannot verify {directory}: {exc}')
+if entries is not None:
     try:
-        argv = (proc / 'cmdline').read_bytes().split(b'\0')
-        if len(argv) >= 4 and argv[2] == b'worker' and Path(os.fsdecode(argv[1])).resolve() == helper:
-            found.append(f'cleanup worker PID {proc.name}: job {os.fsdecode(argv[3])}')
-    except (FileNotFoundError, ProcessLookupError):
-        continue
-    except PermissionError:
-        try:
-            if proc.stat().st_uid == os.geteuid():
-                found.append(f'cannot inspect own process {proc.name}')
-        except FileNotFoundError:
-            pass
+        with entries:
+            for entry in entries:
+                if not entry.name.endswith('.json'):
+                    continue
+                try:
+                    job = json.loads(Path(entry.path).read_text())
+                    if job.get('phase') in ('scanning', 'queued', 'running'):
+                        found.append(f"pending job {entry.name}: {job.get('phase')}")
+                except (OSError, ValueError, AttributeError) as exc:
+                    found.append(f'cannot verify {entry.path}: {exc}')
+    except OSError as exc:
+        found.append(f'cannot verify {directory}: {exc}')
+try:
+    with os.scandir('/proc') as processes:
+        for proc in processes:
+            if not proc.name.isdigit():
+                continue
+            try:
+                argv = (Path(proc.path) / 'cmdline').read_bytes().split(b'\0')
+                if len(argv) >= 4 and argv[2] == b'worker' and Path(os.fsdecode(argv[1])).resolve() == helper:
+                    found.append(f'cleanup worker PID {proc.name}: job {os.fsdecode(argv[3])}')
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # The process exited while inspecting it.
+            except (OSError, RuntimeError) as exc:
+                found.append(f'cannot verify process {proc.name}: {exc}')
+except OSError as exc:
+    found.append(f'cannot verify /proc: {exc}')
 print('\n'.join(found) if found else 'cleanup preflight clear')
 sys.exit(bool(found))
 PY
