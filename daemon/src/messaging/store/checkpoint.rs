@@ -225,7 +225,13 @@ impl Store {
     /// Stream under the writer lock, between committed ingest pages. Failure
     /// leaves the previous cache and authoritative history usable.
     pub fn save_startup_checkpoint(&self) -> Result<u64> {
-        self.save_checkpoint_with_capabilities(&crate::capabilities::advertised())
+        // Never probe the holder under Store. report(None) conservatively
+        // treats an unknown split-mode pin as configured and uses its ledger.
+        let capabilities = if self.member_continuity_enabled() {
+            crate::capabilities::report(None)["advertised"].as_array().into_iter().flatten()
+                .filter_map(|c|c.as_str().map(str::to_owned)).collect::<Vec<_>>()
+        } else { Vec::new() };
+        self.save_checkpoint_with_capabilities(&capabilities)
     }
 
     fn save_checkpoint_with_capabilities(&self, capabilities: &[String]) -> Result<u64> {

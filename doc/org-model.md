@@ -636,6 +636,10 @@ Replacement and reassignment run through a durable, idempotent checklist:
   their immutable PID audience and appear as disposition-only entries. Peer-DM
   and incoming-DM preferences apply only to the successor's future DMs; those
   settings travel in its host's authenticated reply, never the shared route map.
+- A main replacement continues only that outgoing main's checklist. Live
+  assistants keep their delegated entries and unbound deliveries unchanged.
+  First activation derives inherited channel sources from main-incarnation
+  history and removes historical mains before adding the current main.
 
 ### 7.6 Finishing an epic
 
@@ -1026,6 +1030,11 @@ Rules:
   | `org_stamp_v1` | stamps `member_id` / `acting_as` on writes (S4) | member attribution |
   | `occupancy_v1` | maintains occupancy rows and generations on spawn, revive and Fresh fires; standby; fencing (S6) | inherited holds, replacement |
   | `member_continuity_v1` | API-owned replicated handle routes, member follows and explicit handover (S6 C3) | `CM_MEMBER_CONTINUITY=on` |
+
+  With continuity off, startup checkpoints retain the v2 format byte for byte.
+  C3 writes v3 only with an enabled API projection and compatible rollback
+  support; it reads both versions and recovers C3 metadata from v2's cached
+  events. Unknown rollback support keeps v2 (`cde94919`, `2b7b0f56`).
 
 - **Brain-only capabilities.** `org_marks_v1` and `lifecycle_guard_v1` run
   in the brain; the holder only carries the `org` object they write. The

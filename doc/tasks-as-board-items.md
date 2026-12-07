@@ -319,6 +319,10 @@ What close-out 3 and 4 still need (audit of main 55729fad):
   anything. OFF parity and ON/OFF mutations cover the real routing/checklist
   paths; same-UID recovery, continuous Persistent/Fresh, API/brain restarts and
   replacement during unfinished handover retain their distinct identities.
+  Review fixes (`cde94919`, `2b7b0f56`) preserve v2 checkpoint bytes while OFF,
+  gate v3 on rollback support, keep assistant-targeted checklists intact during
+  main replacement, derive first-activation channels from incarnation history,
+  and route third-party `owner_blocked` transition alerts to the manager too.
   `cm-ws/` workspaces and `start_session(hire=…)` are built.
 
 Lanes. Every lane is a Codex Sol worker in its own worktree; tests run on a
