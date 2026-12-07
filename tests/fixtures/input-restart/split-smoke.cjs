@@ -141,7 +141,7 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
      resolution={refused,resolved};
    }
    let monitor=null;
-   if(crash){monitor=await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'sender monitor uncertainty',45);assert.equal(monitor.result.input_delivery.id,accepted.delivery_id);assert.equal(monitor.result.input_delivery.status,'uncertain');}
+   if(crash){monitor=await until(()=>JSON.parse(fs.readFileSync(path.join(ev,'sender-monitor-result.json'),'utf8')),'sender monitor uncertainty',90);assert.equal(monitor.result.input_delivery.id,accepted.delivery_id);assert.equal(monitor.result.input_delivery.status,'uncertain');assert.equal(monitor.event.id,'monitor:'+accepted.monitor.monitor_id);console.log('uncertain wake publication latency_ms='+(monitor.observed_at_ms-t2));}
    fs.writeFileSync(path.join(ev,'fault-receipt.json'),JSON.stringify({...initial,fault,crash,chunks,submissions:lines,receipt,secondRestart,listing:row,resolution,monitor},null,2));
    console.log('OBSERVED '+(crash?'brain crash':fault)+': uncertain receipt retained; no replay observed');return;
  }
