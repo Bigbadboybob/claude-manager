@@ -67,6 +67,12 @@ class RosterDb(unittest.IsolatedAsyncioTestCase):
     async def query(self, c=None, f=None):
         return await session_roster.read(self.pool, c or caller(task_id=str(self.root)), f or filters(), b"fixture-key")
 
+    async def test_antigravity_assistant_appears_in_roster(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE session_states SET engine='antigravity' WHERE pid='agent:d2:assistant'")
+        out = await self.query()
+        self.assertIn('agent:d2:assistant', {row['session']['pid'] for row in out['rows']})
+
     async def test_shared_manager_scope_fixture(self):
         fixture = json.loads((Path(__file__).resolve().parents[2] /
             "holder-proto/tests/fixtures/session-scope-parity.json").read_text())

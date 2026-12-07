@@ -732,6 +732,88 @@ fn shells_survive_the_sweeps_and_keep_their_checkout() {
 
 // ---- org.promote ---------------------------------------------------------
 
+#[test]
+fn antigravity_assistant_registration_and_owner_placement() {
+    let _env = crate::test_support::env_lock();
+    crate::items::org::reset_cache_for_test();
+    members(&[("ag-main", "mem_ep", "agent")]);
+    let mut st = DaemonState::default();
+    st.sessions.insert("ag-main".into(), session("ag-main", None, None, "ws-main"));
+    let mut org = None;
+    assert_eq!(stamp_spawn(&st, "ag-child", Some("ag-main"), "antigravity", &mut org), Some(ASSISTANT));
+    assert_eq!(stamped_member(org.as_ref()).as_deref(), Some("mem_ep"));
+    st.sessions.insert("ag-owner".into(), session_of("ag-owner", None, None, "ws-owner", "antigravity"));
+    assert!(mark_owner_placement(&mut st, "ag-owner"));
+    assert!(wants_owner_placement(st.sessions["ag-owner"].org.as_ref()));
+    kill_st(&mut st);
+    crate::items::org::reset_cache_for_test();
+}
+
+#[test]
+fn antigravity_legacy_placement_uses_reported_assistant_fact() {
+    let _env = crate::test_support::env_lock();
+    crate::items::org::reset_cache_for_test();
+    let mut st = DaemonState::default();
+    st.sessions.insert("ag-old".into(), session_of("ag-old", None, None, "ws-old", "antigravity"));
+    assert!(migration::needed(&st));
+    let snapshot = json!({"members":[{"id":"mem_ep", "assistants":[{
+        "daemon_id":"d", "session_uid":"ag-old", "acting_as":"assistant"
+    }]}], "teams":[], "legacy_main_tasks":{}});
+    assert_eq!(migration::run(&mut st, &snapshot, "d"), vec!["ag-old"]);
+    assert_eq!(role_of(&st, "ag-old"), Some(("mem_ep".into(), ASSISTANT)));
+    assert!(!migration::needed(&st));
+    kill_st(&mut st);
+    crate::items::org::reset_cache_for_test();
+}
+
+fn antigravity_promotion(with_subtree: bool) {
+    let _env = crate::test_support::env_lock();
+    crate::items::org::reset_cache_for_test();
+    members(&[("ca-main", "mem_ep", "agent")]);
+    let root = tempfile::tempdir().unwrap();
+    let (url, seen) = crate::items::org::test_stub(|method, path, body| match (method, path) {
+        ("POST", "/org/assistants/promote") => {
+            let mut reply: Value = serde_json::from_str(&promoted_reply(body)).unwrap();
+            reply["current_assignments"] = if body["with_subtree"] == true {
+                json!({"ag-child": "mem_new"})
+            } else { json!({"ag-child": "mem_ep"}) };
+            (200, reply.to_string())
+        },
+        _ => (500, "{}".into()),
+    });
+    let state = rpc_state(&url, root.path());
+    {
+        let mut st = state.lock().unwrap();
+        st.sessions.get_mut("ca-asst").unwrap().session_type = "antigravity".into();
+        let mut child = session_of("ag-child", None, Some("ca-asst"), "ws-child", "antigravity");
+        stamp(&mut child.org, "mem_ep", ASSISTANT, "spawn:ca-asst");
+        st.sessions.insert("ag-child".into(), child);
+    }
+    let resp = crate::control::dispatch::dispatch_org(&state, &Request {
+        id: "t".into(), caller: Caller::session("ca-main"), method: "org".into(),
+        params: json!({"action":"promote", "session":"ca-asst", "handle":"asst",
+                       "reason":"lead", "with_subtree":with_subtree}),
+    });
+    assert!(resp.ok, "{:?}", resp.error);
+    let requests = seen.lock().unwrap();
+    let body = &requests.iter().find(|(_, path, _)| path == "/org/assistants/promote").unwrap().2;
+    assert_eq!(body["with_subtree"], with_subtree);
+    assert_eq!(body["expected_sessions"], json!(["ag-child"]));
+    drop(requests);
+    let st = state.lock().unwrap();
+    assert_eq!(role_of(&st, "ca-asst"), Some(("mem_new".into(), MAIN)));
+    assert_eq!(role_of(&st, "ag-child"), Some(((if with_subtree { "mem_new" } else { "mem_ep" }).into(), ASSISTANT)));
+    drop(st);
+    kill_all(&state);
+    crate::items::org::reset_cache_for_test();
+}
+
+#[test]
+fn antigravity_promote_with_subtree() { antigravity_promotion(true); }
+
+#[test]
+fn antigravity_promote_without_subtree() { antigravity_promotion(false); }
+
 fn promote(state: &Arc<Mutex<DaemonState>>, caller: Caller, uid: &str) -> crate::control::protocol::Response {
     // Through the `org` MCP tool's route, as an agent calls it.
     crate::control::dispatch::dispatch_org(state, &Request {
