@@ -1065,6 +1065,21 @@ review hardening in `519bd655`.**
 The hot-reloadable daemon setting `occupancy_admission` defaults to `off`;
 the off path makes no spawn/Fresh/restore CAS or standby records while
 occupancy observation, fencing and backfill remain active.
+Admission-on hardening (C1b) keeps the durable claim request separate from
+the admitted incarnation. Compensation/replay preserves the original UID,
+and each incarnation has its own generation-bound release key. A per-UID
+launch lock serializes the final admission check, process spawn and durable
+completion against cancellation and deadline expiry, without holding daemon
+state across spawn, API calls or queue persistence. Completion failure stops
+the spawned process before compensating its claim; an observation-only
+standby never releases a claim it did not acquire. A continuous Fresh fire
+whose raw spawn defers cancels that standby and compensates its CAS rather
+than counting a run with no process. Enable only after the C1b tests/review
+pass, on a host advertising `occupancy_v1`: set
+`occupancy_admission = "on"` in `~/.cm/daemon.toml` and call
+`daemon.reload_config` (or SIGHUP the brain). Roll back with `"off"` and
+reload. Admission remains off by default; this does not enable inherited
+holds or change the independent API fencing mode.
 Occupancy claims use a generation CAS and idempotency key; same-uid recovery
 preserves the row, replacement closes the old main and increments the
 generation, and a replaced uid returns as an assistant with a notice.

@@ -124,6 +124,8 @@ async def claim(pool, actor, ref, *, daemon_id, session_uid, workspace_id,
             member = await conn.fetchrow("SELECT * FROM members WHERE id=$1 FOR UPDATE", response["member_id"])
             if not member:
                 raise org_db._err(404, "not_found", "no claimable member")
+            if member["occupancy_generation"] != response["occupancy_generation"]:
+                raise org_db._err(409, "occupancy_conflict", "the accepted claim has since been replaced")
             target = {"pid": f"agent:{daemon_id}:{prior_request['session_uid']}",
                       "daemon_id": daemon_id, "session_uid": prior_request["session_uid"],
                       "workspace_id": prior_request.get("workspace_id")}
@@ -132,8 +134,10 @@ async def claim(pool, actor, ref, *, daemon_id, session_uid, workspace_id,
                                           reason=prior_request["reason"],
                                           replace=bool(prior_request.get("replace")),
                                           request_id=request_id)
-            await conn.execute("UPDATE occupancy_claims SET request=$3,response=$4 WHERE daemon_id=$1 AND request_id=$2",
-                               daemon_id, request_id, request, response)
+            # Keep the original UID/checkout intent through every replay.
+            # Only the newly admitted incarnation/generation changes.
+            await conn.execute("UPDATE occupancy_claims SET response=$3 WHERE daemon_id=$1 AND request_id=$2",
+                               daemon_id, request_id, response)
             return response
         member_id = await org_db._resolve_member_id(conn, ref) if ref else None
         if member_id is None and continuous_id:

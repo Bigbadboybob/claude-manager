@@ -129,6 +129,49 @@ class OccupancyDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retried.status_code, 200, retried.text)
         self.assertEqual(retried.json()["session_uid"], "retry-uid")
 
+    async def test_repeated_compensation_replay_uses_original_uid_and_current_generation(self):
+        original = await self.claim("durable-original", key="durable-replay")
+        self.assertEqual(original.status_code, 200, original.text)
+        row = original.json()
+        for attempt in range(3):
+            release_id = f"release:{row['occupancy_id']}:{row['occupancy_generation']}"
+            release_body = {"actor": OWNER, "daemon_id": "d1", "session_uid": row["session_uid"],
+                            "occupancy_id": row["occupancy_id"], "occupancy_generation": row["occupancy_generation"],
+                            "reason": "spawn_failed", "request_id": release_id}
+            released = await self.http.post("/org/occupancy/release", json=release_body)
+            self.assertEqual(released.status_code, 200, released.text)
+            self.assertTrue(released.json()["released"])
+            replay = await self.claim(f"discarded-retry-{attempt}", generation=row["occupancy_generation"], key="durable-replay")
+            self.assertEqual(replay.status_code, 200, replay.text)
+            admitted = replay.json()
+            self.assertEqual(admitted["session_uid"], "durable-original")
+            self.assertEqual(admitted["occupancy_generation"], row["occupancy_generation"] + 1)
+            self.assertNotEqual(admitted["occupancy_id"], row["occupancy_id"])
+            # A delayed compensation retry must not close the new incarnation.
+            delayed = await self.http.post("/org/occupancy/release", json=release_body)
+            self.assertEqual(delayed.json(), released.json())
+            async with self.pool.acquire() as conn:
+                live = await conn.fetchrow("SELECT * FROM incarnations WHERE member_id='mem_subject' AND role='main' AND ended_at IS NULL")
+                self.assertEqual(live["id"], admitted["occupancy_id"])
+                stored = await conn.fetchval("SELECT request FROM occupancy_claims WHERE daemon_id='d1' AND request_id='durable-replay'")
+                self.assertEqual(stored["session_uid"], "durable-original")
+            row = admitted
+
+    async def test_replay_cannot_reclaim_after_a_newer_replacement_was_released(self):
+        first = await self.claim("old-intent", key="old-intent-key")
+        self.assertEqual(first.status_code, 200, first.text)
+        replacement = await self.claim("new-intent", generation=first.json()["occupancy_generation"])
+        self.assertEqual(replacement.status_code, 200, replacement.text)
+        row = replacement.json()
+        released = await self.http.post("/org/occupancy/release", json={
+            "actor": OWNER, "daemon_id": "d1", "session_uid": "new-intent",
+            "occupancy_id": row["occupancy_id"], "occupancy_generation": row["occupancy_generation"],
+            "reason": "spawn_failed", "request_id": "release-new-intent"})
+        self.assertTrue(released.json()["released"])
+        stale = await self.claim("old-intent", key="old-intent-key")
+        self.assertEqual(stale.status_code, 409, stale.text)
+        self.assertEqual(stale.json()["detail"]["code"], "occupancy_conflict")
+
     async def test_replaced_main_revives_as_assistant_with_notice_and_no_new_main(self):
         replacement = await self.claim("new")
         self.assertEqual(replacement.status_code, 200, replacement.text)
