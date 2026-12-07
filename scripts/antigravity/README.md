@@ -262,3 +262,18 @@ cleanup is part of this sheet.
 dumps are retained. The terminal renderer is diagnostic text, not a screenshot
 of the CM viewer. Existing unrelated baseline failures are recorded separately;
 the lane sheet does not claim unrun Python or Google-login acceptance passed.
+
+## Restart smoke modes
+
+`offline-smoke.cjs` also supports isolated restart checks when run on an
+allocated compute lease with the private HOME, XDG paths, fake model, and
+explicit binary paths used by the lane. With no extra flag it stops the two
+sessions, stops and starts the monolith, and uses operator `session.revive`
+from the durable archive. `CM_AGY_AUTO_RESTORE=1` instead stops the monolith
+while its persisted manifest contains both active sessions, terminates only
+its captured scratch descendants, and checks automatic startup restore without
+revive RPCs. `CM_AGY_HOLDER_BINARY=/absolute/path/to/cm-holder` selects the
+separate split case: the harness launches that holder with `--brain`, arms
+monitors, and calls production `daemon.restart` while both agy processes live.
+The modes save distinct PID, binding, and monitor receipts. These smoke tests
+use fake credentials and a local model; they do not validate a live account.

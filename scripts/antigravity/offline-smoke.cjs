@@ -82,10 +82,14 @@ function launch(program,args,env,log){
   const config=path.join(home,'.cm/daemon.toml');
   const configText=enabled=>`api_url = ""\napi_token = ""\nmcp_server_path = ${JSON.stringify(path.join(repo,'mcp_server/server.py'))}\nmcp_proxy = false\n[scheduler]\nenabled = false\n[antigravity]\nenabled = ${enabled}\nbinary = ${JSON.stringify(process.env.CM_AGY_BINARY)}\n`;
   fs.writeFileSync(config,configText(false));
-  launch(process.env.CM_AGY_CM_BINARY,[],{...base,
+  const daemonEnv={...base,
     GEMINI_API_KEY:'fake-offline-key',GOOGLE_GEMINI_BASE_URL:'http://127.0.0.1:'+port,
     AGY_CLI_DISABLE_AUTO_UPDATE:'true',CM_OPERATOR_TOKEN:operator.token_id,
-    CM_DAEMON_SOCKET:socketPath,CM_TUI_SOCKET:socketPath,CM_DAEMON_CONFIG:config},'daemon.log');
+    CM_DAEMON_SOCKET:socketPath,CM_TUI_SOCKET:socketPath,CM_DAEMON_CONFIG:config};
+  const split=Boolean(process.env.CM_AGY_HOLDER_BINARY);
+  let daemon=split
+    ? launch(process.env.CM_AGY_HOLDER_BINARY,['--brain',process.env.CM_AGY_CM_BINARY],daemonEnv,'daemon.log')
+    : launch(process.env.CM_AGY_CM_BINARY,[],daemonEnv,'daemon.log');
   await until(()=>fs.existsSync(socketPath),'scratch daemon socket');
   // Bootstrap a caller without a planning API, DB or pre-existing sessions.
   await ok('start_session',{uid:'ts-aa-1',label:'smoke caller',session_type:'bash',argv:['/bin/sleep','240'],working_dir:work,worktree_path:work,workspace_id:'ws-smoke'});
@@ -94,8 +98,9 @@ function launch(program,args,env,log){
   check('host switch refuses spawn',()=>{assert.equal(disabled.ok,false);assert.match(disabled.error.message,/antigravity is disabled/);});
   fs.writeFileSync(config,configText(true));await ok('daemon.reload_config',{});
   const sessions=[];
+  const initialPrompt='CALLMCP: call CM ping once and print the result';
   for(const label of ['agy one','agy two']){
-    const launched=await ok('mcp_start_session',{type:'antigravity',label,prompt:'CALLMCP: call CM ping once and print the result'},caller);
+    const launched=await ok('mcp_start_session',{type:'antigravity',label,prompt:initialPrompt},caller);
     sessions.push(launched.session_uid);
     const ticket=await ok('session.attach',{uid:launched.session_uid});
     const c=client(ticket.attach_addr);c.socket.write(frame({id:'attach-'+serial,caller:operator,method:'attach.open',params:{ticket:ticket.attach_ticket,cols:120,rows:40}}));
@@ -229,6 +234,143 @@ asyncio.run(main())`;
     assert.equal(interruptedEvent.recipient,interrupted.session_uid);
     assert.equal(fs.readFileSync(interrupted.transcript_path,'utf8').split(interruptedEvent.marker).length-1,1);
   });
+  if(split){
+    // The interrupt response confirms only that the stop note was queued.
+    // Wait until it actually reaches this conversation before sampling the
+    // state to be carried across deploy; it can arrive several seconds later.
+    await until(()=>{try{return fs.readFileSync(rows[0].transcript_path,'utf8').includes('[cm] Stop: stop delayed work.');}catch{return false;}},'queued stop note delivered before split',60);
+    // Monitors are armed before the brain deploy and live in the session's
+    // own MCP context. The holder and agy processes must survive unchanged.
+    const healthy=await ok('daemon.health',{});
+    assert.equal(healthy.split,true);
+    const holderPid=daemon.pid, oldBrain=healthy.brain_pid, epoch=healthy.holder_epoch;
+    const before=[];
+    for(const row of rows){
+      let lastSeq=null, stableSince=0;
+      const prior=await until(async()=>{
+        const r=(await ok('list_sessions',{})).find(s=>s.session_uid===row.session_uid);
+        if(r?.agent_state?.state!=='idle'||r.agent_state.detail?.input_pending){lastSeq=null;stableSince=0;return false;}
+        if(r.agent_state.turn_seq!==lastSeq){lastSeq=r.agent_state.turn_seq;stableSince=Date.now();return false;}
+        return Date.now()-stableSince>=2500&&r;
+      },'stable idle before split restart',60);
+      const identity=await ok('session.antigravity_restart_preflight',{uid:row.session_uid});
+      const stat=fs.readFileSync('/proc/'+identity.pid+'/stat','utf8').split(') ').slice(1).join(') ').split(' ');
+      before.push({row,identity,start:stat[19],state:prior.agent_state});
+    }
+    const splitWatchCode=`import asyncio, json, sys
+from mcp_server import async_monitor
+async def main():
+    result=async_monitor.register_monitor([sys.argv[1]], until="turn_end", timeout_s=120)
+    print(json.dumps(result), flush=True)
+    await asyncio.sleep(135)
+asyncio.run(main())`;
+    const watchers=[], wakeReceipts=[], monitorReceipts=[];
+    const receipt=e=>({id:e.id,source:e.source,status:e.status,recipient:e.recipient,
+      binding:e.binding,created_at:e.created_at,updated_at:e.updated_at,marker_occurrences:1});
+    for(const entry of before){
+      const child=spawn('python3',['-u','-c',splitWatchCode,entry.row.session_uid],{
+        env:{...base,CM_TUI_SESSION_ID:entry.row.session_uid,CM_DAEMON_SOCKET:socketPath,CM_TUI_SOCKET:socketPath},
+        stdio:['ignore','pipe','pipe'],detached:true});
+      children.push(child);let out='',err='';child.stdout.on('data',b=>out+=b);child.stderr.on('data',b=>err+=b);
+      const registration=await until(()=>{if(child.exitCode!==null)throw Error('split monitor failed: '+err);try{return JSON.parse(out.trim());}catch{return false;}},'split monitor registered',20);
+      watchers.push(registration.monitor_id);
+    }
+    const restart=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY});
+    check('split brain restart accepted',()=>assert.equal(restart.accepted,true));
+    const next=await until(async()=>{try{const h=await ok('daemon.health',{});return h.split&&h.holder_epoch===epoch+1&&h;}catch{return false;}},'split new brain generation',90);
+    check('holder survives while brain process changes',()=>{
+      assert.equal(daemon.pid,holderPid);assert.ok(fs.existsSync('/proc/'+holderPid));
+      assert.notEqual(next.brain_pid,oldBrain);
+    });
+    for(let i=0;i<before.length;i++){
+      const {row,identity,start,state}=before[i];
+      const found=(await ok('list_sessions',{})).find(s=>s.session_uid===row.session_uid);
+      const current=await ok('session.antigravity_restart_preflight',{uid:row.session_uid});
+      const stat=fs.readFileSync('/proc/'+current.pid+'/stat','utf8').split(') ').slice(1).join(') ').split(' ');
+      check('split adoption preserves process, binding and workspace '+row.session_uid,()=>{
+        assert.equal(current.pid,identity.pid);assert.equal(current.incarnation,identity.incarnation);assert.equal(stat[19],start);
+        assert.equal(found.transcript_id,row.transcript_id);assert.equal(found.workspace_id,row.workspace_id);assert.equal(found.worktree_path,work);
+        assert.equal(found.agent_state.state,'idle');assert.equal(found.agent_state.source,state.source);
+        assert.equal(found.agent_state.turn_seq,state.turn_seq);
+      });
+      const id='after-split-'+row.session_uid, marker='[cm-after-split '+row.session_uid+']';
+      execFileSync('python3',['-c','import sys; from mcp_server.notifications import Queue; Queue(sys.argv[1]).publish(sys.argv[2], "test", sys.argv[3], sys.argv[4])',row.session_uid,id,marker+' wake',marker],{env:base,cwd:repo});
+      const eventPath=path.join(home,'.cm/notifications',hash(row.session_uid),hash(id)+'.json');
+      const event=await until(()=>{try{const e=JSON.parse(fs.readFileSync(eventPath));return e.status==='observed'&&e;}catch{return false;}},'post-split wake '+row.session_uid,65);
+      check('post-split wake observed once in same conversation '+row.session_uid,()=>{
+        const text=fs.readFileSync(row.transcript_path,'utf8');assert.equal(event.binding.conversation_id,row.transcript_id);
+        assert.equal(text.split(marker).length-1,1);assert.equal(text.split('[cm-offline '+row.session_uid+']').length-1,1);
+        assert.equal(text.split(initialPrompt).length-1,1);
+      });
+      wakeReceipts.push(receipt(event));
+      // The wake may itself satisfy the pre-armed monitor: its receipt must be
+      // retained and observed by the same caller after adoption.
+      const watchPath=path.join(home,'.cm/notifications',hash(row.session_uid),hash('monitor:'+watchers[i])+'.json');
+      const fired=await until(()=>{try{const e=JSON.parse(fs.readFileSync(watchPath));return e.status==='observed'&&e;}catch{return false;}},'pre-restart monitor fires '+row.session_uid,90);
+      check('pre-restart monitor fires once after adoption '+row.session_uid,()=>assert.equal(fs.readFileSync(row.transcript_path,'utf8').split(fired.marker).length-1,1));
+      monitorReceipts.push(receipt(fired));
+      const prompt='POST-SPLIT-INPUT-'+row.session_uid;
+      await ok('send_input',{session_uid:row.session_uid,text:prompt});
+      await until(()=>{try{return fs.readFileSync(row.transcript_path,'utf8').includes(prompt);}catch{return false;}},'post-split input '+row.session_uid,60);
+      check('post-split input reaches original conversation once '+row.session_uid,()=>assert.equal(fs.readFileSync(row.transcript_path,'utf8').split(prompt).length-1,1));
+    }
+    fs.writeFileSync(path.join(evidence,'split-restart.json'),JSON.stringify({mode:'holder-brain-deploy',holder_pid:holderPid,old_brain_pid:oldBrain,new_brain_pid:next.brain_pid,old_epoch:epoch,new_epoch:next.holder_epoch,monitors:watchers,wake_receipts:wakeReceipts,monitor_receipts:monitorReceipts,sessions:before.map(({row,identity,start,state})=>({uid:row.session_uid,conversation:row.transcript_id,workspace:row.workspace_id,worktree:work,pid:identity.pid,incarnation:identity.incarnation,start_ticks:start,prior_agent_state:state}))},null,2));
+    return;
+  }
+  if(process.env.CM_AGY_AUTO_RESTORE==='1'){
+    const manifestPath=path.join(home,'.cm/daemon-sessions.json');
+    const manifest=JSON.parse(fs.readFileSync(manifestPath,'utf8'));
+    const workspace=manifest.workspaces[rows[0].workspace_id];
+    check('active manifest contains both original bound sessions',()=>{
+      assert.equal(workspace.worktree_path,work);
+      for(const row of rows){const entry=workspace.sessions.find(e=>e.uid===row.session_uid);
+        assert.ok(entry);assert.equal(entry.transcript_id,row.transcript_id);assert.equal(entry.last_exit??null,null);}
+    });
+    const oldPid=daemon.pid;
+    const oldOwned=ownedProcesses([daemon]);
+    const oldAgents=[];
+    for(const row of rows){
+      const identity=await ok('session.antigravity_restart_preflight',{uid:row.session_uid});
+      const stat=fs.readFileSync('/proc/'+identity.pid+'/stat','utf8').split(') ').slice(1).join(') ').split(' ');
+      oldAgents.push({...identity,start_ticks:stat[19]});
+    }
+    daemon.kill('SIGTERM');
+    await until(()=>daemon.exitCode!==null || daemon.signalCode!==null,'active old brain exit',30);
+    // Model a hard host stop safely: terminate only process groups captured as
+    // descendants of this scratch daemon and verify their kernel birth times.
+    await stopProcesses([daemon],oldOwned,detail=>{throw Error('old scratch processes: '+detail);});
+    daemon=launch(process.env.CM_AGY_CM_BINARY,[],daemonEnv,'auto-daemon-restarted.log');
+    await until(async()=>{try{const r=await rpc('list_sessions',{});return r.ok&&rows.every(row=>r.result.some(x=>x.session_uid===row.session_uid));}catch{return false;}},'automatic startup restore of both sessions',100);
+    check('automatic startup used a new brain process',()=>assert.notEqual(daemon.pid,oldPid));
+    const restoredRows=await ok('list_sessions',{});
+    const newAgents=[];
+    for(const [index,row] of rows.entries()){
+      const got=restoredRows.find(s=>s.session_uid===row.session_uid);
+      const identity=await ok('session.antigravity_restart_preflight',{uid:row.session_uid});
+      const stat=fs.readFileSync('/proc/'+identity.pid+'/stat','utf8').split(') ').slice(1).join(') ').split(' ');
+      newAgents.push({...identity,start_ticks:stat[19]});
+      check('automatic startup restored original uid, conversation and workspace '+row.session_uid,()=>{
+        assert.equal(got.transcript_id,row.transcript_id);assert.equal(got.transcript_path,row.transcript_path);
+        assert.equal(got.workspace_id,row.workspace_id);assert.equal(got.worktree_path,work);
+        assert.ok(identity.pid!==oldAgents[index].pid || stat[19]!==oldAgents[index].start_ticks);
+      });
+      const id='auto-restored-'+row.session_uid, marker='[cm-auto-restored '+row.session_uid+']';
+      execFileSync('python3',['-c','import sys; from mcp_server.notifications import Queue; Queue(sys.argv[1]).publish(sys.argv[2], "test", sys.argv[3], sys.argv[4])',row.session_uid,id,marker+' wake',marker],{env:base,cwd:repo});
+      const eventPath=path.join(home,'.cm/notifications',hash(row.session_uid),hash(id)+'.json');
+      const event=await until(()=>{try{const e=JSON.parse(fs.readFileSync(eventPath));return e.status==='observed'&&e;}catch{return false;}},'wake after startup restore '+row.session_uid,65);
+      check('automatic restore wake bound and observed once '+row.session_uid,()=>{
+        const text=fs.readFileSync(row.transcript_path,'utf8');assert.equal(event.binding.conversation_id,row.transcript_id);
+        assert.equal(text.split(marker).length-1,1);assert.equal(text.split('[cm-offline '+row.session_uid+']').length-1,1);
+        assert.equal(text.split(initialPrompt).length-1,1);
+      });
+      const prompt='AUTO-RESTORE-INPUT-'+row.session_uid;
+      await ok('send_input',{session_uid:row.session_uid,text:prompt});
+      await until(()=>{try{return fs.readFileSync(row.transcript_path,'utf8').includes(prompt);}catch{return false;}},'input after startup restore '+row.session_uid,60);
+      check('automatic restore input reaches original conversation once '+row.session_uid,()=>assert.equal(fs.readFileSync(row.transcript_path,'utf8').split(prompt).length-1,1));
+    }
+    fs.writeFileSync(path.join(evidence,'auto-restore.json'),JSON.stringify({mode:'monolith-hard-stop-automatic-startup-restore',old_brain_pid:oldPid,new_brain_pid:daemon.pid,old_agents:oldAgents,new_agents:newAgents,worktree:work,sessions:rows.map(r=>({uid:r.session_uid,conversation:r.transcript_id,workspace:r.workspace_id}))},null,2));
+    return;
+  }
   const original=rows[0];
   const restartIdentity=await ok('session.antigravity_restart_preflight',{uid:original.session_uid});
   const stale=await rpc('kill_session',{session_uid:original.session_uid,antigravity_restart:{...restartIdentity,generation:restartIdentity.generation+1}});
@@ -257,6 +399,72 @@ asyncio.run(main())`;
     const oldMarker='[cm-offline '+original.session_uid+']';
     assert.equal(fs.readFileSync(original.transcript_path,'utf8').split(oldMarker).length-1,1);
   });
+  // Stop the two agents, shut down the actual scratch brain, start a new
+  // daemon process with the same private HOME, and revive from its durable
+  // archive. This exercises hard respawn rather than holder adoption.
+  for(const row of rows){
+    const identity=await ok('session.antigravity_restart_preflight',{uid:row.session_uid});
+    await until(async()=>{
+      const r=await rpc('kill_session',{session_uid:row.session_uid,antigravity_restart:identity});
+      if(r.ok)return true;
+      if(r.error?.code==='conflict' && /accepted input still being delivered/.test(r.error.message))return false;
+      throw Error(JSON.stringify(r));
+    },'quiescent kill before brain restart',40);
+    await until(async()=>!(await ok('list_sessions',{})).some(s=>s.session_uid===row.session_uid),'agent exited before brain restart');
+  }
+  const oldPid=daemon.pid;
+  daemon.kill('SIGTERM');
+  await until(()=>daemon.exitCode!==null || daemon.signalCode!==null,'old scratch brain exit',30);
+  // Old socket path may survive a non-holder stop; wait for new server by
+  // retrying RPC instead of treating a filesystem entry as readiness.
+  daemon=launch(process.env.CM_AGY_CM_BINARY,[],daemonEnv,'daemon-restarted.log');
+  await until(async()=>{try{return (await rpc('daemon.health',{})).ok;}catch{return false;}},'new scratch brain ready',40);
+  check('scratch brain hard respawned as new process',()=>assert.notEqual(daemon.pid,oldPid));
+  const absent=rows[0].transcript_path+'.smoke-held';
+  fs.renameSync(rows[0].transcript_path,absent);
+  try {
+    const missing=await rpc('session.revive',{uid:rows[0].session_uid});
+    check('post-restart missing transcript refuses revival',()=>{assert.equal(missing.ok,false);assert.match(missing.error.message,/transcript.*missing/i);});
+  } finally { fs.renameSync(absent,rows[0].transcript_path); }
+  const database=path.join(home,'.gemini/antigravity-cli/conversations',rows[0].transcript_id+'.db');
+  const heldDatabase=database+'.smoke-held';
+  fs.renameSync(database,heldDatabase);
+  try {
+    const missing=await rpc('session.revive',{uid:rows[0].session_uid});
+    check('post-restart missing conversation database refuses revival',()=>{assert.equal(missing.ok,false);assert.match(missing.error.message,/database.*missing/i);});
+  } finally { fs.renameSync(heldDatabase,database); }
+  const wrongWorktree=path.join(scratch,'wrong-workspace');
+  const mismatch=await rpc('session.revive',{uid:rows[0].session_uid,worktree_path:wrongWorktree});
+  check('post-restart mismatched workspace refuses before creation',()=>{assert.equal(mismatch.ok,false);assert.equal(fs.existsSync(wrongWorktree),false);});
+  for(const row of rows){
+    await ok('session.revive',{uid:row.session_uid});
+    const got=(await ok('list_sessions',{})).find(s=>s.session_uid===row.session_uid);
+    check('brain restart retains uid, conversation and workspace '+row.session_uid,()=>{
+      assert.equal(got.transcript_id,row.transcript_id);
+      assert.equal(got.transcript_path,row.transcript_path);
+      assert.equal(got.workspace_id,row.workspace_id);
+      assert.equal(got.worktree_path,work);
+    });
+    const id='after-brain-'+row.session_uid, marker='[cm-after-brain '+row.session_uid+']';
+    execFileSync('python3',['-c','import sys; from mcp_server.notifications import Queue; Queue(sys.argv[1]).publish(sys.argv[2], "test", sys.argv[3], sys.argv[4])',
+      row.session_uid,id,marker+' wake',marker],{env:base,cwd:repo});
+    const eventPath=path.join(home,'.cm/notifications',hash(row.session_uid),hash(id)+'.json');
+    const event=await until(()=>{try{const e=JSON.parse(fs.readFileSync(eventPath));return e.status==='observed'&&e;}catch{return false;}},'wake after brain restart '+row.session_uid,65);
+    check('post-brain wake bound and observed once '+row.session_uid,()=>{
+      assert.equal(event.binding.conversation_id,row.transcript_id);
+      const text=fs.readFileSync(row.transcript_path,'utf8');
+      assert.equal(text.split(marker).length-1,1);
+      assert.equal(text.split('[cm-offline '+row.session_uid+']').length-1,1);
+      assert.equal(text.split(initialPrompt).length-1,1);
+    });
+    const prompt='POST-BRAIN-INPUT-'+row.session_uid;
+    await ok('send_input',{session_uid:row.session_uid,text:prompt});
+    await until(()=>{try{return fs.readFileSync(row.transcript_path,'utf8').includes(prompt);}catch{return false;}},'input after brain restart '+row.session_uid,50);
+    check('post-brain input reaches original conversation once '+row.session_uid,()=>{
+      assert.equal(fs.readFileSync(row.transcript_path,'utf8').split(prompt).length-1,1);
+    });
+  }
+  fs.writeFileSync(path.join(evidence,'brain-restart.json'),JSON.stringify({mode:'hard-respawn-and-revive',old_pid:oldPid,new_pid:daemon.pid,worktree:work,sessions:rows.map(r=>({uid:r.session_uid,conversation:r.transcript_id,transcript:r.transcript_path,workspace:r.workspace_id}))},null,2));
   fs.writeFileSync(path.join(evidence,'sessions.json'),JSON.stringify(rows,null,2));
   console.log('PASS: disabled spawn, fresh spawn, attach/render, real CM MCP ping uid, two distinct bound conversations, forged path refusal');
 })().catch(error=>{if(!failed)failed++;console.error(error.stack);process.exitCode=1;}).finally(cleanup);
