@@ -1336,7 +1336,7 @@ pub(crate) fn handle_new_terminal_session(
     // 3 = model. Tab/BackTab cycle between them; j/k cycle the session
     // type when field 0 is active (within-field). j/k on the picker
     // fields are no-ops (would conflict with the picker selection later).
-    if *state.active_field == 3 && state.model.key(*key) {
+    if *state.active_field == 3 && state.resume_from.is_none() && state.model.key(*key) {
         return InputOutcome::Consumed;
     }
     match (key.code, *state.active_field) {
