@@ -655,6 +655,7 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         await self.claim()
         after = await self.http.get('/boards/work')
         expected = who['pid'] if inherit else actor()['pid']
+        self.assertIsNotNone(after.json()['board']['orchestrator'])
         self.assertEqual(after.json()['board']['orchestrator']['pid'], expected)
         if not inherit:
             self.assertEqual(before.content, after.content)
