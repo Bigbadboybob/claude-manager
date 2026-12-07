@@ -1183,6 +1183,24 @@ fn start_session_with_origin(
     if let Some(executable) = p.antigravity_executable.as_ref() {
         executable.verify_spawn(pending.pid() as u32, &session_uid, p.memory_cap_bytes.is_some())
             .map_err(|e| (ErrorCode::InvalidParams, e))?;
+        if let Some(path) = p.transcript_path.as_deref() {
+            let id = crate::session::transcript_id_from_path(path)
+                .ok_or((ErrorCode::Conflict, "invalid antigravity resume path".into()))?;
+            let pid = pending.pid() as u32;
+            let start = crate::adopt::proc_starttime(pid as libc::pid_t)
+                .map_err(|_| (ErrorCode::Conflict, "antigravity resume process disappeared".into()))?;
+            let deadline = std::time::Instant::now() + crate::antigravity::MCP_READINESS_MAX;
+            loop {
+                let verified = crate::antigravity_provenance::launched_peer(
+                    pid, start, holder_binding.as_ref().map(|(_, i)| *i), executable, &session_uid,
+                ).and_then(|peer| peer.verify_conversation(&id));
+                if verified.is_ok() { break; }
+                if std::time::Instant::now() >= deadline {
+                    return Err((ErrorCode::Conflict, "antigravity resumed conversation could not be verified".into()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
     }
 
     // Slice 10d watcher-fix #1: cgroup discovery from
@@ -1500,6 +1518,13 @@ fn start_session_with_origin(
                 session_uid
             ),
         ));
+    }
+    if p.session_type == "antigravity" && p.transcript_path.as_ref().is_some_and(|path|
+        state.sessions.values().any(|s| !s.last_exit.kernel_set() && s.transcript_path.as_ref() == Some(path))) {
+        drop(state);
+        drop(pending);
+        drop(watcher);
+        return Err((ErrorCode::Conflict, "antigravity conversation already has a live session".into()));
     }
 
     // C4 (split only): the holder ack asserts the tombstone reached
@@ -2478,7 +2503,6 @@ pub fn send_input(
                 format!("session '{}' not in daemon registry", p.session_uid),
             )
         })?;
-        if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("send_input"))); }
         if p.expected_pid.is_some_and(|pid| session.pid as i64 != pid || session.holder_incarnation != p.expected_incarnation) {
             return Err((ErrorCode::Conflict, "session incarnation changed".into()));
         }
@@ -2746,6 +2770,51 @@ pub fn session_resize(
 #[derive(Deserialize)]
 struct KillSessionParams {
     session_uid: String,
+    #[serde(default)]
+    antigravity_restart: Option<AntigravityRestartIdentity>,
+}
+
+#[derive(Deserialize)]
+struct AntigravityRestartIdentity {
+    pid: u32,
+    incarnation: Option<u64>,
+    generation: u64,
+    transcript_path: String,
+}
+
+fn antigravity_restart_identity(state: &DaemonState, uid: &str) -> Result<Value, (ErrorCode, String)> {
+    if state.restarting || state.draining {
+        return Err((ErrorCode::Conflict, "daemon restart or drain is in progress; session was not stopped".into()));
+    }
+    crate::antigravity::require_enabled(&state.config.antigravity).map_err(|e| (ErrorCode::Conflict, e))?;
+    let session = state.sessions.get(uid).ok_or((ErrorCode::NotFound, "session not found".into()))?;
+    if session.session_type != "antigravity" || session.last_exit.kernel_set()
+        || session.workflow_run_id.is_some() || session.continuous_task_id.is_some() {
+        return Err((ErrorCode::Conflict, "antigravity session is not eligible for restart".into()));
+    }
+    let path = session.transcript_path.as_deref().ok_or((ErrorCode::Conflict, "conversation is not bound".into()))?;
+    let id = crate::session::transcript_id_from_path(path).ok_or((ErrorCode::Conflict, "invalid conversation binding".into()))?;
+    let worktree = state.workspaces.get(&session.workspace_id).and_then(|w| w.worktree_path.as_deref())
+        .ok_or((ErrorCode::Conflict, "original workspace is unavailable".into()))?;
+    let record = crate::resume_identity::lookup_uid(state, uid).map_err(|e| (ErrorCode::Internal, e.to_string()))?
+        .ok_or((ErrorCode::Conflict, "resume provenance is unavailable".into()))?;
+    if record.entry.task_id != session.task_id || record.entry.managed_by_uid != session.managed_by_uid
+        || record.entry.global_perms != session.global_perms {
+        return Err((ErrorCode::Conflict, "current session binding differs from the resume archive".into()));
+    }
+    crate::antigravity::validate_resume(&record, &session.workspace_id, worktree, &id, Some(path))
+        .map_err(|e| (ErrorCode::Conflict, e))?;
+    Ok(json!({"pid":session.pid as u32,"incarnation":session.holder_incarnation,
+        "generation":session.generation,"transcript_path":path,"transcript_id":id,
+        "workspace_id":session.workspace_id,"worktree_path":worktree,
+        "task_id":record.entry.task_id,"managed_by_uid":record.entry.managed_by_uid,
+        "global_perms":record.entry.global_perms}))
+}
+
+pub fn antigravity_restart_preflight(state: &Arc<Mutex<DaemonState>>, params: &Value) -> MethodResult {
+    let uid = params["uid"].as_str().ok_or((ErrorCode::InvalidParams, "uid is required".into()))?;
+    let state = state.lock().unwrap_or_else(|p| p.into_inner());
+    antigravity_restart_identity(&state, uid)
 }
 
 /// Terminate a session by removing it from the registry. The
@@ -2770,7 +2839,9 @@ pub fn kill_session(
 ) -> MethodResult {
     let p: KillSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("kill_session params: {}", e)))?;
-    if let Some(result)=crate::occupancy::cancel(state_arc,&p.session_uid,caller_uid)? {return Ok(result);}
+    if p.antigravity_restart.is_none() {
+        if let Some(result)=crate::occupancy::cancel(state_arc,&p.session_uid,caller_uid)? {return Ok(result);}
+    }
 
     let recovery_gate = crate::claude_recovery::lifecycle_gate(&p.session_uid);
     let _recovery_read = recovery_gate.try_write().map_err(|_| (
@@ -2786,6 +2857,13 @@ pub fn kill_session(
     let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
     if crate::claude_recovery::has_pending_input(&p.session_uid) {
         return Err((ErrorCode::Conflict, "session has accepted input still being delivered".into()));
+    }
+    if let Some(expected) = &p.antigravity_restart {
+        let actual = antigravity_restart_identity(&state, &p.session_uid)?;
+        if actual["pid"] != expected.pid || actual["incarnation"] != json!(expected.incarnation)
+            || actual["generation"] != expected.generation || actual["transcript_path"] != expected.transcript_path {
+            return Err((ErrorCode::Conflict, "antigravity binding changed before restart; session was not stopped".into()));
+        }
     }
     // Sub-2a Finding #2 TOCTOU fix: auth + lookup happen in one
     // critical section so a non-descendant target can't slip in
@@ -3871,8 +3949,10 @@ pub fn session_agent_report_with_peer_pid(
     if params.to_string().len() > 256 * 1024 {
         return Err((ErrorCode::InvalidParams, "agent report exceeds 256 KiB".into()));
     }
-    if params.get("kind").and_then(Value::as_str) == Some("antigravity_hook") {
-        return antigravity_reports::agent_report(state_arc, params, caller_uid, peer_pid);
+    match params.get("kind").and_then(Value::as_str) {
+        Some("antigravity_hook") => return antigravity_reports::agent_report(state_arc, params, caller_uid, peer_pid),
+        Some("antigravity_transport") => return antigravity_reports::transport(state_arc, params, caller_uid, peer_pid),
+        _ => {}
     }
     let p: SessionAgentReportParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("session.agent_report params: {e}")))?;
@@ -11324,7 +11404,7 @@ fn start_agent_with_context(
         let (program, args, pin, executable) = crate::antigravity::launch(&config, &session_uid, &working_dir,
             resolved_model.as_ref().map(|(m, _)| m.as_str()).unwrap_or(crate::antigravity::MODEL),
             resolved_effort.as_ref().map(|(e, _)| e.as_str()).unwrap_or(crate::antigravity::EFFORT),
-            configured_mcp_server_path.as_deref()).map_err(|e| (ErrorCode::InvalidParams, e))?;
+            configured_mcp_server_path.as_deref(), None).map_err(|e| (ErrorCode::InvalidParams, e))?;
         (program, args, pin, Some(executable))
     } else { let (program, args, pin) = crate::mcp_config::build_args(
         &p.type_,
@@ -12026,7 +12106,9 @@ fn compose_daemon_spawn_params_launch(
     model: &Resolved,
     effort: &Resolved,
 ) -> MethodResult {
-    if engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("picker/resume/fork launch"))); }
+    if engine == "antigravity" && (resume_session_id.is_none() || fork) {
+        return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("fresh picker/fork launch")));
+    }
     // P-2: prefer the daemon's configured `mcp_server_path` so the
     // written MCP config points at the server on the daemon's host.
     let configured_mcp_server_path: Option<String> = {
@@ -12077,7 +12159,16 @@ fn compose_daemon_spawn_params_launch(
         (Some(id), false) => crate::mcp_config::Launch::Resume(id),
         (None, _) => crate::mcp_config::Launch::Fresh,
     };
-    let (program, argv_tail, pinned_session_id) = crate::mcp_config::build_launch_args(
+    let (program, argv_tail, pinned_session_id, antigravity_executable) = if engine == "antigravity" {
+        let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
+        let (program, args, pin, executable) = crate::antigravity::launch(
+            &config, uid, working_dir,
+            model.as_ref().map(|(m, _)| m.as_str()).unwrap_or(crate::antigravity::MODEL),
+            effort.as_ref().map(|(e, _)| e.as_str()).unwrap_or(crate::antigravity::EFFORT),
+            configured_mcp_server_path.as_deref(), resume_session_id,
+        ).map_err(|e| (ErrorCode::InvalidParams, e))?;
+        (program, args, pin, Some(executable))
+    } else { let (program, args, pin) = crate::mcp_config::build_launch_args(
         engine,
         uid,
         None,
@@ -12087,11 +12178,14 @@ fn compose_daemon_spawn_params_launch(
         effort.as_ref().map(|(e, _)| e.as_str()),
     )
     .map_err(|e| (ErrorCode::Internal, format!("build_args: {}", e)))?;
+        (program, args, pin, None)
+    };
     let mut argv = Vec::with_capacity(argv_tail.len() + 1);
     argv.push(program);
     argv.extend(argv_tail);
 
-    let env_map = crate::mcp_config::build_env(uid, None);
+    let mut env_map = crate::mcp_config::build_env(uid, None);
+    if engine == "antigravity" { crate::antigravity::add_env(&mut env_map); }
     let env_obj: serde_json::Map<String, Value> = env_map
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
@@ -12111,6 +12205,12 @@ fn compose_daemon_spawn_params_launch(
     );
     full.insert("env".into(), Value::Object(env_obj));
     full.insert("session_type".into(), Value::String(engine.to_string()));
+    if let Some(executable) = antigravity_executable {
+        full.insert("antigravity_executable".into(), serde_json::to_value(executable).unwrap());
+        let path = resume_session_id.and_then(crate::antigravity::transcript_path)
+            .ok_or((ErrorCode::Conflict, "invalid antigravity resume binding".into()))?;
+        full.insert("transcript_path".into(), json!(path));
+    }
     insert_pick(&mut full, model, effort);
     // H1 (restart hardening): same eager transcript stamp as
     // `mcp_start_session` — a fresh claude spawn's pin IS its transcript
@@ -12955,7 +13055,21 @@ fn compose_restore_params_launch(
     task_models: Option<&TaskModelCache>,
     fork: bool,
 ) -> MethodResult {
-    if e.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("resume/revive/restore"))); }
+    if e.session_type == "antigravity" {
+        if fork {
+            return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("fork")));
+        }
+        let id = e.transcript_id.as_deref().ok_or((ErrorCode::Conflict,
+            "antigravity resume requires a recorded conversation".into()))?;
+        let record = {
+            let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+            crate::resume_identity::lookup_uid(&state, &e.uid)
+                .map_err(|err| (ErrorCode::Internal, format!("Resume archive: {err}")))?
+                .ok_or((ErrorCode::Conflict, "antigravity resume provenance is unavailable".into()))?
+        };
+        crate::antigravity::validate_resume(&record, workspace_id, worktree, id, e.transcript_path.as_deref())
+            .map_err(|err| (ErrorCode::Conflict, err))?;
+    }
     crate::continuous::retirement::ensure_open(&e.uid).map_err(|err| (ErrorCode::Conflict, err.to_string()))?;
     let mut continuous = TaskDefaults::default();
     if let Some(id) = &e.continuous_task_id {
@@ -13194,6 +13308,18 @@ pub(crate) fn restore_one_session_launch(
     task_models: Option<&TaskModelCache>,
     fork: bool,
 ) -> MethodResult {
+    let _agy_conversation_claim = if e.session_type == "antigravity" {
+        let id = e.transcript_id.as_deref().ok_or((ErrorCode::Conflict, "antigravity resume requires a recorded conversation".into()))?;
+        let (claim, record) = crate::resume_identity::resolve_and_claim(state_arc, "antigravity", id)?;
+        if record.as_ref().is_none_or(|r| r.entry.uid != e.uid || r.workspace_id != workspace_id
+            || r.worktree_path != worktree || r.entry.transcript_id.as_deref() != Some(id)
+            || r.entry.transcript_path != e.transcript_path || r.entry.task_id != e.task_id
+            || r.entry.managed_by_uid != e.managed_by_uid || r.entry.global_perms != e.global_perms
+            || r.entry.workflow_run_id != e.workflow_run_id || r.entry.continuous_task_id != e.continuous_task_id) {
+            return Err((ErrorCode::Conflict, "antigravity conversation provenance, transcript or original workspace does not match".into()));
+        }
+        Some(claim)
+    } else { None };
     let recovery_gate = crate::claude_recovery::lifecycle_gate(&e.uid);
     let _recovery_read = (!crate::claude_recovery::internal_active(&e.uid)
         && !crate::claude_recovery::read_context_active(&e.uid))
@@ -13280,7 +13406,7 @@ pub(crate) fn restore_one_session_launch(
         Some(guard) => OccupancySpawn::Queued(guard),
         None => OccupancySpawn::Bypass,
     };
-    let mut result = start_session_with_origin(state_arc,&params,crate::session_watch::default_watcher_spawn_fn(),false,occupancy)?;
+    let mut result = start_session_with_origin(state_arc,&params,crate::session_watch::default_watcher_spawn_fn(),e.session_type == "antigravity",occupancy)?;
     if result["launched"] == false { return Ok(result); }
     if let Some(obj) = result.as_object_mut() {
         worktree_report.decorate(obj);
@@ -13720,7 +13846,7 @@ pub fn revive_session(
         (ws_id, worktree, entry)
     };
 
-    let _conversation_claim = if let Some(id) = entry.transcript_id.as_deref() {
+    let _conversation_claim = if let Some(id) = entry.transcript_id.as_deref().filter(|_| entry.session_type != "antigravity") {
         let (claim, saved) = crate::resume_identity::resolve_and_claim(state_arc, &entry.session_type, id)?;
         if saved.is_some_and(|r| r.entry.uid != entry.uid) {
             return Err((ErrorCode::Conflict, "This transcript belongs to another CM identity; use Resume to recover that identity".into()));
@@ -15344,7 +15470,6 @@ pub fn report_done(
                 ),
             )
         })?;
-        if session.session_type == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("report_done"))); }
         if session.session_type == "bash" {
             return Err((ErrorCode::InvalidParams,
                 "agent_only: report_done requires an agent; bash is a shell, whose commands complete by exiting".into()));
@@ -17977,7 +18102,6 @@ pub fn list_workspace_transcripts(state: &Arc<Mutex<DaemonState>>, params: &Valu
         .get("engine")
         .and_then(Value::as_str)
         .ok_or((ErrorCode::InvalidParams, "engine required".into()))?;
-    if engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("transcript picker"))); }
     let worktree = {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         st.workspaces
@@ -17988,6 +18112,25 @@ pub fn list_workspace_transcripts(state: &Arc<Mutex<DaemonState>>, params: &Valu
                 "Workspace has no worktree on this host".into(),
             ))?
     };
+    if engine == "antigravity" {
+        let state = state.lock().unwrap_or_else(|p| p.into_inner());
+        crate::antigravity::require_enabled(&state.config.antigravity).map_err(|e| (ErrorCode::InvalidParams, e))?;
+        let records = crate::resume_identity::records_in_workspace(&state, workspace_id)
+            .map_err(|e| (ErrorCode::Internal, format!("Resume archive: {e}")))?;
+        let mut candidates = Vec::new();
+        for record in records {
+            let Some(id) = record.entry.transcript_id.as_deref() else { continue };
+            let Ok(path) = crate::antigravity::validate_resume(&record, workspace_id, &worktree, id, record.entry.transcript_path.as_deref()) else { continue };
+            let Ok(meta) = path.metadata() else { continue };
+            candidates.push(crate::transcript_catalog::TranscriptCandidate {
+                id: id.to_string(), modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                size_bytes: meta.len(), preview: String::new(), bound_to: Some(record.entry.label), rotated_to: None,
+            });
+        }
+        candidates.sort_by(|a, b| b.modified.cmp(&a.modified));
+        candidates.truncate(60);
+        return serde_json::to_value(candidates).map_err(|e| (ErrorCode::Internal, e.to_string()));
+    }
     serde_json::to_value(crate::transcript_catalog::list_transcript_candidates(
         &worktree, engine,
     ))
@@ -18016,8 +18159,8 @@ pub fn add_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value) -> Metho
             format!("invalid session uid '{}' (expected ts-<hex>-<hex>)", p.uid),
         ));
     }
-    if p.engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("picker/resume launch"))); }
-    if !is_valid_session_type(&p.engine) {
+    if p.engine == "antigravity" && p.resume_id.is_none() { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("fresh picker launch"))); }
+    if p.engine != "antigravity" && !is_valid_session_type(&p.engine) {
         return Err((
             ErrorCode::InvalidParams,
             format!(
@@ -18153,7 +18296,10 @@ fn resume_picked_session(state_arc: &Arc<Mutex<DaemonState>>, p: &AddSessionPara
     crate::agent_memory::validate_transcript_id(id)
         .map_err(|e| (ErrorCode::InvalidParams, e.to_string()))?;
     refuse_if_draining(state_arc, "session.resume")?;
-    let (_conversation_claim, saved) = crate::resume_identity::resolve_and_claim(state_arc, &p.engine, id)?;
+    let (conversation_claim, saved) = crate::resume_identity::resolve_and_claim(state_arc, &p.engine, id)?;
+    if p.engine == "antigravity" && saved.as_ref().is_none_or(|r| r.workspace_id != p.workspace_id) {
+        return Err((ErrorCode::Conflict, "antigravity resume requires its recorded original workspace".into()));
+    }
     let identity_preserved = saved.is_some();
     let mut record = match saved {
         Some(r) => r,
@@ -18173,6 +18319,7 @@ fn resume_picked_session(state_arc: &Arc<Mutex<DaemonState>>, p: &AddSessionPara
     let path = match p.engine.as_str() {
         "claude-code" => crate::transcript_detect::claude_transcript_path(&record.worktree_path, id),
         "codex" => crate::transcript_detect::codex_transcript_path(id),
+        "antigravity" => crate::antigravity::transcript_path(id),
         _ => None,
     };
     #[cfg(test)]
@@ -18199,6 +18346,9 @@ fn resume_picked_session(state_arc: &Arc<Mutex<DaemonState>>, p: &AddSessionPara
             record.entry.label = name.name.clone();
         }
     }
+    // Antigravity's restore funnel holds its own claim through process
+    // verification, including startup restore and occupancy retries.
+    if p.engine == "antigravity" { drop(conversation_claim); }
     restore_one_session(state_arc, &record.workspace_id, &record.worktree_path, &record.entry)?;
     {
         let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());

@@ -1,4 +1,4 @@
-//! Slice 1: fresh PTY launches and hook-only conversation identity.
+//! Antigravity PTY launches and process-verified conversation identity.
 //! No credential files are inspected. `agy models` owns authentication.
 use std::collections::BTreeMap;
 use std::fs;
@@ -31,7 +31,7 @@ pub fn require_enabled(config: &Config) -> Result<(), String> {
 }
 
 pub fn unsupported(operation: &str) -> String {
-    format!("antigravity {operation} is not supported in slice 1; only fresh start_session launches are supported")
+    format!("antigravity {operation} is not supported")
 }
 
 pub fn app_data() -> Option<PathBuf> {
@@ -93,6 +93,38 @@ pub fn validate_binding(
         }
     }
     Ok(())
+}
+
+/// Only a daemon-recorded binding can authorize a resume: agy silently
+/// creates a different conversation when handed an unknown ID.
+pub fn validate_resume(
+    record: &crate::resume_identity::Record,
+    workspace_id: &str,
+    worktree: &Path,
+    id: &str,
+    recorded_path: Option<&str>,
+) -> Result<PathBuf, String> {
+    if record.entry.session_type != "antigravity" || record.workspace_id != workspace_id
+        || record.worktree_path != worktree || record.entry.transcript_id.as_deref() != Some(id)
+    {
+        return Err("antigravity resume provenance or original workspace does not match".into());
+    }
+    let path = transcript_path(id).ok_or("invalid antigravity conversation id")?;
+    if recorded_path != path.to_str() || record.entry.transcript_path.as_deref() != path.to_str() {
+        return Err("antigravity resume transcript does not match its recorded binding".into());
+    }
+    validate_binding(id, path.to_str().ok_or("invalid transcript path")?, worktree, &[worktree.to_path_buf()])?;
+    if !path.is_file() {
+        return Err("antigravity resume transcript is missing".into());
+    }
+    let conversations = app_data().ok_or("HOME is unset")?.join("conversations");
+    let database = conversations.join(format!("{id}.db"));
+    if fs::symlink_metadata(&conversations).map_or(true, |m| !m.is_dir() || m.file_type().is_symlink())
+        || fs::symlink_metadata(&database).map_or(true, |m| !m.is_file() || m.file_type().is_symlink())
+    {
+        return Err("antigravity resume conversation database is missing or untrusted".into());
+    }
+    Ok(path)
 }
 
 /// Avoid a hung login holding a control RPC. Discard stderr: CLI auth details
@@ -283,6 +315,7 @@ pub fn launch(
     model: &str,
     effort: &str,
     server: Option<&str>,
+    resume: Option<&str>,
 ) -> Result<(String, Vec<String>, Option<String>, crate::antigravity_provenance::Executable), String> {
     if model.to_ascii_lowercase().contains("orchestrator") {
         return Err(unsupported("Orchestrator model selection"));
@@ -293,11 +326,17 @@ pub fn launch(
         .join(".cm/antigravity")
         .join(uid);
     fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
-    let args = vec!["--model".into(), model.into(), "--effort".into(), effort.into(),
+    let mut args = vec!["--model".into(), model.into(), "--effort".into(), effort.into(),
         "--dangerously-skip-permissions".into(), "--settings".into(),
         json!({"trustedWorkspaces":[worktree], "useG1Credits":false, "artifactReviewPolicy":"always-proceed", "enableTerminalSandbox":false}).to_string(),
         "--log-file".into(), log_dir.join("cli.log").to_string_lossy().into_owned(),
         format!("--csrf_token={}", uuid::Uuid::new_v4())];
+    if let Some(id) = resume {
+        if transcript_path(id).is_none() {
+            return Err("invalid antigravity conversation id".into());
+        }
+        args.push(format!("--conversation={id}"));
+    }
     Ok((config.binary.to_string_lossy().into_owned(), args, None, executable))
 }
 

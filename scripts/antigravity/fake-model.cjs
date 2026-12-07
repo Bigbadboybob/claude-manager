@@ -40,7 +40,13 @@ const server = http.createServer((req, res) => {
     const output = {candidates:[{content:{role:'model',parts:[part]},finishReason:'STOP',index:0}],
       usageMetadata:{promptTokenCount:100,candidatesTokenCount:5,totalTokenCount:105},modelVersion:'fake',responseId:'offline'};
     res.writeHead(200, {'content-type':'text/event-stream'});
-    res.end('data: '+JSON.stringify(output)+'\r\n\r\n');
+    const reply=()=>res.end('data: '+JSON.stringify(output)+'\r\n\r\n');
+    const delay=path.join(evidence,'delay-next-model');
+    if(fs.existsSync(delay)){
+      fs.unlinkSync(delay);
+      fs.writeFileSync(path.join(evidence,'model-delayed'),'yes');
+      setTimeout(reply,12000);
+    } else reply();
   });
 });
 server.listen(0, '127.0.0.1', () => {

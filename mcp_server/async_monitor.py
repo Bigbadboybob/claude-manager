@@ -148,13 +148,15 @@ def _capture_baseline(uid: str, *, until: str = "turn_end") -> tuple[dict | None
     state = resolved.get("state", "pending")
     idle = bool(resolved.get("idle", False))
     engine = resolved.get("engine", "claude-code")
-    if engine not in {"claude", "claude-code", "codex", "bash"}:
+    if engine not in {"claude", "claude-code", "codex", "bash", "antigravity"}:
         raise RegistrationError("unsupported_engine", f"{engine} session monitors/waits are not supported in slice 1")
     tpath = resolved.get("transcript_path")
     # A done report that predates the watch is the `already_idle` problem
     # in its `until="final"` form: firing on it would wake the caller with
     # news it already had, so it is anchored (and the caller is TOLD).
     anchor = report_anchor_for(resolved)
+    if engine == "antigravity" and engine_state(resolved).get("turn_seq") is None:
+        return None, False, anchor
     if engine_state(resolved) is not None:
         return baseline_for(engine, tpath, resolved), bool(engine_turn_complete(resolved)), anchor
     if state != "ready" or not tpath:

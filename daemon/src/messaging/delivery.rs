@@ -619,7 +619,7 @@ fn alarm_tick(state: &Arc<Mutex<DaemonState>>, root: &Path) {
         }
         super::store::live_sessions(&s)
             .into_iter()
-            .filter(|x| matches!(x.engine.as_deref(), Some("claude-code" | "codex")))
+            .filter(|x| matches!(x.engine.as_deref(), Some("claude-code" | "codex" | "antigravity")))
             .map(|x| x.uid)
             .collect()
     };
@@ -763,7 +763,7 @@ fn deliver_queue(
         if Some(index) != first || batch.released {
             continue;
         }
-        if !["claude-code", "codex"].contains(&r.engine.as_str()) {
+        if !["claude-code", "codex", "antigravity"].contains(&r.engine.as_str()) {
             q.dirty |= batch.set_status("deferred_unsupported");
             continue;
         }
@@ -1870,7 +1870,7 @@ mod tests {
     }
     #[test]
     fn messaging_bursts_share_one_wake_until_read_for_all_native_states_and_engines() {
-        for engine in ["claude-code", "codex"] {
+        for engine in ["claude-code", "codex", "antigravity"] {
             for state in [
                 "pending",
                 "submitting",
@@ -2027,7 +2027,7 @@ mod tests {
             event_id: "one".into(),
             monitor: None,
         }];
-        for engine in ["claude-code", "codex"] {
+        for engine in ["claude-code", "codex", "antigravity"] {
             let r = recipient(engine);
             deliver_intents(t.path(), t.path(), engine, intents.clone(), &r).unwrap();
             deliver_intents(t.path(), t.path(), engine, intents.clone(), &r).unwrap();
@@ -2046,8 +2046,8 @@ mod tests {
         }
     }
     #[test]
-    fn messaging_default_dm_direct_and_here_reach_native_queue_for_both_engines() {
-        for engine in ["claude-code", "codex"] {
+    fn messaging_default_dm_direct_and_here_reach_native_queue_for_all_engines() {
+        for engine in ["claude-code", "codex", "antigravity"] {
             let t = tempfile::tempdir().unwrap();
             let mut store = Store::open(t.path()).unwrap();
             let actor = store.participant_id(engine);

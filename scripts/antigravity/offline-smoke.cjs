@@ -1,5 +1,5 @@
 // Run only via offline-smoke.sh, on an authorized Python runtime lane.
-const fs = require('node:fs'), path = require('node:path'), net = require('node:net');
+const fs = require('node:fs'), path = require('node:path'), net = require('node:net'), crypto = require('node:crypto');
 const {spawn, execFileSync} = require('node:child_process');
 const assert = require('node:assert/strict');
 const {ownedProcesses, stopProcesses, removeScratch} = require('./smoke-cleanup.cjs');
@@ -137,6 +137,92 @@ function launch(program,args,env,log){
     const forged=await rpc('session.agent_report',{session_uid:row.session_uid,kind:'antigravity_hook',event:'Stop',payload:{conversationId:row.transcript_id,transcriptPath:'/tmp/forged.jsonl',workspacePaths:[work]}},{session_uid:row.session_uid});
     check('forged transcript path refused '+row.session_uid,()=>{assert.equal(forged.ok,false);assert.match(forged.error.message,/exact conversation/);});
   }
+  // Publish through CM's durable queue in this isolated HOME. The real
+  // MCP child must submit through agentapi and observe its inbound marker.
+  for(const row of rows){
+    const id='offline-wake-'+row.session_uid, marker='[cm-offline '+row.session_uid+']';
+    const publish='import sys; from mcp_server.notifications import Queue; Queue(sys.argv[1]).publish(sys.argv[2], "test", sys.argv[3], sys.argv[4])';
+    execFileSync('python3',['-c',publish,row.session_uid,id,marker+' wake',marker],{env:base,cwd:repo});
+    const hash=x=>crypto.createHash('sha256').update(x).digest('hex');
+    const eventPath=path.join(home,'.cm/notifications',hash(row.session_uid),hash(id)+'.json');
+    const event=await until(()=>{try{const x=JSON.parse(fs.readFileSync(eventPath));return x.status==='observed'&&x;}catch{return false;}},'native wake observation '+row.session_uid,45);
+    check('native wake observed exactly once '+row.session_uid,()=>{
+      assert.equal(event.recipient,row.session_uid);
+      assert.equal(event.binding.conversation_id,row.transcript_id);
+      const text=fs.readFileSync(row.transcript_path,'utf8');
+      assert.equal(text.split(marker).length-1,1);
+    });
+  }
+  const people=await ok('messaging.people',{}, {session_uid:rows[0].session_uid});
+  const personFor=uid=>people.items.find(p=>p.session_uid===uid)?.id;
+  assert.ok(personFor(rows[0].session_uid)); assert.ok(personFor(rows[1].session_uid));
+  const hash=x=>crypto.createHash('sha256').update(x).digest('hex');
+  async function chatWake(recipient, label){
+    const dir=path.join(home,'.cm/notifications',hash(recipient.session_uid));
+    const event=await until(()=>{
+      try{return fs.readdirSync(dir).filter(n=>n.endsWith('.json')&&n!=='transport.json')
+        .map(n=>JSON.parse(fs.readFileSync(path.join(dir,n))))
+        .find(e=>e.source==='chat'&&e.status==='observed');}catch{return false;}
+    },label,50);
+    const text=fs.readFileSync(recipient.transcript_path,'utf8');
+    check(label,()=>assert.equal(text.split(event.marker).length-1,1));
+  }
+  await ok('messaging.send',{dm:personFor(rows[1].session_uid),name:'Smoke-A',body:'idle DM',request_id:'offline-dm-idle'}, {session_uid:rows[0].session_uid});
+  await chatWake(rows[1],'idle DM wakes recipient exactly once');
+  fs.writeFileSync(path.join(evidence,'delay-next-model'),'yes');
+  await ok('send_input',{session_uid:rows[0].session_uid,text:'Busy turn for notification test'},caller);
+  await until(()=>fs.existsSync(path.join(evidence,'model-delayed')),'busy fake model');
+  await ok('messaging.send',{dm:personFor(rows[0].session_uid),name:'Smoke-B',body:'busy DM',request_id:'offline-dm-busy'}, {session_uid:rows[1].session_uid});
+  await chatWake(rows[0],'busy DM wakes recipient exactly once');
+  const monitorCode=`import asyncio, json, sys
+from mcp_server import async_monitor
+async def main():
+    result=async_monitor.register_monitor([sys.argv[1]], until="turn_end", timeout_s=60)
+    print(json.dumps(result), flush=True)
+    await asyncio.sleep(75)
+asyncio.run(main())`;
+  const monitorChild=spawn('python3',['-u','-c',monitorCode,rows[1].session_uid],{
+    env:{...base,CM_TUI_SESSION_ID:rows[1].session_uid,CM_DAEMON_SOCKET:socketPath,CM_TUI_SOCKET:socketPath},
+    stdio:['ignore','pipe','ignore'],detached:true});
+  children.push(monitorChild);
+  let monitorOutput=''; monitorChild.stdout.on('data',chunk=>monitorOutput+=chunk);
+  const registered=await until(()=>{try{return JSON.parse(monitorOutput.trim());}catch{return false;}},'monitor registered',15);
+  check('turn monitor registers for agy',()=>assert.ok(registered.monitor_id));
+  await ok('send_input',{session_uid:rows[1].session_uid,text:'Monitored next turn'},caller);
+  const monitorEventPath=path.join(home,'.cm/notifications',hash(rows[1].session_uid),hash('monitor:'+registered.monitor_id)+'.json');
+  const monitorEvent=await until(()=>{try{const e=JSON.parse(fs.readFileSync(monitorEventPath));return e.status==='observed'&&e;}catch{return false;}},'monitor notification observed',65);
+  check('monitor result wakes its agy caller once',()=>{
+    assert.equal(monitorEvent.recipient,rows[1].session_uid);
+    assert.equal(fs.readFileSync(rows[1].transcript_path,'utf8').split(monitorEvent.marker).length-1,1);
+  });
+  const original=rows[0];
+  const restartIdentity=await ok('session.antigravity_restart_preflight',{uid:original.session_uid});
+  const stale=await rpc('kill_session',{session_uid:original.session_uid,antigravity_restart:{...restartIdentity,generation:restartIdentity.generation+1}});
+  check('stale restart binding refuses before kill',()=>assert.equal(stale.ok,false));
+  await until(async()=>{
+    const response=await rpc('kill_session',{session_uid:original.session_uid,antigravity_restart:restartIdentity});
+    if(response.ok)return true;
+    if(response.error?.code==='conflict' && /accepted input still being delivered/.test(response.error.message))return false;
+    throw Error(JSON.stringify(response));
+  },'restart waits for accepted input delivery',30);
+  await until(async()=>!(await ok('list_sessions',{},caller)).some(row=>row.session_uid===original.session_uid),'session exit');
+  await ok('session.revive',{uid:original.session_uid});
+  const revived=(await ok('list_sessions',{},caller)).find(row=>row.session_uid===original.session_uid);
+  check('revive retains exact conversation and workspace',()=>{
+    assert.equal(revived.transcript_id,original.transcript_id);
+    assert.equal(revived.transcript_path,original.transcript_path);
+    assert.equal(revived.workspace_id,original.workspace_id);
+  });
+  const resumedId='offline-resumed-wake', resumedMarker='[cm-offline resumed]';
+  execFileSync('python3',['-c','import sys; from mcp_server.notifications import Queue; Queue(sys.argv[1]).publish(sys.argv[2], "test", sys.argv[3], sys.argv[4])',
+    revived.session_uid,resumedId,resumedMarker+' wake',resumedMarker],{env:base,cwd:repo});
+  const resumedEvent=path.join(home,'.cm/notifications',hash(revived.session_uid),hash(resumedId)+'.json');
+  const observed=await until(()=>{try{const e=JSON.parse(fs.readFileSync(resumedEvent));return e.status==='observed'&&e;}catch{return false;}},'wake after revive',50);
+  check('revived consumer wakes the same conversation',()=>assert.equal(observed.binding.conversation_id,original.transcript_id));
+  check('revive does not replay a prior wake',()=>{
+    const oldMarker='[cm-offline '+original.session_uid+']';
+    assert.equal(fs.readFileSync(original.transcript_path,'utf8').split(oldMarker).length-1,1);
+  });
   fs.writeFileSync(path.join(evidence,'sessions.json'),JSON.stringify(rows,null,2));
   console.log('PASS: disabled spawn, fresh spawn, attach/render, real CM MCP ping uid, two distinct bound conversations, forged path refusal');
 })().catch(error=>{if(!failed)failed++;console.error(error.stack);process.exitCode=1;}).finally(cleanup);

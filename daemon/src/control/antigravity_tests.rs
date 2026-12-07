@@ -531,6 +531,153 @@ fn antigravity_spawn_binds_only_process_owned_distinct_conversations() {
             .contains("not claimed"));
     });
 }
+
+#[test]
+fn antigravity_transport_requires_the_bound_launched_root() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let a = fixture.launch("one");
+        let b = fixture.launch("two");
+        let ai = fixture.id(&a, "current-id");
+        let bi = fixture.id(&b, "current-id");
+        let transport = |uid: &str| json!({"session_uid":uid,"kind":"antigravity_transport"});
+        assert_eq!(fixture.report(&a, &transport(&a))["ok"], false);
+        assert_eq!(fixture.report(&a, &agy_report(&a, fixture.worktree.path(), &ai))["ok"], true);
+        assert_eq!(fixture.report(&b, &agy_report(&b, fixture.worktree.path(), &bi))["ok"], true);
+        let ar = fixture.report(&a, &transport(&a));
+        let br = fixture.report(&b, &transport(&b));
+        assert_eq!(ar["ok"], true, "{ar}");
+        assert_eq!(br["ok"], true, "{br}");
+        assert_eq!(ar["result"]["conversation_id"], ai);
+        assert_eq!(br["result"]["conversation_id"], bi);
+        assert_ne!(ar["result"]["port"], br["result"]["port"]);
+        assert_eq!(fixture.report(&a, &transport(&b))["ok"], false);
+        fixture.rotate(&a);
+        assert_eq!(fixture.report(&a, &transport(&a))["ok"], false);
+    });
+}
+
+#[test]
+fn antigravity_hook_turn_edges_use_authenticated_bound_conversation() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let uid = fixture.launch("turn edges");
+        let id = fixture.id(&uid, "current-id");
+        let mut report = agy_report(&uid, fixture.worktree.path(), &id);
+        report["event"] = json!("PreInvocation");
+        assert_eq!(fixture.report(&uid, &report)["ok"], true);
+        let state = fixture.state.lock().unwrap();
+        let before = crate::agent_state::current(&state.sessions[&uid]);
+        assert_eq!(before.state, crate::agent_state::State::Working);
+        assert_eq!(before.turn_seq, 1);
+        drop(state);
+        report["event"] = json!("Stop");
+        report["payload"]["fullyIdle"] = json!(false);
+        assert_eq!(fixture.report(&uid, &report)["ok"], true);
+        assert_eq!(crate::agent_state::current(&fixture.state.lock().unwrap().sessions[&uid]).state,
+                   crate::agent_state::State::WorkingBackground);
+        report["payload"]["fullyIdle"] = json!(true);
+        assert_eq!(fixture.report(&uid, &report)["ok"], true);
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        let after = crate::agent_state::current(&fixture.state.lock().unwrap().sessions[&uid]);
+        assert_eq!(after.state, crate::agent_state::State::Idle);
+        assert_eq!(after.turn_seq, 1);
+        assert!(after.last_turn.ended_at.is_some());
+    });
+}
+
+#[test]
+fn antigravity_send_input_submits_one_prompt_to_its_own_pty() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let a = fixture.launch("input one");
+        let b = fixture.launch("input two");
+        let _ = fixture.id(&a, "current-id");
+        let _ = fixture.id(&b, "current-id");
+        let text = "unique-antigravity-input-123";
+        let reply = send_input(&fixture.state, &json!({"session_uid":a,"text":text}), Some("ts-aa-1")).unwrap();
+        assert_eq!(reply["ok"], true);
+        let path = fixture.directory(&a).join("input-bytes");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            if bytes.windows(5).any(|w| w == b"\x1b[13u") {
+                let received = String::from_utf8_lossy(&bytes);
+                assert_eq!(received.matches(text).count(), 1);
+                assert!(!std::fs::read(fixture.directory(&b).join("input-bytes")).unwrap_or_default().windows(text.len()).any(|w| w == text.as_bytes()));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "prompt was not submitted: {bytes:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+}
+
+#[test]
+fn antigravity_restart_rechecks_provenance_before_stopping() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        fixture.state.lock().unwrap().daemon_sessions_path = Some(PathBuf::from(std::env::var_os("HOME").unwrap()).join("sessions.json"));
+        let uid = fixture.launch("restart");
+        let id = fixture.id(&uid, "current-id");
+        assert_eq!(fixture.report(&uid, &agy_report(&uid, fixture.worktree.path(), &id))["ok"], true);
+        fixture.state.lock().unwrap().restarting = true;
+        assert!(antigravity_restart_preflight(&fixture.state, &json!({"uid":uid})).is_err());
+        fixture.state.lock().unwrap().restarting = false;
+        let mut identity = antigravity_restart_preflight(&fixture.state, &json!({"uid":uid})).unwrap();
+        identity["generation"] = json!(999999);
+        assert!(kill_session(&fixture.state, &json!({"session_uid":uid,"antigravity_restart":identity}), None).is_err());
+        assert!(fixture.state.lock().unwrap().sessions.contains_key(&uid));
+        let identity = antigravity_restart_preflight(&fixture.state, &json!({"uid":uid})).unwrap();
+        std::fs::remove_file(crate::antigravity::transcript_path(&id).unwrap()).unwrap();
+        assert!(kill_session(&fixture.state, &json!({"session_uid":uid,"antigravity_restart":identity}), None).is_err());
+        assert!(fixture.state.lock().unwrap().sessions.contains_key(&uid));
+    });
+}
+
+#[test]
+fn antigravity_revive_preserves_conversation_and_rejects_missing_or_wrong_provenance() {
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let manifest = PathBuf::from(std::env::var_os("HOME").unwrap()).join("daemon-sessions.json");
+        fixture.state.lock().unwrap().daemon_sessions_path = Some(manifest);
+        let uid = fixture.launch("resume");
+        let id = fixture.id(&uid, "current-id");
+        assert_eq!(fixture.report(&uid, &agy_report(&uid, fixture.worktree.path(), &id))["ok"], true);
+        let record = crate::resume_identity::lookup_uid(&fixture.state.lock().unwrap(), &uid).unwrap().unwrap();
+        let path = record.entry.transcript_path.clone().unwrap();
+        assert!(crate::antigravity::validate_resume(&record, "wrong", fixture.worktree.path(), &id, Some(&path)).is_err());
+        assert!(crate::antigravity::validate_resume(&record, "ws-agy", fixture.worktree.path(), &id, Some("/tmp/forged")).is_err());
+        kill_session(&fixture.state, &json!({"session_uid":uid}), None).unwrap();
+        poll_until_session_removed(&fixture.state, &uid);
+        let wrong_worktree = fixture.worktree.path().join("must-not-create");
+        assert!(revive_session(&fixture.state, &json!({"uid":uid,"worktree_path":wrong_worktree})).is_err());
+        assert!(!wrong_worktree.exists());
+        assert!(revive_session(&fixture.state, &json!({"uid":uid,"task_id":"wrong-task"})).is_err());
+        assert!(!fixture.state.lock().unwrap().sessions.contains_key(&uid));
+        // Reload the durable archive as a new brain would.
+        fixture.state.lock().unwrap().resume_history = Mutex::new(Default::default());
+        revive_session(&fixture.state, &json!({"uid":uid})).unwrap();
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(state.sessions[&uid].transcript_path.as_deref(), Some(path.as_str()));
+        assert_eq!(state.workspaces["ws-agy"].worktree_path.as_deref(), Some(fixture.worktree.path()));
+        drop(state);
+        kill_session(&fixture.state, &json!({"session_uid":uid}), None).unwrap();
+        poll_until_session_removed(&fixture.state, &uid);
+        std::fs::remove_file(&path).unwrap();
+        assert!(revive_session(&fixture.state, &json!({"uid":uid})).unwrap_err().1.contains("transcript is missing"));
+        assert!(!fixture.state.lock().unwrap().sessions.contains_key(&uid));
+        std::fs::write(&path, "").unwrap();
+        let db = crate::antigravity::app_data().unwrap().join("conversations").join(format!("{id}.db"));
+        std::fs::remove_file(&db).unwrap();
+        assert!(revive_session(&fixture.state, &json!({"uid":uid})).unwrap_err().1.contains("database is missing"));
+        std::fs::write(&db, "fixture").unwrap();
+        // Exercise the startup restore composer separately from revive.
+        let cache = TaskModelCache::new();
+        restore_one_session_with(&fixture.state, "ws-agy", fixture.worktree.path(), &record.entry, Some(&cache)).unwrap();
+        assert_eq!(fixture.state.lock().unwrap().sessions[&uid].transcript_path.as_deref(), Some(path.as_str()));
+    });
+}
 #[test]
 fn antigravity_reports_refuse_unclaimed_children_nested_processes_and_missing_peer() {
     with_temp_home(|| {
@@ -791,7 +938,7 @@ fn antigravity_exec_verification_skips_wrapper_argv_and_accepts_exec_or_child() 
             ("ts-ba-2", "sleep 0.05; \"$@\" & wait"),
         ] {
             let (program, args, _, executable) = crate::antigravity::launch(&config.antigravity,
-                uid, fixture.worktree.path(), "gemini-4-neon", "xhigh", Some(&config.mcp_server_path)).unwrap();
+                uid, fixture.worktree.path(), "gemini-4-neon", "xhigh", Some(&config.mcp_server_path), None).unwrap();
             let child = Reap(std::process::Command::new("/bin/sh")
                 .args(["-c", script, "cap-wrapper"]).arg(program).args(args)
                 .env("CM_TUI_SESSION_ID", uid).spawn().unwrap());
@@ -910,7 +1057,7 @@ fn antigravity_later_slices_are_refused_explicitly() {
         )
         .unwrap_err()
         .1
-        .contains("antigravity resume/revive/restore"));
+        .contains("antigravity resume requires a recorded conversation"));
         state
             .lock()
             .unwrap()
@@ -922,14 +1069,6 @@ fn antigravity_later_slices_are_refused_explicitly() {
             .unwrap_err()
             .1
             .contains("antigravity fork"));
-        assert!(send_input(
-            &state,
-            &json!({"session_uid":"ts-aa-1","text":"hello"}),
-            Some("ts-aa-1")
-        )
-        .unwrap_err()
-        .1
-        .contains("antigravity send_input"));
         assert!(set_workflow_context(
             &state,
             &json!({"uid":"ts-aa-1","workflow_run_id":"test","workflow_role":"worker"})

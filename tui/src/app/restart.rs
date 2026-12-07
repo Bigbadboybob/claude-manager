@@ -169,13 +169,14 @@ fn run_restart(
     revive: Option<&ReviveSpec>,
     probe_background: bool,
 ) -> RestartOutcome {
+    let mut revive = revive.cloned();
     // Resolving the socket can warm a cold tunnel, so it happens here too.
     let Some(socket) = pool.for_host(host).ok().and_then(|h| h.socket_path()) else {
         return RestartOutcome::Unreachable;
     };
     let token = pool.operator_token_for(host);
     if probe_background {
-        let uid = kill_uid.or_else(|| revive.map(|(entry, _, _)| entry.uid.as_str()));
+        let uid = kill_uid.or_else(|| revive.as_ref().map(|(entry, _, _)| entry.uid.as_str()));
         let Some(uid) = uid else {
             return RestartOutcome::RecoveryNeedsAttention("Cannot verify the session identity for background recovery".into());
         };
@@ -222,7 +223,38 @@ fn run_restart(
         // A failed kill is not the last word: over a slow link the kill can
         // land with its reply lost, and a second A-R then finds the session
         // already exited (2026-10-18, Swarm-Coord). The registry decides.
-        let kill_error = crate::client_session::rpc_kill_session(&socket, &token, uid).err();
+        let agy = revive.as_ref().is_some_and(|(entry, _, _)| entry.session_type == "antigravity");
+        let kill_error = if agy {
+            let expected = match crate::client_session::rpc_messaging(&socket, &token,
+                "session.antigravity_restart_preflight", serde_json::json!({"uid":uid})) {
+                Ok(value) => value,
+                Err(e) => return RestartOutcome::KillFailed(format!("Restart preflight refused; session was not stopped: {e}")),
+            };
+            let Some((entry, workspace, worktree)) = revive.as_mut() else { unreachable!() };
+            let (Some(id), Some(path), Some(ws), Some(wt)) = (expected["transcript_id"].as_str(),
+                expected["transcript_path"].as_str(), expected["workspace_id"].as_str(), expected["worktree_path"].as_str()) else {
+                    return RestartOutcome::KillFailed("Restart preflight returned incomplete identity; session was not stopped".into());
+                };
+            if !expected["global_perms"].is_boolean()
+                || !(expected["task_id"].is_null() || expected["task_id"].is_string())
+                || !(expected["managed_by_uid"].is_null() || expected["managed_by_uid"].is_string()) {
+                return RestartOutcome::KillFailed("Restart preflight returned incomplete bindings; session was not stopped".into());
+            }
+            entry.transcript_id = Some(id.to_string());
+            entry.transcript_path = Some(path.to_string());
+            entry.task_id = expected["task_id"].as_str().map(str::to_string);
+            entry.managed_by_uid = expected["managed_by_uid"].as_str().map(str::to_string);
+            entry.global_perms = expected["global_perms"].as_bool().unwrap_or(false);
+            *workspace = ws.to_string();
+            *worktree = wt.to_string();
+            crate::client_session::rpc_messaging(&socket, &token, "kill_session",
+                serde_json::json!({"session_uid":uid,"antigravity_restart":expected})).err()
+        } else {
+            crate::client_session::rpc_kill_session(&socket, &token, uid).err()
+        };
+        if agy && kill_error.is_some() {
+            return RestartOutcome::KillFailed(kill_error.unwrap().to_string());
+        }
         // `kill_session` SIGKILLs and returns before the reaper runs; the
         // revive is refused while the uid is still registered.
         let deadline = Instant::now() + REAP_WAIT;
@@ -239,7 +271,7 @@ fn run_restart(
             }
         }
     }
-    match revive {
+    match revive.as_ref() {
         None => RestartOutcome::Killed,
         Some((entry, ws_id, worktree)) => {
             match crate::client_session::rpc_session_revive(&socket, &token, entry, ws_id, worktree) {
@@ -507,7 +539,8 @@ impl App {
         };
         let host_id = ts.host_id.clone();
         let probe_background = matches!(ts.session_type.as_str(), "claude" | "claude-code");
-        let revive = (host_id != HostId::local() || (probe_background && !was_live)).then(|| {
+        let revive = (host_id != HostId::local() || (probe_background && !was_live)
+            || ts.session_type == "antigravity").then(|| {
             let mut entry = ts.to_manifest_entry();
             entry.last_exit = None;
             let worktree = ws

@@ -22,6 +22,7 @@ from mcp_server import control_client
 from mcp_server.session_kind import is_shell, shell_refusal
 from mcp_server.transcripts import claude_code as transcripts_claude
 from mcp_server.transcripts import codex as transcripts_codex
+from mcp_server.transcripts import antigravity as transcripts_antigravity
 from mcp_server.transcripts import stream as transcript_stream
 from mcp_server.transcripts.types import Role
 
@@ -34,11 +35,11 @@ def monitor_admission(session_uids: list[str]) -> None:
     for uid in dict.fromkeys(session_uids):
         try:
             resolved = control_client.call("resolve_authorized_session", {"session_uid": uid})
-        except control_client.ControlError:
+        except (control_client.ControlError, control_client.TransportError):
             # Preserve existing per-target authorization/eviction results.
             continue
         engine = resolved.get("engine", "claude-code")
-        if engine not in {"claude", "claude-code", "codex", "bash"}:
+        if engine not in {"claude", "claude-code", "codex", "bash", "antigravity"}:
             raise UnsupportedMonitorEngine(f"{engine} session monitors/waits are not supported in slice 1")
 
 
@@ -47,6 +48,10 @@ def engine_state(resolved: dict) -> dict | None:
     if is_shell(resolved):
         return None
     value = resolved.get("agent_state")
+    if resolved.get("engine") == "antigravity" and (
+            not isinstance(value, dict) or value.get("source") in ("pty", "transcript")):
+        # PTY quiet and transcript growth do not establish an agy turn end.
+        return {"state": "unknown"}
     if not isinstance(value, dict) or value.get("source") in ("pty", "transcript"):
         return None
     return value
@@ -403,6 +408,8 @@ def _edge_passed(baseline: dict, engine: str, tpath: str | None,
 
 
 def _parser_for(engine: str):
+    if engine == "antigravity":
+        return transcripts_antigravity
     if engine == "codex":
         return transcripts_codex
     if engine in {"claude", "claude-code"}:
@@ -818,9 +825,9 @@ async def _monitor_sessions(
                 # ended — a strictly weaker claim than the agent's own
                 # done report, so `reported` wins over it.
                 status_word = (
-                    _session_status(state, idle, True, resolved.get("agent_state"))
+                    _session_status(state, idle, True, engine_state(resolved) or resolved.get("agent_state"))
                     if reported
-                    else status_override or _session_status(state, idle, False, resolved.get("agent_state"))
+                    else status_override or _session_status(state, idle, False, engine_state(resolved) or resolved.get("agent_state"))
                 )
                 if shell:
                     status_word = "exited" if state == "exited" else "quiet"

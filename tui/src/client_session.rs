@@ -2201,7 +2201,12 @@ pub fn rpc_session_revive(
             "org": entry.org,
         }),
     };
-    rpc_round_trip(daemon_socket, &req).map(|_| ())
+    if wire_session_type == "antigravity" {
+        // The daemon verifies the resumed root before acknowledging it.
+        rpc_round_trip_with_read_timeout(daemon_socket, &req, Duration::from_secs(90)).map(|_| ())
+    } else {
+        rpc_round_trip(daemon_socket, &req).map(|_| ())
+    }
 }
 
 /// `task.update_tree` RPC. Sub-2a Finding #1: pushes the TUI's

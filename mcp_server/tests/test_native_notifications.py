@@ -428,6 +428,27 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_antigravity_receipt_requires_native_high_priority_system_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "transcript_full.jsonl"
+            row = {
+                "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T16:26:42Z "
+                           "sender=system priority=MESSAGE_PRIORITY_HIGH content=[fixture] wake\n"
+                           "</SYSTEM_MESSAGE>",
+            }
+            def observed(item):
+                path.write_text(json.dumps(item) + "\n")
+                return transcript_observed(str(path), "antigravity", "[fixture]")
+            self.assertTrue(observed(row))
+            for change in (
+                {"source": "MODEL"}, {"type": "USER_INPUT"}, {"status": "PENDING"},
+                {"content": row["content"].replace("MESSAGE_PRIORITY_HIGH", "MESSAGE_PRIORITY_LOW")},
+                {"content": row["content"].replace("[fixture] wake", "other")},
+            ):
+                with self.subTest(change=change):
+                    self.assertFalse(observed({**row, **change}))
+
     def test_only_real_inbound_records_confirm_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "rollout.jsonl"

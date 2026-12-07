@@ -762,6 +762,17 @@ pub fn dispatch_request_with_peer_pid(
         // MCP-spawned-skinny, etc.).
         "session.resize" => DispatchOutcome::Done(dispatch_session_resize(state, req)),
         "kill_session" => DispatchOutcome::Done(dispatch_kill_session(state, req)),
+        "session.antigravity_restart_preflight" => {
+            if let Err(response) = require_operator(req, "restart preflight is operator-only") {
+                DispatchOutcome::Done(response)
+            } else {
+                let response = match methods::antigravity_restart_preflight(state, &req.params) {
+                    Ok(value) => Response::ok(req.id.clone(), value),
+                    Err((code, message)) => Response::err(req.id.clone(), code, message),
+                };
+                DispatchOutcome::Done(response)
+            }
+        }
         "read_session_output" => {
             DispatchOutcome::Done(dispatch_read_session_output(state, req))
         }

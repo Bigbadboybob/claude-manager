@@ -235,7 +235,8 @@ class EngineWaitTests(unittest.IsolatedAsyncioTestCase):
             observed("idle", seq=3), reported_done=True, reported_done_at=123.0
         )
         baselines = {"ts-test": {"kind": "agent", "value": 2}}
-        with patch.object(control_client, "call", side_effect=[initial, ending]):
+        # Admission resolves once before the watch's own polling begins.
+        with patch.object(control_client, "call", side_effect=[initial, initial, ending]):
             result = await monitor._monitor_sessions(
                 ["ts-test"],
                 until="final",
@@ -404,7 +405,7 @@ class EngineWaitTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 control_client,
                 "call",
-                side_effect=[observed("working", seq=4), observed("idle", seq=4)],
+                side_effect=[observed("working", seq=4), observed("working", seq=4), observed("idle", seq=4)],
             ),
             patch.object(
                 monitor,

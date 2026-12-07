@@ -26,12 +26,15 @@ fn uuid() -> String {
         .trim()
         .to_string()
 }
-fn claim(home: &Path) -> (String, File) {
-    let id = uuid();
+fn claim(home: &Path, requested: Option<&str>) -> (String, File) {
     let data = home.join(".gemini/antigravity-cli");
+    let id = requested.filter(|id| data.join("conversations").join(format!("{id}.db")).is_file())
+        .map(str::to_owned).unwrap_or_else(uuid);
+    fs::create_dir_all(data.join("conversations")).unwrap();
+    fs::OpenOptions::new().create(true).append(true).open(data.join("conversations").join(format!("{id}.db"))).unwrap();
     let logs = data.join("brain").join(&id).join(".system_generated/logs");
     fs::create_dir_all(&logs).unwrap();
-    File::create(logs.join("transcript_full.jsonl")).unwrap();
+    fs::OpenOptions::new().create(true).append(true).open(logs.join("transcript_full.jsonl")).unwrap();
     fs::create_dir_all(data.join("presence")).unwrap();
     let handle = File::create(data.join("presence").join(format!("{id}.lock"))).unwrap();
     (id, handle)
@@ -167,10 +170,23 @@ fn main() {
         format!("Language server listening on random port at {port} for HTTP\n"),
     )
     .unwrap();
-    let (mut current, mut held) = claim(&home);
+    let requested = flag(&args, "--conversation");
+    let (mut current, mut held) = claim(&home, requested.as_deref());
     let mut children: Vec<(String, File)> = Vec::new();
     fs::write(dir.join("current-id"), &current).unwrap();
+    let _ = Command::new("stty").args(["-icanon", "-echo", "min", "1", "time", "0"]).status();
     println!("\x1b[?2004h\x1b[>5uAGY owned fixture");
+    let input_log = dir.join("input-bytes");
+    thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        let mut bytes = [0u8; 4096];
+        while let Ok(n) = input.read(&mut bytes) {
+            if n == 0 { break; }
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&input_log) {
+                let _ = file.write_all(&bytes[..n]);
+            }
+        }
+    });
     if let Some(request) = flag(&args, "--emit-request") {
         hook(
             &peer_exe,
@@ -186,14 +202,14 @@ fn main() {
             match fields[0] {
                 "paint" => println!("\x1b[?2004h\x1b[>5u{}", "AGY composer paint\r\n".repeat(40)),
                 "rotate" => {
-                    let next = claim(&home);
+                    let next = claim(&home, None);
                     current = next.0;
                     held = next.1;
                     children.clear();
                     fs::write(dir.join("current-id"), &current).unwrap();
                 }
                 "child" => {
-                    let next = claim(&home);
+                    let next = claim(&home, None);
                     fs::write(dir.join("child-id"), &next.0).unwrap();
                     children.push(next);
                 }
