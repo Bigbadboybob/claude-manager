@@ -81,7 +81,9 @@ class ContinuityDb(unittest.IsolatedAsyncioTestCase):
     async def checklist(self, who, member='subject'):
         response = await self.http.post(f'/org/members/{member}/handover', json={'actor': who})
         self.assertEqual(response.status_code, 200, response.text)
-        return response.json()['handovers']
+        handovers = response.json()['handovers']
+        self.assertTrue(handovers, 'expected a durable responsibility checklist')
+        return handovers
 
     async def decide(self, who, entry, decision='accept', member='subject', key=None):
         response = await self.http.post(f'/org/members/{member}/handover', json={'actor': who,
