@@ -91,6 +91,27 @@ class ReassignDb(unittest.IsolatedAsyncioTestCase):
         optout = await self.promote(pid(self.lane), pid(self.rev), handle='other', with_subtree=False)
         self.assertEqual(optout['sessions'], [])
 
+    async def test_antigravity_promote_and_subtree_opt_out(self):
+        await self.members()
+        root, child, other, other_child = (uid_at(.1, n) for n in (60, 61, 62, 63))
+        await self.report([
+            {'uid': uid, 'engine': 'antigravity', 'managed_by': parent,
+             'member_id': self.ids['org'], 'acting_as': 'assistant'}
+            for uid, parent in ((root, self.lane), (child, root),
+                                (other, self.lane), (other_child, other))
+        ])
+        promoted = await self.promote(OWNER['pid'], pid(root), handle='agy-lead',
+                                      with_subtree=True, expected_sessions=[child])
+        self.assertEqual([r['session_uid'] for r in promoted['sessions']], [child])
+        optout = await self.promote(OWNER['pid'], pid(other), handle='agy-other',
+                                    with_subtree=False, expected_sessions=[other_child])
+        self.assertEqual(optout['sessions'], [])
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch('SELECT session_uid, member_id FROM org_session_facts WHERE session_uid = ANY($1::text[])',
+                                    [child, other_child])
+        self.assertEqual({r['session_uid']: r['member_id'] for r in rows},
+                         {child: promoted['member']['id'], other_child: self.ids['org']})
+
     async def test_stale_daemon_snapshot_refuses_without_changes(self):
         await self.members()
         before = await self.snapshot()

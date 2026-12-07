@@ -1769,7 +1769,7 @@ def org(
     Reporting lines follow the task tree: a task reports to its parent task,
     and a task with no parent is standalone. Each task's lead is its pinned
     `metadata.lead_session_uid` if that session is live, else its
-    earliest-spawned live claude/codex session. Owner can lead too: a pin of
+    earliest-spawned live agent session. Owner can lead too: a pin of
     "owner" names Owner, and a division's root task with no live lead has
     Owner as stand-in. An Owner lead reads `{"owner": true, "stand_in": ...}`.
     Views return names and ids only; reporting is not approval authority.
@@ -1803,7 +1803,7 @@ def org(
         Owner/operator or global-permissions operation; the daemon joins the
         lead's live schedules and bound queue depths into org reads.
       - `action="set_lead", session_uid=None`: pin the lead of your task to
-        `session_uid` (default: you). It must be a live claude/codex session
+        `session_uid` (default: you). It must be a live agent session
         bound to your task.
       - `action="set_lead", session_uid="owner", task_id=...`: make Owner the
         lead of `task_id`. Only an orchestrator may (global permissions, or
@@ -3028,8 +3028,8 @@ async def start_session(
         if item < 1 or task_id is not None or isolated or allow_shared_workspace or type == "bash":
             return {"error": "invalid_params", "message": "item requires a positive item number and cannot be combined with task_id, isolated, allow_shared_workspace or bash"}
         label = label or f"item-{item}"
-    if type == "antigravity" and (schema is not None or hire or poc_of):
-        return {"error": "invalid_params", "message": "antigravity schema and org setup are not supported"}
+    if type == "antigravity" and schema is not None:
+        return {"error": "invalid_params", "message": "antigravity schema is not supported"}
     if type == "bash" and schema is not None:
         return shell_refusal("start_session(schema=...)")
     if not label.strip():

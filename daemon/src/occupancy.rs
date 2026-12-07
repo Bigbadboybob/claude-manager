@@ -706,7 +706,7 @@ pub(crate) fn observed_org(state:&Arc<Mutex<DaemonState>>,uid:&str,engine:&str,w
     if !crate::capabilities::advertised().iter().any(|c| c == crate::capabilities::OCCUPANCY_V1) {
         return Ok(org);
     }
-    if !matches!(engine,"claude"|"claude-code"|"codex") {return Ok(org)};
+    if !crate::org::is_agent_engine(engine) {return Ok(org)};
     let member=org.as_ref().and_then(|o|o.get("member_id")).cloned();
     let role=org.as_ref().and_then(|o|o.get("acting_as")).cloned();
     if member.is_none() && crate::assistants::main_member(uid).is_none() {return Ok(org)};

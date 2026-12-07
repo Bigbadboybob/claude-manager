@@ -11,6 +11,7 @@ import logging
 from datetime import timedelta
 
 from dispatch import session_roster_cursor as cursors
+from dispatch.agent_engines import AGENT_ENGINES_SQL
 from dispatch.items_rules import ItemsError
 from dispatch.session_roster_projection import project_activity
 
@@ -279,14 +280,14 @@ async def read(pool, caller, filters, secret):
                 # Compute the old-only set inside the same read snapshot and
                 # log identities server-side; it is never returned to the caller.
                 old_sql = _SCOPED.replace("id = $2", "id = $13", 1)
-                old_rows = old_sql + "SELECT pid FROM scoped " + where + " AND engine IN ('claude-code','claude','codex')"
-                new_rows = scope_sql + "SELECT pid FROM scoped " + where + " AND engine IN ('claude-code','claude','codex')"
+                old_rows = old_sql + "SELECT pid FROM scoped " + where + f" AND engine IN ({AGENT_ENGINES_SQL})"
+                new_rows = scope_sql + "SELECT pid FROM scoped " + where + f" AND engine IN ({AGENT_ENGINES_SQL})"
                 diff = "SELECT pid FROM (" + old_rows + ") old_scope EXCEPT SELECT pid FROM (" + new_rows + ") new_scope"
                 async for row in conn.cursor(diff, *args, identity["member_id"], prefetch=100):
                     _LOG.warning("session scope refused old-rule grant caller=%r target=%r method=session_roster",
                                  caller["pid"], row["pid"])
             unknown = await conn.fetchval(scope_sql + "SELECT count(*) FROM scoped " + where +
-                " AND (engine IS NULL OR engine NOT IN ('claude-code','claude','codex','bash','shell'))", *args)
+                f" AND (engine IS NULL OR engine NOT IN ({AGENT_ENGINES_SQL}, 'bash', 'shell'))", *args)
             hosts = await conn.fetch(scope_sql + """
                 , visible_hosts AS (
                     SELECT daemon_id, max(reported_at) AS session_as_of
@@ -304,8 +305,8 @@ async def read(pool, caller, filters, secret):
                  ORDER BY h.daemon_id LIMIT 101""", *args,
                 bool((caller["owner"] or caller["global"]) and
                      not any(filters.get(k) for k in ("host", "member", "manager", "state", "task"))))
-            page = await conn.fetch(scope_sql + "SELECT * FROM scoped " + where + """
-                  AND engine IN ('claude-code','claude','codex')
+            page = await conn.fetch(scope_sql + "SELECT * FROM scoped " + where + f"""
+                  AND engine IN ({AGENT_ENGINES_SQL})
                   AND ($13::text IS NULL OR (daemon_id,session_uid,pid) > ($13,$14,$15))
                 ORDER BY daemon_id,session_uid,pid LIMIT $16""", *args,
                 *(after or [None, None, None]), limit + 1)

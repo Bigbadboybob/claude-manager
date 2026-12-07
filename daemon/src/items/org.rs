@@ -780,7 +780,7 @@ pub(crate) fn expected_subtree(state: &DaemonState, root: &str, include_root: bo
     let mut result = Vec::new();
     for (uid, sess) in &state.sessions {
         if uid == root && !include_root { continue; }
-        if !matches!(sess.session_type.as_str(), "claude-code" | "codex" | "claude")
+        if !crate::org::is_agent_engine(&sess.session_type)
             || sess.continuous_task_id.is_some()
             || crate::agent_state::current(sess).state.as_str() == "exited" { continue; }
         if crate::assistants::of_session(sess).is_some_and(|membership|
@@ -858,7 +858,7 @@ fn promote(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, mut p: Map<String, Value>
         let Some(sess) = s.sessions.get(&uid) else {
             return Err((ErrorCode::NotFound, format!("not_found: no live session '{uid}' on this daemon")));
         };
-        if !matches!(sess.session_type.as_str(), "claude-code" | "codex") {
+        if !crate::org::is_agent_engine(&sess.session_type) {
             return Err((ErrorCode::Conflict, format!(
                 "not_an_agent: '{uid}' is a {} session; only agent sessions become members", sess.session_type)));
         }

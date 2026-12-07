@@ -171,7 +171,7 @@ pub fn wants_owner_placement(org: Option<&OrgObject>) -> bool {
 /// untouched. Returns whether the marker was added.
 pub fn mark_owner_placement(state: &mut DaemonState, uid: &str) -> bool {
     let Some(session) = state.sessions.get_mut(uid) else { return false };
-    if !matches!(session.session_type.as_str(), "claude-code" | "codex")
+    if !crate::org::is_agent_engine(&session.session_type)
         || session.managed_by_uid.is_some()
         || session.continuous_task_id.is_some()
         || session.workflow_run_id.is_some()
@@ -239,7 +239,7 @@ pub fn member_for_spawn(state: &DaemonState, spawner_uid: &str) -> Option<(Strin
 /// The spawn-time stamp: a child of a member's session works for that
 /// member. Leaves an org object that already names a member (a respawn at
 /// the same uid, or a fork stamped from its source), the main of a member, a
-/// shell and a session with no spawner untouched. Returns the role stamped.
+/// non-agent and a session with no spawner untouched. Returns the role stamped.
 pub fn stamp_spawn(
     state: &DaemonState,
     uid: &str,
@@ -247,7 +247,7 @@ pub fn stamp_spawn(
     session_type: &str,
     org: &mut Option<OrgObject>,
 ) -> Option<&'static str> {
-    if has_member_key(org.as_ref()) || main_member(uid).is_some() || is_shell(session_type) {
+    if has_member_key(org.as_ref()) || main_member(uid).is_some() || !crate::org::is_agent_engine(session_type) {
         return None;
     }
     let spawner = spawner_uid.filter(|s| *s != uid)?;
@@ -259,7 +259,7 @@ pub fn stamp_spawn(
 /// A fork's stamp (design: the fork works for the SOURCE's member, not the
 /// caller's): `Some(org)` with the stamp when the source works for a member.
 pub fn fork_org(state: &DaemonState, source_uid: &str, session_type: &str) -> Option<OrgObject> {
-    if is_shell(session_type) {
+    if !crate::org::is_agent_engine(session_type) {
         return None;
     }
     let (member_id, role) = member_for_spawn(state, source_uid)?;
@@ -508,7 +508,7 @@ pub fn cap_hint(state: &DaemonState, caller_uid: &str) -> Option<String> {
 }
 
 /// Backfill (doc/org-model.md §4.2, S4 pulled forward for O5): stamp every
-/// live, spawned, non-shell session that has no member yet and is not a
+/// live, spawned agent session that has no member yet and is not a
 /// member's main.
 ///
 /// 1. By spawner: walk `managed_by_uid` up to the first session with a
@@ -516,7 +516,7 @@ pub fn cap_hint(state: &DaemonState, caller_uid: &str) -> Option<String> {
 ///    [`child_role`] at that link and is inherited below it.
 /// An unresolved new session is queued for Owner placement. Legacy sessions
 /// wait for the separate migration pass to finish their old placement first.
-/// Shells are excluded. Stamps are only added, never changed here.
+/// Non-agents are excluded. Stamps are only added, never changed here.
 pub fn backfill(state: &mut DaemonState) -> Vec<String> {
     if !crate::items::org::cache_loaded() {
         return Vec::new();
@@ -529,7 +529,7 @@ pub fn backfill(state: &mut DaemonState) -> Vec<String> {
         let s = &state.sessions[uid];
         if has_member_key(s.org.as_ref())
             || main_member(uid).is_some()
-            || is_shell(&s.session_type)
+            || !crate::org::is_agent_engine(&s.session_type)
             || wants_owner_placement(s.org.as_ref())
         {
             continue;

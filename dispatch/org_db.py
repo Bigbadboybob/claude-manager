@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 import asyncpg
 
 from dispatch.items_rules import ItemsError
+from dispatch.agent_engines import AGENT_ENGINES, is_agent_engine
 
 ORG = "main"
 OWNER_ID = "mem_owner"
@@ -51,7 +52,6 @@ TEAM_KINDS = {"team", "initiative", "division"}
 TEAM_STATUSES = {"active", "standby", "archived"}
 CLOSED_INITIATIVE = ("archived", "cancelled", "completed")
 OPEN_ITEM = ("open", "active", "waiting", "blocked")
-AGENT_ENGINES = {"claude", "claude-code", "codex"}
 # Authored profile limits (doc/org-model.md §8.2).
 TITLE_MAX = 60
 MANDATE_MAX = 400
@@ -1654,7 +1654,7 @@ async def _reassign_tree(conn, actor, pid, destination, reason, request_id, *, i
     if include_root:
         if root["is_main"]:
             raise _err(409, "already_member", f"{pid} is a member main")
-        if root["engine"] not in (None, "claude-code", "claude", "codex"):
+        if root["engine"] is not None and not is_agent_engine(root["engine"]):
             raise _err(409, "not_an_agent", f"{pid} is not an agent")
         if root["continuous_task_id"] or root["member_kind"] == "continuous":
             raise _err(409, "continuous", f"{pid} is a continuous session")
@@ -1662,7 +1662,7 @@ async def _reassign_tree(conn, actor, pid, destination, reason, request_id, *, i
             raise _err(409, "not_an_assistant", f"{pid} is not an assistant")
     selected = [r for r in rows if (include_root or r["pid"] != pid)
                 and not r["is_main"] and r["exited_at"] is None and r["state"] != "exited"
-                and r["engine"] in (None, "claude-code", "claude", "codex")
+                and (r["engine"] is None or is_agent_engine(r["engine"]))
                 and not r["continuous_task_id"] and r["acting_as"] in ("assistant", "worker")
                 and r["member_id"] and r["member_kind"] != "continuous"]
     if expected_sessions is not None and set(expected_sessions) != {r["session_uid"] for r in selected}:
@@ -1741,7 +1741,7 @@ async def promote(pool, actor: dict, *, pid: str, handle: str, title: str | None
                 WHERE s.pid = $1 AND s.exited_at IS NULL AND s.state <> 'exited'""", pid)
         if facts is None:
             raise _err(404, "not_found", f"{pid} is not a live session")
-        if facts["engine"] not in (None, "claude-code", "claude", "codex"):
+        if facts["engine"] is not None and not is_agent_engine(facts["engine"]):
             raise _err(409, "not_an_agent", f"{pid} is a {facts['engine']} session, not an agent")
         holder = await conn.fetchval(
             """SELECT m.handle FROM incarnations i JOIN members m ON m.id = i.member_id

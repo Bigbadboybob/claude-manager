@@ -225,7 +225,7 @@ fn capture(state: &Arc<Mutex<DaemonState>>) -> Captured {
     let agents = s
         .sessions
         .values()
-        .filter(|v| matches!(v.session_type.as_str(), "claude-code" | "codex"))
+        .filter(|v| crate::org::is_agent_engine(&v.session_type))
         .filter_map(|v| {
             let st = crate::agent_state::current(v);
             let state = st.state.as_str();
@@ -467,12 +467,12 @@ impl Sampler {
         let rows: Vec<(Agent, Option<String>, (usize, usize))> = agents
             .into_iter()
             .map(|a| {
-                let (model, subs) = match a.transcript.as_deref() {
-                    Some(t) => (
-                        self.models.model(t),
-                        if a.engine == "codex" { self.codex.count(t, now) } else { claude_subagents(t, now) },
-                    ),
-                    None => (None, (0, 0)),
+                // Only these engines have model and subagent transcript readers.
+                // Count other agents without interpreting their transcript as Claude.
+                let (model, subs) = match (a.engine.as_str(), a.transcript.as_deref()) {
+                    ("codex", Some(t)) => (self.models.model(t), self.codex.count(t, now)),
+                    ("claude" | "claude-code", Some(t)) => (self.models.model(t), claude_subagents(t, now)),
+                    _ => (None, (0, 0)),
                 };
                 (a, model, subs)
             })
@@ -605,6 +605,55 @@ pub fn read_rpc(state: &Arc<Mutex<DaemonState>>, params: &Value) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_usage_includes_antigravity_but_not_shells() {
+        let mut st = DaemonState::default();
+        for engine in ["claude-code", "codex", "antigravity", "bash"] {
+            let mut params = crate::session::SpawnParams::new(engine, "fixture", "/bin/sleep");
+            params.args = vec!["60".into()];
+            params.session_type = engine.into();
+            let session = crate::session::DaemonSession::spawn(params).unwrap();
+            st.sessions.insert(engine.into(), session);
+        }
+        let state = Arc::new(Mutex::new(st));
+        let captured = capture(&state);
+        for session in state.lock().unwrap().sessions.values_mut() { let _ = session.kill(); }
+        let mut engines: Vec<_> = captured.agents.iter().map(|a| a.engine.as_str()).collect();
+        engines.sort();
+        assert_eq!(engines, ["antigravity", "claude-code", "codex"]);
+        assert_eq!(captured.shells.0 + captured.shells.1, 1);
+    }
+
+    #[test]
+    fn antigravity_sample_never_uses_claude_transcript_parsers() {
+        let root = tempfile::tempdir().unwrap();
+        let transcript = root.path().join("agy.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"assistant\",\"message\":{\"model\":\"fake-claude\"}}\n").unwrap();
+        let subagents = root.path().join("agy/subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        std::fs::write(subagents.join("child.jsonl"), "{}\n").unwrap();
+        let mut params = crate::session::SpawnParams::new("agy", "fixture", "/bin/sleep");
+        params.args = vec!["60".into()];
+        params.session_type = "antigravity".into();
+        let mut session = crate::session::DaemonSession::spawn(params).unwrap();
+        session.transcript_path = Some(transcript.to_string_lossy().into_owned());
+        let mut st = DaemonState::default();
+        st.messaging_root = root.path().into();
+        st.sessions.insert("agy".into(), session);
+        let state = Arc::new(Mutex::new(st));
+        let mut sampler = Sampler {
+            models: Models::default(), input: OwnerInput::default(), codex: CodexChildren::default(),
+            last_level_event: None, last_sample: None, last_compact: None, host: None,
+        };
+        sampler.tick(&state);
+        for session in state.lock().unwrap().sessions.values_mut() { let _ = session.kill(); }
+        let samples = read(&dir(root.path()), 0.0, now_unix() + 10.0, Some("sample"), 10);
+        let sample = &samples["records"][0];
+        assert_eq!(sample["agents"]["by_engine"]["antigravity"], 1);
+        assert_eq!(sample["agents"]["by_model"], json!({"unknown": 1}));
+        assert_eq!(sample["subagents"]["total"], 0);
+    }
 
     fn agent(uid: &str, engine: &str, continuous: bool, state: &str) -> Agent {
         Agent { uid: uid.into(), engine: engine.into(), continuous, state: state.into(), transcript: None }
