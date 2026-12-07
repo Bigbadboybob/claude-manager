@@ -109,7 +109,11 @@ async def remove(pool, ref: str, actor: dict, *, pid: str, editor: bool = False,
 
     async with pool.acquire() as conn:
         async with conn.transaction():
-            board = await items_db._board_by_ref(conn, ref)
+            from dispatch import member_consumers
+            if member_consumers.enabled():
+                await conn.execute(items_db.TASK_WRITE_LOCK_SQL)
+            pid, _binding = await member_consumers.join_identity(conn, pid)
+            board = await items_db._board_by_ref(conn, ref, lock=member_consumers.enabled())
             row = await conn.fetchrow(
                 "SELECT added_by FROM board_members WHERE board_id = $1 AND pid = $2 FOR UPDATE",
                 uuid.UUID(board["id"]), pid)

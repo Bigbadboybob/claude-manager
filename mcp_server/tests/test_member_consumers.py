@@ -694,6 +694,13 @@ class ConsumersDb(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             rows = await conn.fetch('SELECT pid,main_member_id FROM board_members WHERE board_id=$1', late_board)
             self.assertEqual([(r['pid'], r['main_member_id']) for r in rows], [(claimed['pid'], 'mem_subject')])
+        removed = await self.http.post('/boards/late/members/remove', json={'actor': OWNER, 'pid': claimed['pid']})
+        self.assertEqual(removed.status_code, 200, removed.text)
+        self.assertTrue(removed.json()['removed'])
+        await self.session('third', 'd1')
+        await self.claim('third', 'd1', generation=2)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT count(*) FROM board_members WHERE board_id=$1', late_board), 0)
 
     async def test_enable_preserves_both_members_when_a_former_main_pid_was_reused(self):
         from dispatch import board_members
