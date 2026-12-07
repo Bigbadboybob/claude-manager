@@ -10,7 +10,15 @@ from unittest import mock
 os.environ.setdefault('CM_DB_DSN', 'postgres://stub')
 os.environ.setdefault('CM_API_TOKEN', 'stub')
 
-from dispatch import db, gate_db, items_db, member_consumers, occupancy, org_db, task_object_scope
+from dispatch import (
+    db,
+    gate_db,
+    items_db,
+    member_consumers,
+    occupancy,
+    org_db,
+    task_object_scope,
+)
 
 DSN = os.environ.get('CM_ITEMS_TEST_DSN')
 OWNER = {'pid': 'owner', 'name': 'Owner'}
