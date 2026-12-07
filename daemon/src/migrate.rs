@@ -130,7 +130,7 @@ pub fn perform_migrate_split(
         reexec::WRITER_FREEZE_TIMEOUT,
     ) {
         Ok(f) => { crate::writer_gate::clear_timeout(); Some(f) },
-        Err(timeout) if force => match crate::writer_gate::persist_force_report(state) {
+        Err(timeout) if force => match crate::writer_gate::persist_force_report(state, None) {
             Ok(_) => { eprintln!("cm-daemon: forcing migration past active PTY writers ({timeout}); unreceipted bytes may be lost"); None }
             Err(error) => { drop(writer_pause); guard.abort(); return anyhow::anyhow!("cannot persist force writer report: {error}"); }
         },

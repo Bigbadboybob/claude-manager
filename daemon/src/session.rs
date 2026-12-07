@@ -3482,6 +3482,16 @@ impl InputHandle {
             if let Some(uid) = &self.session_uid { crate::continuous::retirement::ensure_open(uid)?; }
         }
         let mut writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        // Lease-only fault injection: keep an attach writer inside the real
+        // writer mutex so a concurrent send_key remains in dispatch.
+        #[cfg(feature = "restart-test-hooks")]
+        if let Some(dir) = std::env::var_os("CM_TEST_ATTACH_GATE") {
+            let dir = std::path::Path::new(&dir);
+            let _ = std::fs::write(dir.join("attach-held"), b"held");
+            while !dir.join("attach-release").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         // Stamp while holding the same writer lock as explicit prompt delivery.
         // Even a partial/failed human write means the composer may contain text.
         if !passive_viewer_input(bytes) { stamp_now(&self.last_operator_input_at); }

@@ -39,9 +39,9 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
    const live=await ok('daemon.health');assert.ok(live.restart_writer.state.active.some(w=>w.uid==='ts-fade-1'&&w.kind==='pty_job'&&w.delivery_id===null),JSON.stringify(live.restart_writer));
    const first=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY});assert.equal(first.accepted,true);
    const timeout=await until(async()=>{const h=await ok('daemon.health');return !h.restarting&&h.restart_writer.state.last_timeout.some(w=>w.uid==='ts-fade-1'&&w.kind==='pty_job')&&h;},'unreceipted writer freeze refused',35);
-   const forced=await ok('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY,force:true});assert.equal(forced.accepted,true);
+   const forced=await until(async()=>{const r=await rpc('daemon.restart',{binary_path:process.env.CM_AGY_CM_BINARY,force:true});if(r.ok)return r.result;if(!JSON.stringify(r).includes('restart_in_progress'))throw Error(JSON.stringify(r));return false;},'force admission after abort',20);assert.equal(forced.accepted,true);assert.equal(forced.writers_at_acceptance_informational,true);
    const next=await until(async()=>{const r=await rpc('daemon.health');return r.ok&&r.result.holder_epoch===before.holder_epoch+1&&r.result;},'forced new brain',60);
-   const report=next.restart_writer.last_forced;assert.ok(report.writers.some(w=>w.uid==='ts-fade-1'&&w.kind==='pty_job'&&w.delivery_id===null&&w.path),JSON.stringify(report));
+   const report=next.restart_writer.last_forced;assert.equal(report.holder_epoch,next.holder_epoch);assert.equal(report.attempt_id,forced.attempt_id);assert.equal(report.outcome,'uncertain');assert.ok(report.writers.some(w=>w.uid==='ts-fade-1'&&w.kind==='pty_job'&&w.delivery_id===null&&w.path),JSON.stringify(report));
    assert.ok(forced.writers_at_acceptance.some(w=>w.uid==='ts-fade-1'&&w.kind==='pty_job'));
    fs.writeFileSync(path.join(ev,'unreceipted-force.json'),JSON.stringify({input,first,timeout,forced,next,holder:holder.pid,fake_pid:pid},null,2));
    console.log('PASS unreceipted late PTY job blocks normal freeze; force reports and crosses it');return;
@@ -96,6 +96,10 @@ async function ok(m,p){const r=await rpc(m,p);assert.equal(r.ok,true,JSON.string
  fs.writeFileSync(path.join(ev,'plain-receipt.json'),JSON.stringify(initial,null,2));
  if(forceTest||forceInside){
    if(forceInside) {
+     assert.equal(h.restart_writer.last_forced?.holder_epoch,h.holder_epoch);
+     assert.equal(h.restart_writer.last_forced?.attempt_id,forceRestart.attempt_id);
+     assert.equal(h.restart_writer.last_forced?.outcome,'uncertain');
+     assert.equal(forceRestart.writers_at_acceptance_informational,true);
      assert.ok(h.restart_writer.last_forced?.writers.some(w=>w.uid==='ts-fade-1' && w.delivery_id===accepted.delivery_id && w.path && w.kind && Number.isFinite(w.age_ms)),JSON.stringify(h.restart_writer));
      assert.ok(forceRestart.writers_at_acceptance.some(w=>w.uid==='ts-fade-1' && w.delivery_id===accepted.delivery_id),JSON.stringify(forceRestart));
    }

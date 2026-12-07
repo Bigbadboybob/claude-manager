@@ -488,8 +488,17 @@ pub fn dispatch_request_with_peer_pid(
     // refused, never left half-spawned across a handoff.
     let _restart_mutation_guard = if method_counts_as_restart_mutation(&req.method) {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
-        Some(crate::restart_coordinator::RestartCoordinator::enter_mutation(
+        Some(crate::restart_coordinator::RestartCoordinator::enter_mutation_named(
             &st.restart_coordinator,
+            &req.method,
+            req.params.get("session_uid").or_else(|| req.params.get("session_uids"))
+                .or_else(|| req.params.get("uid"))
+                .map(|v| match v {
+                    serde_json::Value::String(uid) => vec![uid.clone()],
+                    serde_json::Value::Array(uids) => uids.iter().take(50)
+                        .filter_map(|uid| uid.as_str().map(str::to_owned)).collect(),
+                    _ => Vec::new(),
+                }).unwrap_or_default(),
         ))
     } else {
         None

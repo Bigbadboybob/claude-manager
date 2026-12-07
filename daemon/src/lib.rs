@@ -748,6 +748,10 @@ pub fn run() -> anyhow::Result<()> {
     // fields (sessions, etc.) as App-state migrates; 10a-types
     // already wires the read-only manifest snapshot below.
     let mut initial_state = state::DaemonState::new();
+    if let Err(e) = writer_gate::finalize_force_report(
+        &initial_state.messaging_root, holder_mode::global().map(|client| client.epoch)) {
+        eprintln!("cm-daemon: cannot finalize force restart report: {e}");
+    }
     // 12f: stash the loaded config so `start_session`'s
     // env-injection step can read it (mcp_server_path /
     // api_url / api_token).

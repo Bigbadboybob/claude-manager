@@ -36,8 +36,20 @@ receipt as uncertain. This does not establish whether an engine processed the
 input, and does not repair a partial composer. Shell input remains synchronous.
 After an input-drain timeout, `daemon.health.restart_input` lists the blocked
 session UIDs. An authenticated operator can use `cm-redeploy --force` (or
-`force: true` on the restart RPC) to skip the input drain. If a PTY writer
-still cannot quiesce, force may cross it only when every active writer is
-bound to a previously persisted delivery receipt. An untracked writer still
-blocks the restart. The reader safety gate remains in effect. Unfinished
-accepted deliveries can become uncertain; no body is automatically replayed.
+`force: true` on the restart RPC) to skip the input drain. If the mutation barrier or a PTY writer still cannot quiesce after its
+bounded wait, an explicit forced restart may cross it. The report records each
+crossed dispatch's UID, method, kind and age, and each writer's UID, path,
+kind, delivery ID when present and age. Receipted input remains uncertain;
+unreceipted input may be lost. The reader safety gate remains in effect.
+
+The split restart response includes an `attempt_id` for a forced attempt.
+`writers_at_acceptance` is informational and is not the crossed set. The
+persisted `daemon.health.restart_writer.last_forced` carries that attempt ID,
+the expected new holder epoch, and two separate facts: `crossed` records
+whether the old brain forced past work, while `outcome` is `pending`,
+`aborted`, `committed` or `uncertain`. At startup, the new brain marks
+`committed` only when its epoch and executable SHA match the expected target
+and target and old SHA differ; a same-image restart or mismatch is uncertain.
+This report does not replace normal post-restart health and soak checks.
+Unfinished accepted deliveries can become uncertain; CM never automatically
+replays their bodies.

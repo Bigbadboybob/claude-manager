@@ -1267,6 +1267,25 @@ enum DeployAction {
     SplitRollback(OwnedFd),
 }
 
+struct ForceAttempt {
+    id: String,
+    epoch: u64,
+    old_sha: Option<String>,
+    target_sha: Option<String>,
+}
+fn force_attempt(client: &HolderClient, force: bool, pin: Option<&OwnedFd>) -> Result<Option<ForceAttempt>, (crate::control::protocol::ErrorCode, String)> {
+    if !force { return Ok(None); }
+    use crate::control::protocol::ErrorCode;
+    let epoch = client.epoch.checked_add(1).ok_or((ErrorCode::Conflict, "holder epoch overflow".into()))?;
+    let old_sha = crate::writer_gate::executable_sha256(std::path::Path::new("/proc/self/exe"))
+        .map_err(|e| (ErrorCode::Internal, format!("hash current brain: {e}")))?;
+    let target_sha = pin.map(|pin| crate::writer_gate::executable_sha256(
+        std::path::Path::new(&format!("/proc/self/fd/{}", pin.as_raw_fd()))))
+        .transpose().map_err(|e| (ErrorCode::Internal, format!("hash pinned target: {e}")))?;
+    Ok(Some(ForceAttempt { id: uuid::Uuid::new_v4().to_string(), epoch,
+        old_sha: Some(old_sha), target_sha }))
+}
+
 /// The split-mode `daemon.restart`: pin + preflight the new brain
 /// binary, reply `accepted` (the caller's contract, O8: refused vs
 /// in-progress; completion is verify-based), then — on a detached
@@ -1298,15 +1317,19 @@ pub fn restart_brain_flow(
          then arming restart_brain (this brain exits; the holder execs the pin)",
         target.path.display()
     );
-    spawn_deploy_thread(state_arc, client, DeployAction::NewPin(pin), force);
+    let attempt = force_attempt(client, force, Some(&pin))?;
+    let attempt_id = attempt.as_ref().map(|a| a.id.clone());
+    spawn_deploy_thread(state_arc, client, DeployAction::NewPin(pin), force, attempt)?;
     Ok(serde_json::json!({
         "accepted": true,
         "mode": "split",
         "force": force,
+        "attempt_id": attempt_id,
         "writers_at_acceptance": crate::writer_gate::active_writers(),
+        "writers_at_acceptance_informational": true,
         "message": "brain deploy accepted: quiescing, persisting, then the \
                     holder execs the pinned binary. Verify via daemon.health \
-                    (holder_epoch increments; final forced writers are in restart_writer.last_forced).",
+                    (writers_at_acceptance is informational; compare restart_writer.last_forced.holder_epoch to the new holder_epoch for forced writers).",
     }))
 }
 
@@ -1337,14 +1360,17 @@ pub fn rollback_brain_flow(
         "cm-daemon: daemon.rollback_brain — quiescing then arming rollback \
          (this brain exits; the holder execs the previous pin)"
     );
-    spawn_deploy_thread(state_arc, client, DeployAction::UsePrevious, force);
+    let attempt = force_attempt(client, force, None)?;
+    let attempt_id = attempt.as_ref().map(|a| a.id.clone());
+    spawn_deploy_thread(state_arc, client, DeployAction::UsePrevious, force, attempt)?;
     Ok(serde_json::json!({
         "accepted": true,
         "mode": "split",
         "force": force,
+        "attempt_id": attempt_id,
         "writers_at_acceptance": crate::writer_gate::active_writers(),
-        "message": "rollback accepted: the holder will exec the previous \
-                    pinned brain. Verify via daemon.health.",
+        "writers_at_acceptance_informational": true,
+        "message": "rollback accepted: writers_at_acceptance is informational; verify the new holder epoch and restart_writer.last_forced via daemon.health.",
     }))
 }
 
@@ -1428,16 +1454,43 @@ pub(crate) fn brain_deploy_preflight(pin: &OwnedFd) -> Result<(), String> {
 /// checked persistence → ARM → exit(0). Any failure disarms
 /// (`cancel_pending`), un-drains, and logs loudly — the caller was
 /// told "accepted", so the failure must be findable.
+// Reserve admission before replying: two concurrent forced requests must not
+// both claim acceptance while sharing the single last_forced report.
+static SPLIT_DEPLOY_ADMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct SplitDeployAdmission;
+impl Drop for SplitDeployAdmission {
+    fn drop(&mut self) { SPLIT_DEPLOY_ADMITTED.store(false, std::sync::atomic::Ordering::Release); }
+}
+
 fn spawn_deploy_thread(
     state_arc: &Arc<Mutex<DaemonState>>,
     client: &'static Arc<HolderClient>,
     action: DeployAction,
     force: bool,
-) {
+    attempt: Option<ForceAttempt>,
+) -> Result<(), (crate::control::protocol::ErrorCode, String)> {
+    use crate::control::protocol::ErrorCode;
+    use std::sync::atomic::Ordering;
+    if SPLIT_DEPLOY_ADMITTED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return Err((ErrorCode::Conflict, "restart_in_progress: a split deploy is already accepted".into()));
+    }
+    let admission = SplitDeployAdmission;
+    let root = {
+        let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        if state.restarting { return Err((ErrorCode::Conflict, "restart_in_progress".into())); }
+        state.messaging_root.clone()
+    };
+    let force_report = match attempt {
+        Some(attempt) => Some(crate::writer_gate::ForceAttemptReport::start(root, &attempt.id, Some(attempt.epoch), attempt.old_sha, attempt.target_sha)
+            .map_err(|e| (ErrorCode::Internal, format!("cannot persist force attempt: {e}")))?),
+        None => None,
+    };
     let state = Arc::clone(state_arc);
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("cm-brain-deploy".into())
         .spawn(move || {
+            let _admission = admission;
+            let mut force_report = force_report;
             // Let the RPC reply flush before the drain flips.
             std::thread::sleep(Duration::from_millis(300));
             let guard = match crate::restart_coordinator::begin(&state) {
@@ -1456,9 +1509,20 @@ fn spawn_deploy_thread(
                 }
             };
             if let Err(t) = guard.wait_quiesced(Duration::from_secs(10)) {
-                eprintln!("cm-daemon: brain deploy ABORTED: {t}");
-                guard.abort();
-                return;
+                if let Some(report) = force_report.as_mut() {
+                    let mutations = guard.active_mutations();
+                    for mutation in &mutations {
+                        eprintln!("cm-daemon: force crossing mutation uid={} method={} kind={} age_ms={}", mutation["uid"], mutation["method"], mutation["kind"], mutation["age_ms"]);
+                    }
+                    if let Err(e) = report.cross_mutations(mutations, t.unpaused_subsystems.clone()) {
+                        eprintln!("cm-daemon: brain deploy ABORTED: cannot persist force barrier report: {e}"); guard.abort(); return;
+                    }
+                    eprintln!("cm-daemon: forcing restart past quiescence timeout: {t}");
+                } else {
+                    eprintln!("cm-daemon: brain deploy ABORTED: {t}");
+                    guard.abort();
+                    return;
+                }
             }
             let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(Duration::from_secs(15), force) {
                 Ok(fence) => fence,
@@ -1479,8 +1543,8 @@ fn spawn_deploy_thread(
                 Duration::from_secs(10),
             ) {
                 Ok(f) => { crate::writer_gate::clear_timeout(); Some(f) },
-                Err(e) if force => match crate::writer_gate::persist_force_report(&state) {
-                    Ok(_) => { eprintln!("cm-daemon: forcing restart past active PTY writers ({e}); receipted inputs remain uncertain; unreceipted bytes may be lost"); None }
+                Err(e) if force => match force_report.as_mut().expect("force attempt exists").cross_writers() {
+                    Ok(()) => { eprintln!("cm-daemon: forcing restart past active PTY writers ({e}); receipted inputs remain uncertain; unreceipted bytes may be lost"); None }
                     Err(error) => { eprintln!("cm-daemon: brain deploy ABORTED: cannot persist force writer report: {error}"); guard.abort(); return; }
                 },
                 Err(e) => {
@@ -1490,6 +1554,21 @@ fn spawn_deploy_thread(
                     return;
                 }
             };
+            #[cfg(feature = "restart-test-hooks")]
+            if force_report.is_some() {
+                if std::env::var_os("CM_TEST_ABORT_AFTER_CROSS").is_some() {
+                    eprintln!("cm-daemon: injected abort after force crossing");
+                    guard.abort();
+                    return;
+                }
+                if let Some(dir) = std::env::var_os("CM_TEST_AFTER_CROSS_GATE") {
+                    let dir = std::path::Path::new(&dir);
+                    let _ = std::fs::write(dir.join("after-cross"), b"held");
+                    while !dir.join("after-cross-release").exists() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
             let _reader_freeze = crate::reader_gate::freeze();
             // Checked persistence — the state the next brain adopts
             // against.
@@ -1630,7 +1709,8 @@ fn spawn_deploy_thread(
                 libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
             }
             std::process::exit(0);
-        });
+        }).map_err(|e| (ErrorCode::Internal, format!("cannot spawn brain deploy: {e}")))?;
+    Ok(())
 }
 
 /// The reverse migration (phase 7, § Live migration's escape hatch):
@@ -1697,8 +1777,11 @@ pub fn split_rollback_flow(
          exits; the holder execs the monolith: single-process again)",
         path.display()
     );
-    spawn_deploy_thread(state_arc, client, DeployAction::SplitRollback(pin), force);
+    let attempt = force_attempt(client, force, None)?;
+    let attempt_id = attempt.as_ref().map(|a| a.id.clone());
+    spawn_deploy_thread(state_arc, client, DeployAction::SplitRollback(pin), force, attempt)?;
     Ok(serde_json::json!({
+        "attempt_id": attempt_id,
         "accepted": true,
         "mode": "split",
         "message": "reverse migration accepted: after quiesce + record \

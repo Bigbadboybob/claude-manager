@@ -342,16 +342,32 @@ pub fn perform_reexec(
         Ok(g) => g,
         Err(busy) => return anyhow::anyhow!("{}", busy),
     };
+    let mut force_report = if force {
+        let root = state.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+        let old_sha = crate::writer_gate::executable_sha256(Path::new("/proc/self/exe")).ok();
+        let target_sha = crate::writer_gate::executable_sha256(Path::new(&format!("/proc/self/fd/{}", target_fd.as_raw_fd()))).ok();
+        match crate::writer_gate::ForceAttemptReport::start(root, &uuid::Uuid::new_v4().to_string(), None, old_sha, target_sha) {
+            Ok(report) => Some(report),
+            Err(e) => { guard.abort(); return anyhow::anyhow!("cannot persist force attempt: {e}"); }
+        }
+    } else { None };
     let _deploy_notice = match crate::maintenance::begin_deploy(state) {
         Ok(n) => n,
         Err(e) => return anyhow::anyhow!("deploy notice persist: {e}"),
     };
     if let Err(timeout) = guard.wait_quiesced(QUIESCE_TIMEOUT) {
-        let err = anyhow::anyhow!("{}", timeout);
-        // Guard drop (abort) un-drains and clears `restarting`;
-        // nothing else has been touched yet.
-        guard.abort();
-        return err;
+        if let Some(report) = force_report.as_mut() {
+            let mutations = guard.active_mutations();
+            for mutation in &mutations { eprintln!("cm-daemon: force crossing mutation uid={} method={} kind={} age_ms={}", mutation["uid"], mutation["method"], mutation["kind"], mutation["age_ms"]); }
+            if let Err(e) = report.cross_mutations(mutations, timeout.unpaused_subsystems.clone()) {
+                guard.abort(); return anyhow::anyhow!("cannot persist force barrier report: {e}");
+            }
+            eprintln!("cm-daemon: forcing re-exec past quiescence timeout: {timeout}");
+        } else {
+            let err = anyhow::anyhow!("{}", timeout);
+            guard.abort();
+            return err;
+        }
     }
     let _pending_input_fence = match crate::claude_recovery::drain_pending_inputs(Duration::from_secs(15), force) {
         Ok(fence) => fence,
@@ -386,8 +402,8 @@ pub fn perform_reexec(
     let writer_freeze =
         match crate::writer_gate::freeze(&writer_pause, WRITER_FREEZE_TIMEOUT) {
             Ok(f) => { crate::writer_gate::clear_timeout(); Some(f) },
-            Err(timeout) if force => match crate::writer_gate::persist_force_report(state) {
-                Ok(_) => { eprintln!("cm-daemon: forcing restart past active PTY writers ({timeout}); unreceipted bytes may be lost"); None }
+            Err(timeout) if force => match force_report.as_mut().expect("force report exists").cross_writers() {
+                Ok(()) => { eprintln!("cm-daemon: forcing restart past active PTY writers ({timeout}); unreceipted bytes may be lost"); None }
                 Err(error) => { drop(writer_pause); guard.abort(); return anyhow::anyhow!("cannot persist force writer report: {error}"); }
             },
             Err(timeout) => {

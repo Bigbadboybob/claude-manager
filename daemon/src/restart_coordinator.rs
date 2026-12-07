@@ -138,6 +138,8 @@ use crate::state::DaemonState;
 struct MutationCounts {
     in_flight: u64,
     entered_total: u64,
+    next_id: u64,
+    active: std::collections::HashMap<u64, MutationInfo>,
 }
 
 /// Registered safe-point subsystems. `pause_requested` is carried on
@@ -148,6 +150,13 @@ struct MutationCounts {
 struct SubsystemRegistry {
     pause_requested: bool,
     entries: Vec<Weak<SafePointShared>>,
+}
+
+#[derive(Clone)]
+struct MutationInfo {
+    method: String,
+    uids: Vec<String>,
+    started: Instant,
 }
 
 /// The coordinator: mutation counter + safe-point registry + the
@@ -189,14 +198,20 @@ impl RestartCoordinator {
     /// must hold its own `Arc` to the coordinator and `self: &Arc<Self>`
     /// receivers aren't stable.
     pub fn enter_mutation(this: &Arc<Self>) -> MutationGuard {
-        {
+        Self::enter_mutation_named(this, "unknown", Vec::new())
+    }
+
+    pub fn enter_mutation_named(this: &Arc<Self>, method: &str, uids: Vec<String>) -> MutationGuard {
+        let id = {
             let mut c = this.counts.lock().unwrap_or_else(|p| p.into_inner());
             c.in_flight += 1;
             c.entered_total += 1;
-        }
-        MutationGuard {
-            coordinator: Arc::clone(this),
-        }
+            c.next_id = c.next_id.wrapping_add(1);
+            let id = c.next_id;
+            c.active.insert(id, MutationInfo { method: method.to_owned(), uids, started: Instant::now() });
+            id
+        };
+        MutationGuard { coordinator: Arc::clone(this), id }
     }
 
     /// Current number of mutating dispatches in flight. Diagnostic /
@@ -335,6 +350,7 @@ impl RestartCoordinator {
 /// forever.
 pub struct MutationGuard {
     coordinator: Arc<RestartCoordinator>,
+    id: u64,
 }
 
 impl Drop for MutationGuard {
@@ -346,6 +362,7 @@ impl Drop for MutationGuard {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             c.in_flight = c.in_flight.saturating_sub(1);
+            c.active.remove(&self.id);
             c.in_flight == 0
         };
         if hit_zero {
@@ -530,6 +547,19 @@ pub struct QuiesceGuard {
 }
 
 impl QuiesceGuard {
+    /// Snapshot only method and target identity, never RPC parameters or input.
+    pub fn active_mutations(&self) -> Vec<serde_json::Value> {
+        let counts = self.coordinator.counts.lock().unwrap_or_else(|p| p.into_inner());
+        counts.active.values().flat_map(|m| {
+            let targets: Vec<Option<&str>> = if m.uids.is_empty() { vec![None] }
+                else { m.uids.iter().map(|u| Some(u.as_str())).collect() };
+            targets.into_iter().map(|uid| serde_json::json!({
+                "kind": "mutation", "method": m.method, "uid": uid,
+                "age_ms": m.started.elapsed().as_millis() as u64
+            })).collect::<Vec<_>>()
+        }).collect()
+    }
+
     /// Block until the barrier is quiesced: zero in-flight mutating
     /// dispatches AND every registered subsystem paused — or the
     /// timeout expires ([`QuiesceTimedOut`]).

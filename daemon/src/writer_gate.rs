@@ -214,10 +214,10 @@ pub(crate) fn seal_for_force() -> Vec<serde_json::Value> {
     state.force_sealed = true;
     state.active.values().map(WriterInfo::json).collect()
 }
-pub(crate) fn persist_force_report(state: &std::sync::Arc<Mutex<crate::state::DaemonState>>) -> std::io::Result<Vec<serde_json::Value>> {
+pub(crate) fn persist_force_report(state: &std::sync::Arc<Mutex<crate::state::DaemonState>>, holder_epoch: Option<u64>) -> std::io::Result<Vec<serde_json::Value>> {
     let writers = seal_for_force();
     let root = state.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
-    let report = serde_json::json!({"writers":writers,"forced_at":crate::messaging::now()});
+    let report = serde_json::json!({"writers":writers,"forced_at":crate::messaging::now(),"holder_epoch":holder_epoch});
     crate::messaging::atomic_replace(&root.join("restart-writer-report.json"), &report)?;
     for writer in &writers { eprintln!("cm-daemon: force crossing writer uid={} path={} kind={} age_ms={}", writer["uid"], writer["path"], writer["kind"], writer["age_ms"]); }
     Ok(writers)
@@ -228,6 +228,105 @@ pub(crate) fn last_force_report(root: &std::path::Path) -> Option<serde_json::Va
     if data.len() > 1024 * 1024 { return None; }
     serde_json::from_slice(&data).ok()
 }
+/// One forced split attempt owns this report until the old brain exits. A
+/// normal return means the attempt aborted; process::exit skips Drop, leaving
+/// a pending outcome for the next brain to classify. A superseded attempt
+/// never overwrites a newer report.
+static FORCE_REPORT_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) struct ForceAttemptReport {
+    root: std::path::PathBuf,
+    report: serde_json::Value,
+}
+impl ForceAttemptReport {
+    pub(crate) fn start(root: std::path::PathBuf, id: &str, epoch: Option<u64>,
+        old_sha: Option<String>, target_sha: Option<String>) -> std::io::Result<Self> {
+        let report = serde_json::json!({"attempt_id":id, "holder_epoch":epoch,
+            "old_sha256":old_sha, "target_sha256":target_sha,
+            "old_brain_pid":std::process::id(), "crossed":false,
+            "writers":[], "mutations":[], "unpaused_subsystems":[],
+            "outcome":"pending", "forced_at":crate::messaging::now()});
+        let result = Self { root, report };
+        let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        result.save()?;
+        Ok(result)
+    }
+    fn save(&self) -> std::io::Result<()> {
+        crate::messaging::atomic_replace(&self.root.join("restart-writer-report.json"), &self.report)
+    }
+    fn ensure_current(&self) -> std::io::Result<()> {
+        if last_force_report(&self.root).as_ref().and_then(|r| r["attempt_id"].as_str())
+            != self.report["attempt_id"].as_str() {
+            return Err(std::io::Error::other("force report superseded by another attempt"));
+        }
+        Ok(())
+    }
+    pub(crate) fn cross_mutations(&mut self, mutations: Vec<serde_json::Value>, subsystems: Vec<String>) -> std::io::Result<()> {
+        let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.ensure_current()?;
+        self.report["crossed"] = true.into();
+        self.report["mutations"] = mutations.into();
+        self.report["unpaused_subsystems"] = subsystems.into();
+        self.save()
+    }
+    pub(crate) fn cross_writers(&mut self) -> std::io::Result<()> {
+        let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.ensure_current()?;
+        let writers = seal_for_force();
+        for writer in &writers {
+            eprintln!("cm-daemon: force crossing writer uid={} path={} kind={} age_ms={}", writer["uid"], writer["path"], writer["kind"], writer["age_ms"]);
+        }
+        self.report["crossed"] = true.into();
+        self.report["writers"] = writers.into();
+        self.save()
+    }
+}
+impl Drop for ForceAttemptReport {
+    fn drop(&mut self) {
+        // Check under the same lock as start/update so a late failed attempt
+        // cannot erase a newer one.
+        let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        if last_force_report(&self.root).as_ref().and_then(|r| r["attempt_id"].as_str())
+            == self.report["attempt_id"].as_str() {
+            self.report["outcome"] = "aborted".into();
+            if let Err(e) = self.save() { eprintln!("cm-daemon: cannot record aborted force attempt: {e}"); }
+        }
+    }
+}
+
+pub(crate) fn executable_sha256(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        hash.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+/// Called by the replacement split brain at startup. A same-image swap,
+/// mismatch, missing SHA or skipped epoch cannot prove the requested deploy.
+pub(crate) fn finalize_force_report(root: &std::path::Path, epoch: Option<u64>) -> std::io::Result<()> {
+    let _lock = FORCE_REPORT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(mut report) = last_force_report(root) else { return Ok(()); };
+    if report["outcome"] != "pending" { return Ok(()); }
+    let current = executable_sha256(std::path::Path::new("/proc/self/exe")).ok();
+    report["outcome"] = force_outcome(&report, epoch, current.as_deref()).into();
+    report["observed_holder_epoch"] = serde_json::json!(epoch);
+    report["observed_sha256"] = current.into();
+    crate::messaging::atomic_replace(&root.join("restart-writer-report.json"), &report)
+}
+
+fn force_outcome(report: &serde_json::Value, epoch: Option<u64>, current: Option<&str>) -> &'static str {
+    let target = report["target_sha256"].as_str();
+    let old = report["old_sha256"].as_str();
+    if report["holder_epoch"].as_u64() == epoch && target.is_some() && old.is_some()
+        && target != old && current == target { "committed" } else { "uncertain" }
+}
+
 pub(crate) fn note_timeout() {
     let mut state = DOOR.lock().unwrap_or_else(|p| p.into_inner());
     state.last_timeout = state.active.values().cloned().collect();
@@ -462,6 +561,43 @@ mod tests {
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn force_outcome_requires_distinct_target_sha_and_matching_epoch() {
+        let mut r = serde_json::json!({"holder_epoch": 2, "old_sha256":"old", "target_sha256":"new"});
+        assert_eq!(force_outcome(&r, Some(2), Some("new")), "committed");
+        assert_eq!(force_outcome(&r, Some(2), Some("old")), "uncertain");
+        assert_eq!(force_outcome(&r, Some(3), Some("new")), "uncertain");
+        r["old_sha256"] = "new".into();
+        assert_eq!(force_outcome(&r, Some(2), Some("new")), "uncertain");
+    }
+
+    #[test]
+    fn force_report_abort_preserves_crossing_and_attempt_identity() {
+        let root = tempfile::tempdir().unwrap();
+        {
+            let mut report = ForceAttemptReport::start(root.path().to_owned(), "attempt-a", Some(2), Some("old".into()), Some("new".into())).unwrap();
+            report.cross_mutations(vec![serde_json::json!({"uid":"ts-a", "method":"send_key", "kind":"mutation", "age_ms":42})], vec![]).unwrap();
+        }
+        let report = last_force_report(root.path()).unwrap();
+        assert_eq!(report["attempt_id"], "attempt-a");
+        assert_eq!(report["outcome"], "aborted");
+        assert_eq!(report["crossed"], true);
+        assert_eq!(report["mutations"][0]["uid"], "ts-a");
+    }
+
+    #[test]
+    fn late_aborted_attempt_does_not_overwrite_newer_report() {
+        let root = tempfile::tempdir().unwrap();
+        let mut a = ForceAttemptReport::start(root.path().to_owned(), "a", Some(2), None, None).unwrap();
+        let b = ForceAttemptReport::start(root.path().to_owned(), "b", Some(2), None, None).unwrap();
+        assert!(a.cross_mutations(vec![], vec![]).is_err());
+        drop(a);
+        assert_eq!(last_force_report(root.path()).unwrap()["attempt_id"], "b");
+        assert_eq!(last_force_report(root.path()).unwrap()["outcome"], "pending");
+        drop(b);
+        assert_eq!(last_force_report(root.path()).unwrap()["outcome"], "aborted");
     }
 
     #[test]
