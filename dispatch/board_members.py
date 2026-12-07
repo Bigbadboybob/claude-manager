@@ -78,7 +78,11 @@ async def join(pool, ref: str, actor: dict, *, pid: str, name: str | None = None
     already checked that the actor may edit the board."""
     async with pool.acquire() as conn:
         async with conn.transaction():
-            board = await items_db._board_by_ref(conn, ref)
+            from dispatch import member_consumers
+            if member_consumers.enabled():
+                await conn.execute(items_db.TASK_WRITE_LOCK_SQL)
+            pid, binding = await member_consumers.join_identity(conn, pid)
+            board = await items_db._board_by_ref(conn, ref, lock=member_consumers.enabled())
             if group and not group_id:
                 group_id = await conn.fetchval(
                     "SELECT id::text FROM groups WHERE board_id = $1 AND lower(name) = lower($2)",
@@ -87,6 +91,9 @@ async def join(pool, ref: str, actor: dict, *, pid: str, name: str | None = None
                     raise invalid("invalid_group", f"no group {group!r} on this board", field="group")
             joined = await add(conn, board, pid, added_by=actor.get("pid") or "?", name=name,
                                group_id=group_id, reason=reason)
+            if binding:
+                await conn.execute('UPDATE board_members SET main_member_id=$3 WHERE board_id=$1 AND pid=$2',
+                                   uuid.UUID(board['id']), pid, binding)
             return {"board": board["slug"], "pid": pid, "joined": joined, "group_id": group_id}
 
 

@@ -584,7 +584,8 @@ async def _orchestrator_row(conn, board: dict, now: datetime) -> dict | None:
         items_db.ORCHESTRATOR_CANDIDATES_SQL,
         anchor, now - timedelta(seconds=STATE_FRESH_S),
     )
-    return dict(row) if row else None
+    from dispatch import member_consumers
+    return await member_consumers.inferred_orchestrator(conn, row)
 
 
 async def _anchor_task(conn, board: dict):

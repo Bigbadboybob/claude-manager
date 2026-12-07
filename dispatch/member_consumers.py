@@ -9,6 +9,7 @@ the same identity and no reader has to infer authority from stale PID history.
 from __future__ import annotations
 
 import os
+from datetime import timedelta
 
 BACKFILL = '051_member_consumer_bindings'
 BOARD_FIELDS = ('orchestrator_pid', 'steward_pid', 'gate_editors', 'waiver_grantors')
@@ -21,6 +22,77 @@ def enabled() -> bool:
 async def lock_member(conn, member_id: str):
     if enabled():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext('cm_member_consumers'),hashtext($1))", member_id)
+
+
+async def inferred_orchestrator(conn, row):
+    """Resolve the selected root-task session through its durable main row."""
+    if not enabled() or row is None:
+        return dict(row) if row else None
+    member_id = await conn.fetchval("""SELECT member_id FROM incarnations
+        WHERE pid=$1 AND role='main' ORDER BY id DESC LIMIT 1""", row['pid'])
+    if not member_id:
+        return dict(row)
+    main = await conn.fetchrow("""SELECT i.*,m.handle FROM incarnations i JOIN members m ON m.id=i.member_id
+        WHERE i.member_id=$1 AND i.role='main' AND i.ended_at IS NULL""", member_id)
+    if not main:
+        return None
+    state = await conn.fetchrow('SELECT * FROM session_states WHERE pid=$1', main['pid'])
+    if state:
+        return dict(state)
+    from dispatch import items_db
+    return {'pid': main['pid'], 'daemon_id': main['daemon_id'], 'session_uid': main['session_uid'],
+            'name': main['handle'], 'state': 'unknown', 'state_since': None, 'reported_done': False,
+            'exited_at': None, 'reported_at': items_db.utcnow()-timedelta(seconds=items_db.STATE_FRESH_S+1)}
+
+
+async def join_identity(conn, pid: str) -> tuple[str, str | None]:
+    """Under task lock, bind a requested main and re-read it under member lock."""
+    if not enabled():
+        return pid, None
+    member_id = await conn.fetchval("""SELECT member_id FROM incarnations WHERE pid=$1
+        AND role='main' ORDER BY (ended_at IS NULL) DESC,id DESC LIMIT 1""", pid)
+    assistant = await conn.fetchval("SELECT 1 FROM incarnations WHERE pid=$1 AND role='assistant' AND ended_at IS NULL", pid)
+    if not member_id or assistant:
+        return pid, None
+    await lock_member(conn, member_id)
+    current = await conn.fetchval("""SELECT pid FROM incarnations WHERE member_id=$1
+        AND role='main' AND ended_at IS NULL""", member_id)
+    return current or f'member:{member_id}', member_id
+
+
+async def resolve_reopened(conn, tx):
+    """Resolve revived holds at the common write sink; closed reads stay historical."""
+    if not enabled() or not tx.dirty:
+        return
+    candidates = {it.id: it for n, it in tx.items.items()
+                  if n in tx.dirty and it.id and it.closed_at is None}
+    if not candidates:
+        return
+    closed = await conn.fetch('SELECT id FROM items WHERE id=ANY($1::bigint[]) AND closed_at IS NOT NULL', list(candidates))
+    for row in closed:
+        it = candidates[row['id']]
+        merged = {}
+        for source in it.holders:
+            h = dict(source)
+            member_id = h.get('_main_member_id')
+            if member_id:
+                main = await conn.fetchrow("""SELECT i.*,coalesce(s.name,m.handle) AS name FROM incarnations i
+                    JOIN members m ON m.id=i.member_id LEFT JOIN session_states s ON s.pid=i.pid
+                    WHERE i.member_id=$1 AND i.role='main' AND i.ended_at IS NULL""", member_id)
+                h.update(pid=main['pid'] if main else f'member:{member_id}', member_id=member_id)
+                if main:
+                    h.update(daemon_id=main['daemon_id'],session_uid=main['session_uid'],name=main['name'])
+                for push in tx.pushes:
+                    if push.get('n') == it.n and push['pid'] == source['pid']:
+                        push.update(pid=h['pid'],daemon_id=h.get('daemon_id'),session_uid=h.get('session_uid'),main_member_id=member_id)
+            prior = merged.setdefault(h['pid'], h)
+            if h.get('role') == 'owner':
+                prior['role'] = 'owner'
+        updated = list(merged.values())
+        if updated != it.holders:
+            it.holders = updated
+            tx.holders_changed.add(it.n)
+            tx._event(it, 'holder_rebound', new={'holders': [h['pid'] for h in updated]}, reason='member main resolved on reopen')
 
 
 async def require_compatible(conn):
@@ -144,10 +216,11 @@ async def reconcile_member_locked(conn, member_id: str) -> dict:
                  WHERE i.board_id=b.id AND h.main_member_id=$1 AND h.pid<>$2 AND i.closed_at IS NULL)
         OR EXISTS (SELECT 1 FROM board_members j WHERE j.board_id=b.id AND j.main_member_id=$1 AND j.pid<>$2)
         OR EXISTS (SELECT 1 FROM item_pushes p WHERE p.board_id=b.id AND p.main_member_id=$1
-                    AND p.pid<>$2 AND p.delivered_at IS NULL AND p.superseded_by IS NULL)
+                    AND (p.pid<>$2 OR p.main_occupancy_id IS DISTINCT FROM $3)
+                    AND p.delivered_at IS NULL AND p.superseded_by IS NULL)
         OR EXISTS (SELECT 1 FROM jsonb_each(b.consumer_bindings) f,
                                 jsonb_each_text(f.value) v WHERE v.value=$1 AND v.key<>$2)
-        ORDER BY b.id FOR UPDATE""", member_id, pid)
+        ORDER BY b.id FOR UPDATE""", member_id, pid, main['id'] if main else None)
     handed = []
     for raw_board in boards:
         board = dict(raw_board)

@@ -135,6 +135,11 @@ async def set_poc(pool, ref: str, actor: dict, group_id: str, member: str, *,
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(items_db.TASK_WRITE_LOCK_SQL)
+            from dispatch import member_consumers
+            if member_consumers.enabled():
+                binding = await _member_of(conn, org, member)
+                if binding:
+                    await member_consumers.lock_member(conn, binding)
             board = await items_db._board_by_ref(conn, ref, lock=True)
             g, groups = await _epic(conn, board, group_id, lock=True)
             if g.closed:

@@ -279,6 +279,8 @@ def _strict(board: dict) -> bool:
 
 
 async def _apply(conn, tx: BoardTx, *, mirror: bool = False) -> None:
+    from dispatch import member_consumers
+    await member_consumers.resolve_reopened(conn, tx)
     holders = sorted({h["pid"] for n in tx.holders_changed for h in tx.items[n].holders})
     if holders:
         shells = await conn.fetch(
@@ -343,7 +345,7 @@ async def _apply(conn, tx: BoardTx, *, mirror: bool = False) -> None:
                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)""",
                 it.id, h["pid"], h.get("session_uid"), h.get("daemon_id"), h.get("name"),
                 h.get("added_at") or now, h.get("role"), h.get("member_id"),
-                h.get("via_member_id"), h.get("attribution"), prior_bindings.get(h['pid']),
+                h.get("via_member_id"), h.get("attribution"), prior_bindings.get(h['pid']) or h.get('_main_member_id'),
             )
     for n in sorted(tx.deps_changed):
         it = tx.items[n]
@@ -427,7 +429,8 @@ async def _orchestrator_row(conn, board: dict, now: datetime) -> dict | None:
         return None
     row = await conn.fetchrow(ORCHESTRATOR_CANDIDATES_SQL, anchor,
                               now - timedelta(seconds=STATE_FRESH_S))
-    return dict(row) if row else None
+    from dispatch import member_consumers
+    return await member_consumers.inferred_orchestrator(conn, row)
 
 
 async def _anchor_task(conn, board: dict):
@@ -856,6 +859,8 @@ async def _orchestrator(conn, board: dict, now: datetime) -> dict | None:
         ORCHESTRATOR_CANDIDATES_SQL,
         anchor, fresh,
     )
+    from dispatch import member_consumers
+    row = await member_consumers.inferred_orchestrator(conn, row)
     if row is None:
         return None
     return {"pid": row["pid"], "name": row["name"], "state": holder_state(row, now)["state"],
