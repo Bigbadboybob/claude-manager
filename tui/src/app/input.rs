@@ -6479,9 +6479,29 @@ mod input_handler_tests {
             InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace { model, effort, .. }) => {
                 assert_eq!(model.as_deref(), Some(expected_model.as_str()));
                 assert_eq!(effort.as_deref(), Some(expected_effort.as_str()));
+                // Capture the actual remote RPC, not just the form outcome.
+                use cm_daemon::control::{protocol::Response, wire};
+                let dir = tempfile::tempdir().unwrap();
+                let socket = dir.path().join("remote.sock");
+                let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+                let server = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let request = wire::read_request(&mut stream).unwrap().unwrap();
+                    wire::write_response(&mut stream, &Response::ok(request.id.clone(), serde_json::json!({
+                        "session_uid": "ts-aaaa-0", "workspace_id": "remote-ws"
+                    }))).unwrap();
+                    request
+                });
+                crate::client_session::rpc_add_session_with_resume(&socket, "op-test", "ts-aaaa-0", "remote-ws", "agent", "codex", None, 80, 24, None, None, model.as_deref(), effort.as_deref()).unwrap();
+                let request = server.join().unwrap();
+                assert_eq!(request.method, "add_session");
+                assert_eq!(request.params["model"], expected_model);
+                assert_eq!(request.params["effort"], expected_effort);
             }
             other => panic!("unexpected {other:?}"),
         }
+        model.text = "gpt-6-astra".into();
+        model.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         resume = Some("existing-transcript".into());
         match submit(&mut model, &mut resume) {
             InputOutcome::Submit(SubmitAction::SpawnSessionOnWorkspace { model, effort, .. }) => {
