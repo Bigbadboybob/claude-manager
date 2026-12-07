@@ -16,7 +16,7 @@ class Schema(unittest.TestCase):
     def test_default_is_off_and_schema_has_no_data_updates(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertFalse(member_continuity.enabled())
-        text = (Path(__file__).parents[2] / 'sql/052_member_continuity.sql').read_text()
+        text = (Path(__file__).parents[2] / 'sql/053_member_continuity.sql').read_text()
         self.assertNotRegex(text, r'\bUPDATE\s+\w+\s+SET')
         self.assertNotIn('CREATE TRIGGER', text)
 
