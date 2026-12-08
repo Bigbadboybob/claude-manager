@@ -40,6 +40,11 @@ def test_compute_tools_use_daemon_proxy_and_never_send_caller_identity():
         call.assert_called_with('compute.extend', {'lease_id': 'lease-id', 'duration': 60})
         server.compute_release('lease-id')
         call.assert_called_with('compute.release', {'lease_id': 'lease-id'})
+        server.compute_clear_quarantine('regen1b', 'box restarted')
+        call.assert_called_with('compute.clear_quarantine', {'box': 'regen1b', 'reason': 'box restarted'})
+    properties = server.mcp._tool_manager.get_tool('compute_clear_quarantine').parameters['properties']
+    assert set(properties) == {'box', 'reason'}
+    assert 'compute.clear_quarantine' in control_client.DAEMON_METHODS
 
 
 def test_compute_request_description_names_values_and_gate_policy():

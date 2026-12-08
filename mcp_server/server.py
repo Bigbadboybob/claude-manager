@@ -6035,6 +6035,17 @@ def compute_release(lease_id: str) -> dict:
 
 
 @mcp.tool()
+def compute_clear_quarantine(box: str, reason: str) -> dict:
+    """Operator only: clear a compute box's quarantine after investigating it.
+
+    Allowed for the pool's quarantine operator and policy.queue_cancel_pids; refused while any
+    lease on the box is still granting, active or releasing. The box stays disabled until the
+    executor's next pass finds the node drained and enables it. reason is recorded on the box.
+    """
+    return control_client.call("compute.clear_quarantine", {"box": box, "reason": reason})
+
+
+@mcp.tool()
 def compute_status(lease_id: str = "", history: bool = False, limit: int = 20, cursor: str = "") -> dict:
     """Inspect your live/queued leases and pool. lease_id returns only that lease and acknowledges its idle notice.
 

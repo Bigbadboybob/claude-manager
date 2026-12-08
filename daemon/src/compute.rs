@@ -27,6 +27,7 @@ pub fn dispatch(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
             "compute.extend" => "/compute/extend",
             "compute.release" => "/compute/release",
             "compute.status" => "/compute/status",
+            "compute.clear_quarantine" => "/compute/clear-quarantine",
             "resources.list" => "/resources/list",
             "resources.update" => "/resources/update",
             "compute.schedule" => "/resources/schedule",

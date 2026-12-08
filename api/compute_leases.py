@@ -935,6 +935,66 @@ async def release(body: LeaseChange, request: Request):
         raise HTTPException(409, 'lease transition in progress; retry')
 
 
+class QuarantineClear(BaseModel):
+    actor: Actor
+    box: str = Field(min_length=1, max_length=64)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+# Evidence written by _quarantine_box and the transport-failure counters.
+_QUARANTINE_KEYS = ('quarantine_reason', 'quarantine_reasons', 'transport_quarantined', 'transport_outage_id',
+                    'consecutive_transport_failures', 'last_transport_failure_attempt',
+                    'transport_failure_started_at')
+
+
+@router.post('/clear-quarantine')
+async def clear_quarantine(body: QuarantineClear, request: Request):
+    """An operator clears a box quarantine without the executor's credential.
+
+    EP-REGEN1B-CLEAR-1208: 12-08 the only route was the executor-token enable
+    call. Callable by the quarantine operator and policy.queue_cancel_pids.
+    Refused while any lease row on the box is live (granting, active or
+    releasing), since its release must be confirmed first. The box stays
+    disabled: the executor enables it on its next pass only after its own
+    node drain-check, so that gate is kept.
+    """
+    operator = body.actor.checked()
+    p, boxes = settings()
+    if operator not in _queue_cancellers(p):
+        raise HTTPException(403, 'only the quarantine operator or policy.queue_cancel_pids may clear a quarantine')
+    if not any(b.name == body.box for b in boxes):
+        raise HTTPException(404, 'box is not in the pool configuration')
+    async with _pool(request).acquire() as conn, conn.transaction():
+        await _lock(conn)
+        row = await conn.fetchrow('SELECT enabled, evidence FROM compute_boxes WHERE name=$1', body.box)
+        evidence = _json_object(row['evidence']) if row else None
+        if not evidence or not evidence.get('quarantine_reason'):
+            raise HTTPException(409, 'box is not quarantined')
+        live = await conn.fetch("""SELECT id, owner, status FROM compute_leases
+            WHERE box=$1 AND status IN ('granting','active','releasing') ORDER BY created_at""", body.box)
+        if live:
+            names = ', '.join(f"{r['id']} ({r['status']})" for r in live)
+            raise HTTPException(409, f'box still has live leases; confirm their release first: {names}')
+        cleared = {'reasons': evidence.get('quarantine_reasons') or [evidence['quarantine_reason']],
+                   'cleared_by': operator, 'reason': body.reason,
+                   'at': datetime.now(timezone.utc).isoformat()}
+        for key in _QUARANTINE_KEYS:
+            evidence.pop(key, None)
+        history = evidence.get('cleared_quarantines')
+        evidence['cleared_quarantines'] = [*(history if isinstance(history, list) else []), cleared][-10:]
+        await conn.execute('UPDATE compute_boxes SET enabled=false, checked_at=now(), evidence=$2::jsonb WHERE name=$1',
+                           body.box, evidence)
+        logger.warning('compute box %s quarantine cleared by %s (%s): %s',
+                       body.box, operator, body.reason, cleared['reasons'])
+        quarantine_operator = p.get('quarantine_operator_pid')
+        if quarantine_operator and quarantine_operator != operator:
+            await _owner_push(conn, {'owner': quarantine_operator},
+                f"[cm-lease] box {body.box} quarantine cleared by {operator}: {body.reason}",
+                f'compute-box-quarantine-cleared:{uuid.uuid4()}')
+    return {'box': body.box, 'quarantine_cleared': True, 'cleared_reasons': cleared['reasons'],
+            'enabled': False, 'next': 'the executor enables the box after its node drain-check'}
+
+
 @router.post('/extend')
 async def extend(body: LeaseChange, request: Request):
     owner = body.actor.checked()

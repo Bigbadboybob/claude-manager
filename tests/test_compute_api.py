@@ -1397,6 +1397,59 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             evidence = api._json_object(await conn.fetchval("SELECT evidence FROM compute_boxes WHERE name='d6'"))
             self.assertEqual(len(evidence['quarantine_reasons']), 2)
 
+    async def test_an_operator_clears_a_quarantine_only_once_the_box_is_drained(self):
+        """EP-REGEN1B-CLEAR-1208: 12-08 a quarantine could be cleared only with the executor's token."""
+        box = {'name': 'qb', 'ssh_target': 'qb', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box], queue_cancel_pids=['agent:d:op'], quarantine_operator_pid='agent:d:qop'):
+            await self.enable_test_boxes([box])
+            owner = self.body('owner')
+            lease = await api.request_lease(owner, self.request)
+            clear = lambda who, name='qb': api.clear_quarantine(api.QuarantineClear(
+                actor=self.body(who).actor, box=name, reason='box restarted'), self.request)
+            with self.assertRaises(api.HTTPException) as exc:
+                await clear('op')
+            self.assertEqual((exc.exception.status_code, exc.exception.detail), (409, 'box is not quarantined'))
+            async with self.pool.acquire() as conn, conn.transaction():
+                await api._lock(conn)
+                row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', lease['lease_id'])
+                await api._quarantine_box(conn, 'qb', 'consecutive transport failures', row,
+                                          api.settings()[0], transport=True)
+            for who, code in (('stranger', 403), ('owner', 403)):
+                with self.subTest(who=who), self.assertRaises(api.HTTPException) as exc:
+                    await clear(who)
+                self.assertEqual(exc.exception.status_code, code)
+            with self.assertRaises(api.HTTPException) as exc:
+                await clear('op', 'nosuch')
+            self.assertEqual(exc.exception.status_code, 404)
+            with self.assertRaises(api.HTTPException) as exc:
+                await clear('op')
+            self.assertEqual(exc.exception.status_code, 409)
+            self.assertIn(str(lease['lease_id']), exc.exception.detail)
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET status='released', released_at=now() WHERE id=$1",
+                                   lease['lease_id'])
+            result = await clear('op')
+            self.assertEqual((result['quarantine_cleared'], result['enabled'], result['cleared_reasons']),
+                             (True, False, ['consecutive transport failures']))
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow("SELECT enabled, evidence FROM compute_boxes WHERE name='qb'")
+                evidence = api._json_object(row['evidence'])
+                self.assertFalse(row['enabled'])
+                self.assertFalse(set(api._QUARANTINE_KEYS) & set(evidence))
+                self.assertEqual([(c['cleared_by'], c['reason']) for c in evidence['cleared_quarantines']],
+                                 [('agent:d:op', 'box restarted')])
+                self.assertEqual(await conn.fetchval(
+                    "SELECT count(*) FROM item_pushes WHERE pid='agent:d:qop' AND dedupe LIKE 'compute-box-quarantine-cleared:%'"), 1)
+            status = await api.status(api.StatusRequest(actor=owner.actor), self.request)
+            self.assertFalse(status['pool'][0]['quarantined'])
+            # The executor's ordinary enable (no clear_quarantine flag) now succeeds after its drain-check.
+            enabled = await api.executor_enable(api.BoxEnable(box='qb', local_drained=True, node_drained=True,
+                node_max_slots=1, node_max_duration_seconds=43200), self.request)
+            self.assertTrue(enabled['enabled'])
+            with self.assertRaises(api.HTTPException) as exc:
+                await clear('op')
+            self.assertEqual(exc.exception.status_code, 409)
+
     async def test_transport_threshold_quarantines_and_success_resets_count(self):
         owner = self.body('owner')
         lease = await api.request_lease(owner, self.request)

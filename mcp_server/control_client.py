@@ -362,7 +362,7 @@ DAEMON_METHODS: frozenset[str] = frozenset({
     # daemon-routed under a daemon pin.
     "backtest.submit",
     "backtest.result",
-    "compute.request", "compute.extend", "compute.release", "compute.status",
+    "compute.request", "compute.extend", "compute.release", "compute.status", "compute.clear_quarantine",
     "resources.list", "resources.update", "compute.schedule",
     # Existing daemon-only methods that had drifted out of the routing set.
     "session.shell_busy", "session.launch", "continuous.adopt_existing",

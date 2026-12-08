@@ -1151,7 +1151,7 @@ pub fn dispatch_request_with_peer_pid(
         // so headless agents work without `cli/`.
         "backtest.submit" => DispatchOutcome::Done(dispatch_backtest_submit(state, req)),
         "backtest.result" => DispatchOutcome::Done(dispatch_backtest_result(state, req)),
-        "compute.request" | "compute.extend" | "compute.release" | "compute.status"
+        "compute.request" | "compute.extend" | "compute.release" | "compute.status" | "compute.clear_quarantine"
         | "resources.list" | "resources.update" | "compute.schedule" =>
             DispatchOutcome::Done(crate::compute::dispatch(state, req)),
 
