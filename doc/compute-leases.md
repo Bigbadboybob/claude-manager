@@ -419,6 +419,18 @@ On 12-07, regen1b was enabled without its private-PG step, and PRIVATE_PG legs f
 
 Record anything the box does differently from the d boxes, such as its OS release and its git and system-python versions. Lease owners need those facts to steer legs that depend on them.
 
+### Reserving a CPU pair for out-of-pool work
+
+Some work runs outside a lease on specific CPUs of a pool box, such as a release row pinned to `6,14`. To hold the pair, add it to the box's `reserved_slots` in `compute-pool.json`, with a short `reserved_note` naming the row and its marker:
+
+```json
+{"name": "d6", "slots": ["0,8", "2,10", "5,13", "6,14"], "reserved_slots": ["6,14"], "reserved_note": "x12 row 14 LEASE_14 eb1d…"}
+```
+
+Leave the pair in `slots`. A reserved pair is never granted, and a lease already on it keeps running. That lease still matches the slot map, so the box is not quarantined and keeps placing on its other pairs. It can't extend, and `compute_status` lists it under `reserved_pending_drain` with its `expires_at`. Start the out-of-pool work only once that list is empty. To release the hold, remove the pair from `reserved_slots`. Caps keep validating against the full slot list, so neither step can invalidate the pool.
+
+Don't hold a pair by deleting it from `slots`. On 12-07 and 12-08 that quarantined d6 and jd while a lease sat on the pair. A trimmed slot list can also fall below the box's caps, which makes the whole pool config invalid; all API calls failed for about 2 minutes at 22:35Z.
+
 ## Access decisions before widening
 
 - **Separate executor identity:** Code and configuration are prepared; follow
