@@ -1,8 +1,10 @@
 """Durable, ordered schedule delivery driven by commit notifications."""
 import asyncio
+import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 
 import asyncpg
 
@@ -15,6 +17,85 @@ DELIVERY_LOCK = 746392016
 # exceed the 6 s interactive default, and a timed-out send is retried anyway.
 DELIVERY_TIMEOUT = 30
 MIN_INTERVAL_ENV = 'CM_COMPUTE_SCHEDULE_MIN_INTERVAL_S'
+FOLD_DIR_ENV = 'CM_COMPUTE_SCHEDULE_FOLD_DIR'
+FOLD_MIN_ENV = 'CM_COMPUTE_SCHEDULE_FOLD_MIN_PENDING'
+
+
+def fold_dir():
+    """Archive directory when folding is on (env set and non-empty), else None."""
+    value = os.environ.get(FOLD_DIR_ENV, '').strip()
+    return Path(value) if value else None
+
+
+def fold_min_pending():
+    """Pending events needed before a fold (default 10, at least 2).
+
+    Below it events are sent one by one as before, so a fold, and its archive
+    file, happens only when a real backlog has built up.
+    """
+    try:
+        return max(2, int(os.environ.get(FOLD_MIN_ENV, '10')))
+    except ValueError:
+        return 10
+
+
+async def fold_backlog(conn, directory):
+    """Archive every pending event except the newest, then mark them folded.
+
+    Each event is a full-table snapshot, so the newest pending one alone gives
+    the portal its current view. A backlog drained one send at a time lagged
+    11 h on 12-08 and grew faster than it drained. The skipped events are
+    written in seq order to a JSONL file first; the rows are marked only in the
+    same transaction that renames the finished file into place. Returns
+    (path, count, first_seq, last_seq, sha256) or None when nothing was folded.
+    """
+    bounds = await conn.fetchrow('''SELECT count(*) AS pending, max(seq) AS newest
+        FROM compute_schedule_outbox WHERE delivered_at IS NULL''')
+    if bounds is None or bounds['newest'] is None or bounds['pending'] < fold_min_pending():
+        return None
+    newest = bounds['newest']
+    await asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True)
+    partial = directory / f'compute-schedule-fold-before-{newest}.jsonl.partial'
+    await asyncio.to_thread(partial.write_bytes, b'')
+    digest = hashlib.sha256()
+    count, first, last, batch = 0, None, None, []
+    async with conn.transaction():
+        async for row in conn.cursor('''SELECT seq,event_id,event_time,schedule
+                FROM compute_schedule_outbox WHERE delivered_at IS NULL AND seq < $1 ORDER BY seq''', newest):
+            schedule = row['schedule']
+            if isinstance(schedule, str):
+                schedule = json.loads(schedule)
+            line = (json.dumps({'seq': row['seq'], 'event_id': row['event_id'],
+                                'event_time': row['event_time'].isoformat(), 'schedule': schedule},
+                               sort_keys=True) + '\n').encode()
+            digest.update(line)
+            batch.append(line)
+            count += 1
+            first = row['seq'] if first is None else first
+            last = row['seq']
+            if len(batch) >= 64:
+                await asyncio.to_thread(_append, partial, batch, sync=False)
+                batch = []
+        await asyncio.to_thread(_append, partial, batch, sync=True)
+        if not count:
+            await asyncio.to_thread(partial.unlink)
+            return None
+        await conn.execute('''UPDATE compute_schedule_outbox SET delivered_at=now(), folded_at=now()
+            WHERE delivered_at IS NULL AND seq < $1''', newest)
+        final = directory / f'compute-schedule-fold-{first}-{last}.jsonl'
+        await asyncio.to_thread(os.replace, partial, final)
+    sha = digest.hexdigest()
+    logger.info('compute schedule folded %d events (seq %d-%d) into %s sha256=%s; sending seq %d',
+                count, first, last, final, sha, newest)
+    return final, count, first, last, sha
+
+
+def _append(path, chunks, *, sync):
+    with open(path, 'ab') as out:
+        out.writelines(chunks)
+        if sync:
+            out.flush()
+            os.fsync(out.fileno())
 
 
 def min_interval():
@@ -31,6 +112,14 @@ def min_interval():
         return 20.0
 
 
+async def _next_event(conn):
+    """The oldest pending event, after folding older ones away when folding is on."""
+    if (directory := fold_dir()) is not None:
+        await fold_backlog(conn, directory)
+    return await conn.fetchrow('''SELECT seq,event_id,event_time,schedule
+        FROM compute_schedule_outbox WHERE delivered_at IS NULL ORDER BY seq LIMIT 1''')
+
+
 async def deliver_pending(conn, delivered=None):
     """One publisher across API processes; retry the same ID after any failure.
 
@@ -42,10 +131,12 @@ async def deliver_pending(conn, delivered=None):
     await conn.execute('SELECT pg_advisory_lock($1)', DELIVERY_LOCK)
     sent = False
     try:
-        while row := await conn.fetchrow('''SELECT seq,event_id,event_time,schedule
-                FROM compute_schedule_outbox WHERE delivered_at IS NULL ORDER BY seq LIMIT 1'''):
+        while (row := await _next_event(conn)) is not None:
             if sent and (gap := min_interval()):
                 await asyncio.sleep(gap)
+                # Events committed during the gap fold into the newest one.
+                if fold_dir() is not None and (row := await _next_event(conn)) is None:
+                    break
             schedule = row['schedule']
             if isinstance(schedule, str):
                 schedule = json.loads(schedule)
