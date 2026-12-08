@@ -157,7 +157,7 @@ pub(super) struct Replication {
     pub enabled: bool,
     #[serde(skip)]
     pub operation_origin: Option<String>,
-    pub receipts: BTreeMap<String, Value>,
+    pub receipts: super::receipt_map::ReceiptMap,
     pub rejections: BTreeMap<String, Value>,
     pub coverage: BTreeMap<String, Value>,
     pub hosts: BTreeMap<String, Value>,
@@ -193,7 +193,7 @@ impl Replication {
             coordinator_id,
             enabled,
             operation_origin: None,
-            receipts: BTreeMap::new(),
+            receipts: super::receipt_map::ReceiptMap::default(),
             rejections: BTreeMap::new(),
             coverage: BTreeMap::new(),
             hosts: BTreeMap::new(),
@@ -541,7 +541,7 @@ impl Store {
             .replication
             .receipts
             .get(id)
-            .is_some_and(|old| old != receipt)
+            .is_some_and(|old| old != *receipt)
         {
             return Err(err("receipt_conflict", "Conflicting acceptance receipt"));
         }
@@ -578,7 +578,7 @@ impl Store {
             }
         }
         if let Some(old) = self.replication.receipts.get(&id) {
-            return if old == receipt {
+            return if old == *receipt {
                 Ok(())
             } else {
                 Err(err("receipt_conflict", "Conflicting acceptance receipt"))
@@ -1220,7 +1220,6 @@ impl Store {
                 .replication
                 .receipts
                 .get(&id)
-                .cloned()
                 .ok_or_else(|| err("outcome_unknown", "Hub receipt is pending"));
         }
         let actor = required(&e["actor"], "id")?;
@@ -1260,7 +1259,6 @@ impl Store {
                 .replication
                 .receipts
                 .get(&id)
-                .cloned()
                 .ok_or_else(|| err("outcome_unknown", "Hub receipt is pending"));
         }
         if e["body"].as_str().unwrap().chars().count() > 3000
@@ -1418,7 +1416,6 @@ impl Store {
         self.replication
             .receipts
             .get(&id)
-            .cloned()
             .ok_or_else(|| err("outcome_unknown", "Hub receipt is pending"))
     }
     fn members_at_revision(&self, channel: &str, revision: &str) -> Result<BTreeSet<String>> {

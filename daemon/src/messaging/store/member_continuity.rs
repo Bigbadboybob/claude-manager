@@ -201,8 +201,8 @@ impl Store {
 
     pub(crate) fn apply_member_preferences(&mut self) -> Result<()> {
         if !self.member_continuity_enabled() { return Ok(()); }
-        let fence = self.member_route_event.as_ref().and_then(|id| self.replication.receipts.get(id))
-            .and_then(|r| r["position"].as_str()).and_then(|s|s.parse::<u64>().ok());
+        let fence = self.member_route_event.as_ref().and_then(|id| self.replication.receipts.position(id))
+            .and_then(|s|s.parse::<u64>().ok());
         if self.sync_enabled() && fence.is_none() { return Ok(()); }
         let local = format!("agent:{}:",self.daemon_id);
         let records: Vec<_> = self.route_records().filter(|r|r["pid"].as_str().is_some_and(|p|p.starts_with(&local))).cloned().collect();
