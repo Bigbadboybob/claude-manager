@@ -3811,7 +3811,7 @@ impl App {
         // keystroke. The session rebinds on its own; queued workflow prompts
         // are preserved by the pending-write gate in `drain_terminal_events`.
         let active_reconnecting = match self.active_session() {
-            Some((_, ts)) => self.reconnecting_sessions.contains(&ts.uid),
+            Some((_, ts)) => self.reconnecting_sessions.contains(&session_key(&ts.host_id, &ts.uid)),
             None => false,
         };
 

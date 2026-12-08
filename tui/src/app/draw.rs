@@ -1264,7 +1264,7 @@ impl App {
         // window was distracting); the sidebar indicator remains the
         // per-session state signal.
         let border_color = match self.active_session() {
-            Some((_, ts)) if self.reconnecting_sessions.contains(&ts.uid) => theme::ATTN,
+            Some((_, ts)) if self.reconnecting_sessions.contains(&session_key(&ts.host_id, &ts.uid)) => theme::ATTN,
             _ => theme::DIM,
         };
 
@@ -1513,7 +1513,7 @@ impl App {
             // Idle age tints the needs-human ● and stale orchestrator labels.
             // Subtask labels retain their durable lifecycle color.
             let idle_bucket = self.display_idle_bucket(ts, now);
-            let (indicator, indicator_style) = if self.reconnecting_sessions.contains(&ts.uid) {
+            let (indicator, indicator_style) = if self.reconnecting_sessions.contains(&session_key(&ts.host_id, &ts.uid)) {
                 ("\u{27f3}", Style::default().fg(theme::ATTN))
             } else if ts.session_type == "bash" {
                 super::symbols::engine("bash")
@@ -1614,7 +1614,7 @@ impl App {
             } else if matches!(idle_bucket, Some(IdleAgeBucket::Stale))
                 && !self.session_has_alert(&ts.uid, &ts.host_id)
                 && !self.owner_blocked_session(&ts.uid)
-                && !self.reconnecting_sessions.contains(&ts.uid)
+                && !self.reconnecting_sessions.contains(&session_key(&ts.host_id, &ts.uid))
             {
                 // Stale-idle rows fade like the main sidebar's — see the
                 // matching branch in `draw_session_list`.
@@ -2218,7 +2218,7 @@ impl App {
 
                     let (indicator, indicator_style) = if self
                         .reconnecting_sessions
-                        .contains(&ts.uid)
+                        .contains(&session_key(&ts.host_id, &ts.uid))
                     {
                         // Remote auto-reconnect: this session's attach
                         // I/O stream died (tunnel dropped) but its
@@ -2261,7 +2261,7 @@ impl App {
                     // — the whole point is to grab the eye regardless of status.
                     // Below a pending alert: work blocked on an Owner decision.
                     let owner_blocked = self.owner_blocked_session(&ts.uid);
-                    let revive_failed = self.revive_failed.contains_key(&ts.uid);
+                    let revive_failed = self.revive_failed.contains_key(&session_key(&ts.host_id, &ts.uid));
                     let (indicator, indicator_style) = if self.session_has_alert(&ts.uid, &ts.host_id) {
                         self.alert_indicator()
                     } else if revive_failed {
@@ -2424,7 +2424,7 @@ impl App {
                     } else if matches!(idle_bucket, Some(IdleAgeBucket::Stale))
                         && !self.session_has_alert(&ts.uid, &ts.host_id)
                         && !owner_blocked
-                        && !self.reconnecting_sessions.contains(&ts.uid)
+                        && !self.reconnecting_sessions.contains(&session_key(&ts.host_id, &ts.uid))
                     {
                         // Stale-idle rows (idle > 30 min) fade out label and
                         // all — they're background noise; a pending alert or

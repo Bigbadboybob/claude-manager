@@ -2755,7 +2755,7 @@ impl App {
         // daemon decide. It refuses while CM is still bringing the session
         // back (the row then keeps waiting) and revives one the rotation or
         // handoff left down.
-        let in_respawn_gap = self.respawning.remove(&ts.uid).is_some();
+        let in_respawn_gap = self.respawning.remove(&session_key(&ts.host_id, &ts.uid)).is_some();
         if ws.worktree_path.is_none() {
             self.set_status_msg("Workspace has no worktree path — can't revive");
             return;
@@ -2767,7 +2767,9 @@ impl App {
         let was_live = !ts.session.exited && !in_respawn_gap;
         if in_respawn_gap {
             let uid = ts.uid.clone();
-            self.pending_remote_reattach.retain(|p| p.entry.uid != uid);
+            let host = ts.host_id.clone();
+            self.pending_remote_reattach.retain(|p| p.entry.uid != uid || p.entry.host_id != host);
+            self.attaching.remove(&session_key(&host, &uid));
         }
         if was_live || ts.host_id != cm_daemon::host_id::HostId::local()
             || matches!(ts.session_type.as_str(), "claude" | "claude-code" | "antigravity") {
@@ -2807,7 +2809,7 @@ impl App {
         };
         match spawned {
             Some((mut fresh, outcome)) => {
-                self.revive_failed.remove(&fresh.uid);
+                self.revive_failed.remove(&session_key(&fresh.host_id, &fresh.uid));
                 // Same post-swap kick as the workflow respawn path: force
                 // the daemon PTY to the pane size so the pane repaints.
                 fresh.session.resize(cols, rows);
@@ -2826,8 +2828,9 @@ impl App {
                 });
             }
             None => {
-                let uid = self.workspaces[wi].sessions[si].uid.clone();
-                self.note_revive_failure(&uid, "could not respawn the session (details in the TUI log)");
+                let ts = &self.workspaces[wi].sessions[si];
+                let (host, uid) = (ts.host_id.clone(), ts.uid.clone());
+                self.note_revive_failure(&host, &uid, "could not respawn the session (details in the TUI log)");
             }
         }
     }
@@ -2837,9 +2840,9 @@ impl App {
     /// forced restart whose revive failed (its worktree had been deleted)
     /// lost the row to the next exit prune and the error to a transient
     /// status line Owner never saw (2026-10-08).
-    pub(super) fn note_revive_failure(&mut self, uid: &str, error: &str) {
+    pub(super) fn note_revive_failure(&mut self, host: &cm_daemon::host_id::HostId, uid: &str, error: &str) {
         eprintln!("cm-tui: revive of {uid} failed: {error}");
-        self.revive_failed.insert(uid.to_owned(), error.to_owned());
+        self.revive_failed.insert(session_key(host, uid), error.to_owned());
         self.set_status_msg(&format!("Revive failed: {error} — the row is kept; fix and press A-R again"));
         self.needs_redraw = true;
     }
@@ -8676,8 +8679,8 @@ pub(crate) mod revive_session_tests {
         let mut app = app_with_session(ts);
         app.revive_active_session();
         assert!(!app.workspaces[0].sessions[0].session.exited);
-        assert!(app.restart_in_flight(uid));
-        assert!(app.restart_suppressed_exit_uids.contains(uid));
+        assert!(app.restart_in_flight(&cm_daemon::host_id::HostId::local(), uid));
+        assert!(app.restart_suppressed_exit_uids.contains(&session_key(&cm_daemon::host_id::HostId::local(), uid)));
     }
 
     #[test]
@@ -8767,7 +8770,7 @@ pub(crate) mod revive_session_tests {
         let mut app = live_app_on(socket, uid);
         app.revive_active_session();
         // The Exited diff consumed the marker while the worker ran.
-        assert!(app.restart_suppressed_exit_uids.remove(uid));
+        assert!(app.restart_suppressed_exit_uids.remove(&session_key(&cm_daemon::host_id::HostId::new("scripted"), uid)));
         settle_restarts(&mut app);
         assert!(status_text(&app).starts_with("Revive failed"), "{}", status_text(&app));
         assert_eq!(revives.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -9151,7 +9154,7 @@ pub(crate) mod revive_session_tests {
             "nothing queued for reattach on RPC failure",
         );
         assert!(
-            !app.reconnecting_sessions.contains(&ts.uid),
+            !app.reconnecting_sessions.contains(&session_key(&ts.host_id, &ts.uid)),
             "not marked reconnecting on RPC failure",
         );
     }

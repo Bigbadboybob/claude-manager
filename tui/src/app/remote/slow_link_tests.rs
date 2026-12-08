@@ -293,7 +293,7 @@ impl Fixture {
             let bound = app.workspaces[0]
                 .sessions
                 .iter()
-                .filter(|s| !s.session.exited && !app.reconnecting_sessions.contains(&s.uid))
+                .filter(|s| !s.session.exited && !app.reconnecting_sessions.contains(&session_key(&s.host_id, &s.uid)))
                 .count();
             if bound == self.uids.len()
                 && app.pending_remote_reattach.is_empty()
@@ -340,7 +340,7 @@ fn slow_link_attaches_each_session_once() {
     let mut fx = Fixture::new();
     // Full replays: the congested shape stage 1 had to survive.
     for uid in &fx.uids {
-        fx.app.history_fetches.insert(uid.clone(), Default::default());
+        fx.app.history_fetches.insert(session_key(&cm_daemon::host_id::HostId::new("sessions"), uid), Default::default());
     }
     fx.settle();
     let attaches = fx.attaches();
@@ -378,7 +378,7 @@ fn remote_panes_attach_screen_first_and_load_history_on_scroll_up() {
     fx.app.cursor = Cursor::Session(0, si);
     fx.app.load_deferred_history();
     fx.app.load_deferred_history(); // a second scroll while loading is a no-op
-    assert!(!fx.app.reconnecting_sessions.contains("ts-slow-2"), "a scrollback load is no reconnect (no ⟳)");
+    assert!(!fx.app.reconnecting_sessions.contains(&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-slow-2")), "a scrollback load is no reconnect (no ⟳)");
     assert!(!fx.app.workspaces[0].sessions[si].session.exited, "the live stream stays until the ring binds");
     assert_eq!(fx.app.status_msg.as_ref().map(|m| m.0.as_str()), Some("Loading scrollback…"));
     fx.settle();
@@ -390,7 +390,7 @@ fn remote_panes_attach_screen_first_and_load_history_on_scroll_up() {
     }
     let ts = fx.app.workspaces[0].sessions.iter().find(|s| s.uid == "ts-slow-2").unwrap();
     assert!(!ts.session.history_deferred);
-    assert!(!fx.app.history_fetches.contains_key("ts-slow-2"));
+    assert!(!fx.app.history_fetches.contains_key(&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-slow-2")));
     let wait = Instant::now() + Duration::from_secs(5);
     while ts.session.term.lock().grid().history_size() == 0 {
         assert!(Instant::now() < wait, "the ring never reached the pane");
@@ -420,7 +420,7 @@ fn a_failing_scrollback_load_retries_then_gives_up_and_a_new_scroll_starts_over(
     fx.app.load_deferred_history();
     let mut seen = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while fx.app.history_fetches.contains_key("ts-slow-3") {
+    while fx.app.history_fetches.contains_key(&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-slow-3")) {
         assert!(Instant::now() < deadline, "never gave up: {seen:?}");
         fx.app.drain_terminal_events();
         fx.app.drain_deferred_remote_reattach();
@@ -444,7 +444,7 @@ fn a_failing_scrollback_load_retries_then_gives_up_and_a_new_scroll_starts_over(
     );
     let ts = &fx.app.workspaces[0].sessions[si];
     assert!(!ts.session.exited && ts.session.history_deferred, "the live pane is untouched");
-    assert!(!fx.app.reconnecting_sessions.contains("ts-slow-3"));
+    assert!(!fx.app.reconnecting_sessions.contains(&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-slow-3")));
 
     fx.link.refuse.store(false, Ordering::SeqCst);
     fx.app.load_deferred_history();
@@ -471,21 +471,21 @@ fn backoff_grows_for_short_lived_streams_and_resets_after_a_stable_one() {
     });
     // A stream that dies right after attaching is a strike, and so is each
     // failed attempt; the wait grows with them.
-    app.note_reattached("ts-x");
-    app.note_stream_lost("ts-x");
-    assert_eq!(app.reattach_backoff["ts-x"].strikes, 1);
-    app.note_reattach_failed("ts-x");
-    assert_eq!(app.reattach_backoff["ts-x"].strikes, 2);
-    assert_eq!(app.reattach_retry_interval("ts-x"), at(2));
+    app.note_reattached(&cm_daemon::host_id::HostId::new("sessions"), "ts-x");
+    app.note_stream_lost(&cm_daemon::host_id::HostId::new("sessions"), "ts-x");
+    assert_eq!(app.reattach_backoff[&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-x")].strikes, 1);
+    app.note_reattach_failed(&cm_daemon::host_id::HostId::new("sessions"), "ts-x");
+    assert_eq!(app.reattach_backoff[&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-x")].strikes, 2);
+    assert_eq!(app.reattach_retry_interval(&cm_daemon::host_id::HostId::new("sessions"), "ts-x"), at(2));
     // One that stayed up past the stable window reconnects at once.
-    app.note_reattached("ts-x");
-    app.reattach_backoff.get_mut("ts-x").unwrap().attached_at =
+    app.note_reattached(&cm_daemon::host_id::HostId::new("sessions"), "ts-x");
+    app.reattach_backoff.get_mut(&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-x")).unwrap().attached_at =
         Some(Instant::now() - REMOTE_STREAM_STABLE_AFTER);
-    app.note_stream_lost("ts-x");
-    assert_eq!(app.reattach_backoff["ts-x"].strikes, 0);
+    app.note_stream_lost(&cm_daemon::host_id::HostId::new("sessions"), "ts-x");
+    assert_eq!(app.reattach_backoff[&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-x")].strikes, 0);
     // A stream this session never tracked (attached before) counts as healthy.
-    app.note_stream_lost("ts-new");
-    assert_eq!(app.reattach_backoff["ts-new"].strikes, 0);
+    app.note_stream_lost(&cm_daemon::host_id::HostId::new("sessions"), "ts-new");
+    assert_eq!(app.reattach_backoff[&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-new")].strikes, 0);
 }
 
 fn screen_text(ts: &TerminalSession) -> String {
@@ -558,7 +558,7 @@ fn scroll_up_during_an_in_flight_reconnect_still_loads_history() {
     // flight on the attach worker.
     fx.app.nudge_remote_reconnects();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !fx.app.attaching.contains_key("ts-slow-2") {
+    while !fx.app.attaching.contains_key(&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-slow-2")) {
         assert!(Instant::now() < deadline, "the reconnect never started");
         fx.app.drain_terminal_events();
         fx.app.drain_deferred_remote_reattach();
@@ -573,7 +573,7 @@ fn scroll_up_during_an_in_flight_reconnect_still_loads_history() {
     eprintln!(
         "history_deferred={} fetch pending={} attaches={:?}",
         ts.session.history_deferred,
-        fx.app.history_fetches.contains_key("ts-slow-2"),
+        fx.app.history_fetches.contains_key(&session_key(&cm_daemon::host_id::HostId::new("sessions"), "ts-slow-2")),
         fx.attaches(),
     );
     assert!(!ts.session.history_deferred, "scrollback never loaded");
@@ -610,7 +610,7 @@ fn a_long_outage_never_gives_up_and_every_pane_takes_input_when_the_link_returns
             assert!(!ts.session.exited, "{} gave up during the outage", ts.uid);
         }
         let failed_enough = fx.uids.iter().all(|uid| {
-            app.reattach_backoff.get(uid).is_some_and(|b| b.strikes >= 3)
+            app.reattach_backoff.get(&session_key(&cm_daemon::host_id::HostId::new("sessions"), uid)).is_some_and(|b| b.strikes >= 3)
         });
         if failed_enough {
             break;

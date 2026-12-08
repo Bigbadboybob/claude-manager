@@ -14,6 +14,28 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[cfg(test)]
 mod recovery_tests {
+    #[test]
+    fn review_restart_result_rebinds_the_requested_host() {
+        use crate::app::sections::layout_tests::{bare_ws, test_app};
+        let mut app = test_app();
+        let a=HostId::new("manager"); let b=HostId::new("other");
+        let make = |host: HostId| {
+            let session = crate::session::Session::new("/bin/sleep", &["30".into()],80,24,None,std::collections::HashMap::new(),None).unwrap();
+            let mut ts=crate::app::model::make_simple_session_with_uid("same".into(),"same","codex",session,None);
+            ts.host_id=host; ts.session.exited=true; ts
+        };
+        let mut ws_a=bare_ws("ws-a"); ws_a.sessions.push(make(a));
+        let mut ws_b=bare_ws("ws-b"); ws_b.sessions.push(make(b.clone()));
+        app.workspaces=vec![ws_a,ws_b];
+        let (_tx,rx)=std::sync::mpsc::channel();
+        let flight=RestartFlight{uid:"same".into(),host_id:b.clone(),was_live:false,daemon_uid:None,result:rx};
+        app.finish_restart(flight,RestartOutcome::Revived);
+        let host=app.pending_remote_reattach.first().map(|p|p.entry.host_id.clone());
+        println!("requested host={b}; queued host={host:?}");
+        assert_eq!(host,Some(b),"revive result must reattach the host that was revived");
+        assert!(app.workspaces[0].sessions[0].session.exited,"other host's exited state must not be changed");
+    }
+
     use super::*;
 
     #[test]
@@ -406,7 +428,7 @@ impl App {
             self.set_status_msg("Terminal is too small to show the full recovery identity; enlarge it and press A-R again");
             return;
         }
-        if self.restart_in_flight(&uid) || !self.workspaces.iter().flat_map(|w| &w.sessions).any(|s| s.uid == uid && s.host_id == host) {
+        if self.restart_in_flight(&host, &uid) || !self.workspaces.iter().flat_map(|w| &w.sessions).any(|s| s.uid == uid && s.host_id == host) {
             self.set_status_msg("Session or host changed; no reconciliation was attempted");
             return;
         }
@@ -446,7 +468,7 @@ impl App {
             self.set_status_msg("Terminal is too small to show the full recovery identity; enlarge it and press A-R again");
             return;
         }
-        if self.restart_in_flight(&uid) {
+        if self.restart_in_flight(&host, &uid) {
             self.set_status_msg("A restart of this session is already in progress");
             return;
         }
@@ -467,7 +489,7 @@ impl App {
             return;
         }
         if let Some(d) = &daemon_uid {
-            self.restart_suppressed_exit_uids.insert(d.clone());
+            self.restart_suppressed_exit_uids.insert(session_key(&host, d));
         }
         let pool = std::sync::Arc::clone(&self.host_pool);
         let job_host = host.clone();
@@ -491,7 +513,7 @@ impl App {
             });
         });
         if let Err(e) = spawned {
-            if let Some(d) = &daemon_uid { self.restart_suppressed_exit_uids.remove(d); }
+            if let Some(d) = &daemon_uid { self.restart_suppressed_exit_uids.remove(&session_key(&host, d)); }
             self.set_status_msg(&format!("Could not start recovery worker: {e}"));
             return;
         }
@@ -499,8 +521,8 @@ impl App {
         self.set_status_msg("Checking and recovering the confirmed background session…");
     }
 
-    pub(super) fn restart_in_flight(&self, uid: &str) -> bool {
-        self.restarts.iter().any(|f| f.uid == uid)
+    pub(super) fn restart_in_flight(&self, host: &HostId, uid: &str) -> bool {
+        self.restarts.iter().any(|f| &f.host_id == host && f.uid == uid)
     }
 
     /// Uids a worker is spawning, reviving or restarting right now; their own
@@ -525,7 +547,7 @@ impl App {
         let Some(ws) = self.workspaces.get(wi) else { return };
         let Some(ts) = ws.sessions.get(si) else { return };
         let uid = ts.uid.clone();
-        if self.restart_in_flight(&uid) {
+        if self.restart_in_flight(&ts.host_id, &uid) {
             self.set_status_msg("A restart of this session is already in progress");
             return;
         }
@@ -555,7 +577,7 @@ impl App {
         // Marked before the kill can land: its own exit (diff or attach
         // stream) must not stamp or prune the row the revive will reuse.
         if let Some(d) = &daemon_uid {
-            self.restart_suppressed_exit_uids.insert(d.clone());
+            self.restart_suppressed_exit_uids.insert(session_key(&host_id, d));
         }
         let pool = std::sync::Arc::clone(&self.host_pool);
         let (tx, result) = mpsc::channel();
@@ -568,7 +590,7 @@ impl App {
             });
         if let Err(e) = spawned {
             if let Some(d) = &daemon_uid {
-                self.restart_suppressed_exit_uids.remove(d);
+                self.restart_suppressed_exit_uids.remove(&session_key(&host_id, d));
             }
             self.set_status_msg(&format!("Could not start the restart worker: {e}"));
             return;
@@ -660,12 +682,12 @@ impl App {
         // live while nothing runs behind it.
         let unmark = |app: &mut App| {
             let Some(d) = &flight.daemon_uid else { return };
-            if app.restart_suppressed_exit_uids.remove(d) {
+            if app.restart_suppressed_exit_uids.remove(&session_key(&flight.host_id, d)) {
                 return;
             }
             for ws in &mut app.workspaces {
                 for ts in &mut ws.sessions {
-                    if ts.uid == flight.uid {
+                    if ts.uid == flight.uid && ts.host_id == flight.host_id {
                         ts.session.exited = true;
                     }
                 }
@@ -673,7 +695,7 @@ impl App {
         };
         let verb = if flight.was_live { "restart" } else { "revive" };
         let found = self.workspaces.iter().enumerate().find_map(|(wi, ws)| {
-            ws.sessions.iter().position(|s| s.uid == flight.uid).map(|si| (wi, si))
+            ws.sessions.iter().position(|s| s.uid == flight.uid && s.host_id == flight.host_id).map(|si| (wi, si))
         });
         match outcome {
             RestartOutcome::Unreachable => {
@@ -694,10 +716,10 @@ impl App {
             }
             RestartOutcome::ReviveFailed(e) => {
                 unmark(self);
-                self.note_revive_failure(&flight.uid, &e);
+                self.note_revive_failure(&flight.host_id, &flight.uid, &e);
             }
             RestartOutcome::Revived => {
-                self.revive_failed.remove(&flight.uid);
+                self.revive_failed.remove(&session_key(&flight.host_id, &flight.uid));
                 let Some((wi, si)) = found else { return };
                 {
                     let ts = &mut self.workspaces[wi].sessions[si];
@@ -705,7 +727,7 @@ impl App {
                     ts.set_status(SessionStatus::Idle);
                     ts.preserved_last_exit = None;
                 }
-                self.reattach_backoff.remove(&flight.uid);
+                self.reattach_backoff.remove(&session_key(&flight.host_id, &flight.uid));
                 self.requeue_remote_reconnect(wi, si, "A-R revive");
                 self.save_session_manifest();
                 self.set_status_msg(&format!(
@@ -716,7 +738,7 @@ impl App {
             }
             RestartOutcome::ComingBack => {
                 unmark(self);
-                self.respawning.insert(flight.uid.clone(), Instant::now());
+                self.respawning.insert(session_key(&flight.host_id, &flight.uid), Instant::now());
                 self.expect_respawn(&flight.host_id, &flight.uid);
                 self.set_status_msg(
                     "CM is still bringing this session back (transcript rotation or handoff) — it reattaches on its own",
@@ -761,7 +783,7 @@ impl App {
                 self.set_status_msg(&format!("Recovery needs attention: {message}"));
             }
             RestartOutcome::RecoveryUncertain(message) => {
-                self.revive_failed.insert(flight.uid.clone(), message.clone());
+                self.revive_failed.insert(session_key(&flight.host_id, &flight.uid), message.clone());
                 unmark(self);
                 self.set_status_msg(&format!("Recovery needs attention: {message}"));
             }

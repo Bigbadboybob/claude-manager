@@ -481,10 +481,10 @@ impl App {
 
     /// Process all pending terminal events (non-blocking).
     pub fn drain_terminal_events(&mut self) {
-        let visible_uid = self.active_session().map(|(_, ts)| ts.uid.clone());
+        let visible_key = self.active_session().map(|(_, ts)| session_key(&ts.host_id, &ts.uid));
         let now = Instant::now();
         for ts in self.workspaces.iter_mut().flat_map(|ws| &mut ws.sessions) {
-            let visible = visible_uid.as_deref() == Some(&ts.uid);
+            let visible = visible_key.as_ref().is_some_and(|key| key.0 == ts.host_id && key.1 == ts.uid);
             if let Some(control) = &mut ts.session.output_control {
                 control.set_visible(visible);
             }
@@ -564,7 +564,7 @@ impl App {
         // stream was down (e.g. the remote daemon rejecting our operator
         // token) stayed put as a `●` row in its own `agent: <label>`
         // workspace — 30+ dead `detective-*` rows at a time.
-        let mut agent_exit_prunes: Vec<(usize, String)> = Vec::new();
+        let mut agent_exit_prunes: Vec<(usize, cm_daemon::host_id::HostId, String)> = Vec::new();
         // Bound how long this pass spends draining PTY events so a flooding
         // session can't starve the rest of the main loop (control queue, UI).
         // See `TERMINAL_DRAIN_BUDGET`. Once the deadline passes, sessions not
@@ -584,7 +584,7 @@ impl App {
             for (si, ts) in ws.sessions.iter_mut().enumerate() {
                 // A workspace/task with one session also displays a terminal.
                 // Match drawing/input's active_session(), including those rows.
-                let is_focused = visible_uid.as_deref() == Some(ts.uid.as_str());
+                let is_focused = visible_key.as_ref().is_some_and(|key| key.0 == ts.host_id && key.1 == ts.uid);
                 // True while this remote session's PTY I/O stream is dead and
                 // awaiting reattach. Seeded from the snapshot (sessions already
                 // reconnecting from a prior tick) and flipped on below if THIS
@@ -593,7 +593,7 @@ impl App {
                 // silently lost) against the dead EventLoop — it stays queued
                 // and flushes naturally once the PTY rebinds.
                 let mut session_reconnecting =
-                    reconnecting_snapshot.contains(&ts.uid);
+                    reconnecting_snapshot.contains(&session_key(&ts.host_id, &ts.uid));
                 // `drain_over_budget` short-circuits the event drain for this
                 // and every later session once the per-tick budget is spent.
                 let mut drained_this_session: usize = 0;
@@ -703,7 +703,7 @@ impl App {
                                 if ts.managed_by_uid.is_some()
                                     && ts.workflow_run_id.is_none()
                                 {
-                                    agent_exit_prunes.push((wi, ts.uid.clone()));
+                                    agent_exit_prunes.push((wi, ts.host_id.clone(), ts.uid.clone()));
                                 }
                             }
                         }
@@ -1154,8 +1154,9 @@ impl App {
             // exit, but guard anyway). Shared with the stale-generation watchdog.
             for (wi, si) in remote_reconnect_requeue {
                 let uid = self.workspaces[wi].sessions[si].uid.clone();
-                if !self.reconnecting_sessions.contains(&uid) {
-                    self.note_stream_lost(&uid);
+                let host = self.workspaces[wi].sessions[si].host_id.clone();
+                if !self.reconnecting_sessions.contains(&session_key(&host, &uid)) {
+                    self.note_stream_lost(&host, &uid);
                 }
                 self.requeue_remote_reconnect(wi, si, "transport EOF");
             }
@@ -1167,10 +1168,11 @@ impl App {
         // the slot already holds the revived incarnation under the same
         // uid (`restart_suppressed_exit_uids`, consumed by the diff path).
         if !agent_exit_prunes.is_empty() {
-            for (wi, uid) in agent_exit_prunes {
-                if self.restart_suppressed_exit_uids.contains(&uid)
-                    || self.restart_in_flight(&uid)
-                    || self.revive_failed.contains_key(&uid)
+            for (wi, host, uid) in agent_exit_prunes {
+                let key = session_key(&host, &uid);
+                if self.restart_suppressed_exit_uids.contains(&key)
+                    || self.restart_in_flight(&host, &uid)
+                    || self.revive_failed.contains_key(&key)
                 {
                     continue;
                 }
@@ -1180,7 +1182,7 @@ impl App {
                     uid,
                 );
                 let target = uid.clone();
-                self.tombstone_exited_and_remove(wi, |ts| ts.uid == target);
+                self.tombstone_exited_and_remove(wi, |ts| ts.uid == target && ts.host_id == host);
                 self.close_agent_marker_if_empty(wi);
             }
             self.clamp_cursor();
@@ -2080,14 +2082,12 @@ impl App {
         uid: &str,
         id: &str,
     ) -> bool {
-        let Some((wi, si)) = crate::control::methods::find_live_session(&self.workspaces, uid)
-        else {
+        let Some((wi, si)) = self.workspaces.iter().enumerate().find_map(|(wi, w)| {
+            w.sessions.iter().position(|s| s.uid == uid && &s.host_id == host).map(|si| (wi, si))
+        }) else {
             return false;
         };
         let ts = &mut self.workspaces[wi].sessions[si];
-        if &ts.host_id != host {
-            return false;
-        }
         if ts.transcript_id.as_deref() == Some(id) {
             return false;
         }
@@ -2125,9 +2125,9 @@ impl App {
                 if ts.host_id != snapshot.host
                     || ts.managed_by_uid.is_none()
                     || ts.workflow_run_id.is_some()
-                    || self.restart_suppressed_exit_uids.contains(&ts.uid)
-                    || self.restarts.iter().any(|f| f.uid == ts.uid)
-                    || self.revive_failed.contains_key(&ts.uid)
+                    || self.restart_suppressed_exit_uids.contains(&session_key(&ts.host_id, &ts.uid))
+                    || self.restarts.iter().any(|f| f.uid == ts.uid && f.host_id == ts.host_id)
+                    || self.revive_failed.contains_key(&session_key(&ts.host_id, &ts.uid))
                 {
                     continue;
                 }
@@ -2156,7 +2156,7 @@ impl App {
         );
         for (wi, uid) in prunes {
             let target = uid.clone();
-            self.tombstone_exited_and_remove(wi, |ts| ts.uid == target);
+            self.tombstone_exited_and_remove(wi, |ts| ts.uid == target && ts.host_id == snapshot.host);
             self.close_agent_marker_if_empty(wi);
         }
         self.clamp_cursor();
@@ -2221,7 +2221,8 @@ impl App {
                 // stamping `preserved_last_exit` or pruning it here would
                 // hit the wrong session. Consume the one-shot marker and
                 // drop the diff.
-                if self.restart_suppressed_exit_uids.remove(&uid) {
+                let key = session_key(&host, &uid);
+                if self.restart_suppressed_exit_uids.remove(&key) {
                     return;
                 }
                 let memory_cap_kill = last_exit.memory_cap_kill;
@@ -2241,7 +2242,7 @@ impl App {
                 if !respawning {
                     // Any other exit ends a respawn gap: what follows is a
                     // real exit, revivable with A-R.
-                    self.respawning.remove(&uid);
+                    self.respawning.remove(&key);
                 }
                 let mut found = false;
                 // Workspace index holding the exited session IFF it's an
@@ -2287,7 +2288,7 @@ impl App {
                             // here too, so the remote repro is covered.
                             if ts.managed_by_uid.is_some()
                                 && ts.workflow_run_id.is_none()
-                                && !self.revive_failed.contains_key(&uid)
+                                && !self.revive_failed.contains_key(&key)
                                 && !respawning
                                 && !not_back
                             {
@@ -2350,13 +2351,13 @@ impl App {
                 }
                 if not_back && found {
                     self.pending_remote_reattach.retain(|p| p.entry.uid != uid || p.entry.host_id != host);
-                    self.reconnecting_sessions.remove(&uid);
+                    self.reconnecting_sessions.remove(&key);
                 }
                 if respawning && found {
                     // The pane follows on its own: queue the reattach to the
                     // new incarnation now, whether or not this viewer's attach
                     // stream reported the stop (an old frame or none at all).
-                    self.respawning.insert(uid.clone(), std::time::Instant::now());
+                    self.respawning.insert(key, std::time::Instant::now());
                     self.expect_respawn(&host, &uid);
                 }
                 // R5: untracked uid — `found` stays false; silent
@@ -2677,7 +2678,7 @@ impl App {
         let Some(summary) = crate::client_session::parse_daemon_session_summary(&value) else { return; };
         let (manifest_entry, known) = self.manifest_entry_for_adoption(&summary, host);
         if self.attach_worker.is_some() {
-            if self.attaching.get(uid).is_some_and(|p| &p.entry.host_id == host)
+            if self.attaching.contains_key(&session_key(host, uid))
                 || self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid && &p.entry.host_id == host)
             {
                 return;
@@ -3576,7 +3577,7 @@ mod apply_manifest_diff_tests {
     fn apply_exited_diff_suppressed_after_forced_restart() {
         let mut app = build_app_with_session("ts-restart");
         app.restart_suppressed_exit_uids
-            .insert("ts-restart".into());
+            .insert(session_key(&cm_daemon::host_id::HostId::local(), "ts-restart"));
         app.needs_redraw = false;
 
         let last_exit = LastExit {
@@ -3921,7 +3922,7 @@ mod apply_manifest_diff_tests {
 
         let mut app = build_app_with_session("ts-attach-ar");
         app.workspaces[0].sessions[0].managed_by_uid = Some("orch".into());
-        app.restart_suppressed_exit_uids.insert("ts-attach-ar".into());
+        app.restart_suppressed_exit_uids.insert(session_key(&cm_daemon::host_id::HostId::local(), "ts-attach-ar"));
         inject_attach_exit(&mut app, 0, 0);
         app.drain_terminal_events();
         assert_eq!(
@@ -4050,12 +4051,12 @@ mod apply_manifest_diff_tests {
 
         let mut app = build_app_with_session("ts-snap-ar");
         age_agent_row(&mut app, 0, 0, remote.clone());
-        app.restart_suppressed_exit_uids.insert("ts-snap-ar".into());
+        app.restart_suppressed_exit_uids.insert(session_key(&remote, "ts-snap-ar"));
         assert_eq!(app.prune_rows_absent_from_snapshot(&empty(&remote)), 0, "A-R uid kept");
 
         let mut app = build_app_with_session("ts-snap-revive-failed");
         age_agent_row(&mut app, 0, 0, remote.clone());
-        app.note_revive_failure("ts-snap-revive-failed", "worktree missing");
+        app.note_revive_failure(&remote, "ts-snap-revive-failed", "worktree missing");
         assert_eq!(app.prune_rows_absent_from_snapshot(&empty(&remote)), 0, "failed revive kept");
     }
 
@@ -4066,7 +4067,7 @@ mod apply_manifest_diff_tests {
     fn a_failed_revive_keeps_its_row_marked_through_exit_prunes() {
         let mut app = build_app_with_session("ts-revive-x");
         app.workspaces[0].sessions[0].managed_by_uid = Some("orch".into());
-        app.note_revive_failure("ts-revive-x", "worktree /w/x missing");
+        app.note_revive_failure(&cm_daemon::host_id::HostId::local(), "ts-revive-x", "worktree /w/x missing");
         app.apply_manifest_diff(ManifestDiff::Exited {
             uid: "ts-revive-x".into(),
             last_exit: LastExit { code: Some(0), memory_cap_kill: false, kills_file_offset: None, exited_at: 1.0, killed_by: None },

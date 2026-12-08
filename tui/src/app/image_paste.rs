@@ -17,7 +17,7 @@ impl App {
         };
         if !matches!(ts.session_type.as_str(), "codex" | "claude")
             || ts.session.exited
-            || self.reconnecting_sessions.contains(&ts.uid)
+            || self.reconnecting_sessions.contains(&session_key(&ts.host_id, &ts.uid))
         {
             return false;
         }

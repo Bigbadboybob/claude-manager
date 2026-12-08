@@ -1496,8 +1496,8 @@ impl App {
                 prefs.apply(&mut pending.entry); found = true;
             }
         }
-        if let Some(pending) = self.attaching.get_mut(uid) {
-            if &pending.entry.host_id == host { prefs.apply(&mut pending.entry); found = true; }
+        if let Some(pending) = self.attaching.get_mut(&session_key(host, uid)) {
+            prefs.apply(&mut pending.entry); found = true;
         }
         for entries in self.skipped_manifest_entries.values_mut() {
             for entry in entries.iter_mut().filter(|e| e.uid == uid && &e.host_id == host) {
