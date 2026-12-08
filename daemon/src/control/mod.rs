@@ -32,3 +32,20 @@ pub(crate) mod session_launch;
 pub mod stream;
 pub mod tls;
 pub mod wire;
+
+/// A durable quota hold remains authoritative even if relay state is absent.
+/// Treat an unreadable path as held: input must not bypass an uncertain park.
+pub(crate) fn codex_park_exists(root: &std::path::Path, uid: &str) -> bool {
+    crate::notifications::directory(root, uid).join("codex-park").try_exists().unwrap_or(true)
+}
+
+#[cfg(test)]
+mod park_tests {
+    #[test]
+    fn park_stat_error_is_treated_as_parked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("not-a-directory");
+        std::fs::write(&root, "").unwrap();
+        assert!(super::codex_park_exists(&root, "session"));
+    }
+}

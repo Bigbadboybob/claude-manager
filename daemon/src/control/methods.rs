@@ -2556,6 +2556,7 @@ pub fn send_input(
             );
             return_auth_error_if_denied_with_state(decision, cuid, &p.session_uid, Some(&state))?;
         }
+        let messaging_root = state.messaging_root.clone();
         let session = state.sessions.get_mut(&p.session_uid).ok_or_else(|| {
             (
                 ErrorCode::NotFound,
@@ -2563,7 +2564,8 @@ pub fn send_input(
             )
         })?;
         if caller_uid.is_some() && session.session_type == "codex"
-            && crate::agent_state::current(session).detail.parked_reason.is_some()
+            && (crate::agent_state::current(session).detail.parked_reason.is_some()
+                || super::codex_park_exists(&messaging_root, &p.session_uid))
         {
             return Err((ErrorCode::Conflict,
                 "Codex session is parked on a quota or account failure; wait for readiness recovery".into()));
@@ -28039,7 +28041,7 @@ while True:
             s.agent_state.lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
                 "backend_connected": true, "foreground": "idle", "observed_at": now_unix_f64(),
                 "turn_seq": 1, "last_turn": {"ended_at": now_unix_f64()-1.0, "status":"failed"},
-                "error_kind":"usageLimitExceeded", "background":{"complete":true}
+                "error_kind":"usageLimitExceeded", "turn_start_observed":true, "background":{"complete":true}
             })).unwrap());
         }
         let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid));
@@ -28057,6 +28059,88 @@ while True:
         assert_eq!(result.unwrap_err().0, ErrorCode::Conflict);
         let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), None).unwrap();
         assert_eq!(keys["results"][0]["status"], "retry");
+        kill_all_sessions(&state);
+    }
+
+    fn durable_codex_park_fences_input(key: bool) {
+        for relay in [None, Some(json!({
+            "backend_connected": true, "foreground": "idle", "observed_at": now_unix_f64(),
+            "turn_seq": 1, "last_turn": {"ended_at": now_unix_f64()-1.0, "status":"failed"},
+            "error_kind":"usageLimitExceeded", "turn_start_observed":false, "background":{"complete":true}
+        }))] {
+            let dir = TempDir::new().unwrap();
+            let state = state_with_workspace("ws-durable-park", &dir);
+            let uid = spawn_bash(&state, "ws-durable-park");
+            let root = {
+                let mut st = state.lock().unwrap();
+                let s = st.sessions.get_mut(&uid).unwrap();
+                s.session_type = "codex".into();
+                s.agent_state.lock().unwrap().inputs.relay = relay.map(|v| serde_json::from_value(v).unwrap());
+                st.messaging_root.clone()
+            };
+            let path = crate::notifications::directory(&root, &uid);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("codex-park"), "{}").unwrap();
+            if key {
+                let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), Some(&uid)).unwrap();
+                assert_eq!(keys["results"][0]["status"], "retry");
+            } else {
+                let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid));
+                assert_eq!(result.unwrap_err().0, ErrorCode::Conflict);
+            }
+            let operator = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), None).unwrap();
+            assert_eq!(operator["results"][0]["status"], "ok");
+            kill_all_sessions(&state);
+        }
+    }
+
+    #[test]
+    fn durable_codex_park_fences_send_input_without_relay_provenance() {
+        durable_codex_park_fences_input(false);
+    }
+
+    #[test]
+    fn durable_codex_park_fences_send_key_without_relay_provenance() {
+        durable_codex_park_fences_input(true);
+    }
+
+    #[test]
+    fn durable_codex_park_allows_operator_text_input() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_workspace("ws-operator-park", &dir);
+        let uid = spawn_bash(&state, "ws-operator-park");
+        let root = {
+            let mut st = state.lock().unwrap();
+            st.sessions.get_mut(&uid).unwrap().session_type = "codex".into();
+            st.messaging_root.clone()
+        };
+        let path = crate::notifications::directory(&root, &uid);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("codex-park"), "{}").unwrap();
+        let result = send_input(&state, &json!({"session_uid": &uid, "text":"operator input"}), None);
+        assert!(result.is_ok(), "operator input must remain available: {result:?}");
+        kill_all_sessions(&state);
+    }
+
+    #[test]
+    fn unmatched_codex_failure_without_durable_park_allows_agent_input() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_workspace("ws-unmatched", &dir);
+        let uid = spawn_bash(&state, "ws-unmatched");
+        {
+            let mut st = state.lock().unwrap();
+            let s = st.sessions.get_mut(&uid).unwrap();
+            s.session_type = "codex".into();
+            s.agent_state.lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
+                "backend_connected": true, "foreground": "idle", "observed_at": now_unix_f64(),
+                "turn_seq": 1, "last_turn": {"ended_at": now_unix_f64()-1.0, "status":"failed"},
+                "error_kind":"usageLimitExceeded", "turn_start_observed":false, "background":{"complete":true}
+            })).unwrap());
+        }
+        let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), Some(&uid)).unwrap();
+        assert_eq!(keys["results"][0]["status"], "ok");
+        let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid));
+        assert!(result.is_ok(), "unmatched failure should follow the unparked input path: {result:?}");
         kill_all_sessions(&state);
     }
 

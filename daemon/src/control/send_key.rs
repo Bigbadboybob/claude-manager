@@ -113,11 +113,13 @@ fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_ui
         if state.restarting {
             return outcome(uid, "retry", "daemon restart in progress; retry key");
         }
+        let messaging_root = state.messaging_root.clone();
         let Some(session) = state.sessions.get_mut(uid) else {
             return gone(&state);
         };
         if caller_uid.is_some() && session.session_type == "codex"
-            && crate::agent_state::current(session).detail.parked_reason.is_some() {
+            && (crate::agent_state::current(session).detail.parked_reason.is_some()
+                || super::codex_park_exists(&messaging_root, uid)) {
             return outcome(uid, "retry", "Codex session is parked on a quota or account failure");
         }
         if session.try_wait().is_some() {
