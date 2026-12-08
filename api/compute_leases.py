@@ -222,6 +222,10 @@ def settings():
         if operator is not None:
             if not isinstance(operator, str) or not re.fullmatch(r'agent:[^:]+:[^:]+', operator):
                 raise ValueError('quarantine_operator_pid must be an agent:daemon_id:session_uid or null')
+        cancellers = p.get('queue_cancel_pids', [])
+        if (not isinstance(cancellers, list) or len(cancellers) > 10 or
+                any(not isinstance(pid, str) or not re.fullmatch(r'agent:[^:]+:[^:]+', pid) for pid in cancellers)):
+            raise ValueError('queue_cancel_pids must be a list of at most 10 agent:daemon_id:session_uid')
         if p['action_claim_seconds'] < 210:
             raise ValueError('action_claim_seconds must be at least 210')
         if p['reclaim_notice_grace_seconds'] < 600:
@@ -446,7 +450,7 @@ async def _schedule(conn, policy_data, boxes):
     boxes = [box for box in boxes if box.configured_enabled and box.name in enabled]
     rows = await _rows(conn)
     held_boxes = set()
-    deferred_teams = set()
+    deferred_boxes = {}
     for row in queue_order(rows):
         affinity = await conn.fetchrow('SELECT box,slug FROM compute_iteration_affinity WHERE owner=$1', row['owner']) if row.get('iteration') else None
         eligible_boxes = [b for b in boxes if (not affinity or not affinity['box'] or b.name == affinity['box'])
@@ -457,12 +461,16 @@ async def _schedule(conn, policy_data, boxes):
         if not eligible_boxes:
             continue
         # Yield capacity to other teams, but never let this team's later
-        # requests pass its soft-cap-deferred head.
-        if row['team'] in deferred_teams:
+        # requests pass its soft-cap-deferred head on the boxes that head
+        # could use. Elsewhere (e.g. while the head is pinned to one box)
+        # they may still be placed.
+        eligible_boxes = [b for b in eligible_boxes if b.name not in deferred_boxes.get(row['team'], ())]
+        if not eligible_boxes:
             continue
+        capped = eligible_boxes
         eligible_boxes = [b for b in eligible_boxes if limit_reason(row, rows, policy, boxes, box=b) is None]
         if not eligible_boxes:
-            deferred_teams.add(row['team'])
+            deferred_boxes.setdefault(row['team'], set()).update(b.name for b in capped)
             continue
         choice = select_box(row, rows, [b for b in eligible_boxes if b.name not in held_boxes], policy,
                             enabled_boxes=boxes)
@@ -499,9 +507,10 @@ def _queue_waits(rows, policy, boxes):
     Keep the order of checks identical to _schedule.
     """
     rows = [dict(row) for row in rows]
-    held_boxes, deferred_teams, waits = set(), set(), {}
+    held_boxes, deferred_boxes, waits = set(), {}, {}
     for row in queue_order(rows):
         affinity = row.get('iteration_affinity_box') if row.get('iteration') else None
+        pinned = f' (pinned to {affinity})' if affinity else ''
         admitting = [b for b in boxes if (not affinity or b.name == affinity) and box_admits(row, b, policy)]
         eligible_boxes = [b for b in admitting if not session_cap_blocked(row, rows, effective_policy(policy, b))]
         if not eligible_boxes:
@@ -509,14 +518,16 @@ def _queue_waits(rows, policy, boxes):
                                 f'its iteration box {affinity} cannot take it' if affinity else
                                 'no enabled box fits')
             continue
-        if row['team'] in deferred_teams:
-            waits[row['id']] = 'behind an earlier request of its team held by the team cap'
+        eligible_boxes = [b for b in eligible_boxes if b.name not in deferred_boxes.get(row['team'], ())]
+        if not eligible_boxes:
+            waits[row['id']] = 'behind an earlier request of its team held by the team cap' + pinned
             continue
+        capped = eligible_boxes
         eligible_boxes = [b for b in eligible_boxes if limit_reason(row, rows, policy, boxes, box=b) is None]
         if not eligible_boxes:
-            deferred_teams.add(row['team'])
+            deferred_boxes.setdefault(row['team'], set()).update(b.name for b in capped)
             waits[row['id']] = ('justification required' if justification_missing(row, policy) else
-                                f'team soft cap ({policy.max_slots_per_team} slots per team)')
+                                f'team soft cap ({policy.max_slots_per_team} slots per team)') + pinned
             continue
         free_boxes = [b for b in eligible_boxes if b.name not in held_boxes]
         choice = select_box(row, rows, free_boxes, policy, enabled_boxes=boxes)
@@ -809,6 +820,37 @@ async def status(body: StatusRequest, request: Request):
                 'queue_summary': _safe_queue_summary(rows, policy, enabled_boxes, now)})
 
 
+def _queue_cancellers(p):
+    """Sessions that may cancel another holder's still-queued request.
+
+    The quarantine operator plus policy.queue_cancel_pids. 12-08 06:42Z: an
+    errored holder's queued request, pinned to a capped box, held its team's
+    later requests while another box sat idle, and only the owner could
+    release it.
+    """
+    operators = set(p.get('queue_cancel_pids', []))
+    if p.get('quarantine_operator_pid'):
+        operators.add(p['quarantine_operator_pid'])
+    return operators
+
+
+async def _operator_cancel_queued(conn, lease_id, operator, p, boxes):
+    """Cancel a queued request for its owner; nothing that was granted is touched."""
+    row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', lease_id)
+    if not row:
+        raise HTTPException(404, 'lease not found')
+    if row['status'] != 'queued':
+        raise HTTPException(403, 'an operator may cancel only a queued request; the holder releases anything granted')
+    note = f'cancelled while queued by operator {operator}'
+    await conn.execute("""UPDATE compute_leases SET status='released', released_at=now(), error=$2
+        WHERE id=$1 AND status='queued'""", lease_id, note)
+    logger.warning('compute lease %s of %s %s', lease_id, row['owner'], note)
+    await _owner_push(conn, row, f'[cm-lease] your queued request {lease_id} was {note}; request again if still needed',
+                      f'compute-lease-operator-cancel:{lease_id}')
+    await _schedule(conn, p, boxes)
+    return {'lease_id': lease_id, 'status': 'released', 'cancelled_by_operator': operator}
+
+
 @router.post('/release')
 async def release(body: LeaseChange, request: Request):
     owner = body.actor.checked()
@@ -820,6 +862,8 @@ async def release(body: LeaseChange, request: Request):
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
         row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1 AND owner=$2', body.lease_id, owner)
+        if not row and owner in _queue_cancellers(p):
+            return await _operator_cancel_queued(conn, body.lease_id, owner, p, boxes)
         if not row:
             raise HTTPException(404, 'lease not found')
         if row['status'] == 'queued':

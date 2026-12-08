@@ -266,6 +266,74 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status['queue_summary'], {'unavailable': True})
         self.assertIn('pool', status)
 
+    async def _members(self, pairs):
+        import uuid
+        teams = {}
+        async with self.pool.acquire() as conn:
+            for uid, team in pairs:
+                teams.setdefault(team, uuid.uuid4())
+                await conn.execute('INSERT INTO members (id,primary_team_id) VALUES ($1,$2)', uid, teams[team])
+                await conn.execute('INSERT INTO incarnations (member_id,pid) VALUES ($1,$2)', uid, f'agent:d:{uid}')
+
+    async def test_a_capped_head_holds_its_team_only_on_the_boxes_it_could_use(self):
+        """12-08 06:20-06:43Z: a team's head pinned to d6 and held there by the soft cap
+        kept the team's later requests off regen1b, which sat idle."""
+        pin = {'name': 'pin', 'ssh_target': 'pin', 'enabled': True, 'slots': ['0,8', '1,9']}
+        wide = {'name': 'wide', 'ssh_target': 'wide', 'enabled': True,
+                'slots': ['2,10', '3,11', '4,12', '5,13'],
+                'policy_overrides': {'max_slots_per_team': 4, 'long_max_seconds': 600}}
+        with self.override_config([pin, wide], max_slots_per_team=1):
+            await self.enable_test_boxes([pin, wide])
+            await self._members([('t1', 't'), ('t2', 't'), ('t3', 't'), ('o1', 'o')])
+            long = {'lease_class': 'long', 'duration': 900}  # only pin allows it (wide: long_max 600)
+            self.assertEqual((await api.request_lease(self.body('t1'), self.request))['status'], 'granting')
+            other = await api.request_lease(self.body('o1').model_copy(update={**long, 'cpus': 4}), self.request)
+            head = await api.request_lease(self.body('t2').model_copy(update=long), self.request)
+            later = await api.request_lease(self.body('t3'), self.request)
+            self.assertEqual((other['status'], head['status']), ('queued', 'queued'))
+            self.assertEqual(later['status'], 'granting')
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT box FROM compute_leases WHERE id=$1', later['lease_id']), 'wide')
+            summary = (await api.status(api.StatusRequest(actor=self.body('t2').actor), self.request))['queue_summary']
+            waits = {str(h['lease_id']): h['waiting_for'] for h in summary['head']}
+            self.assertTrue(waits[str(head['lease_id'])].startswith('team soft cap'))
+
+    async def test_an_operator_cancels_only_another_holders_queued_request(self):
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box], queue_cancel_pids=['agent:d:op']):
+            await self.enable_test_boxes([box])
+            granted = await api.request_lease(self.body('holder'), self.request)
+            waiting = await api.request_lease(self.body('waiter'), self.request)
+            self.assertEqual((granted['status'], waiting['status']), ('granting', 'queued'))
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.release(api.LeaseChange(actor=self.body('stranger').actor, lease_id=waiting['lease_id']),
+                                  self.request)
+            self.assertEqual(exc.exception.status_code, 404)
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.release(api.LeaseChange(actor=self.body('op').actor, lease_id=granted['lease_id']),
+                                  self.request)
+            self.assertEqual(exc.exception.status_code, 403)
+            result = await api.release(api.LeaseChange(actor=self.body('op').actor, lease_id=waiting['lease_id']),
+                                       self.request)
+            self.assertEqual((result['status'], result['cancelled_by_operator']), ('released', 'agent:d:op'))
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow('SELECT status,error FROM compute_leases WHERE id=$1', waiting['lease_id'])
+                self.assertEqual(row['status'], 'released')
+                self.assertIn('cancelled while queued by operator agent:d:op', row['error'])
+                push = await conn.fetchrow('SELECT pid,text FROM item_pushes WHERE dedupe=$1',
+                                           f"compute-lease-operator-cancel:{waiting['lease_id']}")
+                self.assertEqual(push['pid'], 'agent:d:waiter')
+                self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', granted['lease_id']),
+                                 'granting')
+
+    async def test_queue_cancel_pids_must_be_agent_ids(self):
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        for bad in ('agent:d:op', ['owner'], ['agent:d:x'] * 11):
+            with self.subTest(bad=bad), self.override_config([box], queue_cancel_pids=bad):
+                with self.assertRaises(api.HTTPException) as exc:
+                    api.settings()
+                self.assertIn('queue_cancel_pids', exc.exception.detail)
+
     async def test_reserved_slots_must_be_the_box_own_slots(self):
         boxes = [{'name': 'bad', 'ssh_target': 'bad', 'enabled': True, 'slots': ['0,8'], 'reserved_slots': ['1,9']}]
         with self.override_config(boxes):
