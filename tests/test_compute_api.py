@@ -190,6 +190,43 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute("""INSERT INTO compute_boxes (name,enabled,checked_at,evidence)
                     VALUES ($1,true,now(),'{}'::jsonb) ON CONFLICT (name) DO UPDATE SET enabled=true""", box['name'])
 
+    async def test_reserving_a_busy_pair_keeps_the_box_placing_and_refuses_its_extend(self):
+        """EP-REZ-1208: a reserved pair stays in the slot map (no quarantine), is never
+        granted, reports its draining lease, and the lease on it cannot extend."""
+        boxes = [{'name': 'rez', 'ssh_target': 'rez', 'enabled': True, 'slots': ['0,8', '1,9', '2,10']}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            holder = self.body('on-pair')
+            granted = await api.request_lease(holder, self.request)
+            action = (await api.executor_poll(self.request))['action']
+            self.assertEqual(action['payload']['pin'], '0,8')
+            await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+                'lease_id': str(granted['lease_id']), 'configured': True, 'workdir': '/work/rez'}), self.request)
+            reserved = [dict(boxes[0], reserved_slots=['0,8'], reserved_note='x12 row 14')]
+            with self.override_config(reserved):
+                status = await api.status(api.StatusRequest(actor=holder.actor), self.request)
+                pool = next(b for b in status['pool'] if b['box'] == 'rez')
+                self.assertFalse(pool['quarantined'])
+                self.assertEqual((pool['total_slots'], pool['occupied_slots']), (2, 0))
+                self.assertEqual(pool['reserved_slots'], ['0,8'])
+                self.assertEqual([d['lease_id'] for d in pool['reserved_pending_drain']], [str(granted['lease_id'])])
+                with self.assertRaises(api.HTTPException) as exc:
+                    await api.extend(api.LeaseChange(actor=holder.actor, lease_id=granted['lease_id'], duration=300),
+                                     self.request)
+                self.assertEqual(exc.exception.status_code, 409)
+                self.assertIn('reserved for x12 row 14', exc.exception.detail)
+                other = await api.request_lease(self.body('elsewhere'), self.request)
+                self.assertEqual(other['status'], 'granting')
+                action = (await api.executor_poll(self.request))['action']
+                self.assertEqual(action['payload']['pin'], '1,9')
+
+    async def test_reserved_slots_must_be_the_box_own_slots(self):
+        boxes = [{'name': 'bad', 'ssh_target': 'bad', 'enabled': True, 'slots': ['0,8'], 'reserved_slots': ['1,9']}]
+        with self.override_config(boxes):
+            with self.assertRaises(api.HTTPException) as exc:
+                api.settings()
+            self.assertIn('reserved_slots', exc.exception.detail)
+
     async def test_whole_box_request_admitted_placed_and_extended_only_via_overrides(self):
         slots = [f'{i},{i+44}' for i in range(44)]
         boxes = [{'name': 'normal', 'ssh_target': 'normal', 'enabled': True, 'slots': slots},

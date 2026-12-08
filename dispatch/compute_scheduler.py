@@ -23,6 +23,16 @@ class Box:
     configured_enabled: bool = True
     run_argv: tuple[str, ...] | None = None
     policy_overrides: Mapping[str, int] = field(default_factory=dict)
+    # Pairs held out of placement (e.g. for a release row running outside the
+    # pool). They stay in `slots`, so a lease already on one still matches the
+    # slot map and the box is not quarantined; the scheduler just never grants
+    # them, and a lease on one cannot extend.
+    reserved_slots: frozenset[str] = frozenset()
+    reserved_note: str = ''
+
+    @property
+    def grantable_slots(self) -> tuple[str, ...]:
+        return tuple(slot for slot in self.slots if slot not in self.reserved_slots)
 
 
 @dataclass(frozen=True)
@@ -107,7 +117,7 @@ def box_admits(lease: Mapping, box: Box, policy: Policy, *, check_justification:
     effective = effective_policy(policy, box)
     count = slots_needed(lease, effective)
     return (not lease.get('iteration_affinity_box') or lease['iteration_affinity_box'] == box.name) and (
-        count <= len(box.slots) and count <= effective.max_slots_per_session and
+        count <= len(box.grantable_slots) and count <= effective.max_slots_per_session and
         not duration_exceeded(lease, effective) and
         (not check_justification or not justification_missing(lease, effective)))
 
@@ -164,7 +174,7 @@ def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
                 seen.add(reason)
             continue
         _logged_quarantines.pop(box.name, None)
-        free = tuple(slot for slot in box.slots if slot not in used)
+        free = tuple(slot for slot in box.grantable_slots if slot not in used)
         if len(free) >= count:
             return box, free[:count]
     return None

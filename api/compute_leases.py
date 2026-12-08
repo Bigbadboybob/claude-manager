@@ -191,8 +191,16 @@ def settings():
                            None if key == 'mem_gb_per_slot' else len(slots))
                 if maximum is not None and value > maximum:
                     raise ValueError(f'policy_overrides.{key} must be <= {maximum}')
+            reserved = item.get('reserved_slots', [])
+            if (not isinstance(reserved, list) or any(not isinstance(s, str) for s in reserved) or
+                    len(set(reserved)) != len(reserved) or not set(reserved) <= set(slots)):
+                raise ValueError('reserved_slots must be a duplicate-free list of the box\'s own slots')
+            note = item.get('reserved_note', '')
+            if not isinstance(note, str) or len(note) > 200:
+                raise ValueError('reserved_note must be a string of at most 200 characters')
             boxes.append(Box(item['name'], item['ssh_target'], tuple(slots), item.get('enabled') is True,
-                             tuple(run_argv) if run_argv is not None else None, overrides))
+                             tuple(run_argv) if run_argv is not None else None, overrides,
+                             reserved_slots=frozenset(reserved), reserved_note=note))
         return p, boxes
     except (OSError, KeyError, ValueError, TypeError) as exc:
         raise HTTPException(503, f'invalid compute pool configuration: {exc}') from exc
@@ -668,10 +676,21 @@ async def status(body: StatusRequest, request: Request):
             evidence = _json_object(box_state[b.name]['evidence']) if b.name in box_state else {}
             _, reservation_error = reservation_state(b, rows, policy)
             reason = (evidence or {}).get('quarantine_reason') or reservation_error
+            live = [r for r in rows if r['box'] == b.name and r['status'] in ('granting', 'active', 'releasing')]
+            reserved = {
+                'reserved_slots': sorted(b.reserved_slots),
+                'reserved_note': b.reserved_note,
+                # A reserved pair is only usable by its row once these leave it.
+                'reserved_pending_drain': [
+                    {'lease_id': str(r['id']), 'slots': sorted(set(r['slot_ids'] or []) & b.reserved_slots),
+                     'expires_at': r['expires_at']}
+                    for r in live if set(r['slot_ids'] or []) & b.reserved_slots],
+            } if b.reserved_slots else {}
             occupancy.append({'box': b.name, 'enabled': b.configured_enabled and b.name in enabled,
-                              'total_slots': len(b.slots),
-                              'occupied_slots': sum(len(r['slot_ids'] or []) for r in rows
-                                                    if r['box'] == b.name and r['status'] in ('granting', 'active', 'releasing')),
+                              'total_slots': len(b.grantable_slots), **reserved,
+                              # Grantable pairs only, so free = total - occupied; leases
+                              # still on a reserved pair show in reserved_pending_drain.
+                              'occupied_slots': sum(len(set(r['slot_ids'] or []) - b.reserved_slots) for r in live),
                               'quarantined': bool(reason), 'quarantine_reason': reason,
                               'quarantine_reasons': (evidence or {}).get('quarantine_reasons', [reason] if reason else [])})
         return _bounded_status_response({'leases': mine, 'queue': queue, 'pool': occupancy,
@@ -737,6 +756,10 @@ async def extend(body: LeaseChange, request: Request):
         target = next((box for box in boxes if box.name == row['box']), None)
         if target is None:
             raise HTTPException(503, 'lease box is missing from the pool configuration')
+        if set(row['slot_ids'] or []) & target.reserved_slots:
+            raise HTTPException(409, 'lease CPU pair is reserved' +
+                                (f' for {target.reserved_note}' if target.reserved_note else '') +
+                                '; it cannot be extended')
         policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
         target_policy = effective_policy(policy, target)
         queue_policy = scheduling_policy(policy, boxes)

@@ -271,3 +271,26 @@ def test_missing_slot_claim_uses_recorded_cpuset_or_conservative_hold():
     for cpuset in (None, 'bad', '0,0', '0', '-1,8'):
         occupied['cpuset'] = cpuset
         assert select_box(request, [occupied], [target], policy) is None
+
+
+def test_a_reserved_pair_with_a_live_lease_neither_quarantines_nor_is_granted():
+    """EP-cell (12-08): reserving a busy pair must not quarantine the box or hand the pair out."""
+    held = replace(BOX, reserved_slots=frozenset({"3,11"}), reserved_note="x12 row 14")
+    existing = [lease("on-reserved", status="active", box="lane", slot_ids=["3,11"])]
+    # The live lease still matches the slot map: no quarantine.
+    assert reservation_state(held, existing, POLICY)[1] is None
+    # Other pairs still place; the reserved one never does, busy or not.
+    assert select_box(lease("one"), existing, [held], POLICY) == (held, ("0,8",))
+    assert select_box(lease("three", cpus=6), existing, [held], POLICY) == (held, ("0,8", "1,9", "2,10"))
+    assert select_box(lease("four", cpus=8), existing, [held], POLICY) is None
+    # Once the lease leaves, the pair stays out of placement while reserved.
+    assert select_box(lease("four", cpus=8), [], [held], POLICY) is None
+    assert select_box(lease("three", cpus=6), [], [held], POLICY) == (held, ("0,8", "1,9", "2,10"))
+
+
+def test_a_box_whose_every_pair_is_reserved_admits_nothing():
+    held = replace(BOX, reserved_slots=frozenset(BOX.slots))
+    assert held.grantable_slots == ()
+    assert select_box(lease("any"), [], [held], POLICY) is None
+    other = Box("other", "other", BOX.slots)
+    assert select_box(lease("any"), [], [held, other], POLICY) == (other, ("0,8",))
