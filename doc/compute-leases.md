@@ -46,6 +46,15 @@ absolute limit. Placement and extensions use the target box's limits;
 `mem_gb_per_slot` must be a positive integer (for example, 7 on jd-cpu),
 and slot sizing uses the target box's memory value with the global CPUs per
 slot. Session and team usage still counts reserved slots on every box.
+
+An invalid box entry (bad slots, ssh target, `run_argv`, `policy_overrides`,
+`reserved_slots` or `reserved_note`) disables only that box: it is never
+placed on, a lease already on it keeps its slots (when they parse) and
+drains, and `compute_status` shows the reason as the box's `config_error`
+(the API log names it once). Duplicate or missing box names and an invalid
+global `policy` still make the whole pool invalid, and every compute call
+fails until the file is fixed.
+
 An ETA is the earliest known capacity change, not a promised start; it can be
 unknown. A queue position of zero means a grant is being installed.
 Requests too large for every configured box are rejected. If no enabled box
@@ -449,7 +458,7 @@ Some work runs outside a lease on specific CPUs of a pool box, such as a release
 
 Leave the pair in `slots`. A reserved pair is never granted, and a lease already on it keeps running. That lease still matches the slot map, so the box is not quarantined and keeps placing on its other pairs. It can't extend, and `compute_status` lists it under `reserved_pending_drain` with its `expires_at`. Start the out-of-pool work only once that list is empty. To release the hold, remove the pair from `reserved_slots`. Caps keep validating against the full slot list, so neither step can invalidate the pool.
 
-Don't hold a pair by deleting it from `slots`. On 12-07 and 12-08 that quarantined d6 and jd while a lease sat on the pair. A trimmed slot list can also fall below the box's caps, which makes the whole pool config invalid; all API calls failed for about 2 minutes at 22:35Z.
+Don't hold a pair by deleting it from `slots`. On 12-07 and 12-08 that quarantined d6 and jd while a lease sat on the pair. A trimmed slot list can also fall below the box's caps; at 22:35Z that made the whole pool invalid and all API calls failed for about 2 minutes. Since 12-08 it disables only that box (`config_error`).
 
 ## Access decisions before widening
 
