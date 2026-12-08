@@ -563,7 +563,7 @@ fn checkpoint_startup_benchmark() {
     let dir = tempfile::tempdir_in(target).unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     send(&mut store, "template", &"benchmark body ".repeat(20));
-    let template = store.events.last().unwrap().event.clone();
+    let template = store.events.last().unwrap().event.value().clone();
     let original = load(
         &store
             .journal_dir()

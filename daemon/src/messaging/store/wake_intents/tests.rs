@@ -57,7 +57,7 @@ fn publish(s: &mut Store, mut event: Value) -> String {
     let id = format!("fixture:{:08}", s.position);
     event["id"] = json!(id);
     s.push_published(Published {
-        event,
+        event: event.into(),
         position: s.position,
         received_at: now(),
         event_sha256: String::new(),

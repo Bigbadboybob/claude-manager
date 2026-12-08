@@ -111,7 +111,7 @@ impl Store {
 
     fn norm_revision(&self, scope: &str, revision: &str) -> Result<Value> {
         if let Some(event) = self.norm_event(scope, revision) {
-            return Ok(event.event.clone());
+            return Ok(event.event.value().clone());
         }
         if scope.strip_prefix("channel:") == Some(revision) {
             return Ok(

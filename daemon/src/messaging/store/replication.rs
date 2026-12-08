@@ -231,7 +231,7 @@ impl Store {
                         .rejections
                         .contains_key(strv(&e.event, "id"))
             })
-            .map(|e| (e.event.clone(), e.position, e.event_sha256.clone()))
+            .map(|e| (e.event.value().clone(), e.position, e.event_sha256.clone()))
             .collect::<Vec<_>>();
         for (event, position, digest) in missing {
             if event["origin_daemon_id"] != self.daemon_id {
@@ -1944,6 +1944,38 @@ mod tests {
         }
     }
     #[test]
+    fn extended_event_wire_bytes_survive_replay_and_checkpoint() {
+        let mut p = pair();
+        let host = p.replica.daemon_id.clone();
+        let actor = p.people[0].id.clone();
+        let sent = p.hub.coordinate(&host, &actor, "messaging.send",
+            &json!({"channel":"general","body":"Extended event","request_id":"extended-wire"})).unwrap();
+        let id = sent["event_id"].as_str().unwrap();
+        let mut wire = p.hub.wire_event(id).unwrap();
+        let mut event: Value = serde_json::from_str(wire["event"].as_str().unwrap()).unwrap();
+        event["extensions"]["future"] = json!({"array":[null,true,"é"],"nested":{"v":42}});
+        event["data"]["future_data"] = json!({"number":123,"value":["x",false]});
+        let raw = format!("  {}\n", serde_json::to_string_pretty(&event).unwrap());
+        wire["event"] = json!(raw);
+        wire["receipt"]["event_sha256"] = json!(hash(raw.as_bytes()));
+        assert!(p.replica.ingest_replica(&wire).unwrap());
+        let retained = p.replica.wire_event(id).unwrap();
+        assert_eq!(retained["event"], wire["event"]);
+        assert_eq!(retained["receipt"], wire["receipt"]);
+        let root = p._tmp.path().join("replica");
+        drop(p.replica);
+        let mut replica = Store::open(&root).unwrap();
+        assert!(replica.degraded.is_none(), "{:?}", replica.degraded);
+        assert_eq!(replica.wire_event(id).unwrap(), retained);
+        assert_eq!(replica.published(id).unwrap().event.value(), &event);
+        replica.save_startup_checkpoint().unwrap();
+        drop(replica);
+        let replica = Store::open(&root).unwrap();
+        assert!(replica.open_report.contains("checkpoint=hit"), "{}", replica.open_report);
+        assert_eq!(replica.wire_event(id).unwrap(), retained);
+        assert_eq!(replica.published(id).unwrap().event.value(), &event);
+    }
+    #[test]
     fn owner_push_at_every_level_preserves_mutes_dnd_reads_and_coordinator_routing() {
         let mut p = pair();
         let hub_feed = std::sync::Arc::new(crate::owner_notifications::Feed::default());
@@ -2140,7 +2172,7 @@ mod tests {
             .find(|e| e.event["type"] == "message.create")
             .unwrap()
             .event
-            .clone();
+            .value().clone();
         let mut cases = Vec::new();
         let mut invalid_dm = original.clone();
         invalid_dm["data"]["conversation_create"] =
@@ -2168,7 +2200,7 @@ mod tests {
             .find(|e| e.event["type"] == "membership.enrollment")
             .unwrap()
             .event
-            .clone();
+            .value().clone();
         duplicate_enrollment["body"] = json!("Malformed repeated enrollment");
         cases.push(duplicate_enrollment);
         let mut invalid_identity = original;
@@ -2284,7 +2316,7 @@ mod tests {
         assert_eq!(projected["level"], "around");
         assert_eq!(projected["owner_note"], "in meetings");
         // A forged Owner record cannot be replicated in by another author.
-        let mut forged = p.hub.events.iter().find(|e| e.event["type"] == "owner.availability").unwrap().event.clone();
+        let mut forged = p.hub.events.iter().find(|e| e.event["type"] == "owner.availability").unwrap().event.value().clone();
         forged["actor"]["id"] = json!(agent);
         assert!(p.replica.preflight_projection(&forged).is_err());
     }
@@ -2301,7 +2333,7 @@ mod tests {
         p.hub.publish_member_routes(&projection).unwrap();
         catch_up(&mut p);
         assert_eq!(p.replica.member_routes, projection);
-        let mut forged = p.hub.events.iter().find(|v| v.event["type"]=="member.routes").unwrap().event.clone();
+        let mut forged = p.hub.events.iter().find(|v| v.event["type"]=="member.routes").unwrap().event.value().clone();
         forged["actor"]["id"] = json!(p.people[0].id);
         assert!(p.replica.preflight_projection(&forged).is_err());
         forged["actor"]["id"] = json!("system");

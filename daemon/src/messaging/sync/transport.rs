@@ -425,7 +425,7 @@ pub(super) fn serve(runtime: Arc<Runtime>) -> Result<()> {
             while !runtime.stopped.load(Ordering::Acquire) {
                 if Instant::now() >= directory_refresh {
                     let people = runtime.local_people();
-                    let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
                     if !runtime.stopped.load(Ordering::Acquire) {
                         if let Some(store) = slot.as_mut().filter(|s| !s.messaging_frozen()) {
                             if let Err(e) =
@@ -559,7 +559,7 @@ fn serve_peer(runtime: &Arc<Runtime>, stream: UnixStream) -> Result<()> {
             ));
         }
         let own_people = runtime.local_people();
-        let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
         let store = slot.as_mut().unwrap();
         if store.host_info(&host).is_some_and(|h| h["active"] != true) {
             return Err(error("host_revoked", "Host enrollment is revoked"));
@@ -575,7 +575,7 @@ fn serve_peer(runtime: &Arc<Runtime>, stream: UnixStream) -> Result<()> {
     let scoped = has_feature(&hello, FEATURE_SCOPED);
     let alerts = owner_access && has_feature(&hello, FEATURE_ALERTS);
     let (generation, subscription, live_start) = {
-        let slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = crate::messaging::health::messaging_store_lock(&runtime.store);
         let store = slot.as_ref().unwrap();
         let resolved = store.host_transport_interests(&host, &initial)?;
         let resume = &hello["resume"];
@@ -764,7 +764,7 @@ fn serve_peer(runtime: &Arc<Runtime>, stream: UnixStream) -> Result<()> {
                 "interests" => {
                     let interests: BTreeSet<String> =
                         serde_json::from_value(frame["interests"].clone())?;
-                    let slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+                    let slot = crate::messaging::health::messaging_store_lock(&runtime.store);
                     let mut sub = subscription.lock().unwrap_or_else(|p| p.into_inner());
                     sub.interests = interests;
                     sub.resolve(slot.as_ref().unwrap(), &host)?;
@@ -798,7 +798,7 @@ fn serve_peer(runtime: &Arc<Runtime>, stream: UnixStream) -> Result<()> {
                         ));
                     }
                     let outcome = {
-                        let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
                         let store = slot.as_mut().unwrap();
                         if !store.host_authorized(&host, None) {
                             return Err(error("host_revoked", "Host enrollment was revoked"));
@@ -869,7 +869,7 @@ fn serve_peer(runtime: &Arc<Runtime>, stream: UnixStream) -> Result<()> {
                             "Peer directory exceeds 512 live participants",
                         ));
                     }
-                    let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
                     let store = slot.as_mut().unwrap();
                     if !store.host_authorized(&host, None) {
                         return Err(error("host_revoked", "Host enrollment was revoked"));
@@ -904,7 +904,7 @@ fn serve_peer(runtime: &Arc<Runtime>, stream: UnixStream) -> Result<()> {
         same
     };
     if current && !runtime.stopped.load(Ordering::Acquire) {
-        let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
         let store = slot.as_mut().unwrap();
         if let Some(info) = store.host_info(&host).filter(|h| h["active"] == true) {
             let mut people: Vec<Person> = serde_json::from_value(info["people"].clone())?;
@@ -921,7 +921,7 @@ fn serve_peer(runtime: &Arc<Runtime>, stream: UnixStream) -> Result<()> {
 /// It receives no conversation history, metadata edits or session-control access.
 fn serve_revoked(runtime: &Arc<Runtime>, host: &str, owner: bool, link: &mut Link) -> Result<()> {
     let (generation, wire) = {
-        let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
         let store = slot.as_mut().unwrap();
         let people = store
             .host_info(host)
@@ -1050,7 +1050,7 @@ fn push_loop(
             continue;
         }
         let (resolved, high, page, live) = {
-            let slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+            let slot = crate::messaging::health::messaging_store_lock(&runtime.store);
             let store = slot.as_ref().unwrap();
             let resolved = store.host_transport_interests(host, &interests)?;
             let high = store.publication_position();
@@ -1080,7 +1080,7 @@ fn push_loop(
         if cursor == high {
             drop(sub);
             let snapshot = {
-                let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+                let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
                 let store = slot.as_mut().unwrap();
                 if store.host_authorized(host, Some("owner")) {
                     Some(store.owner_snapshot()?)
@@ -1143,7 +1143,7 @@ fn push_loop_scoped(
         }
         let mut frames = Vec::new();
         let idle = {
-            let slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+            let slot = crate::messaging::health::messaging_store_lock(&runtime.store);
             let store = slot.as_ref().unwrap();
             let mut sub = subscription.lock().unwrap_or_else(|p| p.into_inner());
             sub.reconcile(store, host)?;
@@ -1220,7 +1220,7 @@ fn push_loop_scoped(
         }
         if idle {
             let snapshot = {
-                let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+                let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
                 let store = slot.as_mut().unwrap();
                 if store.host_authorized(host, Some("owner")) {
                     Some(store.owner_snapshot()?)
@@ -1690,7 +1690,7 @@ fn client_reader(
                     return Err(error("invalid_record", "Oversized live page"));
                 }
                 {
-                    let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
                     let store = slot.as_mut().unwrap();
                     store.ingest_replica_page(items)?;
                 }
@@ -1717,7 +1717,7 @@ fn client_reader(
                     .ok_or_else(|| error("invalid_cursor", "Missing subscription revision"))?;
                 let scopes: BTreeSet<String> = serde_json::from_value(frame["scopes"].clone())?;
                 {
-                    let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
                     let store = slot.as_mut().unwrap();
                     store.ingest_replica_page(items)?;
                     for wire in items {
@@ -1777,7 +1777,7 @@ fn client_reader(
                     .ok_or_else(|| error("invalid_cursor", "Missing backfill bound"))?;
                 let complete = frame["complete"] == true;
                 {
-                    let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
                     let store = slot.as_mut().unwrap();
                     store.ingest_replica_page(items)?;
                     // Coverage is claimed only for a finished backfill; partial
@@ -1924,7 +1924,7 @@ fn client_reader(
                 runtime.finish_pending(cursor, revision);
             }
             "enrollment" => {
-                let mut slot = runtime.store.lock().unwrap_or_else(|p| p.into_inner());
+                let mut slot = crate::messaging::health::messaging_store_lock(&runtime.store);
                 let store = slot.as_mut().unwrap();
                 let event: Value = serde_json::from_str(
                     frame["wire"]["event"]

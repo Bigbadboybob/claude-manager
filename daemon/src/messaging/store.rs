@@ -22,6 +22,7 @@ mod owner_sync;
 mod private_sync;
 mod replication;
 mod receipt_map;
+mod lazy_event;
 mod rebuild;
 mod checkpoint;
 mod journal_fold;
@@ -395,7 +396,7 @@ impl EventLookups {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Published {
-    event: Value,
+    event: lazy_event::LazyEvent,
     position: u64,
     received_at: String,
     /// Digest of the exact retained bytes, verified on replay or computed at commit.
@@ -454,7 +455,15 @@ impl AttestationIndex {
     fn rebuild(events: &[Published], event_index: &HashMap<String, usize>) -> Self {
         let mut index = Self::default();
         for (i, published) in events.iter().enumerate() {
-            index.observe(&published.event, i, event_index);
+            let event = &published.event;
+            // Every event can settle a pending attestation, but only identity
+            // updates and events carrying attestations need full decoding.
+            if let Some(indices) = index.by_id.remove(&*event.id) {
+                for pending in indices { index.pending.remove(&pending); }
+            }
+            if &*event.kind == "identity.update" || event.has_attestation {
+                index.observe(event, i, event_index);
+            }
         }
         index
     }
@@ -529,6 +538,16 @@ pub struct Store {
     open_instance: String,
 }
 impl Store {
+    /// Bound the retained decoded-event cache between operations. No caller may
+    /// hold references into events when invoking this method.
+    pub(crate) fn trim_lazy_event_cache(&mut self) {
+        if !lazy_event::LazyEvent::cache_over_budget() { return; }
+        for event in &mut self.events {
+            event.event.discard();
+            if !lazy_event::LazyEvent::cache_above_target() { break; }
+        }
+    }
+
     pub fn open(cm_root: &Path) -> Result<Self> {
         mkdir(cm_root)?;
         let lock = OpenOptions::new()
@@ -748,6 +767,7 @@ impl Store {
             s.degraded = Some(format!("Projection recovery failed: {e}"));
         }
         lap("recovery", &mut s.open_report);
+        s.trim_lazy_event_cache();
         Ok(s)
     }
     /// Unreferenced objects never become messages by directory scanning. Move
@@ -958,7 +978,7 @@ impl Store {
             return Ok(());
         }
         scan.observe(pos, &j);
-        let (rel, event) = prepared.event.expect("publish was prepared")?;
+        let (rel, event, original_bytes) = prepared.event.expect("publish was prepared")?;
         if event["id"] != j["event_id"]
             || event["space_id"] != self.space_id
             || self.event_index.contains_key(&required(&event, "id")?)
@@ -1003,7 +1023,7 @@ impl Store {
         self.apply_replication_journal(&j)?;
         self.reduce(&event)?;
         self.push_published(Published {
-            event,
+            event: lazy_event::LazyEvent::from_original(&event, original_bytes),
             position: pos,
             received_at: required(&j["data"], "received_at")?,
             event_sha256: required(&j, "event_sha256")?,
@@ -1370,7 +1390,7 @@ impl Store {
             return Err(e);
         }
         self.push_published(Published {
-            event: event.clone(),
+            event: lazy_event::LazyEvent::from_original(&event, bytes),
             position: pos,
             received_at: received,
             event_sha256: digest,
@@ -1488,7 +1508,7 @@ impl Store {
     fn prior_system_event(&self, key: &str) -> Option<Value> {
         let (id, _, _) = self.requests.get(&format!("system\n{key}"))?;
         self.published(id)
-            .map(|x| x.event.clone())
+            .map(|x| x.event.value().clone())
     }
     /// Scheduler-only: give `actor` (the session bound as a continuous task's
     /// parent) the task's `<task>-orchestrator` name. Prior holders listed in
@@ -1849,7 +1869,7 @@ impl Store {
                 key,
                 digest,
                 self.published(id)
-                    .map(|x| x.event.clone()),
+                    .map(|x| x.event.value().clone()),
             ));
         }
         Ok((key, digest, None))
@@ -2459,7 +2479,7 @@ impl Store {
         while index < items.len() && out.len() < limit {
             let e = items[index];
             let n = strv(&e.event, "body").chars().count();
-            let mut v = e.event.clone();
+            let mut v = e.event.value().clone();
             v["pinned"] = json!(pin_states.contains_key(strv(&v, "id")));
             v["pin"] = pin_states.get(strv(&v, "id")).cloned().unwrap_or(Value::Null);
             v["reactions"] = self.reaction_summary(actor,strv(&e.event,"id"));
@@ -2505,7 +2525,7 @@ impl Store {
                         {
                             bytes += serde_json::to_vec(&e.event)?.len();
                             chars += strv(&e.event, "body").chars().count();
-                            context.push(e.event.clone());
+                            context.push(e.event.value().clone());
                         }
                     }
                 }
@@ -2634,10 +2654,8 @@ impl Store {
     /// The body of a message, for readers outside messaging (the items board
     /// resolves `#N` in a thread's root). Read-only.
     pub fn message_body(&self, id: &str) -> Option<String> {
-        self.events
-            .iter()
-            .rev()
-            .find(|p| p.event["id"] == id && p.event["type"] == "message.create")
+        self.published(id)
+            .filter(|p| &*p.event.kind == "message.create")
             .and_then(|p| p.event["body"].as_str().map(str::to_owned))
     }
     /// A message's sender participant id and body by message id, through the

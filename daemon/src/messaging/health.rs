@@ -475,6 +475,7 @@ pub struct StoreGuard<'a, T> {
     guard: MutexGuard<'a, T>,
     held_since_ms: Option<u64>,
     pending: Option<Arc<Pending>>,
+    cleanup: Option<fn(&mut T)>,
 }
 impl<T> Deref for StoreGuard<'_, T> {
     type Target = T;
@@ -489,6 +490,7 @@ impl<T> DerefMut for StoreGuard<'_, T> {
 }
 impl<T> Drop for StoreGuard<'_, T> {
     fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup { cleanup(&mut self.guard); }
         if let Some(p) = &self.pending {
             p.done.store(true, Ordering::Relaxed);
         }
@@ -501,6 +503,27 @@ impl<T> Drop for StoreGuard<'_, T> {
 }
 /// Instrument store acquisitions on the RPC thread, including task refresh.
 pub fn store_lock<T>(lock: &Mutex<T>) -> StoreGuard<'_, T> {
+    store_lock_with_cleanup(lock, None)
+}
+
+/// The messaging store trims decoded-event caches at a safe boundary while
+/// preserving the same wait/hold telemetry as other instrumented locks.
+pub fn messaging_store_lock(lock: &Mutex<Option<super::Store>>) -> StoreGuard<'_, Option<super::Store>> {
+    store_lock_with_cleanup(lock, Some(trim_messaging_cache))
+}
+
+fn trim_messaging_cache(slot: &mut Option<super::Store>) {
+    if let Some(store) = slot { store.trim_lazy_event_cache(); }
+}
+
+/// Preserve best-effort callers' nonblocking and poison behavior while also
+/// releasing decoded event caches when their store access ends.
+pub fn try_messaging_store_lock(lock: &Mutex<Option<super::Store>>) -> Option<StoreGuard<'_, Option<super::Store>>> {
+    let guard = lock.try_lock().ok()?;
+    Some(StoreGuard { guard, held_since_ms: None, pending: None, cleanup: Some(trim_messaging_cache) })
+}
+
+fn store_lock_with_cleanup<T>(lock: &Mutex<T>, cleanup: Option<fn(&mut T)>) -> StoreGuard<'_, T> {
     let started = Instant::now();
     let pending = CURRENT.with(|c| {
         c.borrow_mut().as_mut().and_then(|c| {
@@ -540,6 +563,7 @@ pub fn store_lock<T>(lock: &Mutex<T>) -> StoreGuard<'_, T> {
         guard,
         held_since_ms,
         pending: pending.map(|(p, _)| p),
+        cleanup,
     }
 }
 pub fn measure<F, T>(

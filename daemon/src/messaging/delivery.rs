@@ -521,7 +521,7 @@ pub fn tick(state: &Arc<Mutex<DaemonState>>) {
     };
     {
         let _guard = gate.lock().unwrap_or_else(|p| p.into_inner());
-        let Ok(mut slot) = handle.try_lock() else { return; };
+        let Some(mut slot) = super::health::try_messaging_store_lock(&handle) else { return; };
         let Some(store) = slot.as_mut() else { return; };
         let mut authority = super::task_authority::View::new(store);
         let store = &mut *authority;
@@ -558,9 +558,7 @@ pub fn tick(state: &Arc<Mutex<DaemonState>>) {
                 // Still registered, so it looks live, but nothing can reach it.
                 // Say so once, while it has wakes waiting (2026-10-16: an
                 // orchestrator missed 5 minutes of Owner DMs with no log line).
-                let waiting = handle
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                let waiting = super::health::messaging_store_lock(&handle)
                     .as_mut()
                     .map_or(0, |store| super::task_authority::View::new(store).wake_intents_for_session(&uid).len());
                 note_skip(&uid, Some(reason), waiting);
@@ -568,7 +566,7 @@ pub fn tick(state: &Arc<Mutex<DaemonState>>) {
             }
         };
         let (ids, store_root, mut queue, _authority, previews) = {
-            let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+            let mut slot = super::health::messaging_store_lock(&handle);
             let Some(store) = slot.as_mut() else { return; };
             if store.degraded.is_some() { return; }
             let mut authority = super::task_authority::View::new(store);
@@ -628,7 +626,7 @@ fn alarm_tick(state: &Arc<Mutex<DaemonState>>, root: &Path) {
     // Sender-side: a session's own messages stuck pending_sync (hub link
     // stalled). Skipped this round if the store is busy.
     let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
-    let outboxes: Option<Vec<(String, Option<serde_json::Value>)>> = handle.try_lock().ok().and_then(|slot| {
+    let outboxes: Option<Vec<(String, Option<serde_json::Value>)>> = super::health::try_messaging_store_lock(&handle).and_then(|slot| {
         slot.as_ref().map(|store| {
             let overdue = store.outbox_overdue();
             uids.iter()

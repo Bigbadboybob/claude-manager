@@ -197,7 +197,7 @@ fn indexed(
     s.push_published(Published {
         event: json!({"id":id,"type":"message.create","conversation_id":cid,
         "actor":{"id":sender,"name":"Synthetic"},"body":body,"logical_time":logical.to_string(),
-        "created_at":created,"data":{}}),
+        "created_at":created,"data":{}}).into(),
         position: s.position,
         received_at: "2026-10-20T21:00:00Z".into(),
         event_sha256: String::new(),

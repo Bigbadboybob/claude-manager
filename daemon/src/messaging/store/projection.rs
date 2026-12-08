@@ -143,7 +143,7 @@ impl Sweep {
                 return false;
             };
             let next = {
-                let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+                let slot = crate::messaging::health::messaging_store_lock(&handle);
                 let Some(store) = slot.as_ref() else {
                     return false;
                 };

@@ -150,7 +150,7 @@ fn counts_match_legacy_prefix_and_bulk_mentions_stop_at_last_mention() {
         );
     }
     let cid = s.channels["general"].clone();
-    let messages: Vec<_> = s.messages_in(&cid).map(|e| e.event.clone()).collect();
+    let messages: Vec<_> = s.messages_in(&cid).map(|e| e.event.value().clone()).collect();
     for prefix in [0, 7, 15, 28] {
         if prefix > 0 {
             s.mark_read(
@@ -265,7 +265,7 @@ fn owner_cursor_and_reactions_replicate_across_different_arrival_positions() {
         .mark_read("owner", &json!({"channel":"general"}), &[])
         .unwrap();
     assert_eq!(replica.position, before + 1);
-    let cursor = replica.events.last().unwrap().event.clone();
+    let cursor = replica.events.last().unwrap().event.value().clone();
     assert_eq!(cursor["type"], "read.cursor");
     let wire = replica.wire_event(strv(&cursor, "id")).unwrap();
     let receipt = hub.accept_upload(&replica.daemon_id, &wire).unwrap();
@@ -372,7 +372,7 @@ fn cursor_and_reaction_authorization_and_owner_export_filter() {
     let e = post(&mut hub, &a, "public", json!({}));
     hub.mark_read("owner", &json!({"channel":"general"}), &[])
         .unwrap();
-    let cursor = hub.events.last().unwrap().event.clone();
+    let cursor = hub.events.last().unwrap().event.value().clone();
     let mut forged = cursor.clone();
     forged["data"]["cursors"][strv(&e, "conversation_id")]["logical_time"] =
         json!(u64::MAX.to_string());
@@ -399,7 +399,7 @@ fn large_channel_mark_and_counts_have_constant_publication_cost() {
         ));
         e["logical_time"] = json!(s.clock.to_string());
         s.push_published(Published {
-            event: e,
+            event: e.into(),
             position: s.position,
             received_at: now(),
             event_sha256: String::new(),

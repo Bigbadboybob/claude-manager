@@ -92,7 +92,7 @@ impl Build {
             let i = self.delta;
             self.delta += 1;
             let e = &store.events[i].event;
-            if strv(e, "conversation_id") == self.cid && Store::readable_event(e) {
+            if &*e.conversation == self.cid && Store::readable_event(e) {
                 let doc = Document::copy(store, i);
                 bytes += doc.body.len();
                 batch.push(doc);
@@ -174,6 +174,7 @@ fn with_store<T>(
         return None;
     }
     let result = f(store);
+    store.trim_lazy_event_cache();
     let retired = std::mem::take(&mut store.read_model.search.retired);
     let elapsed = start.elapsed();
     drop(slot);

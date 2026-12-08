@@ -141,10 +141,10 @@ impl ContinuitySnapshot {
     fn from_legacy(model: &Snapshot, events: &[Published]) -> io::Result<Self> {
         let mut result = Self::default();
         for published in events {
+            if &*published.event.kind != member_continuity::ROUTES_EVENT { continue; }
             let event = &published.event;
-            if event["type"] != member_continuity::ROUTES_EVENT
-                || result.member_routes["revision"].as_u64().is_some_and(|old|
-                    old >= event["data"]["revision"].as_u64().unwrap_or(0)) { continue; }
+            if result.member_routes["revision"].as_u64().is_some_and(|old|
+                old >= event["data"]["revision"].as_u64().unwrap_or(0)) { continue; }
             result.member_routes = event["data"].clone();
             result.member_routes.as_object_mut().ok_or_else(||invalid("invalid cached member routes"))?.remove("channel_state");
             result.member_route_event = Some(strv(event,"id").into());
@@ -597,8 +597,8 @@ impl Store {
         for (i, event) in events.iter().enumerate() {
             if event.position <= previous
                 || event.position > position
-                || event.event["space_id"] != self.space_id
-                || snapshot.event_index.get(strv(&event.event, "id")) != Some(&i)
+                || &*event.event.space != self.space_id
+                || snapshot.event_index.get(&*event.event.id) != Some(&i)
             {
                 return Err(invalid("startup checkpoint publication index mismatch"));
             }
@@ -675,7 +675,7 @@ fn sweep(root: &Path, handle: &Weak<Mutex<Option<Store>>>) -> io::Result<()> {
         let handle = handle
             .upgrade()
             .ok_or_else(|| io::Error::other("store closed"))?;
-        let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = crate::messaging::health::messaging_store_lock(&handle);
         let store = slot
             .as_mut()
             .ok_or_else(|| io::Error::other("store closed"))?;

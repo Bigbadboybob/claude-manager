@@ -32,6 +32,10 @@ impl Store {
         }
         let targets = |id: &Value| id.as_str().and_then(|id| by_id.get(id)).cloned().unwrap_or_default();
         for published in self.read_model.metadata.iter().map(|i| &self.events[*i]).filter(|e| e.position <= high) {
+            // The old projection examines data.channels for every metadata
+            // event, even non-channel types. Preserve that behavior while
+            // skipping events that cannot affect any channel.
+            if !published.event.has_channels && !matches!(&*published.event.kind, "channel.update" | "channel.membership.initialize") { continue; }
             let e = &published.event;
             let mut seen = BTreeSet::new();
             for created in e["data"]["channels"].as_array().into_iter().flatten() {

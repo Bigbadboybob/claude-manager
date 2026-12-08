@@ -207,10 +207,7 @@ impl Store {
             actors.extend(members.iter().cloned());
         }
         for e in &self.events {
-            actors.extend(
-                mention_recipients(&e.event).into_iter()
-                    .map(str::to_owned),
-            );
+            actors.extend(e.event.recipients.iter().map(|id| id.to_string()));
         }
         for actor in actors {
             self.load_read(&actor)?;
