@@ -398,14 +398,19 @@ fn c1b_continuous_heartbeat_commit_wins_deferred_cancel_and_keeps_seat() {
             {
                 let mut s=state.lock().unwrap();
                 let r=s.occupancy_launches.values_mut().find(|r|r.kind=="raw").unwrap();
-                r.params["argv"]=json!(["/bin/sleep","60"]);
+                let model = r.params["model"].as_str().unwrap().to_owned();
+                let effort = r.params["effort"].as_str().unwrap().to_owned();
+                r.params["argv"] = json!(test_agent_argv("claude-code", &model, &effort, vec!["/bin/sleep".into(), "60".into()]));
             }
             crate::occupancy::tick(&state); // the actual heartbeat retry commits
-            let s=state.lock().unwrap();
-            let r=s.occupancy_launches.values().find(|r|r.kind=="raw").unwrap();
-            assert_eq!(r.state,"running");
-            assert!(r.claim.as_ref().is_some_and(|c|c["occupancy_id"].is_number()),"handoff must retain its claim identity");
-            assert!(s.sessions.contains_key(&r.uid));
+            let (launch_state, reason, has_claim, has_session) = {
+                let s=state.lock().unwrap();
+                let r=s.occupancy_launches.values().find(|r|r.kind=="raw").unwrap();
+                (r.state.clone(), r.reason.clone(), r.claim.as_ref().is_some_and(|c|c["occupancy_id"].is_number()), s.sessions.contains_key(&r.uid))
+            };
+            assert_eq!(launch_state, "running", "{reason}");
+            assert!(has_claim,"handoff must retain its claim identity");
+            assert!(has_session);
         });
         let response=trigger(&fixture.state,&Caller::operator("op-token"),&json!({"task_id":"ct-c1b-race"})).unwrap();
         assert_eq!(response["fired"],true);
@@ -619,7 +624,7 @@ fn c1b_task_promotion_resolves_actor_only_after_releasing_launch_lock() {
         });
         let response=start_session_with_origin(&fixture.state,&json!({
             "uid":uid,"workspace_id":"ws-1","working_dir":wt,"label":"promotion",
-            "argv":["/bin/sleep","60"],"session_type":"codex","model":"gpt-6.1-sol","effort":"xhigh",
+            "argv":test_agent_argv("codex", "gpt-6.1-sol", "xhigh", vec!["/bin/sleep".into(), "60".into()]),"session_type":"codex","model":"gpt-6.1-sol","effort":"xhigh",
             "task_id":"task-promote","org":plan.org,
         }),crate::session_watch::default_watcher_spawn_fn(),false,OccupancySpawn::Claimed(&mut plan.claim_guard)).unwrap();
         plan.claim_guard.finish_initialization();

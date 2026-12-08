@@ -23542,6 +23542,18 @@ mod tests {
         format!("ts-{:x}-{:x}", nanos, n)
     }
 
+    /// Keep test children harmless while sending the same engine argv contract
+    /// as a real agent launch. The stub executable delegates to `argv` and
+    /// ignores the model/effort flags after validation.
+    fn test_agent_argv(engine: &str, model: &str, effort: &str, argv: Vec<String>) -> Vec<String> {
+        let mut argv = argv.into_iter();
+        let program = argv.next().expect("test child program");
+        let (program, args) = fake_spawn_with_settings(
+            (program, argv.collect()), engine, Some(model), Some(effort),
+        );
+        std::iter::once(program).chain(args).collect()
+    }
+
     /// Build a `start_session` request body for a bare `/bin/bash`
     /// spawn against the supplied working directory. Helper for
     /// the slice 10c-e-3b argv/env/cwd wire shape — saves repeating
@@ -23552,7 +23564,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": workspace_id,
             "label": label,
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.display().to_string(),
@@ -24330,7 +24342,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": "ws-does-not-exist",
             "label": "x",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": "/tmp",
@@ -24365,7 +24377,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": workspace_id,
             "label": "shell",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": worktree_path,
@@ -24404,7 +24416,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": "ws-unknown",
             "label": "x",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": "/tmp",
@@ -24450,7 +24462,7 @@ mod tests {
             "uid": uid,
             "workspace_id": "ws-add",
             "label": "reviewer",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -24513,7 +24525,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": "ws-promote",
             "label": "worker",
-            "argv": ["/bin/sleep", "120"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/sleep".into(), "120".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -24565,7 +24577,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": "ws-done",
             "label": "relaunch",
-            "argv": ["/bin/sleep", "120"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/sleep".into(), "120".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -24613,7 +24625,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": "ws-bt",
             "label": "watcher",
-            "argv": ["/bin/sleep", "120"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/sleep".into(), "120".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -24651,7 +24663,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": "ws-skip",
             "label": "restored",
-            "argv": ["/bin/sleep", "120"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/sleep".into(), "120".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -25256,7 +25268,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": "ws-existing",
             "label": "x",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -25325,7 +25337,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": "ws-cloud",
             "label": "x",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -25383,7 +25395,7 @@ mod tests {
             "uid": supplied_uid,
             "workspace_id": "ws-uid-passthrough",
             "label": "passthrough",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -25421,7 +25433,7 @@ mod tests {
             "uid": uid,
             "workspace_id": "ws-uid-dup",
             "label": "first",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -25433,7 +25445,7 @@ mod tests {
             "uid": uid,
             "workspace_id": "ws-uid-dup",
             "label": "duplicate",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -25495,7 +25507,7 @@ mod tests {
                     "uid": uid_c,
                     "workspace_id": "ws-race-uid",
                     "label": format!("race-{}", i),
-                    "argv": ["/bin/bash"],
+                    "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
                     "model": "test-model",
                     "effort": "xhigh",
                     "working_dir": wd_c,
@@ -25648,7 +25660,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": "ws-outside-scope",
             "label": "outside-scope-test",
-            "argv": ["/bin/sleep", "30"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/sleep".into(), "30".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -25705,7 +25717,7 @@ mod tests {
             "uid": fresh_test_uid(),
             "workspace_id": "ws-forged-path",
             "label": "forged-path-test",
-            "argv": ["/bin/sleep", "30"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/sleep".into(), "30".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -25984,7 +25996,7 @@ mod tests {
             "uid": uid,
             "workspace_id": "ws-envinj",
             "label": "env-inj",
-            "argv": argv,
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", argv),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -26143,7 +26155,7 @@ mod tests {
             "uid": uid,
             "workspace_id": "ws-empty-cfg",
             "label": "empty-cfg",
-            "argv": argv,
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", argv),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -26263,7 +26275,7 @@ mod tests {
             "uid": uid,
             "workspace_id": "ws-abs",
             "label": "abs-paths",
-            "argv": argv,
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", argv),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -27618,7 +27630,7 @@ while True:
             "uid": fresh_test_uid(),
             "workspace_id": "ws-defsize",
             "label": "x",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -27671,7 +27683,7 @@ while True:
             "uid": fresh_test_uid(),
             "workspace_id": "ws-bigsize",
             "label": "x",
-            "argv": ["/bin/bash"],
+            "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/bash".into()]),
             "model": "test-model",
             "effort": "xhigh",
             "working_dir": dir.path().display().to_string(),
@@ -30144,7 +30156,7 @@ while True:
             let uid = "ts-dddddddddddddddd-7";
             let response = start_session(&state, &json!({
                 "uid":uid,"workspace_id":"ws-raw-off","worktree_path":wt,"working_dir":wt,
-                "label":"raw off","session_type":"codex","model":"gpt-6.1-sol","effort":"xhigh","argv":["/bin/sleep","60"],
+                "label":"raw off","session_type":"codex","model":"gpt-6.1-sol","effort":"xhigh","argv":test_agent_argv("codex", "gpt-6.1-sol", "xhigh", vec!["/bin/sleep".into(), "60".into()]),
                 "org":{"member_id":"mem-existing","acting_as":"main"}
             })).expect("legacy raw spawn");
             assert_eq!(response["session_uid"], uid);
@@ -32847,7 +32859,7 @@ while True:
                     "working_dir": wt.to_str().unwrap(),
                     "worktree_path": wt.to_str().unwrap(),
                     "label": "esmisc",
-                    "argv": ["/bin/sleep", "120"],
+                    "argv": test_agent_argv("codex", "test-model", "xhigh", vec!["/bin/sleep".into(), "120".into()]),
                     "model": "test-model",
                     "effort": "xhigh",
                 }),
@@ -32909,7 +32921,7 @@ while True:
                 &json!({
                     "uid": uid, "session_type": "claude-code", "workspace_id": "ws-rot",
                     "working_dir": wt.to_str().unwrap(), "worktree_path": wt.to_str().unwrap(),
-                    "label": "ep", "argv": ["/bin/sleep", "120"], "model": "test-model", "effort": "xhigh",
+                    "label": "ep", "argv": test_agent_argv("claude-code", "test-model", "xhigh", vec!["/bin/sleep".into(), "120".into()]), "model": "test-model", "effort": "xhigh",
                 }),
             )
             .expect("start_session ok");
@@ -33064,7 +33076,7 @@ while True:
                         "working_dir": wt.to_str().unwrap(),
                         "worktree_path": wt.to_str().unwrap(),
                         "label": uid,
-                        "argv": ["/bin/sleep", "120"],
+                        "argv": test_agent_argv("codex", "gpt-6.1-terra", "xhigh", vec!["/bin/sleep".into(), "120".into()]),
                     }),
                 )
                 .expect("start_session ok");
