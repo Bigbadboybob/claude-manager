@@ -2490,6 +2490,25 @@ pub fn send_input(
     params: &Value,
     caller_uid: Option<&str>,
 ) -> MethodResult {
+    send_input_with_origin(state_arc, params, caller_uid, None)
+}
+
+/// The TUI has already checked this agent's scope, including cross-host scope.
+/// The operator-only dispatcher carries the origin across that boundary.
+pub(crate) fn send_input_from_tui_agent(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    params: &Value,
+    origin_uid: &str,
+) -> MethodResult {
+    send_input_with_origin(state_arc, params, None, Some(origin_uid))
+}
+
+fn send_input_with_origin(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    params: &Value,
+    caller_uid: Option<&str>,
+    tui_agent_uid: Option<&str>,
+) -> MethodResult {
     let p: SendInputParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("send_input params: {}", e)))?;
 
@@ -2563,7 +2582,7 @@ pub fn send_input(
                 format!("session '{}' not in daemon registry", p.session_uid),
             )
         })?;
-        if caller_uid.is_some() && session.session_type == "codex"
+        if (caller_uid.is_some() || tui_agent_uid.is_some()) && session.session_type == "codex"
             && (crate::agent_state::current(session).detail.parked_reason.is_some()
                 || super::codex_park_exists(&messaging_root, &p.session_uid))
         {
@@ -2620,7 +2639,7 @@ pub fn send_input(
     if is_agent {
         let receipt_id = super::input_receipt::allocate_id();
         pending.as_mut().unwrap().bind_delivery(&receipt_id);
-        let receipt = super::input_receipt::create(&input_root, &p.session_uid, &receipt_id, caller_uid, accepted_pid as i64, accepted_incarnation)
+        let receipt = super::input_receipt::create(&input_root, &p.session_uid, &receipt_id, caller_uid.or(tui_agent_uid), accepted_pid as i64, accepted_incarnation)
             .map_err(|e| (ErrorCode::Internal, format!("cannot persist input receipt; input not queued: {e}")))?;
         let mut spawn_failure_receipt = receipt.clone();
         let failure_root = input_root.clone();
@@ -28084,9 +28103,13 @@ while True:
             if key {
                 let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), Some(&uid)).unwrap();
                 assert_eq!(keys["results"][0]["status"], "retry");
+                let forwarded = crate::control::send_key::send_key_from_tui_agent(&state, &json!({"session_uids": &uid, "key":"enter"})).unwrap();
+                assert_eq!(forwarded["results"][0]["status"], "retry");
             } else {
                 let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid));
                 assert_eq!(result.unwrap_err().0, ErrorCode::Conflict);
+                let forwarded = send_input_from_tui_agent(&state, &json!({"session_uid": &uid, "text":"wake"}), "remote-agent");
+                assert_eq!(forwarded.unwrap_err().0, ErrorCode::Conflict);
             }
             let operator = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), None).unwrap();
             assert_eq!(operator["results"][0]["status"], "ok");

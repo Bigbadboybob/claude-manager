@@ -730,22 +730,31 @@ pub(crate) fn rpc_shell_busy(socket: &Path, token: &str, uids: &[String]) -> any
     response.result.and_then(|r| r.get("shells").cloned()).ok_or_else(|| anyhow::anyhow!("daemon returned no shells"))
 }
 
-/// `session.send_key` on a session's host daemon (operator): the TUI's
-/// `send_key` forwards there once it has checked the caller's scope, so the
-/// key is encoded by the daemon's tracked keyboard mode and written without
-/// an input stamp.
-pub(crate) fn rpc_send_key(socket: &Path, token: &str, uids: &[String], key: &str) -> anyhow::Result<serde_json::Value> {
+/// Forward a TUI-authorized agent's key with its origin preserved.
+pub(crate) fn rpc_send_key(socket: &Path, token: &str, origin_uid: &str, uids: &[String], key: &str) -> anyhow::Result<serde_json::Value> {
     let request = Request {
         id: next_request_id(),
         caller: Caller::operator(token),
-        method: "session.send_key".into(),
-        params: serde_json::json!({ "session_uids": uids, "key": key }),
+        method: "session.send_key_from_tui_agent".into(),
+        params: serde_json::json!({ "origin_uid": origin_uid, "session_uids": uids, "key": key }),
     };
     let response = rpc_round_trip_with_read_timeout(socket, &request, Duration::from_secs(10))?;
     if let Some(e) = response.error {
         anyhow::bail!("{}", e.message);
     }
     response.result.context("send_key response missing result")
+}
+
+/// Forward a TUI-authorized agent's Codex prompt through daemon admission.
+pub(crate) fn rpc_send_codex_input(socket: &Path, token: &str, origin_uid: &str, uid: &str, text: &str) -> anyhow::Result<serde_json::Value> {
+    let request = Request {
+        id: next_request_id(),
+        caller: Caller::operator(token),
+        method: "session.send_input_from_tui_agent".into(),
+        params: serde_json::json!({ "origin_uid": origin_uid, "session_uid": uid, "text": text }),
+    };
+    rpc_round_trip_with_read_timeout(socket, &request, Duration::from_secs(10))?
+        .result.context("send_input response missing result")
 }
 
 pub(crate) fn rpc_worktree_cleanup(socket: &Path, token: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {

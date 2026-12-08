@@ -49,6 +49,15 @@ struct Params {
 }
 
 pub fn send_key(state: &Arc<Mutex<DaemonState>>, params: &Value, caller_uid: Option<&str>) -> MethodResult {
+    send_key_with_origin(state, params, caller_uid, false)
+}
+
+/// Called only after the TUI has checked the originating agent's scope.
+pub(crate) fn send_key_from_tui_agent(state: &Arc<Mutex<DaemonState>>, params: &Value) -> MethodResult {
+    send_key_with_origin(state, params, None, true)
+}
+
+fn send_key_with_origin(state: &Arc<Mutex<DaemonState>>, params: &Value, caller_uid: Option<&str>, tui_agent: bool) -> MethodResult {
     let p: Params = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("send_key params: {e}")))?;
     crate::keys::parse_key(&p.key).map_err(|e| (ErrorCode::InvalidParams, e))?;
@@ -79,7 +88,7 @@ pub fn send_key(state: &Arc<Mutex<DaemonState>>, params: &Value, caller_uid: Opt
             return Err((ErrorCode::Unauthorized, format!("Session caller '{cuid}' is not in the daemon registry")));
         }
     }
-    let results: Vec<Value> = uids.iter().map(|uid| send_one(state, uid, &p.key, caller_uid)).collect();
+    let results: Vec<Value> = uids.iter().map(|uid| send_one(state, uid, &p.key, caller_uid, tui_agent)).collect();
     let sent = results.iter().filter(|r| r["status"] == "ok").count();
     Ok(json!({ "key": p.key, "sent": sent, "results": results }))
 }
@@ -88,7 +97,7 @@ fn outcome(uid: &str, status: &str, message: impl Into<String>) -> Value {
     json!({ "session_uid": uid, "status": status, "message": message.into() })
 }
 
-fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_uid: Option<&str>) -> Value {
+fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_uid: Option<&str>, tui_agent: bool) -> Value {
     let recovery_gate = crate::claude_recovery::lifecycle_gate(uid);
     let Ok(_recovery_read) = recovery_gate.try_write() else {
         return outcome(uid, "retry", "session lifecycle is reserved for background recovery");
@@ -117,7 +126,7 @@ fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_ui
         let Some(session) = state.sessions.get_mut(uid) else {
             return gone(&state);
         };
-        if caller_uid.is_some() && session.session_type == "codex"
+        if (caller_uid.is_some() || tui_agent) && session.session_type == "codex"
             && (crate::agent_state::current(session).detail.parked_reason.is_some()
                 || super::codex_park_exists(&messaging_root, uid)) {
             return outcome(uid, "retry", "Codex session is parked on a quota or account failure");
