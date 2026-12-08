@@ -371,6 +371,26 @@ Release and expiry stop the slice even if the workdir cannot be safely cleaned;
 and a specific older lease can still be requested by ID. Released leases show
 `released_at`, `workdir_bytes` when measured, and `cleanup_skipped` when
 cleanup was skipped; unavailable values are null.
+
+`compute_status` lists only the caller's own queued requests under `queue`.
+For the whole queue, read `queue_summary`: `depth`, `by_priority`,
+`oldest_queued_at`, `oldest_wait_seconds` and `head`, the first ten queued
+requests of any holder with holder, team, size, class, duration, `queued_at`
+and `waiting_for`. `waiting_for` follows the scheduler's own order of checks:
+`capacity on <boxes>` (with `held for an earlier request` when an earlier
+request already holds those boxes), `no enabled box fits`, `session cap`,
+`team soft cap`, `justification required`, or `grantable now on <box>`.
+Purpose and justification are not shown. `compute_schedule` (the portal's
+all-holder schedule) carries the same queue as `queued` bookings; its
+`observed_at` says how current it is.
+
+The schedule publisher sends each lease change to the portal as a full-table
+snapshot. With `CM_COMPUTE_SCHEDULE_FOLD_DIR` set on the API (cm-manager sets
+it), a backlog of at least `CM_COMPUTE_SCHEDULE_FOLD_MIN_PENDING` events
+(default 10) is folded: every pending event but the newest is written, in
+order, to `compute-schedule-fold-<first>-<last>.jsonl` in that directory and
+marked `folded_at`, and only the newest is sent. Smaller backlogs are sent
+event by event, `CM_COMPUTE_SCHEDULE_MIN_INTERVAL_S` apart.
 Node slices use `cmlease-<32 hex digits>.slice` under `cmlease.slice`. Job
 scopes use `CollectMode=inactive-or-failed`, and after a job exits the node
 also resets any failed job scope. One-off release deletes exactly the lease's
