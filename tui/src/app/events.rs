@@ -363,6 +363,12 @@ fn is_agent_kill(killed_by: &str) -> bool {
     killed_by.starts_with("ts-") || killed_by.starts_with("terminal-task-sweep")
 }
 
+fn find_session_on_host(workspaces: &[Workspace], host: &cm_daemon::host_id::HostId, uid: &str) -> Option<(usize, usize)> {
+    workspaces.iter().enumerate().find_map(|(wi, ws)| {
+        ws.sessions.iter().position(|s| &s.host_id == host && s.uid == uid).map(|si| (wi, si))
+    })
+}
+
 impl App {
     /// Append a Phase 6 activity-feed entry. `caller_uid` is resolved to
     /// a friendly label (workflow role, else session label, else uid
@@ -1471,12 +1477,8 @@ impl App {
         &self,
         caller_uid: &str,
     ) -> std::io::Result<cm_daemon::host_id::HostId> {
-        for ws in &self.workspaces {
-            for ts in &ws.sessions {
-                if ts.uid == caller_uid {
-                    return Ok(ts.host_id.clone());
-                }
-            }
+        if let Some((wi, si)) = crate::control::methods::find_live_session(&self.workspaces, caller_uid) {
+            return Ok(self.workspaces[wi].sessions[si].host_id.clone());
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -1519,7 +1521,7 @@ impl App {
         // The viewer row can be an alias for a daemon-owned session. The
         // daemon's live registry must receive its own UID for the spawner.
         let daemon_caller_uid = self.workspaces.iter().flat_map(|w| &w.sessions)
-            .find(|s| s.uid == caller_uid)
+            .find(|s| s.uid == caller_uid && s.host_id == caller_host)
             .map(|s| s.session.daemon_session_uid.as_deref().unwrap_or(caller_uid).to_owned())
             .expect("resolve_caller_host found the caller");
 
@@ -1713,8 +1715,8 @@ impl App {
     /// The push runs on a worker (`background.rs`): over a slow link it
     /// held keyboard input for its whole RPC budget. The row and manifest
     /// change only once the daemon accepts (`finish_global_perms`).
-    pub fn set_session_global_perms(&mut self, uid: &str, value: bool, local_changed: bool) {
-        let Some((wi, si)) = crate::control::methods::find_live_session(&self.workspaces, uid) else {
+    pub fn set_session_global_perms(&mut self, host: &cm_daemon::host_id::HostId, uid: &str, value: bool, local_changed: bool) {
+        let Some((wi, si)) = find_session_on_host(&self.workspaces, host, uid) else {
             self.set_status_msg(&format!(
                 "Settings saved, but global-perms change failed: session {} not found",
                 uid
@@ -1724,7 +1726,7 @@ impl App {
         let host = self.workspaces[wi].sessions[si].host_id.clone();
         let pool = std::sync::Arc::clone(&self.host_pool);
         let uid = uid.to_owned();
-        let key = format!("global_perms:{uid}");
+        let key = format!("global_perms:{host}:{uid}");
         let started = self.run_in_background(Some(key), move || {
             // Push to the daemon first so a failed RPC doesn't leave the
             // TUI's view diverged from the daemon's auth state.
@@ -1746,7 +1748,7 @@ impl App {
                     )
                     .map_err(|e| format!("daemon rejected global-perms change: {}", e))
                 });
-            Box::new(move |app: &mut App| app.finish_global_perms(&uid, value, local_changed, pushed))
+            Box::new(move |app: &mut App| app.finish_global_perms(&host, &uid, value, local_changed, pushed))
         });
         if started {
             self.set_status_msg("Settings saved — applying global permissions…");
@@ -1755,6 +1757,7 @@ impl App {
 
     fn finish_global_perms(
         &mut self,
+        host: &cm_daemon::host_id::HostId,
         uid: &str,
         value: bool,
         local_changed: bool,
@@ -1767,7 +1770,7 @@ impl App {
                 return;
             }
         };
-        if let Some((wi, si)) = crate::control::methods::find_live_session(&self.workspaces, uid) {
+        if let Some((wi, si)) = find_session_on_host(&self.workspaces, host, uid) {
             self.workspaces[wi].sessions[si].global_perms = value;
             self.save_session_manifest();
         }
@@ -2416,9 +2419,9 @@ impl App {
             self.apply_agent_state(&host, &uid, value);
         }
         self.apply_messaging_name(&host, &uid, &entry);
-        self.apply_global_perms_from_diff(&uid, &entry);
-        self.apply_org_from_diff(&uid, &entry);
-        self.apply_engine_from_diff(&uid, &entry);
+        self.apply_global_perms_from_diff(&host, &uid, &entry);
+        self.apply_org_from_diff(&host, &uid, &entry);
+        self.apply_engine_from_diff(&host, &uid, &entry);
         self.apply_transcript_from_diff(&host, &uid, &entry);
         let mut preference_entry = entry.clone();
         if preference_entry.is_object() {
@@ -2453,14 +2456,14 @@ impl App {
     /// Mirror the daemon's `session_type` / `model` / `effort` onto the row,
     /// so its engine mark, keys and A-R follow. Diffs without the fields
     /// leave them. Returns whether the row changed.
-    pub(crate) fn apply_engine_from_diff(&mut self, uid: &str, entry: &serde_json::Value) -> bool {
+    pub(crate) fn apply_engine_from_diff(&mut self, host: &cm_daemon::host_id::HostId, uid: &str, entry: &serde_json::Value) -> bool {
         // Activity heartbeats are common and carry no engine metadata. Avoid
         // searching every session for fields the diff does not contain.
         if !["session_type", "model", "effort", "starting_model", "capacity_downgrade_owner_locked"]
             .iter().any(|key| entry.get(key).is_some()) {
             return false;
         }
-        let Some((wi, si)) = crate::control::methods::find_live_session(&self.workspaces, uid) else {
+        let Some((wi, si)) = find_session_on_host(&self.workspaces, host, uid) else {
             return false;
         };
         let ts = &mut self.workspaces[wi].sessions[si];
@@ -2501,11 +2504,11 @@ impl App {
         changed
     }
 
-    pub(crate) fn apply_org_from_diff(&mut self, uid: &str, entry: &serde_json::Value) -> bool {
+    pub(crate) fn apply_org_from_diff(&mut self, host: &cm_daemon::host_id::HostId, uid: &str, entry: &serde_json::Value) -> bool {
         let Some(org) = entry.get("org").and_then(|v| v.as_object()) else {
             return false;
         };
-        let Some((wi, si)) = crate::control::methods::find_live_session(&self.workspaces, uid) else {
+        let Some((wi, si)) = find_session_on_host(&self.workspaces, host, uid) else {
             return false;
         };
         if self.workspaces[wi].sessions[si].org.as_ref() == Some(org) {
@@ -2518,13 +2521,14 @@ impl App {
 
     pub(crate) fn apply_global_perms_from_diff(
         &mut self,
+        host: &cm_daemon::host_id::HostId,
         uid: &str,
         entry: &serde_json::Value,
     ) -> bool {
         let Some(gp) = entry.get("global_perms").and_then(|v| v.as_bool()) else {
             return false;
         };
-        let Some((wi, si)) = crate::control::methods::find_live_session(&self.workspaces, uid)
+        let Some((wi, si)) = find_session_on_host(&self.workspaces, host, uid)
         else {
             return false;
         };
@@ -2845,12 +2849,12 @@ impl App {
             // Not workspace-scoped; clamp_cursor re-validates it at the end.
             Cursor::Backtest(_) | Cursor::Section(_) | Cursor::Division(_) | Cursor::Org(_) => None,
         };
-        let saved_session_uid = match &self.cursor {
+        let saved_session_key = match &self.cursor {
             Cursor::Session(wi, si) => self
                 .workspaces
                 .get(*wi)
                 .and_then(|w| w.sessions.get(*si))
-                .map(|s| s.uid.clone()),
+                .map(|s| session_key(&s.host_id, &s.uid)),
             _ => None,
         };
 
@@ -3178,11 +3182,11 @@ impl App {
         // Restore cursor by workspace id.
         if let Some(ref id) = saved_ws_id {
             if let Some(wi) = self.workspaces.iter().position(|w| &w.id == id) {
-                if let Some(ref uid) = saved_session_uid {
+                if let Some(ref key) = saved_session_key {
                     if let Some(si) = self.workspaces[wi]
                         .sessions
                         .iter()
-                        .position(|s| &s.uid == uid)
+                        .position(|s| s.host_id == key.0 && s.uid == key.1)
                     {
                         self.cursor = Cursor::Session(wi, si);
                     } else {
@@ -3218,6 +3222,59 @@ impl App {
 /// `pub(crate)` to enable this.
 #[cfg(test)]
 mod apply_manifest_diff_tests {
+    #[test]
+    fn permission_completion_updates_only_the_captured_host() {
+        let mut app = build_app_with_session("same");
+        let a = cm_daemon::host_id::HostId::new("manager");
+        let b = cm_daemon::host_id::HostId::new("other");
+        app.workspaces[0].sessions[0].host_id = a;
+        let session = crate::session::Session::new("/bin/true", &[], 80, 24, None, std::collections::HashMap::new(), None).unwrap();
+        let mut second = make_simple_session_with_uid("same".into(), "second", "claude", session, None);
+        second.host_id = b.clone();
+        app.workspaces[0].sessions.push(second);
+        app.finish_global_perms(&b, "same", true, true, Ok(crate::client_session::GlobalPermsAck::default()));
+        assert!(!app.workspaces[0].sessions[0].global_perms);
+        assert!(app.workspaces[0].sessions[1].global_perms);
+    }
+    #[test]
+    fn review_task_refresh_keeps_focused_host_with_equal_uid() {
+        let mut app = build_app_with_session("same");
+        app.push_worker.shutdown();
+        let a = cm_daemon::host_id::HostId::new("manager");
+        let b = cm_daemon::host_id::HostId::new("other");
+        app.workspaces[0].sessions[0].host_id = a;
+        let session = crate::session::Session::new("/bin/true", &[], 80, 24, None, std::collections::HashMap::new(), None).unwrap();
+        let mut second = make_simple_session_with_uid("same".into(), "second", "claude", session, None);
+        second.host_id = b.clone();
+        app.workspaces[0].sessions.push(second);
+        app.cursor = Cursor::Session(0, 1);
+        app.reconcile_tasks(vec![]);
+        let actual = match app.cursor { Cursor::Session(wi, si) => app.workspaces[wi].sessions[si].host_id.clone(), ref c => panic!("lost session focus: {c:?}") };
+        println!("focused before={b}; after={actual}");
+        assert_eq!(actual, b, "task refresh must retain the focused host");
+    }
+
+    #[test]
+    fn review_manifest_update_only_mutates_its_source_host() {
+        let mut app = build_app_with_session("same");
+        app.push_worker.shutdown();
+        let a = cm_daemon::host_id::HostId::new("manager");
+        let b = cm_daemon::host_id::HostId::new("other");
+        app.workspaces[0].sessions[0].host_id = a;
+        let session = crate::session::Session::new("/bin/true", &[], 80, 24, None, std::collections::HashMap::new(), None).unwrap();
+        let mut second = make_simple_session_with_uid("same".into(), "second", "claude", session, None);
+        second.host_id = b.clone();
+        app.workspaces[0].sessions.push(second);
+        app.apply_manifest_diff_from_host(b, ManifestDiff::Updated { uid: "same".into(), entry: serde_json::json!({"global_perms":true,"model":"model-b","org":{"role":"worker"}}) });
+        let first = &app.workspaces[0].sessions[0]; let second = &app.workspaces[0].sessions[1];
+        println!("A/B perms={}/{} model={:?}/{:?} org={:?}/{:?}", first.global_perms, second.global_perms, first.model, second.model, first.org, second.org);
+        assert!(!first.global_perms && second.global_perms, "permission update must target host B");
+        assert_ne!(first.model.as_deref(), Some("model-b"));
+        assert_eq!(second.model.as_deref(), Some("model-b"));
+        assert!(first.org.is_none());
+        assert!(second.org.is_some());
+    }
+
     use super::*;
     use cm_daemon::manifest::{LastExit, ManifestDiff};
 
@@ -3735,19 +3792,19 @@ mod apply_manifest_diff_tests {
         app.workspaces[0].sessions[0].session_type = "claude".into();
         let entry = serde_json::json!({"session_type": "codex", "model": "gpt-6-luna", "model_source": "explicit",
                                        "effort": "high", "starting_model":"claude-opus-5-5", "capacity_downgrade_owner_locked":true});
-        assert!(app.apply_engine_from_diff("ts-h", &entry));
+        assert!(app.apply_engine_from_diff(&cm_daemon::host_id::HostId::local(), "ts-h", &entry));
         let ts = &app.workspaces[0].sessions[0];
         assert_eq!((ts.session_type.as_str(), ts.model.as_deref(), ts.effort.as_deref()), ("codex", Some("gpt-6-luna"), Some("high")));
         assert_eq!(ts.model_source.as_deref(), Some("explicit"));
         assert_eq!(ts.starting_model.as_deref(), Some("claude-opus-5-5"));
         assert!(ts.capacity_downgrade_owner_locked);
-        assert!(!app.apply_engine_from_diff("ts-h", &entry), "no change twice");
-        assert!(app.apply_engine_from_diff("ts-h", &serde_json::json!({"model":"gpt-6-luna","model_source":"capacity_downgrade"})));
+        assert!(!app.apply_engine_from_diff(&cm_daemon::host_id::HostId::local(), "ts-h", &entry), "no change twice");
+        assert!(app.apply_engine_from_diff(&cm_daemon::host_id::HostId::local(), "ts-h", &serde_json::json!({"model":"gpt-6-luna","model_source":"capacity_downgrade"})));
         assert_eq!(app.workspaces[0].sessions[0].model_source.as_deref(),Some("capacity_downgrade"));
-        assert!(app.apply_engine_from_diff("ts-h", &serde_json::json!({"session_type": "claude-code"})));
+        assert!(app.apply_engine_from_diff(&cm_daemon::host_id::HostId::local(), "ts-h", &serde_json::json!({"session_type": "claude-code"})));
         assert_eq!(app.workspaces[0].sessions[0].session_type, "claude");
         app.workspaces[0].sessions[0].session_type = "bash".into();
-        assert!(!app.apply_engine_from_diff("ts-h", &serde_json::json!({"session_type": "codex"})));
+        assert!(!app.apply_engine_from_diff(&cm_daemon::host_id::HostId::local(), "ts-h", &serde_json::json!({"session_type": "codex"})));
     }
 
     /// A USER-created session (`managed_by_uid == None`) is NOT
@@ -4199,7 +4256,7 @@ mod apply_manifest_diff_tests {
         app.cursor = Cursor::Session(0, 0);
         app.report_viewed_session();
         let first = app.viewed_report.clone().expect("reported");
-        assert_eq!(first.0, "ts-shown");
+        assert_eq!(first.0, session_key(&app.workspaces[0].sessions[0].host_id, "ts-shown"));
         app.report_viewed_session();
         assert_eq!(app.viewed_report.as_ref().unwrap().1, first.1, "throttled");
         app.workspaces[0].sessions[0].session.exited = true;
@@ -4438,8 +4495,8 @@ mod apply_manifest_diff_tests {
         let verdict = |checked: &[&str], busy: Vec<(String, String)>| LastAgentVerdict {
             ws_id: "ws-test".into(),
             trigger: LastAgentClose::Owner,
-            checked: checked.iter().map(|s| s.to_string()).collect(),
-            busy: Ok(busy),
+            checked: checked.iter().map(|s| session_key(&cm_daemon::host_id::HostId::local(), s)).collect(),
+            busy: Ok(busy.into_iter().map(|(uid, command)| (session_key(&cm_daemon::host_id::HostId::local(), &uid), command)).collect()),
         };
         app.last_agent_close_tx.send(verdict(&["d-sh"], vec![("d-sh".into(), "nvim".into())])).unwrap();
         app.drain_last_agent_closes();
@@ -4455,6 +4512,26 @@ mod apply_manifest_diff_tests {
         assert!(app.workspaces[0].is_closed);
         assert!(app.workspaces[0].sessions.is_empty());
         assert!(app.workspaces[0].tombstones.iter().any(|t| t.uid == "ts-sh"), "the idle pane closes with it");
+    }
+
+    #[test]
+    fn last_agent_verdict_does_not_close_unchecked_equal_uid_on_another_host() {
+        use super::lifecycle::{LastAgentClose, LastAgentVerdict};
+        let mut app = build_app_with_session("ts-gone");
+        app.workspaces[0].sessions.clear();
+        add_bash_row(&mut app, "row-a", "same");
+        add_bash_row(&mut app, "row-b", "same");
+        let a = cm_daemon::host_id::HostId::new("a");
+        let b = cm_daemon::host_id::HostId::new("b");
+        app.workspaces[0].sessions[0].host_id = a.clone();
+        app.workspaces[0].sessions[1].host_id = b;
+        app.last_agent_close_tx.send(LastAgentVerdict {
+            ws_id: "ws-test".into(), trigger: LastAgentClose::Owner,
+            checked: vec![session_key(&a, "same")], busy: Ok(vec![]),
+        }).unwrap();
+        app.drain_last_agent_closes();
+        assert!(!app.workspaces[0].is_closed);
+        assert_eq!(app.workspaces[0].sessions.len(), 2);
     }
 
     /// Laptop diag 2026-11-05: the bash-only sweep closed workspaces bound
@@ -4483,7 +4560,7 @@ mod apply_manifest_diff_tests {
             .send(LastAgentVerdict {
                 ws_id: "ws-test".into(),
                 trigger: LastAgentClose::Owner,
-                checked: vec!["ts-sh".into()],
+                checked: vec![session_key(&cm_daemon::host_id::HostId::local(), "ts-sh")],
                 busy: Ok(vec![]),
             })
             .unwrap();

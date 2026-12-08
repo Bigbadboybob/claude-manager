@@ -649,7 +649,7 @@ pub struct App {
     pub(crate) respawning: HashMap<SessionKey, std::time::Instant>,
     /// Last `session.viewed` report: which session, and when. See
     /// `report_viewed_session`.
-    pub(crate) viewed_report: Option<(String, std::time::Instant)>,
+    pub(crate) viewed_report: Option<(SessionKey, std::time::Instant)>,
     /// `session.viewed` reports waiting per host. A host present here has a
     /// sender thread running, which sends the latest uid (if any) and exits
     /// when none is left, so quick selection changes cost one RPC at a time.

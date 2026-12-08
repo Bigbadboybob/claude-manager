@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 pub(super) struct ImagePasteFlight {
     uid: String,
+    host: cm_daemon::host_id::HostId,
     target: EventLoopSender,
     result: Receiver<std::io::Result<Option<crate::clipboard::PasteResult>>>,
 }
@@ -21,7 +22,7 @@ impl App {
         {
             return false;
         }
-        if self.image_pastes.iter().any(|p| p.uid == ts.uid) {
+        if self.image_pastes.iter().any(|p| p.uid == ts.uid && p.host == ts.host_id) {
             self.set_status_msg("Clipboard paste is still in progress");
             return true;
         }
@@ -30,6 +31,7 @@ impl App {
         };
         let transport = host.transport.clone();
         let uid = ts.uid.clone();
+        let host = ts.host_id.clone();
         let target = ts.session.sender.clone();
         let (tx, result) = mpsc::channel();
         let spawn = std::thread::Builder::new()
@@ -41,6 +43,7 @@ impl App {
             Ok(_) => {
                 self.image_pastes.push(ImagePasteFlight {
                     uid,
+                    host,
                     target,
                     result,
                 });
@@ -53,7 +56,7 @@ impl App {
 
     pub(super) fn image_paste_pending_for_active(&self) -> bool {
         self.active_session()
-            .is_some_and(|(_, ts)| self.image_pastes.iter().any(|p| p.uid == ts.uid))
+            .is_some_and(|(_, ts)| self.image_pastes.iter().any(|p| p.uid == ts.uid && p.host == ts.host_id))
     }
 
     pub(crate) fn drain_image_pastes(&mut self) {
@@ -78,7 +81,7 @@ impl App {
                             .workspaces
                             .iter_mut()
                             .flat_map(|w| &mut w.sessions)
-                            .find(|ts| ts.uid == paste.uid)
+                            .find(|ts| ts.uid == paste.uid && ts.host_id == paste.host)
                         {
                             ts.last_write_at = Some(Instant::now());
                         }

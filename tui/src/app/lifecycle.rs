@@ -612,8 +612,8 @@ pub(crate) enum LastAgentClose {
 pub(crate) struct LastAgentVerdict {
     pub(crate) ws_id: String,
     pub(crate) trigger: LastAgentClose,
-    pub(crate) checked: Vec<String>,
-    pub(crate) busy: Result<Vec<(String, String)>, String>,
+    pub(crate) checked: Vec<SessionKey>,
+    pub(crate) busy: Result<Vec<(SessionKey, String)>, String>,
 }
 
 impl App {
@@ -1087,6 +1087,11 @@ impl App {
             self.clamp_cursor();
             return;
         }
+        // A local workspace may also contain tombstones originating on other
+        // hosts. Restore those through their own daemon, not the local spawn.
+        let has_remote_tombstones = self.workspaces[wi].tombstones.iter().any(|t|
+            t.entry.as_ref().is_some_and(|e| e.host_id != active_host));
+        if has_remote_tombstones { self.start_remote_restore(wi); }
         // Below this point the spawn sends local-only paths (worktree +
         // per-session MCP config); the guard keeps that invariant explicit.
         if let Err(e) = guard_local_host_only(
@@ -1099,9 +1104,16 @@ impl App {
 
         // Move tombstones out so the spawn loop can call &mut self helpers
         // without aliasing through `self.workspaces[wi]`.
-        let tombstones: Vec<SessionTombstone> =
-            std::mem::take(&mut self.workspaces[wi].tombstones);
+        let all_tombstones = std::mem::take(&mut self.workspaces[wi].tombstones);
+        let (tombstones, remote): (Vec<SessionTombstone>, Vec<SessionTombstone>) = all_tombstones
+            .into_iter().partition(|t| t.entry.as_ref().is_none_or(|e| e.host_id == active_host));
+        self.workspaces[wi].tombstones = remote;
         let total = tombstones.len();
+        if total == 0 && has_remote_tombstones {
+            self.cursor = Cursor::Workspace(wi);
+            self.clamp_cursor();
+            return;
+        }
         let mut restored = 0;
         let mut failed: Vec<SessionTombstone> = Vec::new();
 
@@ -1297,13 +1309,13 @@ impl App {
     }
 
     /// Cleanup may close only non-shell sessions confirmed in its preview.
-    pub(super) fn close_cleanup_workspace(&mut self, approved: &std::collections::HashSet<String>) {
+    pub(super) fn close_cleanup_workspace(&mut self, approved: &std::collections::HashSet<SessionKey>) {
         let Some(wi) = self.active_workspace_index() else { return; };
         self.tombstone_and_remove(wi, |ts| {
             ts.continuous_task_id.is_none() && ts.workflow_run_id.is_none()
                 && ts.session_type != "bash" && ts.session_type != "shell"
                 && !is_open_assistant_row(ts)
-                && approved.contains(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
+                && approved.contains(&session_key(&ts.host_id, ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid)))
         });
         if self.workspaces[wi].sessions.is_empty() {
             self.workspaces[wi].is_closed = true;
@@ -1377,14 +1389,14 @@ impl App {
             if self.workspaces[wi]
                 .sessions
                 .iter()
-                .any(|s| s.uid == uid)
+                .any(|s| s.uid == uid && s.host_id == active_host)
             {
                 continue;
             }
             let Some(ti) = self.workspaces[wi]
                 .tombstones
                 .iter()
-                .position(|t| t.uid == uid)
+                .position(|t| t.uid == uid && t.entry.as_ref().is_none_or(|e| e.host_id == active_host))
             else {
                 continue;
             };
@@ -2676,13 +2688,13 @@ impl App {
              compaction in a fresh transcript. [y/N]",
             sanitize_for_display(&ts.label)
         );
-        self.input_mode = InputMode::Confirm { prompt, action: ConfirmAction::RotateTranscript { uid: ts.uid.clone() } };
+        self.input_mode = InputMode::Confirm { prompt, action: ConfirmAction::RotateTranscript { uid: ts.uid.clone(), host: ts.host_id.clone() } };
     }
 
     /// The confirmed Alt+T: a forced rotation (the idle and Owner-quiet waits
     /// are skipped; anything in flight still refuses).
-    pub(super) fn rotate_session(&mut self, uid: &str) {
-        let Some(ts) = self.workspaces.iter().flat_map(|w| w.sessions.iter()).find(|s| s.uid == uid) else {
+    pub(super) fn rotate_session(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+        let Some(ts) = self.workspaces.iter().flat_map(|w| w.sessions.iter()).find(|s| s.uid == uid && &s.host_id == host) else {
             self.set_status_msg("Session no longer in the sidebar");
             return;
         };
@@ -3530,7 +3542,11 @@ impl App {
         self.forget_reconnect_state_for_host(&ts.host_id, &ts.uid);
         for ws in &mut self.workspaces {
             ws.sessions.retain(|s| s.uid != ts.uid || s.host_id != *host);
-            if ws.host_id == *host { ws.tombstones.retain(|t| t.uid != ts.uid); }
+            let workspace_host = ws.host_id.clone();
+            ws.tombstones.retain(|t| {
+                let tomb_host = t.entry.as_ref().map(|e| &e.host_id).unwrap_or(&workspace_host);
+                t.uid != ts.uid || tomb_host != host
+            });
         }
         for entries in self.skipped_manifest_entries.values_mut() {
             entries.retain(|e| e.uid != ts.uid || e.host_id != *host);
@@ -3559,11 +3575,11 @@ impl App {
         self.mark_done_in_workspace_inner(scoped_tid, None);
     }
 
-    pub(super) fn mark_done_in_workspace_confirmed(&mut self, scoped_tid: Option<String>, confirmed: &std::collections::HashSet<String>) {
+    pub(super) fn mark_done_in_workspace_confirmed(&mut self, scoped_tid: Option<String>, confirmed: &std::collections::HashSet<SessionKey>) {
         self.mark_done_in_workspace_inner(scoped_tid, Some(confirmed));
     }
 
-    fn mark_done_in_workspace_inner(&mut self, scoped_tid: Option<String>, confirmed: Option<&std::collections::HashSet<String>>) {
+    fn mark_done_in_workspace_inner(&mut self, scoped_tid: Option<String>, confirmed: Option<&std::collections::HashSet<SessionKey>>) {
         let Some(wi) = self.active_workspace_index() else {
             return;
         };
@@ -3597,7 +3613,7 @@ impl App {
                             ts.session_type != "bash" && ts.session_type != "shell"
                                 && ts.continuous_task_id.is_none() && ts.workflow_run_id.is_none()
                                 && !is_open_assistant_row(ts)
-                                && ids.contains(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
+                                && ids.contains(&session_key(&ts.host_id, ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid)))
                         }));
                         self.cursor = Cursor::Workspace(wi);
                         self.clamp_cursor();
@@ -3635,7 +3651,7 @@ impl App {
                 && confirmed.is_none_or(|ids| {
                     ts.session_type != "bash" && ts.session_type != "shell"
                         && ts.continuous_task_id.is_none() && ts.workflow_run_id.is_none()
-                        && ids.contains(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
+                        && ids.contains(&session_key(&ts.host_id, ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid)))
                 })
         });
         // Spent-workspace cleanup is no longer a per-site call here: the
@@ -3811,7 +3827,7 @@ impl App {
         let tx = self.last_agent_close_tx.clone();
         let pool = std::sync::Arc::clone(&self.host_pool);
         let ws_id = ws_id.to_string();
-        let ask = move || -> Result<(Vec<String>, Vec<(String, String)>), String> {
+        let ask = move || -> Result<(Vec<SessionKey>, Vec<(SessionKey, String)>), String> {
             let mut checked = Vec::new();
             let mut busy = Vec::new();
             for (host, uids) in by_host {
@@ -3824,9 +3840,9 @@ impl App {
                     // A uid missing from the answer is not known to be idle.
                     if row.and_then(|r| r["busy"].as_bool()).unwrap_or(true) {
                         let command = row.and_then(|r| r["command"].as_str()).unwrap_or("unknown");
-                        busy.push((uid.clone(), command.to_string()));
+                        busy.push((session_key(&host, &uid), command.to_string()));
                     }
-                    checked.push(uid);
+                    checked.push(session_key(&host, &uid));
                 }
             }
             Ok((checked, busy))
@@ -3857,13 +3873,13 @@ impl App {
             let name = ws.name.clone();
             let unasked = ws.sessions.iter().any(|ts| {
                 !ts.session.exited
-                    && ts.session.daemon_session_uid.as_ref().is_some_and(|u| !v.checked.contains(u))
+                    && ts.session.daemon_session_uid.as_ref().is_some_and(|u| !v.checked.contains(&session_key(&ts.host_id, u)))
             });
             let kept = match (&v.busy, self.last_agent_gone(ws), unasked) {
                 (Err(e), ..) => Some(format!("couldn't check its bash panes ({e})")),
                 (_, false, _) | (_, _, true) => Some("it has a new session".to_string()),
-                (Ok(busy), ..) => busy.first().map(|(uid, command)| {
-                    let label = ws.sessions.iter().find(|ts| ts.session.daemon_session_uid.as_deref() == Some(uid.as_str()))
+                (Ok(busy), ..) => busy.first().map(|((host, uid), command)| {
+                    let label = ws.sessions.iter().find(|ts| &ts.host_id == host && ts.session.daemon_session_uid.as_deref() == Some(uid.as_str()))
                         .map_or(uid.as_str(), |ts| ts.label.as_str());
                     format!("{label} is running {command}")
                 }),
@@ -7728,7 +7744,7 @@ mod migrate_tui_local_tests {
             .expect("SaveWorkspaceSettings arm follows");
         let arm = &src[arm_start..arm_end];
         assert!(
-            arm.contains("perms_push = Some((ts.uid.clone(), global_perms, local_changed))"),
+            arm.contains("perms_push = Some((ts.host_id.clone(), ts.uid.clone(), global_perms, local_changed))"),
             "the settings save must ALWAYS queue the daemon push (perms_push), \
              not only when ts.global_perms differs; arm:\n{arm}",
         );
@@ -7737,7 +7753,7 @@ mod migrate_tui_local_tests {
             "the pre-fix diff-gated `perms_change` path must be gone; arm:\n{arm}",
         );
         assert!(
-            arm.contains("self.set_session_global_perms(&uid, value, local_changed)"),
+            arm.contains("self.set_session_global_perms(&host, &uid, value, local_changed)"),
             "the settings save must call set_session_global_perms; arm:\n{arm}",
         );
 
@@ -8442,6 +8458,34 @@ pub(crate) mod revive_session_tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[test]
+    fn review_rotation_confirmation_preserves_focused_host() {
+        use crate::app::sections::layout_tests::{bare_ws, test_app};
+        let mut app = test_app();
+        let a = cm_daemon::host_id::HostId::new("missing-a");
+        let b = cm_daemon::host_id::HostId::new("missing-b");
+        let make = |host| {
+            let session = crate::session::Session::new("/bin/true", &[], 80, 24, None, HashMap::new(), None).unwrap();
+            let mut ts = make_simple_session_with_uid("same".into(), "test", "claude", session, None);
+            ts.host_id = host;
+            ts
+        };
+        let mut ws = bare_ws("ws");
+        ws.sessions.push(make(a));
+        ws.sessions.push(make(b.clone()));
+        app.workspaces = vec![ws];
+        app.cursor = Cursor::Session(0, 1);
+        app.rotate_active_session();
+        let (uid, host) = match &app.input_mode {
+            InputMode::Confirm { action: ConfirmAction::RotateTranscript { uid, host }, .. } => (uid.clone(), host.clone()),
+            _ => panic!("rotation confirmation was not shown"),
+        };
+        app.rotate_session(&host, &uid);
+        let status = status_text(&app);
+        println!("focused host={b}; status={status}");
+        assert!(status.contains("missing-b"), "rotation must address the host that was confirmed");
+    }
+
     pub(crate) fn dummy_ts(uid: &str, exited: bool, host: cm_daemon::host_id::HostId) -> TerminalSession {
         let mut session = crate::session::Session::new(
             "/bin/true",
@@ -8837,7 +8881,8 @@ pub(crate) mod revive_session_tests {
         let (mut app, _dir) = app_on_silent_host("ts-aaaaaaaaaaaaaa10-0");
         app.workspaces[0].sessions[0].session.exited = false;
         let started = Instant::now();
-        app.set_session_global_perms("ts-aaaaaaaaaaaaaa10-0", true, true);
+        let host = app.workspaces[0].sessions[0].host_id.clone();
+        app.set_session_global_perms(&host, "ts-aaaaaaaaaaaaaa10-0", true, true);
         assert_prompt(started, "global-perms save");
         assert!(status_text(&app).contains("applying global permissions"), "{}", status_text(&app));
         assert!(!app.workspaces[0].sessions[0].global_perms, "not granted before the daemon answers");

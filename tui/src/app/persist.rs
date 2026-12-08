@@ -782,18 +782,18 @@ impl App {
     /// need its tunnel warmed, and an older daemon that lacks the method
     /// just answers an error nobody needs to see.
     pub(crate) fn report_viewed_session(&mut self) {
-        let Some((ws, ts)) = self.active_session() else { return };
+        let Some((_, ts)) = self.active_session() else { return };
         if ts.session.exited {
             return;
         }
-        if self.viewed_report.as_ref().is_some_and(|(uid, at)| {
-            *uid == ts.uid && at.elapsed() < VIEWED_REPORT_INTERVAL
+        if self.viewed_report.as_ref().is_some_and(|(key, at)| {
+            *key == session_key(&ts.host_id, &ts.uid) && at.elapsed() < VIEWED_REPORT_INTERVAL
         }) {
             return;
         }
         let uid = ts.uid.clone();
-        let host = ws.host_id.clone();
-        self.viewed_report = Some((uid.clone(), std::time::Instant::now()));
+        let host = ts.host_id.clone();
+        self.viewed_report = Some((session_key(&host, &uid), std::time::Instant::now()));
         {
             // Latest selection wins; a sender already running for this host
             // picks it up after its current RPC.

@@ -74,6 +74,7 @@ pub(crate) struct TaskPicker {
 /// while the form is open must not retarget it).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ForkForm {
+    pub host: cm_daemon::host_id::HostId,
     pub workspace_id: String,
     pub session_uid: String,
     pub source_label: String,
@@ -101,12 +102,14 @@ pub(crate) struct ForkForm {
 
 impl ForkForm {
     pub(crate) fn new(
+        host: &cm_daemon::host_id::HostId,
         workspace_id: &str,
         session_uid: &str,
         source_label: &str,
         session_type: &str,
     ) -> Self {
         Self {
+            host: host.clone(),
             workspace_id: workspace_id.to_string(),
             session_uid: session_uid.to_string(),
             source_label: source_label.to_string(),
@@ -563,7 +566,7 @@ impl App {
             self.set_status_msg("Fork: no conversation yet — let the session finish a turn first");
             return;
         }
-        let mut form = ForkForm::new(&ws.id, &ts.uid, &ts.label, &ts.session_type);
+        let mut form = ForkForm::new(&ts.host_id, &ws.id, &ts.uid, &ts.label, &ts.session_type);
         form.model = super::model_field::ModelField::recorded(&ts.session_type, ts.model.as_deref(), ts.effort.as_deref());
         form.tasks = self
             .tasks
@@ -584,14 +587,15 @@ impl App {
 
     /// Enter on the fork form: run the fork on the source's host.
     pub(super) fn submit_fork(&mut self, form: ForkForm) {
-        let Some((wi, si)) =
-            resolve_session_by_ids(&self.workspaces, &form.workspace_id, &form.session_uid)
-        else {
+        let Some((wi, si)) = self.workspaces.iter().enumerate().find_map(|(wi, ws)| {
+            if ws.id != form.workspace_id { return None; }
+            ws.sessions.iter().position(|s| s.uid == form.session_uid && s.host_id == form.host).map(|si| (wi, si))
+        }) else {
             self.set_status_msg("Fork cancelled — the source session is no longer in the sidebar");
             return;
         };
         let host = self.workspaces[wi].sessions[si].host_id.clone();
-        if self.fork_flights.iter().any(|f| f.form.session_uid == form.session_uid) {
+        if self.fork_flights.iter().any(|f| f.form.session_uid == form.session_uid && f.host == form.host) {
             self.set_status_msg("A fork of this session is already in progress");
             return;
         }
@@ -775,7 +779,7 @@ mod tests {
     }
 
     fn form() -> ForkForm {
-        let mut f = ForkForm::new("ws-1", "ts-src-1", "planner", "claude");
+        let mut f = ForkForm::new(&cm_daemon::host_id::HostId::local(), "ws-1", "ts-src-1", "planner", "claude");
         f.tasks = vec![
             TaskChoice { task_id: "t-alpha".into(), name: "Alpha rollout".into() },
             TaskChoice { task_id: "t-beta".into(), name: "Beta".into() },
@@ -1076,7 +1080,7 @@ mod tests {
     fn finish_fork_adds_a_workspace_bound_to_the_new_task_and_conversation() {
         let mut app = app_with_source("claude", Some("src-conv"));
         app.workspace_sections.insert("ws-1".into(), "sec-a".into());
-        let form = ForkForm::new("ws-1", "ts-src-1", "planner", "claude");
+        let form = ForkForm::new(&cm_daemon::host_id::HostId::local(), "ws-1", "ts-src-1", "planner", "claude");
         let reply = parse_fork_reply(&reply_json()).unwrap();
         app.finish_fork(
             form,
@@ -1107,7 +1111,7 @@ mod tests {
     #[test]
     fn finish_fork_into_an_existing_workspace_joins_it() {
         let mut app = app_with_source("claude", Some("src-conv"));
-        let mut form = ForkForm::new("ws-1", "ts-src-1", "planner", "claude");
+        let mut form = ForkForm::new(&cm_daemon::host_id::HostId::local(), "ws-1", "ts-src-1", "planner", "claude");
         form.existing = true;
         let mut reply = parse_fork_reply(&reply_json()).unwrap();
         reply.workspace_id = "ws-1".into();

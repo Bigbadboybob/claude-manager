@@ -15,6 +15,58 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 #[cfg(test)]
 mod recovery_tests {
     #[test]
+    fn restore_dispatches_mixed_tombstones_to_their_own_hosts() {
+        use crate::app::sections::layout_tests::{bare_ws, test_app};
+        let mut app = test_app();
+        let a = HostId::new("manager");
+        let b = HostId::new("other");
+        let session = crate::session::Session::new("/bin/true", &[], 80, 24, None, std::collections::HashMap::new(), None).unwrap();
+        let mut ts = crate::app::model::make_simple_session_with_uid("same".into(), "test", "claude", session, None);
+        ts.host_id = a.clone();
+        let entry_a = ts.to_manifest_entry();
+        let mut entry_b = entry_a.clone(); entry_b.host_id = b.clone();
+        let tomb = |entry: cm_daemon::manifest::ManifestEntry| cm_daemon::manifest::SessionTombstone {
+            uid: entry.uid.clone(), managed_by_uid: None, label: entry.label.clone(), session_type: entry.session_type.clone(),
+            task_id: None, last_transcript_id: None, worktree_path: None, generation: entry.generation, exited_at: 0.0, entry: Some(entry),
+        };
+        let mut ws = bare_ws("ws");
+        ws.host_id = a.clone();
+        ws.worktree_path = Some("/work".into());
+        ws.tombstones = vec![tomb(entry_a), tomb(entry_b)];
+        app.workspaces = vec![ws];
+        app.start_remote_restore(0);
+        assert_eq!(app.restores.len(), 2);
+        assert!(app.restores.iter().any(|f| f.host_id == a && f.uids == ["same"]));
+        assert!(app.restores.iter().any(|f| f.host_id == b && f.uids == ["same"]));
+    }
+
+    #[test]
+    fn review_restore_keeps_other_hosts_equal_uid_tombstone() {
+        use crate::app::sections::layout_tests::{bare_ws, test_app};
+        let mut app = test_app();
+        let a = HostId::new("manager");
+        let b = HostId::new("other");
+        let session = crate::session::Session::new("/bin/true", &[], 80, 24, None, std::collections::HashMap::new(), None).unwrap();
+        let mut ts = crate::app::model::make_simple_session_with_uid("same".into(), "test", "claude", session, None);
+        ts.host_id = b.clone();
+        let entry_b = ts.to_manifest_entry();
+        let mut entry_a = entry_b.clone(); entry_a.host_id = a.clone();
+        let tomb = |entry: cm_daemon::manifest::ManifestEntry| cm_daemon::manifest::SessionTombstone {
+            uid: entry.uid.clone(), managed_by_uid: None, label: entry.label.clone(), session_type: entry.session_type.clone(),
+            task_id: None, last_transcript_id: None, worktree_path: None, generation: entry.generation, exited_at: 0.0, entry: Some(entry),
+        };
+        let mut ws = bare_ws("ws"); ws.host_id = b.clone(); ws.tombstones = vec![tomb(entry_a), tomb(entry_b.clone())];
+        app.workspaces = vec![ws];
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let flight = RestoreFlight { ws_id:"ws".into(), uids: vec!["same".into()], host_id:b, total:1, errors:vec![], result:rx };
+        let job = RestoreJob { uid:"same".into(), label:"test".into(), entry:entry_b, worktree:"/tmp".into() };
+        app.finish_remote_restore(flight, Ok(vec![(job, Ok(()))]));
+        let remaining:Vec<_> = app.workspaces[0].tombstones.iter().filter_map(|t| t.entry.as_ref().map(|e|e.host_id.clone())).collect();
+        println!("remaining hosts={remaining:?}");
+        assert_eq!(remaining, vec![a], "successful restore must leave the other host's closed session");
+    }
+
+    #[test]
     fn review_restart_result_rebinds_the_requested_host() {
         use crate::app::sections::layout_tests::{bare_ws, test_app};
         let mut app = test_app();
@@ -828,60 +880,64 @@ impl App {
             self.set_status_msg("A restore of this workspace is already in progress");
             return;
         }
-        let host_id = ws.host_id.clone();
-        let mut jobs = Vec::new();
-        let mut errors = Vec::new();
+        let ws_id = ws.id.clone();
+        let workspace_host = ws.host_id.clone();
+        // Tombstones preserve their originating host in the saved entry.
+        // Legacy tombstones without an entry belong to the workspace host.
+        let mut groups: HashMap<HostId, (Vec<RestoreJob>, Vec<String>, usize)> = HashMap::new();
         for tomb in &ws.tombstones {
+            let host = tomb.entry.as_ref().map(|e| e.host_id.clone()).unwrap_or_else(|| workspace_host.clone());
+            // Local workspace tombstones retain the existing local spawn path.
+            if workspace_host == HostId::local() && host == workspace_host { continue; }
+            let (jobs, errors, total) = groups.entry(host.clone()).or_default();
+            *total += 1;
             match tomb.worktree_path.clone().or_else(|| ws.worktree_path.clone()) {
                 Some(worktree) => jobs.push(RestoreJob {
                     uid: tomb.uid.clone(),
                     label: tomb.label.clone(),
-                    entry: super::lifecycle::remote_revive_entry(tomb, &host_id),
+                    entry: super::lifecycle::remote_revive_entry(tomb, &host),
                     worktree: worktree.to_string_lossy().into_owned(),
                 }),
                 None => errors.push(format!("{}: no worktree", tomb.label)),
             }
         }
-        let total = ws.tombstones.len();
-        let ws_id = ws.id.clone();
-        let uids: Vec<String> = jobs.iter().map(|job| job.uid.clone()).collect();
-        let pool = std::sync::Arc::clone(&self.host_pool);
-        let (tx, result) = mpsc::channel();
-        let job_host = host_id.clone();
-        let job_ws = ws_id.clone();
-        let spawned = std::thread::Builder::new()
-            .name("cm-restore".into())
-            .spawn(move || {
-                let Some(socket) = pool.for_host(&job_host).ok().and_then(|h| h.socket_path()) else {
-                    let _ = tx.send(Err("unreachable".into()));
-                    return;
-                };
-                let token = pool.operator_token_for(&job_host);
-                let done = jobs
-                    .into_iter()
-                    .map(|job| {
+        let count: usize = groups.values().map(|(_, _, total)| total).sum();
+        let single_host = (groups.len() == 1).then(|| groups.keys().next().cloned()).flatten();
+        for (host_id, (jobs, errors, total)) in groups {
+            let uids: Vec<String> = jobs.iter().map(|job| job.uid.clone()).collect();
+            let pool = std::sync::Arc::clone(&self.host_pool);
+            let (tx, result) = mpsc::channel();
+            let job_host = host_id.clone();
+            let job_ws = ws_id.clone();
+            let spawned = std::thread::Builder::new()
+                .name("cm-restore".into())
+                .spawn(move || {
+                    let Some(socket) = pool.for_host(&job_host).ok().and_then(|h| h.socket_path()) else {
+                        let _ = tx.send(Err("unreachable".into()));
+                        return;
+                    };
+                    let token = pool.operator_token_for(&job_host);
+                    let done = jobs.into_iter().map(|job| {
                         let r = crate::client_session::rpc_session_revive(
                             &socket, &token, &job.entry, &job_ws, &job.worktree,
-                        )
-                        .map_err(|e| {
+                        ).map_err(|e| {
                             eprintln!("cm-tui: A-O revive of {} on {} failed: {e:#}", job.uid, job_host.as_str());
                             e.to_string()
                         });
                         (job, r)
-                    })
-                    .collect();
-                let _ = tx.send(Ok(done));
-            });
-        if let Err(e) = spawned {
-            self.set_status_msg(&format!("Could not start the restore worker: {e}"));
-            return;
+                    }).collect();
+                    let _ = tx.send(Ok(done));
+                });
+            if let Err(e) = spawned {
+                self.set_status_msg(&format!("Could not start restore on `{host_id}`: {e}"));
+                continue;
+            }
+            self.restores.push(RestoreFlight { ws_id: ws_id.clone(), uids, host_id, total, errors, result });
         }
-        self.restores.push(RestoreFlight { ws_id, uids, host_id: host_id.clone(), total, errors, result });
-        self.set_status_msg(&format!(
-            "Restoring {total} session{} on `{}`…",
-            if total == 1 { "" } else { "s" },
-            host_id.as_str()
-        ));
+        if count > 0 {
+            let suffix = single_host.map(|host| format!(" on `{host}`")).unwrap_or_default();
+            self.set_status_msg(&format!("Restoring {count} session{}{suffix}…", if count == 1 { "" } else { "s" }));
+        }
     }
 
     fn drain_restores(&mut self) {
@@ -923,7 +979,11 @@ impl App {
         for (job, r) in done {
             match r {
                 Ok(()) => {
-                    self.workspaces[wi].tombstones.retain(|t| t.uid != job.uid);
+                    let workspace_host = self.workspaces[wi].host_id.clone();
+                    self.workspaces[wi].tombstones.retain(|t| {
+                        let host = t.entry.as_ref().map(|e| &e.host_id).unwrap_or(&workspace_host);
+                        t.uid != job.uid || host != &job.entry.host_id
+                    });
                     if let Some(task) = &job.entry.task_id {
                         reopen_tasks.push(task.clone());
                     }

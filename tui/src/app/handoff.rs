@@ -18,6 +18,7 @@ const F_MODEL: u8 = 1;
 #[derive(Debug, Clone)]
 pub(crate) struct HandoffForm {
     pub session_uid: String,
+    pub host: cm_daemon::host_id::HostId,
     pub label: String,
     /// The session's engine now (`claude` / `codex`).
     pub from_engine: String,
@@ -30,9 +31,10 @@ pub(crate) struct HandoffForm {
 }
 
 impl HandoffForm {
-    pub(crate) fn new(session_uid: &str, label: &str, engine: &str, model: Option<&str>, effort: Option<&str>) -> Self {
+    pub(crate) fn new(host: &cm_daemon::host_id::HostId, session_uid: &str, label: &str, engine: &str, model: Option<&str>, effort: Option<&str>) -> Self {
         Self {
             session_uid: session_uid.into(),
+            host: host.clone(),
             label: label.into(),
             from_engine: engine.into(),
             to_engine: engine.into(),
@@ -183,7 +185,7 @@ impl App {
             self.set_status_msg("Continuous session — change the scheduler's model instead");
             return;
         }
-        let form = HandoffForm::new(&ts.uid, &ts.label, &ts.session_type, ts.model.as_deref(), ts.effort.as_deref());
+        let form = HandoffForm::new(&ts.host_id, &ts.uid, &ts.label, &ts.session_type, ts.model.as_deref(), ts.effort.as_deref());
         self.input_mode = InputMode::Handoff(form);
     }
 
@@ -192,7 +194,7 @@ impl App {
             .workspaces
             .iter()
             .flat_map(|w| w.sessions.iter().map(move |s| (w, s)))
-            .find(|(_, s)| s.uid == form.session_uid)
+            .find(|(_, s)| s.uid == form.session_uid && s.host_id == form.host)
         else {
             self.set_status_msg("Session no longer in the sidebar");
             return;
@@ -213,7 +215,7 @@ impl App {
         let effect = form.effect();
         let uid = form.session_uid.clone();
         self.set_status_msg("Handing off…");
-        self.run_in_background(Some(format!("handoff:{uid}")), move || {
+        self.run_in_background(Some(format!("handoff:{host}:{uid}")), move || {
             let result = crate::client_session::rpc_handoff(&socket, &token, params);
             Box::new(move |app: &mut App| match result {
                 Ok(_) => app.set_status_msg(&format!("Model/handoff request accepted. {effect}")),
@@ -233,7 +235,7 @@ mod tests {
 
     #[test]
     fn different_model_explains_busy_restart_interruptions() {
-        let mut form = HandoffForm::new("uid", "lane", "codex", Some("gpt-6-astra"), Some("high"));
+        let mut form = HandoffForm::new(&cm_daemon::host_id::HostId::local(), "uid", "lane", "codex", Some("gpt-6-astra"), Some("high"));
         form.key(key(KeyCode::Tab));
         for _ in 0..form.model.text.len() { form.key(key(KeyCode::Backspace)); }
         for character in "gpt-6.1-sol".chars() { form.key(key(KeyCode::Char(character))); }
@@ -249,11 +251,12 @@ mod tests {
     }
 
     #[test]
-    fn the_form_says_what_will_happen_and_sends_only_changes() {
-        let mut f = HandoffForm::new("ts-a", "lane", "claude", Some("claude-opus-5-5"), Some("xhigh"));
+    fn the_form_says_what_will_happen_and_sends_recorded_settings() {
+        let mut f = HandoffForm::new(&cm_daemon::host_id::HostId::local(), "ts-a", "lane", "claude", Some("claude-opus-5-5"), Some("xhigh"));
         assert!(f.effect().contains("rotate"));
         let p = f.rpc_params();
-        assert_eq!((p["to_engine"].as_str(), p.get("to_model"), p["now"].as_bool()), (Some("claude"), None, Some(true)));
+        assert_eq!((p["to_engine"].as_str(), p["to_model"].as_str(), p["to_effort"].as_str(), p["now"].as_bool()),
+            (Some("claude"), Some("claude-opus-5-5"), Some("xhigh"), Some(true)));
         // Another engine: a switch, prefilled from that engine's defaults.
         assert!(matches!(f.key(key(KeyCode::Right)), InputOutcome::Consumed));
         assert_eq!(f.to_engine, "codex");

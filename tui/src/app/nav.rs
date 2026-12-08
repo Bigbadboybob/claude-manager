@@ -612,7 +612,7 @@ impl App {
                 self.workspaces
                     .get(*wi)
                     .and_then(|w| w.sessions.get(*si))
-                    .map(|s| s.uid.clone()),
+                    .map(|s| session_key(&s.host_id, &s.uid)),
             ),
             Cursor::Workspace(wi) => (self.workspaces.get(*wi).map(|w| w.id.clone()), None),
             // Backtest rows live outside the workspace list — the reorder
@@ -622,11 +622,11 @@ impl App {
         self.workspaces.sort_by_key(|w| !w.pinned);
         if let Some(id) = saved_ws_id {
             if let Some(wi) = self.workspaces.iter().position(|w| w.id == id) {
-                self.cursor = if let Some(uid) = saved_uid {
+                self.cursor = if let Some(key) = saved_uid {
                     match self.workspaces[wi]
                         .sessions
                         .iter()
-                        .position(|s| s.uid == uid)
+                        .position(|s| s.host_id == key.0 && s.uid == key.1)
                     {
                         Some(si) => Cursor::Session(wi, si),
                         None => Cursor::Workspace(wi),
