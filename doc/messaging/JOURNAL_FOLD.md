@@ -54,6 +54,12 @@ installation and coordinator handoff; these operations can return busy and be
 retried. A duplicate of the writer lock pins the original store across the
 unlocked publication so it cannot be reopened while its files are changing.
 
+Handoff preparation refuses while a fold is in progress. It also returns
+`fold_handoff_unsupported` after fold deletion has made the fold required:
+current handoff seeds contain only original journal files. Fold-aware seeding
+is a separate stage-two change. The offline restoration below can restore the
+original journal before a handoff if needed.
+
 For an offline safety restore, stop the messaging writer and run the fold-aware
 binary with the CM state root:
 

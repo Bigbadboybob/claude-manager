@@ -877,6 +877,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_prepare_handoff_defers_while_fold_deletes_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&tmp.path().join("source")).unwrap();
+        let mut destination = Store::open(&tmp.path().join("destination")).unwrap();
+        send(&mut store, "handoff-before-one");
+        send(&mut store, "handoff-before-two");
+        store.wait_for_compaction();
+        let output = tmp.path().join("seed");
+        let target = destination.daemon_id.clone();
+        let handle = Arc::new(Mutex::new(Some(store)));
+        let mut observed = None;
+        fold_once_with_fault(&handle, true, |point| {
+            if point == "after_delete" && observed.is_none() {
+                let mut slot = handle.try_lock().expect("fold must release the store during deletion");
+                let source = slot.as_mut().unwrap();
+                observed = Some(source.sync_admin(&json!({"action":"prepare_handoff","target_id":target,"output":output}), &[]));
+                assert!(!source.messaging_frozen());
+                send(source, "write-after-refused-active-fold-handoff");
+            }
+            Ok(())
+        }).unwrap();
+        let result = observed.expect("a deletion occurred");
+        if let Ok(seed) = &result {
+            let _ = destination.sync_admin(&json!({"action":"install_seed", "seed":output, "seed_sha256":seed["seed_sha256"]}), &[]);
+        }
+        assert_eq!(result.unwrap_err().code, "checkpoint_busy");
+        assert!(!output.exists());
+        assert!(!handle.lock().unwrap().as_ref().unwrap().cm_root().join("messaging-handoff.json").exists());
+    }
+
+    #[test]
+    fn handoff_refuses_a_completed_deletion_fold_before_creating_a_seed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut source = Store::open(&tmp.path().join("source")).unwrap();
+        let destination = Store::open(&tmp.path().join("destination")).unwrap();
+        send(&mut source, "before-deletion");
+        let handle = Arc::new(Mutex::new(Some(source)));
+        fold_once(&handle, true).unwrap();
+        let output = tmp.path().join("seed");
+        let mut slot = handle.lock().unwrap();
+        let source = slot.as_mut().unwrap();
+        assert!(source.journal_fold_required);
+        let error = source.sync_admin(&json!({"action":"prepare_handoff", "target_id":destination.daemon_id, "output":output}), &[]).unwrap_err();
+        assert_eq!(error.code, "fold_handoff_unsupported");
+        assert!(!output.exists());
+        assert!(!source.cm_root().join("messaging-handoff.json").exists());
+        assert!(!source.messaging_frozen());
+        send(source, "write-after-refused-completed-fold-handoff");
+    }
+
+    #[test]
     fn review_manifest_publication_keeps_store_available_during_fsync() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = Store::open(tmp.path()).unwrap();

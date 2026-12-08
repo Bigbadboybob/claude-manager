@@ -285,6 +285,10 @@ impl Store {
         Ok(json!({"status":"enrolled","sync":self.sync_status()}))
     }
     fn prepare_handoff(&mut self, p: &Value, people: &[Person]) -> Result<Value> {
+        let _fold_lock = journal_fold::try_fold_lock(&self.root)?;
+        if self.journal_fold_required {
+            return Err(err("fold_handoff_unsupported", "Handoff is unavailable after journal fold deletion; restore the original journal offline before preparing a handoff"));
+        }
         self.shared_mutation_allowed()?;
         if self.sync_enabled() {
             return Err(err(
