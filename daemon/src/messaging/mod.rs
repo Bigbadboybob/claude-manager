@@ -9,6 +9,8 @@ pub(crate) mod members;
 mod task_authority;
 mod store;
 pub use store::{atomic_replace, atomic_replace_json, live_sessions, now, ChatError, LiveSession, Name, Person, Store, TaskBinding, WakeIntent, norms_diff};
+pub use store::rehydrate_journal_fold;
+pub(crate) use store::start_journal_fold;
 pub(crate) use store::StoreMemorySnapshot;
 pub(crate) use store::evidence_overlap;
 

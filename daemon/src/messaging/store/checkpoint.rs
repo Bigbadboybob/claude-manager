@@ -4,6 +4,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
+use serde::ser::SerializeSeq;
 
 const FILE: &str = "_replication/startup-checkpoint.bin";
 const MAGIC: &[u8; 8] = b"CMCHATCP";
@@ -13,6 +14,36 @@ const CONTINUITY_VERSION: u32 = 3;
 const EVENT_SECTIONS: usize = 8;
 const HEADER: u64 = 200;
 const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_PERIODIC_MODEL_BYTES: usize = 1024 * 1024 * 1024;
+const PERIODIC_EVENT_CHUNK: usize = 8;
+
+struct ModelBuffer(Vec<u8>);
+impl Write for ModelBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let required = self.0.len().saturating_add(bytes.len());
+        if required > MAX_PERIODIC_MODEL_BYTES {
+            return Err(io::Error::other("periodic checkpoint model exceeds 1 GiB"));
+        }
+        if self.0.capacity() < required {
+            let target = required.max(self.0.capacity().saturating_mul(2)).min(MAX_PERIODIC_MODEL_BYTES);
+            self.0.try_reserve_exact(target - self.0.len())
+                .map_err(|_| io::Error::other("periodic checkpoint model allocation failed"))?;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+struct PeriodicCapture {
+    root: PathBuf,
+    instance: String,
+    position: u64,
+    event_count: usize,
+    identity: [u8; 32],
+    anchor: [u8; 32],
+    model: Vec<u8>,
+}
 
 // One field list keeps the borrowed writer and owned decoder in agreement.
 // Runtime state, mutable sidecars and search workers are deliberately absent.
@@ -314,6 +345,155 @@ impl Store {
             let _ = fs::remove_file(&temp);
         }
         result.map_err(ChatError::from)
+    }
+
+    /// Capture a consistent model and immutable event prefix for a periodic
+    /// cache, then write event chunks without holding the messaging lock.
+    /// The journal and durable fold remain authoritative if this cache fails.
+    pub(super) fn save_periodic_checkpoint(handle: &Arc<Mutex<Option<Store>>>) -> Result<u64> {
+        Self::save_periodic_checkpoint_with_hook(handle, || {})
+    }
+
+    fn save_periodic_checkpoint_with_hook(
+        handle: &Arc<Mutex<Option<Store>>>,
+        after_capture: impl FnOnce(),
+    ) -> Result<u64> {
+        Self::save_periodic_checkpoint_inner(handle, None, after_capture).map(|(bytes, _)| bytes)
+    }
+
+    pub(super) fn save_periodic_checkpoint_when_idle(
+        handle: &Arc<Mutex<Option<Store>>>, health: &crate::messaging::health::Health,
+    ) -> Result<(u64, u64)> {
+        Self::save_periodic_checkpoint_inner(handle, Some(health), || {})
+    }
+
+    fn save_periodic_checkpoint_inner(
+        handle: &Arc<Mutex<Option<Store>>>, health: Option<&crate::messaging::health::Health>,
+        after_capture: impl FnOnce(),
+    ) -> Result<(u64, u64)> {
+        let mut captured = {
+            let slot = if health.is_some() {
+                match handle.try_lock() {
+                    Ok(slot) => slot,
+                    Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return Err(err("checkpoint_busy", "Messaging store is busy")),
+                }
+            } else { handle.lock().unwrap_or_else(|p| p.into_inner()) };
+            if health.is_some_and(|h| h.capture_busy(std::time::Duration::from_secs(1))) {
+                return Err(err("checkpoint_busy", "Messaging requests are already waiting"));
+            }
+            let locked = Instant::now();
+            let s = slot.as_ref().ok_or_else(|| err("checkpoint_unavailable", "Store is not open"))?;
+            if s.degraded.is_some() || s.ingest_batch.is_some() {
+                return Err(err("checkpoint_unavailable", "Store is degraded or has an uncommitted ingest page"));
+            }
+            let mut model = ModelBuffer(Vec::new());
+            let encoded = s.checkpoint_view().serialize(&mut rmp_serde::Serializer::new(&mut model));
+            let capture = encoded.map_err(|e| err("checkpoint_unavailable", format!("Encode checkpoint model: {e}"))).and_then(|()|
+                Ok(PeriodicCapture { root: s.root.clone(), instance: s.open_instance.clone(),
+                position: s.position, event_count: s.events.len(), identity: s.checkpoint_identity()?,
+                anchor: s.checkpoint_anchor(s.position)?, model: std::mem::take(&mut model.0) }));
+            let size = capture.as_ref().map_or(model.0.len(), |c| c.model.len());
+            eprintln!("cm-daemon: periodic messaging checkpoint model lock {:.3}s ({} bytes)", locked.elapsed().as_secs_f64(), size);
+            capture?
+        };
+        after_capture();
+        let path = captured.root.join(FILE);
+        let parent = path.parent().unwrap();
+        mkdir(parent)?;
+        let temp = parent.join(format!(".startup-checkpoint-{}", uuid()));
+        let result = (|| -> io::Result<u64> {
+            let mut max_event_lock = std::time::Duration::ZERO;
+            let mut file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&temp)?;
+            file.write_all(&[0; HEADER as usize])?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, DigestWriter {
+                inner: &mut file, digest: Sha256::new(), bytes: 0,
+            });
+            let model = std::mem::take(&mut captured.model);
+            writer.write_all(&model)?;
+            drop(model);
+            writer.flush()?;
+            let mut lengths = vec![writer.get_ref().bytes];
+            let count = captured.event_count.clamp(1, EVENT_SECTIONS);
+            for section in 0..count {
+                let start = captured.event_count * section / count;
+                let end = captured.event_count * (section + 1) / count;
+                let before = writer.get_ref().bytes;
+                let mut serializer = rmp_serde::Serializer::new(&mut writer);
+                let mut seq = serde::Serializer::serialize_seq(&mut serializer, Some(end - start))
+                    .map_err(|e| invalid(format!("encode checkpoint events: {e}")))?;
+                for chunk_start in (start..end).step_by(PERIODIC_EVENT_CHUNK) {
+                    let chunk_end = (chunk_start + PERIODIC_EVENT_CHUNK).min(end);
+                    let chunk = {
+                        let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+                        let lock_started = Instant::now();
+                        let s = slot.as_ref().ok_or_else(|| invalid("store closed during checkpoint"))?;
+                        if s.open_instance != captured.instance || s.events.len() < captured.event_count {
+                            return Err(invalid("store changed during checkpoint"));
+                        }
+                        let events = s.events[chunk_start..chunk_end].to_vec();
+                        max_event_lock = max_event_lock.max(lock_started.elapsed());
+                        events
+                    };
+                    for event in chunk {
+                        seq.serialize_element(&event).map_err(|e| invalid(format!("encode checkpoint event: {e}")))?;
+                    }
+                }
+                seq.end().map_err(|e| invalid(format!("finish checkpoint events: {e}")))?;
+                writer.flush()?;
+                lengths.push(writer.get_ref().bytes - before);
+            }
+            let length = writer.get_ref().bytes;
+            let payload: [u8; 32] = writer.get_ref().digest.clone().finalize().into();
+            drop(writer);
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(MAGIC)?;
+            // The v2 representation is already readable by older brains and
+            // reconstructs continuity metadata from the immutable event list.
+            file.write_all(&LEGACY_VERSION.to_le_bytes())?;
+            file.write_all(&length.to_le_bytes())?;
+            file.write_all(&captured.position.to_le_bytes())?;
+            file.write_all(&captured.identity)?;
+            file.write_all(&captured.anchor)?;
+            file.write_all(&payload)?;
+            file.write_all(&(lengths.len() as u32).to_le_bytes())?;
+            for i in 0..=EVENT_SECTIONS {
+                file.write_all(&lengths.get(i).copied().unwrap_or(0).to_le_bytes())?;
+            }
+            file.sync_all()?;
+            let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+            let s = slot.as_ref().ok_or_else(|| invalid("store closed before checkpoint publish"))?;
+            if s.open_instance != captured.instance || s.checkpoint_identity()? != captured.identity
+                || s.checkpoint_anchor(captured.position)? != captured.anchor {
+                return Err(invalid("checkpoint source changed before publish"));
+            }
+            // A planned restart may have saved a newer checkpoint while the
+            // background writer was streaming events. Do not replace it.
+            if let Ok(mut old) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path) {
+                let mut header = [0u8; HEADER as usize];
+                if old.read_exact(&mut header).is_ok() && &header[..8] == MAGIC {
+                    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+                    let old_pos = u64::from_le_bytes(header[20..28].try_into().unwrap());
+                    if [LEGACY_VERSION, CONTINUITY_VERSION].contains(&version)
+                        && old_pos >= captured.position && old_pos <= s.position
+                        && header[28..60] == captured.identity
+                        && (old_pos > captured.position || header[60..92] == captured.anchor) {
+                        return Ok(0);
+                    }
+                }
+            }
+            #[cfg(test)]
+            tests_alloc56::write_fault(&path, "before_rename")?;
+            fs::rename(&temp, &path)?;
+            #[cfg(test)]
+            tests_alloc56::write_fault(&path, "after_rename")?;
+            drop(slot);
+            File::open(parent)?.sync_all()?;
+            eprintln!("cm-daemon: periodic messaging checkpoint maximum event lock {:.3}s", max_event_lock.as_secs_f64());
+            Ok(length + HEADER)
+        })();
+        let _ = fs::remove_file(&temp);
+        result.map(|bytes| (bytes, captured.position)).map_err(ChatError::from)
     }
 
     fn read_startup_checkpoint(&self) -> io::Result<(Snapshot, ContinuitySnapshot, Vec<Published>, u64)> {

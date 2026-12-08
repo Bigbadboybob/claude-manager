@@ -75,6 +75,7 @@ fn start_with(
                             };
                             Store::start_checkpoint_sweep(&handle);
                             Store::start_projection_sweep(&handle, health);
+                            super::start_journal_fold(&state);
                             super::delivery::signal(&state);
                             break;
                         }

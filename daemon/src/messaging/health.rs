@@ -156,6 +156,8 @@ struct Inner {
     alert_id: Option<String>,
     initialized: bool,
     projection_error: Option<String>,
+    active_requests: BTreeMap<u64, Instant>,
+    active_overflow: usize,
 }
 pub struct Health {
     started: Instant,
@@ -170,6 +172,13 @@ impl Default for Health {
     }
 }
 impl Health {
+    /// Conservative capture guard: a long-running RPC may be waiting on the
+    /// delivery gate or on the store. Reads count too, to avoid adding work to
+    /// an already busy queue. Overflow also fails closed.
+    pub(crate) fn capture_busy(&self, threshold: std::time::Duration) -> bool {
+        let inner = self.lock();
+        inner.active_overflow != 0 || inner.active_requests.values().any(|at| at.elapsed() >= threshold)
+    }
     /// Projection failures do not make the durable store read-only, but must
     /// be visible until a later complete repair succeeds.
     pub(crate) fn set_projection_error(&self, error: Option<String>) {
@@ -419,6 +428,34 @@ impl Health {
         (action, changed, summary)
     }
 }
+struct ActiveRequest {
+    health: Arc<Health>,
+    id: Option<u64>,
+}
+impl ActiveRequest {
+    fn new(health: Arc<Health>, start: Instant) -> Self {
+        let id = {
+            let mut inner = health.lock();
+            if inner.active_requests.len() >= MAX_IN_FLIGHT {
+                inner.active_overflow += 1;
+                None
+            } else {
+                inner.next_id = inner.next_id.wrapping_add(1);
+                let id = inner.next_id;
+                inner.active_requests.insert(id, start);
+                Some(id)
+            }
+        };
+        Self { health, id }
+    }
+}
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        let mut inner = self.health.lock();
+        if let Some(id) = self.id { inner.active_requests.remove(&id); }
+        else { inner.active_overflow -= 1; }
+    }
+}
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     None,
@@ -515,6 +552,7 @@ pub fn measure<F, T>(
 where
     F: FnOnce() -> Result<T, super::ChatError>,
 {
+    let _active = ActiveRequest::new(health.clone(), start);
     let previous = CURRENT.with(|c| {
         c.borrow_mut().replace(Current {
             health: health.clone(),

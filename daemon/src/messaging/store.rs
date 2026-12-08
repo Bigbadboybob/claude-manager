@@ -23,6 +23,9 @@ mod private_sync;
 mod replication;
 mod rebuild;
 mod checkpoint;
+mod journal_fold;
+pub use journal_fold::rehydrate_offline as rehydrate_journal_fold;
+pub(crate) use journal_fold::start_periodic as start_journal_fold;
 mod projection;
 mod read_model;
 mod search;
@@ -520,6 +523,9 @@ pub struct Store {
     pub open_report: String,
     checkpoint_prefix: Option<u64>,
     checkpoint_sweep_pending: bool,
+    journal_fold_required: bool,
+    /// Runtime identity for background checkpoint capture; never persisted.
+    open_instance: String,
 }
 impl Store {
     pub fn open(cm_root: &Path) -> Result<Self> {
@@ -567,6 +573,11 @@ impl Store {
             )?;
         }
         let meta = load(&space_path)?;
+        let journal_fold_required = match meta.get("journal_fold_required") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return Err(err("invalid_space", "Invalid journal fold guard")),
+        };
         if meta["protocol"] != 1
             || meta["replica_id"] != daemon_id
             || (meta["coordinator_id"] != daemon_id
@@ -624,6 +635,8 @@ impl Store {
             open_report: String::new(),
             checkpoint_prefix: None,
             checkpoint_sweep_pending: false,
+            journal_fold_required,
+            open_instance: uuid(),
         };
         for id in [
             &s.space_id,
@@ -656,6 +669,9 @@ impl Store {
                 lap("rebuild", &mut s.open_report);
             }
             Err(e) => {
+                if s.journal_fold_required {
+                    return Err(e);
+                }
                 s.degraded = Some(e.to_string());
                 return Ok(s);
             }
@@ -813,26 +829,101 @@ impl Store {
     fn rebuild(&mut self, workers: usize) -> Result<(usize, usize)> {
         self.restore_startup_checkpoint();
         let index = self.load_journal_index();
-        let mut paths = fs::read_dir(self.journal_dir())?
-            .map(|x| x.map(|e| e.path()))
-            .collect::<io::Result<Vec<_>>>()?;
-        paths.sort();
-        let mut scan = replication::JournalScan::default();
-        paths.retain(|path| {
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                return false;
+        let fold_dir = self.root.join("_replication/journal-fold");
+        let mut fold = match journal_fold::load_manifest(&fold_dir, &self.daemon_id, &self.generation) {
+            Ok(fold) => fold,
+            Err(e) if !self.journal_fold_required => {
+                eprintln!("cm-daemon: optional messaging journal fold unavailable: {e}");
+                None
             }
-            if self.checkpoint_prefix.is_some_and(|prefix| replication::journal_file_position(path).is_some_and(|pos| pos <= prefix)) {
-                return false;
+            Err(e) => return Err(e.into()),
+        };
+        if self.journal_fold_required && !fold.as_ref().is_some_and(|f| f.deletion_started) {
+            return Err(err("fold_missing", "The required journal fold is missing"));
+        }
+        if !self.journal_fold_required {
+            if let Some(candidate) = &fold {
+                if self.checkpoint_prefix.is_none_or(|prefix| prefix < candidate.covered_through) {
+                    // Originals are still present in stage 1. Until a snapshot
+                    // covers this fold, replay the raw journal; an optional
+                    // archive must not hide a record missing from its copy.
+                    fold = None;
+                }
+            }
+        }
+        let mut scan = replication::JournalScan::default();
+        let mut folded_read = 0;
+        if let Some(fold) = &fold {
+          if self.checkpoint_prefix.is_some_and(|prefix| prefix >= fold.covered_through) {
+            if self.journal_fold_required {
+                for segment in &fold.segments { journal_fold::verify_segment(&fold_dir, segment)?; }
+                journal_fold::verify_receipts(&fold_dir, fold)?;
+            }
+          } else {
+            let compact_receipts = fold.receipts.is_some()
+                && self.checkpoint_prefix.is_none_or(|prefix| prefix < fold.covered_through);
+            let receipt_checkpoint = if compact_receipts {
+                journal_fold::load_receipts(&fold_dir, fold)?
+            } else { None };
+            for segment in &fold.segments {
+                let mut replay_error = None;
+                let mut batch = Vec::with_capacity(1024);
+                let result = journal_fold::read_segment(&fold_dir, segment, |pos, bytes| {
+                    let record: Value = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+                    if record["protocol"] != 1 || record["replica_id"] != self.daemon_id
+                        || record["generation"] != self.generation
+                        || record["position"].as_str() != Some(format!("{pos:020}").as_str()) {
+                        return Err(io::Error::other("Fold record identity mismatch"));
+                    }
+                    if self.checkpoint_prefix.is_some_and(|prefix| pos <= prefix) { return Ok(()); }
+                    let path = self.journal_dir().join(format!("{pos:020}.json"));
+                    if index.as_ref().and_then(|index| index.superseded(&path)).is_some() {
+                        return Ok(());
+                    }
+                    batch.push((path, record));
+                    if batch.len() == 1024 {
+                        if let Err(error) = rebuild::replay_fold_batch(self, &batch, workers, &mut scan, compact_receipts) {
+                            replay_error = Some(error);
+                            return Err(io::Error::other("Fold replay failed"));
+                        }
+                        folded_read += batch.len();
+                        batch.clear();
+                    }
+                    Ok(())
+                });
+                if let Some(error) = replay_error { return Err(error); }
+                result?;
+                rebuild::replay_fold_batch(self, &batch, workers, &mut scan, compact_receipts)?;
+                folded_read += batch.len();
+            }
+            if let Some(receipts) = receipt_checkpoint {
+                self.install_fold_receipts(receipts)?;
+            }
+          }
+        }
+        // Do not collect and sort the covered prefix: on the staged rollout
+        // its old-reader journal files remain present even after a checkpoint.
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(self.journal_dir())? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if fold.as_ref().is_some_and(|f| replication::journal_file_position(&path).is_some_and(|pos| pos <= f.covered_through)) {
+                continue;
+            }
+            if self.checkpoint_prefix.is_some_and(|prefix| replication::journal_file_position(&path).is_some_and(|pos| pos <= prefix)) {
+                continue;
             }
             // Compacted coverage records are still skipped without reading.
-            if let Some(pos) = index.as_ref().and_then(|index| index.superseded(path)) {
+            if let Some(pos) = index.as_ref().and_then(|index| index.superseded(&path)) {
                 scan.superseded.push(pos);
-                return false;
+                continue;
             }
-            true
-        });
-        let counts = (paths.len(), scan.superseded.len());
+            paths.push(path);
+        }
+        paths.sort();
+        let counts = (paths.len() + folded_read, scan.superseded.len());
         rebuild::replay(self, &paths, workers, &mut scan)?;
         self.finish_journal_scan(index, scan)?;
         Ok(counts)
@@ -916,6 +1007,48 @@ impl Store {
             received_at: required(&j["data"], "received_at")?,
             event_sha256: required(&j, "event_sha256")?,
         });
+        Ok(())
+    }
+    /// Receipt decisions have already been reduced into the checkpoint, but
+    /// their positions and event references must still be checked in order.
+    fn apply_folded_status(&mut self, path: &Path, journal: &Value, scan: &mut replication::JournalScan) -> Result<()> {
+        let pos = required(journal, "position")?.parse::<u64>()
+            .map_err(|_| err("invalid_record", "Bad journal position"))?;
+        if pos <= self.position || journal["protocol"] != 1
+            || path.file_name().and_then(|s| s.to_str()) != Some(format!("{pos:020}.json").as_str())
+            || journal["replica_id"] != self.daemon_id || journal["generation"] != self.generation {
+            return Err(err("invalid_record", "Conflicting or unsupported journal record"));
+        }
+        let event = self.published(&required(journal, "event_id")?)
+            .ok_or_else(|| err("invalid_receipt", "Decision precedes its local event"))?;
+        if journal["event_sha256"] != event.event_sha256 {
+            return Err(err("invalid_receipt", "Decision digest does not match its retained event"));
+        }
+        self.position = pos;
+        scan.observe(pos, journal);
+        Ok(())
+    }
+    fn install_fold_receipts(&mut self, receipts: journal_fold::Receipts) -> Result<()> {
+        for (id, (digest, receipt)) in &receipts.accepted {
+            let event = self.published(id).ok_or_else(|| err("invalid_receipt", "Receipt event missing"))?;
+            if event.event_sha256 != *digest || receipts.rejected.contains_key(id) {
+                return Err(err("receipt_conflict", "Folded receipt conflicts with retained event"));
+            }
+            self.validate_receipt(receipt, id, digest)?;
+        }
+        for (id, (digest, decision)) in &receipts.rejected {
+            let event = self.published(id).ok_or_else(|| err("invalid_receipt", "Rejected event missing"))?;
+            if event.event_sha256 != *digest || decision["status"] != "replication_rejected" {
+                return Err(err("invalid_receipt", "Folded rejection conflicts with retained event"));
+            }
+        }
+        let accepted = receipts.accepted.into_iter().map(|(id, (_, value))| (id, value)).collect();
+        let rejected = receipts.rejected.into_iter().map(|(id, (_, value))| (id, value)).collect();
+        self.replication.receipts = accepted;
+        self.replication.rejections = rejected;
+        for id in self.replication.receipts.keys().chain(self.replication.rejections.keys()) {
+            if let Some(index) = self.event_index.get(id) { self.read_model.pending_local.remove(index); }
+        }
         Ok(())
     }
     fn push_published(&mut self, published: Published) {
