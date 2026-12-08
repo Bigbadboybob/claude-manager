@@ -29,6 +29,9 @@ class Box:
     # them, and a lease on one cannot extend.
     reserved_slots: frozenset[str] = frozenset()
     reserved_note: str = ''
+    # Set when this box's own pool entry is invalid: the box is kept (so leases
+    # on it still resolve and drain) but never placed on. See api settings().
+    config_error: str = ''
 
     @property
     def grantable_slots(self) -> tuple[str, ...]:

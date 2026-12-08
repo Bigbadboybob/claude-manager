@@ -133,6 +133,73 @@ def _bounded_status_response(result):
     return result
 
 
+_logged_box_errors = {}
+
+
+def _box_slots(item, policy):
+    slots = item['slots']
+    if not isinstance(slots, list) or any(not isinstance(s, str) for s in slots):
+        raise TypeError('slots must be a list of CPU-list strings')
+    cpus = [int(cpu) for slot in slots for cpu in slot.split(',')]
+    if len(cpus) != len(set(cpus)) or any(len(s.split(',')) != policy.cpus_per_slot for s in slots):
+        raise ValueError('slot CPU lists overlap or have the wrong size')
+    return tuple(slots)
+
+
+def _box(item, policy, p):
+    """One pool entry as a Box. An invalid entry disables only its own box.
+
+    A single bad box (e.g. caps left above a trimmed slot list, 12-07 22:35Z)
+    used to make the whole pool invalid, so every compute call failed. Now the
+    box is kept with configured_enabled=False and config_error set: it is never
+    placed on, leases already on it still resolve and drain (its slots are kept
+    when they parse), and compute_status names the error.
+    """
+    name = item['name']
+    slots = ()
+    try:
+        slots = _box_slots(item, policy)
+        if not isinstance(item.get('ssh_target'), str) or not re.fullmatch(
+                r'[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}', item['ssh_target']):
+            raise ValueError('missing or invalid ssh_target')
+        run_argv = item.get('run_argv')
+        if run_argv is not None and (not isinstance(run_argv, list) or not run_argv or
+                any(not isinstance(arg, str) or not arg or '\0' in arg for arg in run_argv)):
+            raise ValueError('run_argv must be a non-empty list of non-empty command arguments')
+        overrides = item.get('policy_overrides', {})
+        allowed = {'max_slots_per_lease', 'max_slots_per_session', 'max_slots_per_team',
+                   'long_max_seconds', 'mem_gb_per_slot'}
+        if not isinstance(overrides, dict):
+            raise TypeError('policy_overrides must be an object')
+        if overrides.keys() - allowed:
+            raise ValueError(f'unknown policy_overrides keys: {sorted(overrides.keys() - allowed)}')
+        for key, value in overrides.items():
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError(f'policy_overrides.{key} must be a positive integer')
+            maximum = (p['absolute_max_seconds'] if key == 'long_max_seconds' else
+                       None if key == 'mem_gb_per_slot' else len(slots))
+            if maximum is not None and value > maximum:
+                raise ValueError(f'policy_overrides.{key} must be <= {maximum}')
+        reserved = item.get('reserved_slots', [])
+        if (not isinstance(reserved, list) or any(not isinstance(s, str) for s in reserved) or
+                len(set(reserved)) != len(reserved) or not set(reserved) <= set(slots)):
+            raise ValueError('reserved_slots must be a duplicate-free list of the box\'s own slots')
+        note = item.get('reserved_note', '')
+        if not isinstance(note, str) or len(note) > 200:
+            raise ValueError('reserved_note must be a string of at most 200 characters')
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        error = f'{type(exc).__name__}: {exc}'[:300]
+        if _logged_box_errors.get(name) != error:
+            logger.error('compute pool box %s disabled by its invalid entry: %s', name, error)
+            _logged_box_errors[name] = error
+        ssh_target = item.get('ssh_target') if isinstance(item.get('ssh_target'), str) else ''
+        return Box(name, ssh_target, slots, False, config_error=error)
+    _logged_box_errors.pop(name, None)
+    return Box(name, item['ssh_target'], slots, item.get('enabled') is True,
+               tuple(run_argv) if run_argv is not None else None, overrides,
+               reserved_slots=frozenset(reserved), reserved_note=note)
+
+
 def settings():
     path = os.environ.get('CM_COMPUTE_POOL_CONFIG')
     if not path:
@@ -165,42 +232,11 @@ def settings():
         boxes = []
         names = set()
         for item in data['boxes']:
-            if (item['name'] in names or
-                    not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}', item['ssh_target'])):
-                raise ValueError('duplicate name or missing ssh target')
-            names.add(item['name'])
-            slots = item['slots']
-            cpus = [int(cpu) for slot in slots for cpu in slot.split(',')]
-            if len(cpus) != len(set(cpus)) or any(len(s.split(',')) != policy.cpus_per_slot for s in slots):
-                raise ValueError('slot CPU lists overlap or have the wrong size')
-            run_argv = item.get('run_argv')
-            if run_argv is not None and (not isinstance(run_argv, list) or not run_argv or
-                    any(not isinstance(arg, str) or not arg or '\0' in arg for arg in run_argv)):
-                raise ValueError('run_argv must be a non-empty list of non-empty command arguments')
-            overrides = item.get('policy_overrides', {})
-            allowed = {'max_slots_per_lease', 'max_slots_per_session', 'max_slots_per_team',
-                       'long_max_seconds', 'mem_gb_per_slot'}
-            if not isinstance(overrides, dict):
-                raise TypeError('policy_overrides must be an object')
-            if overrides.keys() - allowed:
-                raise ValueError(f'unknown policy_overrides keys: {sorted(overrides.keys() - allowed)}')
-            for key, value in overrides.items():
-                if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                    raise ValueError(f'policy_overrides.{key} must be a positive integer')
-                maximum = (p['absolute_max_seconds'] if key == 'long_max_seconds' else
-                           None if key == 'mem_gb_per_slot' else len(slots))
-                if maximum is not None and value > maximum:
-                    raise ValueError(f'policy_overrides.{key} must be <= {maximum}')
-            reserved = item.get('reserved_slots', [])
-            if (not isinstance(reserved, list) or any(not isinstance(s, str) for s in reserved) or
-                    len(set(reserved)) != len(reserved) or not set(reserved) <= set(slots)):
-                raise ValueError('reserved_slots must be a duplicate-free list of the box\'s own slots')
-            note = item.get('reserved_note', '')
-            if not isinstance(note, str) or len(note) > 200:
-                raise ValueError('reserved_note must be a string of at most 200 characters')
-            boxes.append(Box(item['name'], item['ssh_target'], tuple(slots), item.get('enabled') is True,
-                             tuple(run_argv) if run_argv is not None else None, overrides,
-                             reserved_slots=frozenset(reserved), reserved_note=note))
+            name = item['name']
+            if not isinstance(name, str) or not name or name in names:
+                raise ValueError('box names must be unique non-empty strings')
+            names.add(name)
+            boxes.append(_box(item, policy, p))
         return p, boxes
     except (OSError, KeyError, ValueError, TypeError) as exc:
         raise HTTPException(503, f'invalid compute pool configuration: {exc}') from exc
@@ -764,6 +800,7 @@ async def status(body: StatusRequest, request: Request):
                               # Grantable pairs only, so free = total - occupied; leases
                               # still on a reserved pair show in reserved_pending_drain.
                               'occupied_slots': sum(len(set(r['slot_ids'] or []) - b.reserved_slots) for r in live),
+                              **({'config_error': b.config_error} if b.config_error else {}),
                               'quarantined': bool(reason), 'quarantine_reason': reason,
                               'quarantine_reasons': (evidence or {}).get('quarantine_reasons', [reason] if reason else [])})
         now = datetime.now(timezone.utc)

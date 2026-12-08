@@ -39,10 +39,12 @@ class ComputePoolSettingsTests(unittest.TestCase):
                     with self.subTest(overrides=overrides):
                         box['policy_overrides'] = overrides
                         path.write_text(json.dumps(cfg))
-                        with self.assertRaises(api.HTTPException) as exc:
-                            api.settings()
-                        self.assertEqual(exc.exception.status_code, 503)
-                        self.assertTrue(exc.exception.detail.startswith('invalid compute pool configuration: '))
+                        # Only the box with the bad entry is disabled; the pool stays valid.
+                        _, boxes = api.settings()
+                        self.assertFalse(boxes[0].configured_enabled)
+                        self.assertIn('policy_overrides', boxes[0].config_error)
+                        self.assertEqual(boxes[0].slots, tuple(box['slots']))
+                        self.assertTrue(all(not other.config_error for other in boxes[1:]))
                 for value in (1, len(box['slots'])):
                     box['policy_overrides'] = {key: value for key in slot_keys}
                     box['policy_overrides']['long_max_seconds'] = cfg['policy']['absolute_max_seconds']
@@ -267,9 +269,49 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_reserved_slots_must_be_the_box_own_slots(self):
         boxes = [{'name': 'bad', 'ssh_target': 'bad', 'enabled': True, 'slots': ['0,8'], 'reserved_slots': ['1,9']}]
         with self.override_config(boxes):
+            _, configured = api.settings()
+            self.assertFalse(configured[0].configured_enabled)
+            self.assertIn('reserved_slots', configured[0].config_error)
+
+    async def test_a_bad_box_entry_disables_only_that_box(self):
+        """12-07 22:35Z: caps left above a trimmed slot list made the whole pool invalid
+        and every compute call failed for two minutes. Now only that box stops placing;
+        a lease already on it keeps its slots and drains, and status names the error."""
+        good = {'name': 'good', 'ssh_target': 'good', 'enabled': True, 'slots': ['0,8', '1,9']}
+        trimmed = {'name': 'trim', 'ssh_target': 'trim', 'enabled': True, 'slots': ['2,10']}
+        with self.override_config([dict(trimmed), good]):
+            await self.enable_test_boxes([trimmed, good])
+            first = await api.request_lease(self.body('on-trim'), self.request)
+            self.assertEqual(first['status'], 'granting')
+            action = (await api.executor_poll(self.request))['action']
+            self.assertEqual(action['payload']['box'], 'trim')
+            await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+                'lease_id': str(first['lease_id']), 'configured': True, 'workdir': '/work/trim'}), self.request)
+        broken = dict(trimmed, policy_overrides={'max_slots_per_lease': 2})
+        with self.override_config([broken, good]):
+            status = await api.status(api.StatusRequest(actor=self.body('on-trim').actor), self.request)
+            pool = {b['box']: b for b in status['pool']}
+            self.assertFalse(pool['trim']['enabled'])
+            self.assertIn('policy_overrides.max_slots_per_lease must be <= 1', pool['trim']['config_error'])
+            self.assertEqual((pool['trim']['occupied_slots'], pool['trim']['quarantined']), (1, False))
+            self.assertTrue(pool['good']['enabled'])
+            self.assertNotIn('config_error', pool['good'])
+            self.assertEqual([lease['status'] for lease in status['leases']], ['active'])
+            second = await api.request_lease(self.body('elsewhere'), self.request)
+            self.assertEqual(second['status'], 'granting')
+            action = (await api.executor_poll(self.request))['action']
+            self.assertEqual(action['payload']['box'], 'good')
+
+    async def test_duplicate_box_names_and_bad_global_policy_still_fail_the_whole_pool(self):
+        box = {'name': 'twin', 'ssh_target': 'twin', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box, dict(box, ssh_target='other')]):
             with self.assertRaises(api.HTTPException) as exc:
                 api.settings()
-            self.assertIn('reserved_slots', exc.exception.detail)
+            self.assertIn('unique', exc.exception.detail)
+        with self.override_config([box], cpus_per_slot=0):
+            with self.assertRaises(api.HTTPException) as exc:
+                api.settings()
+            self.assertIn('cpus_per_slot', exc.exception.detail)
 
     async def test_whole_box_request_admitted_placed_and_extended_only_via_overrides(self):
         slots = [f'{i},{i+44}' for i in range(44)]
@@ -1887,7 +1929,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             cfg_path.write_text(original)
 
-    async def test_invalid_run_argv_is_rejected_as_configuration_error(self):
+    async def test_invalid_run_argv_disables_only_its_box(self):
         cfg_path = self.root / 'pool.json'
         original = cfg_path.read_text()
         cfg = json.loads(original)
@@ -1895,10 +1937,10 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             for value in ([], ['gcloud', ''], ['gcloud', 1], ['gcloud', 'bad\0arg'], 'gcloud'):
                 cfg['boxes'][0]['run_argv'] = value
                 cfg_path.write_text(json.dumps(cfg))
-                with self.subTest(value=value), self.assertRaises(api.HTTPException) as exc:
-                    api.settings()
-                self.assertEqual(exc.exception.status_code, 503)
-                self.assertIn('run_argv', exc.exception.detail)
+                with self.subTest(value=value):
+                    _, boxes = api.settings()
+                    self.assertFalse(boxes[0].configured_enabled)
+                    self.assertIn('run_argv', boxes[0].config_error)
         finally:
             cfg_path.write_text(original)
 
