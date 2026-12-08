@@ -274,3 +274,70 @@ def test_a_backlog_below_the_fold_threshold_is_sent_event_by_event(tmp_path):
         assert api.fold_min_pending() == 10
     with patch.dict(os.environ, {api.FOLD_MIN_ENV: '1'}):
         assert api.fold_min_pending() == 2
+
+
+def _batch_run(pages, responses, size='3', gap='0'):
+    """deliver_pending in batch mode: ``pages`` are successive pending fetches."""
+    conn = AsyncMock()
+    conn.fetch.side_effect = [*pages, []]
+    sleeps = []
+    async def sleep(seconds):
+        sleeps.append(seconds)
+    delivered = []
+    error = None
+    with patch.dict(os.environ, {api.BATCH_ENV: size, api.MIN_INTERVAL_ENV: gap}), \
+            patch.object(api, 'portal_call', new_callable=AsyncMock, side_effect=responses) as call, \
+            patch.object(api.asyncio, 'sleep', side_effect=sleep):
+        try:
+            asyncio.run(api.deliver_pending(conn, delivered))
+        except Exception as exc:  # noqa: BLE001 -- returned for the assertions
+            error = exc
+    marks = [args.args[1] for args in conn.execute.call_args_list if 'UPDATE' in args.args[0]]
+    return call, marks, delivered, sleeps, error
+
+
+def _acks(*pairs):
+    return {'results': [{'event_id': f'cm-lease:event-{seq}', 'status': status} for seq, status in pairs]}
+
+
+def test_batch_size_is_off_unless_set_and_capped_at_fifty():
+    for value, size in (('', 1), ('1', 1), ('0', 1), ('many', 1), ('20', 20), ('500', 50)):
+        with patch.dict(os.environ, {api.BATCH_ENV: value}):
+            assert api.batch_size() == size, value
+
+
+def test_a_batch_sends_unchanged_bodies_in_order_and_marks_every_acknowledged_event():
+    call, marks, delivered, _, error = _batch_run(
+        [[event(1), event(2), {**event(3), 'schedule': '{"available": false}'}]],
+        [_acks((1, 'appended'), (2, 'duplicate'), (3, 'appended'))])
+    assert error is None
+    body = call.call_args.kwargs['payload']
+    assert [e['event_id'] for e in body['events']] == ['cm-lease:event-1', 'cm-lease:event-2', 'cm-lease:event-3']
+    assert body['events'][0] == {'event_id': 'cm-lease:event-1', 'event_time': event(1)['event_time'].isoformat(),
+                                 'schedule': event(1)['schedule']}
+    assert body['events'][2]['schedule'] == {'available': False}
+    assert marks == [[1, 2, 3]] and delivered == [1, 2, 3]
+
+
+def test_a_rejected_event_stops_the_batch_after_marking_only_what_came_before_it():
+    _, marks, delivered, _, error = _batch_run(
+        [[event(1), event(2), event(3)]],
+        [_acks((1, 'appended'), (2, 'rejected'), (3, 'appended'))])
+    assert isinstance(error, api.BatchRejected)
+    assert marks == [[1]] and delivered == [1]
+
+
+def test_a_response_that_does_not_match_the_batch_marks_nothing():
+    for response in ({'ok': True}, _acks((1, 'appended')), _acks((1, 'appended'), (3, 'appended'))):
+        _, marks, delivered, _, error = _batch_run([[event(1), event(2)]], [response])
+        assert isinstance(error, api.BatchResponseInvalid), response
+        assert marks == [] and delivered == []
+
+
+def test_batches_are_spaced_but_a_single_batch_is_sent_at_once():
+    _, marks, _, sleeps, error = _batch_run(
+        [[event(1), event(2)], [event(3)], [event(3)]],
+        [_acks((1, 'appended'), (2, 'appended')), _acks((3, 'appended'))], size='2', gap='5')
+    assert error is None and marks == [[1, 2], [3]] and sleeps == [5.0]
+    _, _, _, sleeps, _ = _batch_run([[event(4)]], [_acks((4, 'appended'))], gap='5')
+    assert sleeps == []

@@ -120,6 +120,88 @@ async def _next_event(conn):
         FROM compute_schedule_outbox WHERE delivered_at IS NULL ORDER BY seq LIMIT 1''')
 
 
+BATCH_ENV = 'CM_COMPUTE_SCHEDULE_BATCH'
+BATCH_MAX = 50
+ACKNOWLEDGED = ('appended', 'duplicate')
+
+
+class BatchRejected(Exception):
+    """The portal acknowledged a batch only up to an event it did not append."""
+
+
+class BatchResponseInvalid(Exception):
+    """A batch response that cannot be matched to the events sent; nothing is marked."""
+
+
+def batch_size():
+    """Events per booking-events request: CM_COMPUTE_SCHEDULE_BATCH, 1..50.
+
+    Unset, unreadable or below 2 keeps today's one event per request. The
+    batch body is {"events": [<single-event body>, ...]} and needs the portal's
+    batch endpoint (Perps-Portal, EP 7527fe2d (c)); keep it unset until then.
+    """
+    try:
+        return max(1, min(BATCH_MAX, int(os.environ.get(BATCH_ENV, '1'))))
+    except ValueError:
+        return 1
+
+
+def _body(row):
+    schedule = row['schedule']
+    if isinstance(schedule, str):
+        schedule = json.loads(schedule)
+    return {'event_id': row['event_id'], 'event_time': row['event_time'].isoformat(), 'schedule': schedule}
+
+
+def acknowledged_prefix(rows, response):
+    """Seqs the portal acknowledged, in order, up to the first event it did not.
+
+    The response must carry one result per event sent, in the same order and
+    with the same event ids; anything else marks nothing.
+    """
+    results = response.get('results') if isinstance(response, dict) else None
+    if not isinstance(results, list) or len(results) != len(rows):
+        raise BatchResponseInvalid(f'expected {len(rows)} results')
+    acked = []
+    for row, result in zip(rows, results, strict=True):
+        if not isinstance(result, dict) or result.get('event_id') != row['event_id']:
+            raise BatchResponseInvalid(f'result {len(acked)} does not match event {row["seq"]}')
+        if result.get('status') not in ACKNOWLEDGED:
+            logger.warning('compute schedule event seq %d %s by the portal: %.200s', row['seq'],
+                           str(result.get('status'))[:20], str(result.get('error') or ''))
+            break
+        acked.append(row['seq'])
+    return acked
+
+
+async def _pending(conn, size):
+    if (directory := fold_dir()) is not None:
+        await fold_backlog(conn, directory)
+    return await conn.fetch('''SELECT seq,event_id,event_time,schedule
+        FROM compute_schedule_outbox WHERE delivered_at IS NULL ORDER BY seq LIMIT $1''', size)
+
+
+async def _deliver_batches(conn, size, delivered):
+    sent = False
+    while rows := await _pending(conn, size):
+        if sent and (gap := min_interval()):
+            await asyncio.sleep(gap)
+            if not (rows := await _pending(conn, size)):
+                break
+        response = await portal_call('POST', '/api/resources/booking-events', actor='cm-lease-authority',
+                                     role='agent', payload={'events': [_body(row) for row in rows]},
+                                     timeout=DELIVERY_TIMEOUT)
+        acked = acknowledged_prefix(rows, response)
+        if acked:
+            await conn.execute('UPDATE compute_schedule_outbox SET delivered_at=now() WHERE seq = ANY($1::bigint[])',
+                               acked)
+            if delivered is not None:
+                delivered.extend(acked)
+        sent = True
+        if len(acked) < len(rows):
+            raise BatchRejected(f'portal stopped at seq {rows[len(acked)]["seq"]}')
+
+
 async def deliver_pending(conn, delivered=None):
     """One publisher across API processes; retry the same ID after any failure.
 
@@ -131,18 +213,17 @@ async def deliver_pending(conn, delivered=None):
     await conn.execute('SELECT pg_advisory_lock($1)', DELIVERY_LOCK)
     sent = False
     try:
+        if (size := batch_size()) > 1:
+            await _deliver_batches(conn, size, delivered)
+            return
         while (row := await _next_event(conn)) is not None:
             if sent and (gap := min_interval()):
                 await asyncio.sleep(gap)
                 # Events committed during the gap fold into the newest one.
                 if fold_dir() is not None and (row := await _next_event(conn)) is None:
                     break
-            schedule = row['schedule']
-            if isinstance(schedule, str):
-                schedule = json.loads(schedule)
             await portal_call('POST', '/api/resources/booking-events', actor='cm-lease-authority', role='agent',
-                              payload={'event_id': row['event_id'], 'event_time': row['event_time'].isoformat(),
-                                       'schedule': schedule}, timeout=DELIVERY_TIMEOUT)
+                              payload=_body(row), timeout=DELIVERY_TIMEOUT)
             await conn.execute('UPDATE compute_schedule_outbox SET delivered_at=now() WHERE seq=$1', row['seq'])
             sent = True
             if delivered is not None:
