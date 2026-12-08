@@ -21,6 +21,7 @@ mod operations;
 mod owner_sync;
 mod private_sync;
 mod replication;
+mod receipt_map;
 mod rebuild;
 mod checkpoint;
 mod journal_fold;

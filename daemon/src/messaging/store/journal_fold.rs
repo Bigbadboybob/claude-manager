@@ -300,11 +300,13 @@ fn seal_store(store: &Store) -> io::Result<LedgerSeal> {
         seal_event(&mut events, event.position, strv(&event.event, "id"), &event.event_sha256);
     }
     let mut decisions = Sha256::new();
-    for (kind, map) in [(b'A', &store.replication.receipts), (b'R', &store.replication.rejections)] {
-        for (id, value) in map {
-            let event = store.published(id).ok_or_else(|| invalid("decision has no retained publication"))?;
-            seal_decision(&mut decisions, kind, id, &event.event_sha256, value)?;
-        }
+    for (id, value) in store.replication.receipts.values_with_ids() {
+        let event = store.published(id).ok_or_else(|| invalid("decision has no retained publication"))?;
+        seal_decision(&mut decisions, b'A', id, &event.event_sha256, &value)?;
+    }
+    for (id, value) in &store.replication.rejections {
+        let event = store.published(id).ok_or_else(|| invalid("decision has no retained publication"))?;
+        seal_decision(&mut decisions, b'R', id, &event.event_sha256, value)?;
     }
     Ok(LedgerSeal { events: events.finalize().into(), decisions: decisions.finalize().into() })
 }
@@ -975,7 +977,7 @@ mod tests {
         let mut store = Store::open(tmp.path()).unwrap();
         let event = send(&mut store, "one");
         let id = event["event_id"].as_str().unwrap();
-        let receipt = store.replication.receipts[id].clone();
+        let receipt = store.replication.receipts.get(id).unwrap();
         store.replication.receipts.remove(id);
         store.record_receipt(&receipt).unwrap();
         send(&mut store, "two");
@@ -1443,7 +1445,7 @@ mod tests {
             let event = send(&mut store, &format!("measure-{i}"));
             if i % 2 == 0 {
                 let id = event["event_id"].as_str().unwrap();
-                let receipt = store.replication.receipts[id].clone();
+                let receipt = store.replication.receipts.get(id).unwrap();
                 store.replication.receipts.remove(id);
                 store.record_receipt(&receipt).unwrap();
             }

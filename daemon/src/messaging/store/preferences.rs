@@ -113,8 +113,7 @@ impl Store {
                     .and_then(|boundary| {
                         self.replication
                             .receipts
-                            .get(strv(v, "id"))
-                            .and_then(|r| r["position"].as_str())
+                            .position(strv(v, "id"))
                             .and_then(|p| p.parse::<u64>().ok())
                             .map(|p| p > boundary)
                     })

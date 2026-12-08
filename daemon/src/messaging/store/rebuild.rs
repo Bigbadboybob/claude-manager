@@ -219,7 +219,7 @@ mod tests {
                 .unwrap();
             if i % 7 == 0 {
                 let id = reply["event_id"].as_str().unwrap();
-                let receipt = s.replication.receipts[id].clone();
+                let receipt = s.replication.receipts.get(id).unwrap();
                 s.replication.receipts.remove(id);
                 s.record_receipt(&receipt).unwrap();
             }
@@ -286,7 +286,7 @@ mod tests {
         let mut s = reopen(tmp.path(), 4);
         let event = s.events.last().unwrap().clone();
         let id = strv(&event.event, "id");
-        let receipt = s.replication.receipts[id].clone();
+        let receipt = s.replication.receipts.get(id).unwrap();
         assert_eq!(
             event.event_sha256,
             hash(&fs::read(s.event_path(&event.event).unwrap()).unwrap())
