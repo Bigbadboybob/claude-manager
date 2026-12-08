@@ -174,7 +174,7 @@ impl Menu {
     }
 
     /// IDs actually named by this host's confirmation for the local workspace.
-    fn confirmed_local_sessions(&self, host: &HostId, sessions: &[TerminalSession]) -> HashSet<String> {
+    fn confirmed_local_sessions(&self, host: &HostId, sessions: &[TerminalSession]) -> HashSet<SessionKey> {
         let Some(job) = self.jobs.get(host) else { return HashSet::new(); };
         let Some(validated) = &self.validated else { return HashSet::new(); };
         let roots = self.completion_task_ids();
@@ -186,10 +186,11 @@ impl Menu {
             .filter(|row| row["kind"] != "shell" && row["type"] != "bash" && row["type"] != "shell")
             .filter(|row| row["session_uid"].as_str().is_some_and(|uid| validated.contains(uid)))
             .filter(|row| sessions.iter().any(|ts| {
-                row["session_uid"].as_str() == Some(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
+                &ts.host_id == host
+                    && row["session_uid"].as_str() == Some(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
                     && row["task_id"].as_str() == ts.task_id.as_deref()
             }))
-            .filter_map(|row| row["session_uid"].as_str().map(str::to_owned)).collect()
+            .filter_map(|row| row["session_uid"].as_str().map(|uid| session_key(host, uid))).collect()
     }
 
     fn completion_task_ids(&self) -> Vec<String> {
@@ -739,7 +740,7 @@ mod tests {
             gcp_zone: String::new(), repos: HashMap::new(),
         });
         let sessions = rows.into_iter().map(|(uid, kind, task)| {
-            let mut row = super::super::lifecycle::revive_session_tests::dummy_ts(uid, false, HostId::local());
+            let mut row = super::super::lifecycle::revive_session_tests::dummy_ts(uid, false, HostId::new("sessions"));
             row.session_type = kind.into();
             row.task_id = task.map(str::to_owned);
             row
@@ -771,6 +772,23 @@ mod tests {
             let left: Vec<_> = app.workspaces[0].sessions.iter().map(|s| s.uid.as_str()).collect();
             assert_eq!(left, ["late", "shell"], "reap={reap}");
         }
+    }
+
+    #[test]
+    fn cleanup_preview_does_not_close_equal_uid_on_another_host() {
+        let (mut menu, tx, _rx) = fixture();
+        menu.mark_done = false;
+        menu.task_id = None;
+        menu.commands.retain(|host, _| host.as_str() == "sessions");
+        tx.send((HostId::new("sessions"), Ok(json!({"phase":"preview", "confirmation_protocol":2,
+            "unfinished_sessions":[], "closing_sessions":[{"session_uid":"same", "task_id":null, "workspace_id":"captured-workspace"}]})))).unwrap();
+        menu.poll();
+        menu.validated = Some(["same".to_string()].into_iter().collect());
+        let mut app = review107_app(vec![("same", "codex", None), ("same", "codex", None)]);
+        app.workspaces[0].sessions[1].host_id = HostId::new("other");
+        app.complete_with_cleanup(menu);
+        assert_eq!(app.workspaces[0].sessions.len(), 1);
+        assert_eq!(app.workspaces[0].sessions[0].host_id.as_str(), "other");
     }
 
     #[test]

@@ -295,8 +295,12 @@ impl App {
             .map(|r| r.run_id.clone())
             .collect();
         let mut pending = std::mem::take(&mut self.pending_remote_reattach);
-        let focused = self.cursor_session_uid();
-        pending.sort_by_key(|p| focused.as_deref() != Some(p.entry.uid.as_str()));
+        let focused = match &self.cursor {
+            Cursor::Session(wi, si) => self.workspaces.get(*wi).and_then(|w| w.sessions.get(*si))
+                .map(|s| session_key(&s.host_id, &s.uid)),
+            _ => None,
+        };
+        pending.sort_by_key(|p| focused.as_ref() != Some(&session_key(&p.entry.host_id, &p.entry.uid)));
         let mut still_pending: Vec<PendingRemoteReattach> = Vec::new();
         // Count unfinished work ACROSS ticks, not just this tick's dispatches.
         // Remaining requests stay here so focus changes can reprioritize them.
@@ -305,10 +309,8 @@ impl App {
             *in_flight.entry(p.entry.host_id.clone()).or_insert(0usize) += 1;
         }
         for p in pending {
-            if let Some(attaching) = self.attaching.get(&p.entry.uid) {
-                // A different host may legitimately use the same uid. Keep
-                // its saved attach queued until the first request finishes.
-                if attaching.entry.host_id != p.entry.host_id { still_pending.push(p); }
+            let key = session_key(&p.entry.host_id, &p.entry.uid);
+            if self.attaching.contains_key(&key) {
                 continue;
             }
             // NOTE: no `live_socket_path` gate here (removed in
@@ -333,7 +335,7 @@ impl App {
             // attach dispatch every tick. First attempt has `last_attempt_at`
             // None → not throttled.
             if let Some(last) = p.last_attempt_at {
-                if now.duration_since(last) < self.reattach_retry_interval(&p.entry.uid) {
+                if now.duration_since(last) < self.reattach_retry_interval(&p.entry.host_id, &p.entry.uid) {
                     still_pending.push(p);
                     continue;
                 }
@@ -368,7 +370,7 @@ impl App {
                 .unwrap_or(false);
             if dispatched {
                 *in_flight.entry(p.entry.host_id.clone()).or_insert(0) += 1;
-                self.attaching.insert(p.entry.uid.clone(), p);
+                self.attaching.insert(key, p);
             } else {
                 still_pending.push(p); // worker gone — retry next tick
             }
@@ -392,16 +394,17 @@ impl App {
         }
         let mut changed = false;
         for mut result in results {
+            let key = session_key(&result.entry.host_id, &result.entry.uid);
             // Closing/reopening a pane can leave an old worker finishing after
             // a NEW request for the same UID. Never remove or bind that request.
             if !self
                 .attaching
-                .get(&result.entry.uid)
+                .get(&key)
                 .is_some_and(|p| p.request_id == result.request_id)
             {
                 continue;
             }
-            let queued = self.attaching.remove(&result.entry.uid);
+            let queued = self.attaching.remove(&key);
             // Preferences may have arrived while the worker was attaching.
             // Keep its cleaned workflow tags, but bind the current preferences.
             if let Some(queued) = &queued {
@@ -413,7 +416,7 @@ impl App {
                 .iter()
                 .any(|w| w.id == result.ws_id && !w.is_closed)
             {
-                self.reconnecting_sessions.remove(&result.entry.uid);
+                self.reconnecting_sessions.remove(&key);
                 continue;
             }
             match result.session {
@@ -427,8 +430,8 @@ impl App {
                         self.host_pool.tunnel_generation(&result.entry.host_id)
                     });
                     self.attached_tunnel_generation
-                        .insert(result.entry.uid.clone(), gen);
-                    self.note_reattached(&result.entry.uid);
+                        .insert(key.clone(), gen);
+                    self.note_reattached(&result.entry.host_id, &result.entry.uid);
                     let full_ring = !session.history_deferred && !session.resumed;
                     // Bind by uid across ALL workspaces, not just `result.ws_id`.
                     // A daemon session is unique by uid, so if a slot for it
@@ -458,11 +461,11 @@ impl App {
                         }
                         slot.session = session;
                         slot.set_status(SessionStatus::Running);
-                        self.reconnecting_sessions.remove(&result.entry.uid);
+                        self.reconnecting_sessions.remove(&key);
                         if !self.unknown_session_preferences.contains(&(result.entry.host_id.clone(), result.entry.uid.clone())) {
                             self.remove_skipped_session(&result.entry.host_id, &result.entry.uid);
                         }
-                        self.history_fetch_bound(&result.entry.uid, full_ring);
+                        self.history_fetch_bound(&result.entry.host_id, &result.entry.uid, full_ring);
                         changed = true;
                     } else if let Some(ws_idx) =
                         self.workspaces.iter().position(|w| w.id == result.ws_id)
@@ -493,17 +496,17 @@ impl App {
                         let session_gone = matches!(
                             result.failure,
                             Some(crate::attach_worker::AttachFailureKind::SessionGone)
-                        ) && !self.respawn_pending(&result.entry.uid);
+                        ) && !self.respawn_pending(&result.entry.host_id, &result.entry.uid);
                         if !session_gone {
-                            self.note_reattach_failed(&result.entry.uid);
-                            if self.history_fetch_failed(&result.entry.uid) {
+                            self.note_reattach_failed(&result.entry.host_id, &result.entry.uid);
+                            if self.history_fetch_failed(&result.entry.host_id, &result.entry.uid) {
                                 self.pending_remote_reattach.push(p);
                             }
                             continue;
                         }
                         p.attempts = p.attempts.saturating_add(1);
                         let reconnecting =
-                            self.reconnecting_sessions.contains(&result.entry.uid);
+                            self.reconnecting_sessions.contains(&key);
                         if p.attempts >= REMOTE_REATTACH_MAX_ATTEMPTS {
                             // Bound reached → stop retrying (both a reconnecting
                             // slot AND a restore-deferred fresh attach — pre-fix
@@ -524,14 +527,14 @@ impl App {
                                     if let Some(idx) = self.workspaces[ws_idx]
                                         .sessions
                                         .iter()
-                                        .position(|s| s.uid == p.entry.uid)
+                                        .position(|s| s.uid == p.entry.uid && s.host_id == p.entry.host_id)
                                     {
                                         self.workspaces[ws_idx].sessions[idx]
                                             .session
                                             .exited = true;
                                     }
                                 }
-                                self.reconnecting_sessions.remove(&result.entry.uid);
+                                self.reconnecting_sessions.remove(&key);
                             } else if !self.retire_gone_skipped_entry(&p.ws_id, &p.entry) {
                                 eprintln!(
                                     "cm-tui: deferred remote reattach of session {} \
@@ -562,13 +565,13 @@ impl App {
     /// still has its terminal resumes it from where its stream stopped, so a
     /// brief drop costs only the bytes it missed.
     fn attach_how(&self, entry: &ManifestEntry) -> crate::client_session::AttachHow {
-        let full = self.history_fetches.contains_key(&entry.uid);
+        let full = self.history_fetches.contains_key(&session_key(&entry.host_id, &entry.uid));
         let resume = (!full)
             .then(|| {
                 self.workspaces
                     .iter()
                     .flat_map(|w| w.sessions.iter())
-                    .find(|s| s.uid == entry.uid)
+                    .find(|s| s.uid == entry.uid && s.host_id == entry.host_id)
                     .and_then(|s| s.session.resume_from())
             })
             .flatten();
@@ -580,10 +583,15 @@ impl App {
 
     /// How long `uid` waits between reattach attempts (see
     /// [`reattach_backoff_delay`]); the focused pane is capped lower.
-    pub(super) fn reattach_retry_interval(&self, uid: &str) -> Duration {
-        let strikes = self.reattach_backoff.get(uid).map_or(0, |b| b.strikes);
+    pub(super) fn reattach_retry_interval(&self, host: &cm_daemon::host_id::HostId, uid: &str) -> Duration {
+        let strikes = self.reattach_backoff.get(&session_key(host, uid)).map_or(0, |b| b.strikes);
         let wait = reattach_backoff_delay(uid, strikes);
-        if self.cursor_session_uid().as_deref() == Some(uid) {
+        let focused = match &self.cursor {
+            Cursor::Session(wi, si) => self.workspaces.get(*wi).and_then(|w| w.sessions.get(*si))
+                .is_some_and(|ts| &ts.host_id == host && ts.uid == uid),
+            _ => false,
+        };
+        if focused {
             wait.min(REMOTE_REATTACH_FOCUSED_MAX_WAIT)
         } else {
             wait
@@ -591,23 +599,23 @@ impl App {
     }
 
     /// A reattach attempt failed without reaching the session.
-    pub(super) fn note_reattach_failed(&mut self, uid: &str) {
-        let b = self.reattach_backoff.entry(uid.to_string()).or_default();
+    pub(super) fn note_reattach_failed(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+        let b = self.reattach_backoff.entry(session_key(host, uid)).or_default();
         b.strikes = b.strikes.saturating_add(1);
     }
 
     /// A reattach produced a live stream.
-    pub(super) fn note_reattached(&mut self, uid: &str) {
+    pub(super) fn note_reattached(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
         // A live stream ends any rotation/handoff gap.
-        self.respawning.remove(uid);
-        self.reattach_backoff.entry(uid.to_string()).or_default().attached_at =
+        self.respawning.remove(&session_key(host, uid));
+        self.reattach_backoff.entry(session_key(host, uid)).or_default().attached_at =
             Some(Instant::now());
     }
 
     /// An attached stream died on its own (EOF, hangup, tunnel replaced).
     /// A short-lived stream is a strike; a long-lived one resets the backoff.
-    pub(super) fn note_stream_lost(&mut self, uid: &str) {
-        let b = self.reattach_backoff.entry(uid.to_string()).or_default();
+    pub(super) fn note_stream_lost(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+        let b = self.reattach_backoff.entry(session_key(host, uid)).or_default();
         let healthy = b
             .attached_at
             .take()
@@ -628,20 +636,21 @@ impl App {
     pub(super) fn requeue_remote_reconnect(&mut self, wi: usize, si: usize, reason: &str) -> bool {
         let ws_id = self.workspaces[wi].id.clone();
         let entry = self.workspaces[wi].sessions[si].to_manifest_entry();
-        self.reconnecting_sessions.insert(entry.uid.clone());
+        let key = session_key(&entry.host_id, &entry.uid);
+        self.reconnecting_sessions.insert(key.clone());
         // Drop the stale generation record — it's re-recorded on the next
         // successful attach. Without this the watchdog would re-fire for this
         // uid every tick until the reattach lands.
-        self.attached_tunnel_generation.remove(&entry.uid);
+        self.attached_tunnel_generation.remove(&key);
         if self
             .pending_remote_reattach
             .iter()
-            .any(|p| p.entry.uid == entry.uid)
-            || self.attaching.contains_key(&entry.uid)
+            .any(|p| p.entry.uid == entry.uid && p.entry.host_id == entry.host_id)
+            || self.attaching.contains_key(&key)
         {
             return false;
         }
-        let strikes = self.reattach_backoff.get(&entry.uid).map_or(0, |b| b.strikes);
+        let strikes = self.reattach_backoff.get(&key).map_or(0, |b| b.strikes);
         eprintln!(
             "cm-tui: remote session {} ({}) on host {} lost its attach stream \
              ({}) — marking reconnecting and requeuing for reattach{}",
@@ -650,7 +659,7 @@ impl App {
             entry.host_id.as_str(),
             reason,
             if strikes > 0 {
-                format!(" in {:?} (strike {strikes})", self.reattach_retry_interval(&entry.uid))
+                format!(" in {:?} (strike {strikes})", self.reattach_retry_interval(&entry.host_id, &entry.uid))
             } else {
                 String::new()
             },
@@ -702,7 +711,7 @@ impl App {
         // (wi, si, reason). HUP wins the label over a heartbeat timeout or
         // stale tunnel generation.
         let mut dead: Vec<(usize, usize, &'static str)> = Vec::new();
-        let mut baseline: Vec<(String, u64)> = Vec::new();
+        let mut baseline: Vec<(SessionKey, u64)> = Vec::new();
         for wi in 0..self.workspaces.len() {
             if self.workspaces[wi].is_closed {
                 continue;
@@ -715,6 +724,7 @@ impl App {
                 let is_local = ts.host_id == local;
                 let uid = ts.uid.clone();
                 let host = ts.host_id.clone();
+                let key = session_key(&host, &uid);
                 // S5: probe the attach socket for POLLHUP/POLLERR while we hold
                 // the borrow (cheap non-blocking poll of the dup'd fd).
                 let hung_up = ts.session.attach_socket_hung_up();
@@ -722,7 +732,7 @@ impl App {
                     p.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= std::time::Duration::from_secs(45)
                 });
                 // A session already in the reconnect flow is handled there.
-                if self.reconnecting_sessions.contains(&uid) {
+                if self.reconnecting_sessions.contains(&key) {
                     continue;
                 }
                 // Local rows have no tunnel, so
@@ -737,7 +747,7 @@ impl App {
                 }
                 let current = self.host_pool.tunnel_generation(&host);
                 let stale_gen = matches!(
-                    self.attached_tunnel_generation.get(&uid),
+                    self.attached_tunnel_generation.get(&key),
                     Some(&recorded) if current > recorded,
                 );
                 if hung_up {
@@ -746,19 +756,20 @@ impl App {
                     dead.push((wi, si, "attach heartbeat timed out"));
                 } else if stale_gen {
                     dead.push((wi, si, "tunnel replaced (no EOF)"));
-                } else if !self.attached_tunnel_generation.contains_key(&uid) {
-                    baseline.push((uid, current));
+                } else if !self.attached_tunnel_generation.contains_key(&key) {
+                    baseline.push((key, current));
                 }
             }
         }
-        for (uid, gen) in baseline {
-            self.attached_tunnel_generation.insert(uid, gen);
+        for (key, gen) in baseline {
+            self.attached_tunnel_generation.insert(key, gen);
         }
         let mut changed = false;
         for (wi, si, reason) in dead {
             let uid = self.workspaces[wi].sessions[si].uid.clone();
-            if !self.reconnecting_sessions.contains(&uid) {
-                self.note_stream_lost(&uid);
+            let host = self.workspaces[wi].sessions[si].host_id.clone();
+            if !self.reconnecting_sessions.contains(&session_key(&host, &uid)) {
+                self.note_stream_lost(&host, &uid);
             }
             // S5: stop the spinning EventLoop NOW (it's burning a core on the
             // dead fd's POLLHUP) rather than waiting for the reattach to drop
@@ -809,6 +820,7 @@ impl App {
         // ticks); the rest stay queued and attach on subsequent ticks.
         let mut attached_one = false;
         for p in pending {
+            let key = session_key(&p.entry.host_id, &p.entry.uid);
             // Non-blocking liveness probe. `live_socket_path` never calls
             // `ensure_alive`, so the MAIN thread can't trigger a tunnel spawn;
             // it returns `Some` only after the consumer thread brought the
@@ -858,14 +870,14 @@ impl App {
                 // daemon-side PTY the fresh attach binds to is the
                 // SAME still-running session. This is the seamless,
                 // no-work-lost recovery.
-                if self.reconnecting_sessions.contains(&p.entry.uid) {
+                if self.reconnecting_sessions.contains(&key) {
                     // Throttle: the main loop ticks far faster (~1ms idle)
                     // than we should retry a network reattach. Skip — but KEEP
                     // queued + reconnecting — until the retry interval elapses
                     // since the last attempt.
                     if let Some(last) = p.last_attempt_at {
                         if now.duration_since(last)
-                            < self.reattach_retry_interval(&p.entry.uid)
+                            < self.reattach_retry_interval(&p.entry.host_id, &p.entry.uid)
                         {
                             still_pending.push(p);
                             continue;
@@ -890,12 +902,12 @@ impl App {
                                 slot.session = fresh.session;
                                 slot.set_status(SessionStatus::Running);
                             }
-                            self.reconnecting_sessions.remove(&p.entry.uid);
+                            self.reconnecting_sessions.remove(&key);
                             self.attached_tunnel_generation.insert(
-                                p.entry.uid.clone(),
+                                key.clone(),
                                 self.host_pool.tunnel_generation(&p.entry.host_id),
                             );
-                            self.note_reattached(&p.entry.uid);
+                            self.note_reattached(&p.entry.host_id, &p.entry.uid);
                             reattached_any = true;
                             eprintln!(
                                 "cm-tui: remote session {} ({}) on host {} \
@@ -922,14 +934,14 @@ impl App {
                                 p.entry.label,
                                 p.entry.host_id.as_str(),
                             );
-                            self.note_reattach_failed(&p.entry.uid);
+                            self.note_reattach_failed(&p.entry.host_id, &p.entry.uid);
                             still_pending.push(PendingRemoteReattach {
                                 last_attempt_at: Some(now),
                                 ..p
                             });
                         }
                         Err(crate::attach_worker::AttachFailureKind::SessionGone)
-                            if self.respawn_pending(&p.entry.uid) =>
+                            if self.respawn_pending(&p.entry.host_id, &p.entry.uid) =>
                         {
                             // CM is bringing it straight back: keep trying.
                             still_pending.push(PendingRemoteReattach {
@@ -954,7 +966,7 @@ impl App {
                                         .sessions[existing_idx];
                                     slot.session.exited = true;
                                 }
-                                self.reconnecting_sessions.remove(&p.entry.uid);
+                                self.reconnecting_sessions.remove(&key);
                                 reattached_any = true;
                                 eprintln!(
                                     "cm-tui: reconnecting remote session {} ({}) \
@@ -1008,12 +1020,12 @@ impl App {
             match outcome {
                 Ok(ts) => {
                     self.workspaces[ws_idx].sessions.push(ts);
-                    self.note_reattached(&p.entry.uid);
+                    self.note_reattached(&p.entry.host_id, &p.entry.uid);
                     if !self.unknown_session_preferences.contains(&(p.entry.host_id.clone(), p.entry.uid.clone())) {
                         self.remove_skipped_session(&p.entry.host_id, &p.entry.uid);
                     }
                     self.attached_tunnel_generation.insert(
-                        p.entry.uid.clone(),
+                        key.clone(),
                         self.host_pool.tunnel_generation(&p.entry.host_id),
                     );
                     reattached_any = true;
@@ -1031,7 +1043,7 @@ impl App {
                     });
                 }
                 Err(crate::attach_worker::AttachFailureKind::SessionGone)
-                    if self.respawn_pending(&p.entry.uid) =>
+                    if self.respawn_pending(&p.entry.host_id, &p.entry.uid) =>
                 {
                     still_pending.push(PendingRemoteReattach {
                         last_attempt_at: Some(now),
@@ -1227,38 +1239,17 @@ impl App {
         });
     }
 
-    /// Cancel queued/in-flight viewing requests when a session is removed.
-    /// Late worker results carry their request identity and are discarded;
-    /// they must not resurrect a closed pane or replace a newer attach.
-    pub(crate) fn forget_reconnect_state(&mut self, uid: &str) {
-        self.reconnecting_sessions.remove(uid);
-        self.pending_remote_reattach.retain(|p| p.entry.uid != uid);
-        self.attaching.remove(uid);
-        self.attached_tunnel_generation.remove(uid);
-        self.reattach_backoff.remove(uid);
-        self.history_fetches.remove(uid);
-        self.scroll_after_load.remove(uid);
-    }
-
-    /// Closing one host's row must not discard another host's pending attach
-    /// for an equal uid. The remaining reconnect caches are uid-keyed, so keep
-    /// them whenever another host still has a row or request for that uid.
-    pub(super) fn forget_reconnect_state_for_host(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+    /// Cancel only this host's request and reconnect state. Late results from
+    /// a cancelled request cannot replace a newer request.
+    pub(crate) fn forget_reconnect_state_for_host(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+        let key = session_key(host, uid);
         self.pending_remote_reattach.retain(|p| p.entry.uid != uid || &p.entry.host_id != host);
-        if self.attaching.get(uid).is_some_and(|p| &p.entry.host_id == host) {
-            self.attaching.remove(uid);
-        }
-        let other = self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid)
-            || self.attaching.contains_key(uid)
-            || self.workspaces.iter().flat_map(|w| &w.sessions)
-                .any(|s| s.uid == uid && &s.host_id != host);
-        if !other {
-            self.reconnecting_sessions.remove(uid);
-            self.attached_tunnel_generation.remove(uid);
-            self.reattach_backoff.remove(uid);
-            self.history_fetches.remove(uid);
-            self.scroll_after_load.remove(uid);
-        }
+        self.attaching.remove(&key);
+        self.reconnecting_sessions.remove(&key);
+        self.attached_tunnel_generation.remove(&key);
+        self.reattach_backoff.remove(&key);
+        self.history_fetches.remove(&key);
+        self.scroll_after_load.remove(&key);
     }
 
     /// Owner scrolled up in a pane that attached screen-first, which holds no
@@ -1270,20 +1261,21 @@ impl App {
         if !ts.session.history_deferred || ts.session.exited {
             return;
         }
-        let uid = ts.uid.clone();
-        let loading = self.history_fetches.contains_key(&uid);
-        let queued = self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid)
-            || self.attaching.contains_key(&uid);
+        let key = session_key(&ts.host_id, &ts.uid);
+        let loading = self.history_fetches.contains_key(&key);
+        let queued = self.pending_remote_reattach.iter().any(|p|
+            p.entry.host_id == key.0 && p.entry.uid == key.1)
+            || self.attaching.contains_key(&key);
         if loading && queued {
             return; // still on its way
         }
-        self.history_fetches.entry(uid.clone()).or_default();
+        self.history_fetches.entry(key.clone()).or_default();
         // A pending attach picks up the full ring when it is dispatched; one
         // already in flight was dispatched without it, and its result
         // re-queues the load (`history_fetch_bound`).
         if !queued {
-            self.reattach_backoff.remove(&uid);
-            self.queue_history_fetch(&uid);
+            self.reattach_backoff.remove(&key);
+            self.queue_history_fetch(&key);
         }
         self.set_status_msg("Loading scrollback…");
         self.needs_redraw = true;
@@ -1292,16 +1284,16 @@ impl App {
     /// Queue an attach for `uid`'s pane unless one is already queued or in
     /// flight. Unlike `requeue_remote_reconnect` the pane is not marked
     /// reconnecting: its stream is fine.
-    fn queue_history_fetch(&mut self, uid: &str) {
-        if self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid)
-            || self.attaching.contains_key(uid)
+    fn queue_history_fetch(&mut self, key: &SessionKey) {
+        if self.pending_remote_reattach.iter().any(|p| p.entry.host_id == key.0 && p.entry.uid == key.1)
+            || self.attaching.contains_key(key)
         {
             return;
         }
         let slot = self.workspaces.iter().filter(|w| !w.is_closed).find_map(|w| {
             w.sessions
                 .iter()
-                .find(|s| s.uid == uid && !s.session.exited)
+                .find(|s| s.host_id == key.0 && s.uid == key.1 && !s.session.exited)
                 .map(|s| (w.id.clone(), s.to_manifest_entry()))
         });
         match slot {
@@ -1309,7 +1301,7 @@ impl App {
                 self.pending_remote_reattach.push(PendingRemoteReattach::new(ws_id, entry));
             }
             None => {
-                self.history_fetches.remove(uid);
+                self.history_fetches.remove(key);
             }
         }
     }
@@ -1317,16 +1309,17 @@ impl App {
     /// An attach for `uid` bound. With a scrollback load pending, a full ring
     /// completes it; any other attach (a reconnect dispatched before Owner
     /// scrolled) leaves the pane without history, so the load is queued again.
-    fn history_fetch_bound(&mut self, uid: &str, full_ring: bool) {
-        if !self.history_fetches.contains_key(uid) {
+    fn history_fetch_bound(&mut self, host: &cm_daemon::host_id::HostId, uid: &str, full_ring: bool) {
+        let key = session_key(host, uid);
+        if !self.history_fetches.contains_key(&key) {
             return;
         }
         if full_ring {
-            self.history_fetches.remove(uid);
-            self.scroll_after_load.insert(uid.to_string(), Instant::now());
+            self.history_fetches.remove(&key);
+            self.scroll_after_load.insert(key, Instant::now());
             self.set_status_msg("Scrollback loaded");
         } else {
-            self.queue_history_fetch(uid);
+            self.queue_history_fetch(&key);
         }
     }
 
@@ -1334,16 +1327,17 @@ impl App {
     /// whether to retry it. A pane whose stream is fine stops after
     /// [`HISTORY_FETCH_ATTEMPTS`]; a reconnecting pane keeps retrying as a
     /// reconnect, without the ring.
-    fn history_fetch_failed(&mut self, uid: &str) -> bool {
-        let reconnecting = self.reconnecting_sessions.contains(uid);
-        let Some(fetch) = self.history_fetches.get_mut(uid) else { return true };
+    fn history_fetch_failed(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) -> bool {
+        let key = session_key(host, uid);
+        let reconnecting = self.reconnecting_sessions.contains(&key);
+        let Some(fetch) = self.history_fetches.get_mut(&key) else { return true };
         fetch.failures += 1;
         let failures = fetch.failures;
         if failures < HISTORY_FETCH_ATTEMPTS {
             self.set_status_msg(&format!("Scrollback load failed — retrying ({failures})"));
             return true;
         }
-        self.history_fetches.remove(uid);
+        self.history_fetches.remove(&key);
         self.set_status_msg("Scrollback load failed — scroll up again or press A-r to retry");
         reconnecting
     }
@@ -1355,10 +1349,10 @@ impl App {
         if self.scroll_after_load.is_empty() {
             return;
         }
-        let pending: Vec<(String, Instant)> =
+        let pending: Vec<(SessionKey, Instant)> =
             self.scroll_after_load.iter().map(|(u, t)| (u.clone(), *t)).collect();
-        for (uid, at) in pending {
-            let ready = self.workspaces.iter().flat_map(|w| w.sessions.iter()).find(|s| s.uid == uid).map(|s| {
+        for (key, at) in pending {
+            let ready = self.workspaces.iter().flat_map(|w| w.sessions.iter()).find(|s| s.host_id == key.0 && s.uid == key.1).map(|s| {
                 let read = s.session.stream.as_ref().map_or_else(
                     || s.session.term.lock().grid().history_size() > 0,
                     |c| c.replay_done.load(std::sync::atomic::Ordering::SeqCst),
@@ -1368,12 +1362,12 @@ impl App {
             match ready {
                 Some((true, ts)) => {
                     ts.session.term.lock().scroll_display(alacritty_terminal::grid::Scroll::PageUp);
-                    self.scroll_after_load.remove(&uid);
+                    self.scroll_after_load.remove(&key);
                     self.needs_redraw = true;
                 }
                 Some((false, _)) if at.elapsed() < Duration::from_secs(15) => {}
                 _ => {
-                    self.scroll_after_load.remove(&uid);
+                    self.scroll_after_load.remove(&key);
                 }
             }
         }
@@ -1389,15 +1383,15 @@ impl App {
     pub(crate) const RESPAWN_GRACE: Duration = Duration::from_secs(600);
 
     /// Whether `uid` is in a rotation/handoff gap (see `App::respawning`).
-    pub(crate) fn respawn_pending(&self, uid: &str) -> bool {
-        self.respawning.get(uid).is_some_and(|at| at.elapsed() < Self::RESPAWN_GRACE)
+    pub(crate) fn respawn_pending(&self, host: &cm_daemon::host_id::HostId, uid: &str) -> bool {
+        self.respawning.get(&session_key(host, uid)).is_some_and(|at| at.elapsed() < Self::RESPAWN_GRACE)
     }
 
     /// A rotation or handoff stopped `uid` and brings it straight back: keep
     /// the slot (not exited, not revive-failed) and queue its reattach, which
     /// keeps retrying through the gap (`respawn_pending`).
     pub(crate) fn expect_respawn(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) -> bool {
-        if self.restart_in_flight(uid) {
+        if self.restart_in_flight(host, uid) {
             return false;
         }
         let found = self.workspaces.iter().enumerate().find_map(|(wi, w)| {
@@ -1407,21 +1401,21 @@ impl App {
             w.sessions.iter().position(|s| s.uid == uid && &s.host_id == host).map(|si| (wi, si))
         });
         let Some((wi, si)) = found else { return false };
-        self.revive_failed.remove(uid);
+        self.revive_failed.remove(&session_key(host, uid));
         {
             let ts = &mut self.workspaces[wi].sessions[si];
             ts.session.exited = false;
             ts.set_status(SessionStatus::Idle);
         }
-        self.reattach_backoff.remove(uid);
+        self.reattach_backoff.remove(&session_key(host, uid));
         self.needs_redraw = true;
         self.requeue_remote_reconnect(wi, si, "CM is restarting it (transcript rotation / handoff)")
     }
 
     pub(crate) fn reattach_respawned(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) -> bool {
-        if self.restart_in_flight(uid)
-            || self.attaching.contains_key(uid)
-            || self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid)
+        if self.restart_in_flight(host, uid)
+            || self.attaching.contains_key(&session_key(host, uid))
+            || self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid && &p.entry.host_id == host)
         {
             return false;
         }
@@ -1439,7 +1433,7 @@ impl App {
                 })
         });
         let Some((ws_id, entry)) = found else { return false };
-        self.reconnecting_sessions.insert(uid.to_string());
+        self.reconnecting_sessions.insert(session_key(host, uid));
         self.pending_remote_reattach.push(PendingRemoteReattach::new(ws_id, entry));
         self.needs_redraw = true;
         true
@@ -1478,7 +1472,7 @@ impl App {
         for p in self.pending_remote_reattach.iter_mut() {
             p.last_attempt_at = None;
             p.attempts = 0;
-            self.reattach_backoff.remove(&p.entry.uid);
+            self.reattach_backoff.remove(&session_key(&p.entry.host_id, &p.entry.uid));
         }
         let accelerated = self.pending_remote_reattach.len();
 
@@ -1501,11 +1495,12 @@ impl App {
             }
         }
         for (ws_id, entry) in &revived {
-            self.reconnecting_sessions.insert(entry.uid.clone());
+            self.reconnecting_sessions.insert(session_key(&entry.host_id, &entry.uid));
             if !self
                 .pending_remote_reattach
                 .iter()
-                .any(|p| p.entry.uid == entry.uid)
+                .any(|p| p.entry.uid == entry.uid && p.entry.host_id == entry.host_id)
+                && !self.attaching.contains_key(&session_key(&entry.host_id, &entry.uid))
             {
                 self.pending_remote_reattach
                     .push(PendingRemoteReattach::new(ws_id.clone(), entry.clone()));
@@ -1520,26 +1515,20 @@ impl App {
         // ALREADY in the reconnect flow (steps 1-2 / the S3 watchdog handle
         // those) — i.e. the attached-but-dead half-open case A-r couldn't clear.
         let mut forced = 0usize;
-        if let Some(uid) = self.cursor_session_uid() {
-            if !self.reconnecting_sessions.contains(&uid) {
-                let found = self.workspaces.iter().enumerate().find_map(|(wi, w)| {
-                    if w.is_closed {
-                        return None;
-                    }
-                    w.sessions
-                        .iter()
-                        .position(|s| s.uid == uid && s.host_id != local)
-                        .map(|si| (wi, si))
-                });
-                if let Some((wi, si)) = found {
+        if let Cursor::Session(wi, si) = self.cursor.clone() {
+            let focused = self.workspaces.get(wi).filter(|w| !w.is_closed)
+                .and_then(|w| w.sessions.get(si))
+                .filter(|s| s.host_id != local)
+                .map(|s| session_key(&s.host_id, &s.uid));
+            if let Some(key) = focused {
+                if !self.reconnecting_sessions.contains(&key) {
                     // Clear a genuine exit + drop it out of the Running sort,
                     // then route through the shared reconnect helper (which
                     // marks it reconnecting, clears its stale generation record,
                     // and enqueues the rebind).
                     self.workspaces[wi].sessions[si].session.exited = false;
                     self.workspaces[wi].sessions[si].set_status(SessionStatus::Idle);
-                    let uid = self.workspaces[wi].sessions[si].uid.clone();
-                    self.reattach_backoff.remove(&uid);
+                    self.reattach_backoff.remove(&key);
                     if self.requeue_remote_reconnect(wi, si, "A-r force reconnect") {
                         forced = 1;
                         self.needs_redraw = true;
@@ -1572,7 +1561,7 @@ impl App {
         {
             p.last_attempt_at = None;
             p.attempts = 0;
-            self.reattach_backoff.remove(&p.entry.uid);
+            self.reattach_backoff.remove(&session_key(&p.entry.host_id, &p.entry.uid));
             armed += 1;
         }
         // (2) Re-queue stranded skipped entries (preserved on disk but no
@@ -1613,6 +1602,246 @@ impl App {
 /// returns.
 #[cfg(test)]
 mod remote_reconnect_tests {
+    // Existing single-session fixtures can derive their host from the row or
+    // queued request; collision tests below use explicit host keys instead.
+    fn test_key(app: &App, uid: &str) -> SessionKey {
+        let host = app.workspaces.iter().flat_map(|w| &w.sessions)
+            .find(|s| s.uid == uid).map(|s| &s.host_id)
+            .or_else(|| app.pending_remote_reattach.iter().find(|p| p.entry.uid == uid).map(|p| &p.entry.host_id))
+            .or_else(|| app.skipped_manifest_entries.values().flatten().find(|e| e.uid == uid).map(|e| &e.host_id))
+            .expect("test fixture must name the session host");
+        session_key(host, uid)
+    }
+
+    #[test]
+    fn review_nudge_reconnects_each_exited_host_with_same_uid() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let a=manager_host(); let b=cm_daemon::host_id::HostId::new("other");
+        let (mut first,_,_)=session_with_injected_exit("same",a.clone(),false);
+        let (mut second,_,_)=session_with_injected_exit("same",b.clone(),false);
+        first.session.exited=true; second.session.exited=true;
+        let mut ws_a=workspace_with(first); ws_a.id="ws-a".into();
+        let mut ws_b=workspace_with(second); ws_b.id="ws-b".into();
+        app.workspaces=vec![ws_a,ws_b]; app.cursor=Cursor::Workspace(0);
+        let nudged=app.nudge_remote_reconnects();
+        let queued:Vec<_>=app.pending_remote_reattach.iter().map(|p|(p.entry.host_id.clone(),p.entry.uid.clone())).collect();
+        let states:Vec<_>=app.workspaces.iter().map(|w|w.sessions[0].session.exited).collect();
+        println!("nudged={nudged}, queued={queued:?}, exited={states:?}");
+        match old_home {Some(h)=>std::env::set_var("HOME",h),None=>std::env::remove_var("HOME")}
+        assert_eq!(nudged,2);
+        assert!(queued.contains(&(a,"same".into())));
+        assert!(queued.contains(&(b,"same".into())), "both revived hosts require independent attach requests");
+    }
+
+    #[test]
+    fn review_nudge_forces_the_focused_host_with_same_uid() {
+        let _guard=crate::test_support::home_lock();
+        let home=tempfile::tempdir().unwrap(); let old_home=std::env::var_os("HOME"); std::env::set_var("HOME",home.path());
+        let mut app=app_with_manager_host(&home.path().join("daemon.sock"));
+        let a=manager_host(); let b=cm_daemon::host_id::HostId::new("other");
+        let (first,_,_)=session_with_injected_exit("same",a.clone(),false);
+        let (second,_,_)=session_with_injected_exit("same",b.clone(),false);
+        let mut ws_a=workspace_with(first); ws_a.id="ws-a".into();
+        let mut ws_b=workspace_with(second); ws_b.id="ws-b".into();
+        app.workspaces=vec![ws_a,ws_b]; app.cursor=Cursor::Session(1,0);
+        assert_eq!(app.nudge_remote_reconnects(),1);
+        let actual=app.pending_remote_reattach[0].entry.host_id.clone();
+        println!("focused host={b}, queued host={actual}");
+        match old_home {Some(h)=>std::env::set_var("HOME",h),None=>std::env::remove_var("HOME")}
+        assert_eq!(actual,b, "manual reconnect must target the focused host");
+    }
+
+    #[test]
+    fn review_revive_does_not_drop_other_hosts_queued_attach() {
+        let _guard=crate::test_support::home_lock();
+        let home=tempfile::tempdir().unwrap(); let old_home=std::env::var_os("HOME"); std::env::set_var("HOME",home.path());
+        let mut app=app_with_manager_host(&home.path().join("daemon.sock"));
+        let a=manager_host(); let b=cm_daemon::host_id::HostId::new("other");
+        let (first,_,_)=session_with_injected_exit("same",a.clone(),false);
+        let mut entry=first.to_manifest_entry(); entry.host_id=b.clone();
+        let mut ws=workspace_with(first); ws.worktree_path=Some(home.path().to_path_buf());
+        app.workspaces.push(ws); app.cursor=Cursor::Session(0,0);
+        app.pending_remote_reattach.push(PendingRemoteReattach::new("ws-other".into(),entry));
+        app.respawning.insert(session_key(&a, "same"),Instant::now());
+        app.revive_active_session();
+        let queued=app.pending_remote_reattach.iter().any(|p|p.entry.uid=="same" && p.entry.host_id==b);
+        println!("other host queued after A-R: {queued}");
+        match old_home {Some(h)=>std::env::set_var("HOME",h),None=>std::env::remove_var("HOME")}
+        assert!(queued, "reviving one host must not cancel another host's attach");
+    }
+    #[test]
+    fn review_gone_result_only_exits_its_own_host() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, _requests, results) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let a = manager_host();
+        let b = cm_daemon::host_id::HostId::new("other");
+        let (first, _, _) = session_with_injected_exit("same", a, false);
+        let (second, _, _) = session_with_injected_exit("same", b.clone(), false);
+        let entry = second.to_manifest_entry();
+        let mut ws = workspace_with(first);
+        ws.sessions.push(second);
+        let mut pending = PendingRemoteReattach::new(ws.id.clone(), entry.clone());
+        pending.attempts = REMOTE_REATTACH_MAX_ATTEMPTS - 1;
+        let request_id = pending.request_id;
+        app.attaching.insert(session_key(&entry.host_id, &entry.uid), pending);
+        app.reconnecting_sessions.insert(session_key(&entry.host_id, &entry.uid));
+        let ws_id = ws.id.clone();
+        app.workspaces = vec![ws];
+        results.send(crate::attach_worker::AttachResult {
+            request_id, ws_id, entry, attempts: REMOTE_REATTACH_MAX_ATTEMPTS - 1,
+            session: None, failure: Some(crate::attach_worker::AttachFailureKind::SessionGone),
+            tunnel_generation: None,
+        }).unwrap();
+        app.drain_attach_results();
+        let exited: Vec<_> = app.workspaces[0].sessions.iter().map(|s| s.session.exited).collect();
+        println!("A/B exited = {exited:?}");
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+        assert_eq!(exited, vec![false, true], "gone result must only mark host B exited");
+    }
+
+    #[test]
+    fn watch_queues_other_host_while_same_uid_is_in_flight() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, _, _) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let (row, _, _) = session_with_injected_exit("same", manager_host(), false);
+        let mut ws = workspace_with(row);
+        let entry_a = ws.sessions.remove(0).to_manifest_entry();
+        app.attaching.insert(session_key(&entry_a.host_id, "same"), PendingRemoteReattach::new(ws.id.clone(), entry_a));
+        app.workspaces.push(ws);
+        app.sessions_restored = true;
+        let host_b = cm_daemon::host_id::HostId::new("other");
+        let entry = serde_json::json!({"workspace_id":"ws-remote", "session_type":"codex", "task_id":"task-b"});
+        app.adopt_daemon_workflow_participant_on_host(&host_b, "same", &entry);
+        app.adopt_daemon_workflow_participant_on_host(&host_b, "same", &entry);
+        assert_eq!(app.pending_remote_reattach.iter().filter(|p| p.entry.uid == "same" && p.entry.host_id == host_b).count(), 1);
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn poll_adopts_other_hosts_taskless_same_uid_after_its_own_grace() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, _, _) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let (row, _, _) = session_with_injected_exit("same", manager_host(), false);
+        let mut ws = workspace_with(row);
+        ws.worktree_path = Some(home.path().to_path_buf());
+        app.workspaces.push(ws);
+        app.sessions_restored = true;
+        let host_b = cm_daemon::host_id::HostId::new("other");
+        let summary = crate::client_session::parse_daemon_session_summary(&serde_json::json!({
+            "session_uid":"same", "workspace_id":"ws-remote", "type":"codex"
+        })).unwrap();
+        app.remote_session_lists.insert(host_b.clone(), vec![summary]);
+        app.taskless_seen.entry(host_b.clone()).or_default().insert("same".into(), Instant::now() - Duration::from_secs(31));
+        app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
+        assert!(app.pending_remote_reattach.iter().any(|p| p.entry.uid == "same" && p.entry.host_id == host_b));
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn closing_one_host_preserves_other_hosts_in_flight_attach() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let host_a = manager_host();
+        let host_b = cm_daemon::host_id::HostId::new("other");
+        let (row, _, _) = session_with_injected_exit("same", host_a.clone(), false);
+        let mut pending_b = row.to_manifest_entry();
+        pending_b.host_id = host_b.clone();
+        let flight = PendingRemoteReattach::new("ws-remote".into(), pending_b);
+        let request_id = flight.request_id;
+        app.attaching.insert(session_key(&host_b, "same"), flight);
+        app.workspaces.push(workspace_with(row));
+        app.cursor = Cursor::Session(0, 0);
+        app.close_active_session();
+        assert!(app.attaching.get(&session_key(&host_b, "same")).is_some_and(|p|
+            p.entry.host_id == host_b && p.request_id == request_id));
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn review_poll_keeps_saved_other_host_same_uid_visible() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, _, _) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let (existing, _, _) = session_with_injected_exit("same", manager_host(), false);
+        let mut ws = workspace_with(existing);
+        ws.worktree_path = Some(home.path().to_path_buf());
+        let other = cm_daemon::host_id::HostId::new("other");
+        let mut saved = ws.sessions[0].to_manifest_entry();
+        saved.host_id = other.clone();
+        app.skipped_manifest_entries.insert(ws.id.clone(), vec![saved]);
+        app.workspaces.push(ws); app.sessions_restored = true;
+        let row = crate::client_session::parse_daemon_session_summary(&serde_json::json!({
+            "session_uid":"same", "workspace_id":"ws-remote", "type":"codex", "task_id":"task-b"
+        })).unwrap();
+        app.remote_session_lists.insert(other.clone(), vec![row]);
+        app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
+        assert!(app.pending_remote_reattach.iter().any(|p| p.entry.uid == "same" && p.entry.host_id == other),
+            "a same-uid row on a different host must not suppress saved-session adoption");
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn review_watch_keeps_other_host_same_uid_visible() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, _, _) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let (existing, _, _) = session_with_injected_exit("same", manager_host(), false);
+        app.workspaces.push(workspace_with(existing)); app.sessions_restored = true;
+        let other = cm_daemon::host_id::HostId::new("other");
+        let entry = serde_json::json!({"workspace_id":"ws-remote", "session_type":"codex", "task_id":"task-b"});
+        app.adopt_daemon_workflow_participant_on_host(&other, "same", &entry);
+        assert!(app.pending_remote_reattach.iter().any(|p| p.entry.uid == "same" && p.entry.host_id == other),
+            "a same-uid row on a different host must not suppress watch adoption");
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn review_uid_only_forget_cancels_other_hosts_saved_attach() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (existing, _, _) = session_with_injected_exit("same", manager_host(), false);
+        let mut saved = existing.to_manifest_entry();
+        saved.host_id = cm_daemon::host_id::HostId::new("other");
+        app.pending_remote_reattach.push(PendingRemoteReattach::new("ws-remote".into(), saved));
+        app.forget_reconnect_state_for_host(&manager_host(), "same");
+        assert_eq!(app.pending_remote_reattach.len(), 1, "resuming one host must not cancel another host's saved attach");
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -1688,7 +1917,7 @@ mod remote_reconnect_tests {
         assert_eq!(app.pending_remote_reattach.len(), 69);
         // Switching focus before the next completion reprioritizes remaining work.
         app.workspaces[0].sessions[0].uid = "background-69".into();
-        app.attaching.remove(&sent[0].entry.uid);
+        app.attaching.remove(&session_key(&sent[0].entry.host_id, &sent[0].entry.uid));
         app.dispatch_deferred_remote_attaches();
         assert_eq!(requests.try_recv().unwrap().entry.uid, "background-69");
         match old_home {
@@ -1711,12 +1940,12 @@ mod remote_reconnect_tests {
         let entry = ws.sessions[0].to_manifest_entry();
         let old = PendingRemoteReattach::new(ws.id.clone(), entry.clone());
         let old_id = old.request_id;
-        app.attaching.insert(entry.uid.clone(), old);
+        app.attaching.insert(session_key(&entry.host_id, &entry.uid), old);
         app.workspaces = vec![ws];
-        app.forget_reconnect_state(&entry.uid);
+        app.forget_reconnect_state_for_host(&entry.host_id, &entry.uid);
         let fresh = PendingRemoteReattach::new("ws-remote".into(), entry.clone());
         let fresh_id = fresh.request_id;
-        app.attaching.insert(entry.uid.clone(), fresh);
+        app.attaching.insert(session_key(&entry.host_id, &entry.uid), fresh);
         results
             .send(crate::attach_worker::AttachResult {
                 request_id: old_id,
@@ -1729,7 +1958,7 @@ mod remote_reconnect_tests {
             })
             .unwrap();
         app.drain_attach_results();
-        assert_eq!(app.attaching[&entry.uid].request_id, fresh_id);
+        assert_eq!(app.attaching[&session_key(&entry.host_id, &entry.uid)].request_id, fresh_id);
         assert!(app.pending_remote_reattach.is_empty());
 
         app.workspaces[0].is_closed = true;
@@ -2024,7 +2253,9 @@ mod remote_reconnect_tests {
         app.sessions_restored = true;
         app.dispatch_deferred_remote_attaches();
         let first_request = requests.try_recv().unwrap();
-        assert_eq!(app.pending_remote_reattach.len(), 1, "other host must remain queued");
+        let second_request = requests.try_recv().unwrap();
+        assert!(app.pending_remote_reattach.is_empty());
+        assert_eq!(app.attaching.len(), 2, "both hosts can attach independently");
         let (attached, _, _) = session_with_injected_exit("same", first_host.clone(), false);
         results.send(crate::attach_worker::AttachResult {
             request_id: first_request.request_id, ws_id: first_request.ws_id, entry: first_request.entry,
@@ -2032,8 +2263,6 @@ mod remote_reconnect_tests {
         }).unwrap();
         app.drain_attach_results();
         assert_eq!(app.skipped_manifest_entries["ws-remote"][0].host_id, second_host);
-        app.dispatch_deferred_remote_attaches();
-        let second_request = requests.try_recv().unwrap();
         let (attached, _, _) = session_with_injected_exit("same", second_host.clone(), false);
         results.send(crate::attach_worker::AttachResult {
             request_id: second_request.request_id, ws_id: second_request.ws_id, entry: second_request.entry,
@@ -2477,7 +2706,7 @@ mod remote_reconnect_tests {
         );
         // 2) Flagged reconnecting (drives the ⟳ sidebar indicator).
         assert!(
-            app.reconnecting_sessions.contains("uid-remote"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-remote")),
             "the session must be marked reconnecting",
         );
         // 3) Requeued into the existing deferred-reattach flow.
@@ -2504,7 +2733,7 @@ mod remote_reconnect_tests {
             "while the tunnel is down the entry stays queued for retry",
         );
         assert!(
-            app.reconnecting_sessions.contains("uid-remote"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-remote")),
             "still reconnecting until the tunnel returns",
         );
         assert_eq!(
@@ -2575,7 +2804,7 @@ mod remote_reconnect_tests {
         // 2) Flagged reconnecting (drives the ⟳ sidebar indicator) — the row
         //    must never look healthy while its transport is dead.
         assert!(
-            app.reconnecting_sessions.contains("uid-local-teof"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-local-teof")),
             "the local session must be marked reconnecting (⟳)",
         );
         // 3) Requeued into the SAME deferred-reattach flow as remote rows.
@@ -2602,7 +2831,7 @@ mod remote_reconnect_tests {
              the give-up budget — only a daemon-confirmed NotFound counts",
         );
         assert!(
-            app.reconnecting_sessions.contains("uid-local-teof"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-local-teof")),
             "still ⟳ until the daemon comes back",
         );
         assert!(!app.workspaces[0].sessions[0].session.exited);
@@ -3356,7 +3585,7 @@ mod remote_reconnect_tests {
         assert!(!app.reattach_respawned(&cm_daemon::host_id::HostId::local(), "uid-rot"), "wrong host");
         assert!(app.reattach_respawned(&manager_host(), "uid-rot"));
         assert!(!app.workspaces[0].sessions[0].session.exited);
-        assert!(app.reconnecting_sessions.contains("uid-rot"));
+        assert!(app.reconnecting_sessions.contains(&test_key(&app, "uid-rot")));
         assert_eq!(app.pending_remote_reattach.iter().filter(|p| p.entry.uid == "uid-rot").count(), 1);
         // A second diff while the reattach is queued does not queue twice.
         app.workspaces[0].sessions[0].session.exited = true;
@@ -3411,7 +3640,7 @@ mod remote_reconnect_tests {
             session_with_injected_exit("uid-recon", manager_host(), false);
         let recon_entry = recon.to_manifest_entry();
         app.workspaces[0].sessions.push(recon);
-        app.reconnecting_sessions.insert("uid-recon".into());
+        { let key = test_key(&app, "uid-recon"); app.reconnecting_sessions.insert(key) };
         let mut spent = PendingRemoteReattach::new("ws-remote".into(), recon_entry);
         spent.attempts = 10;
         spent.last_attempt_at = Some(Instant::now());
@@ -3427,7 +3656,7 @@ mod remote_reconnect_tests {
             .find(|s| s.uid == "uid-gaveup")
             .unwrap();
         assert!(!g.session.exited, "exited cleared so the reconnect can rebind");
-        assert!(app.reconnecting_sessions.contains("uid-gaveup"));
+        assert!(app.reconnecting_sessions.contains(&test_key(&app, "uid-gaveup")));
         assert!(app
             .pending_remote_reattach
             .iter()
@@ -3440,7 +3669,7 @@ mod remote_reconnect_tests {
             .find(|s| s.uid == "uid-local")
             .unwrap();
         assert!(l.session.exited, "local sessions are never reattached");
-        assert!(!app.reconnecting_sessions.contains("uid-local"));
+        assert!(!app.reconnecting_sessions.contains(&test_key(&app, "uid-local")));
 
         // (c) accelerated: throttle cleared + budget reset.
         let pr = app
@@ -3480,13 +3709,13 @@ mod remote_reconnect_tests {
         let (ts, _tx, _teof) = session_with_injected_exit("uid-limbo", manager_host(), false);
         app.workspaces.push(workspace_with(ts));
         app.cursor = Cursor::Session(0, 0); // focus it
-        assert!(!app.reconnecting_sessions.contains("uid-limbo"));
+        assert!(!app.reconnecting_sessions.contains(&test_key(&app, "uid-limbo")));
 
         let n = app.nudge_remote_reconnects();
 
         assert!(n >= 1, "the forced reconnect is counted");
         assert!(
-            app.reconnecting_sessions.contains("uid-limbo"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-limbo")),
             "A-r must force-reconnect the focused limbo remote session",
         );
         assert!(
@@ -3527,11 +3756,11 @@ mod remote_reconnect_tests {
         app.nudge_remote_reconnects();
 
         assert!(
-            app.reconnecting_sessions.contains("uid-a"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-a")),
             "focused remote session is force-reconnected",
         );
         assert!(
-            !app.reconnecting_sessions.contains("uid-b"),
+            !app.reconnecting_sessions.contains(&test_key(&app, "uid-b")),
             "an UNFOCUSED healthy remote session must be left alone (no blanket blip)",
         );
         assert!(
@@ -3571,7 +3800,7 @@ mod remote_reconnect_tests {
 
         app.nudge_remote_reconnects();
 
-        assert!(!app.reconnecting_sessions.contains("uid-local"));
+        assert!(!app.reconnecting_sessions.contains(&test_key(&app, "uid-local")));
         assert!(app.pending_remote_reattach.is_empty());
 
         match orig_home {
@@ -3692,7 +3921,7 @@ mod remote_reconnect_tests {
         app.drain_terminal_events();
 
         assert!(
-            app.reconnecting_sessions.contains("uid-remote"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-remote")),
             "session entered reconnecting state",
         );
         assert!(
@@ -3739,7 +3968,7 @@ mod remote_reconnect_tests {
         app.workspaces.push(workspace_with(ts));
         // Reconnecting state: marked + queued for reattach (what
         // drain_pty_events would have set up when the stream died).
-        app.reconnecting_sessions.insert("uid-remote".to_string());
+        { let key = test_key(&app, "uid-remote"); app.reconnecting_sessions.insert(key) };
         app.pending_remote_reattach.push(PendingRemoteReattach::new(
             "ws-remote".to_string(),
             app.workspaces[0].sessions[0].to_manifest_entry(),
@@ -3903,7 +4132,7 @@ mod remote_reconnect_tests {
         // rather than short-circuiting on a missing path.
         ws.worktree_path = Some(home.join("wt"));
         app.workspaces.push(ws);
-        app.reconnecting_sessions.insert("uid-remote".to_string());
+        { let key = test_key(&app, "uid-remote"); app.reconnecting_sessions.insert(key) };
         app.pending_remote_reattach.push(PendingRemoteReattach::new(
             "ws-remote".to_string(),
             app.workspaces[0].sessions[0].to_manifest_entry(),
@@ -3920,7 +4149,7 @@ mod remote_reconnect_tests {
              race); this is the freeze the bounded retry prevents",
         );
         assert!(
-            app.reconnecting_sessions.contains("uid-remote"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-remote")),
             "the session stays reconnecting and keeps retrying",
         );
         assert_eq!(
@@ -3965,7 +4194,7 @@ mod remote_reconnect_tests {
         let mut ws = workspace_with(ts);
         ws.worktree_path = Some(home.join("wt"));
         app.workspaces.push(ws);
-        app.reconnecting_sessions.insert("uid-remote".to_string());
+        { let key = test_key(&app, "uid-remote"); app.reconnecting_sessions.insert(key) };
         // Pre-load WAY past the old give-up bound to prove there is no cap for
         // transport-down failures.
         let mut item = PendingRemoteReattach::new(
@@ -3984,7 +4213,7 @@ mod remote_reconnect_tests {
              the (session-gone-only) give-up bound",
         );
         assert!(
-            app.reconnecting_sessions.contains("uid-remote"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-remote")),
             "the slot stays reconnecting through a sustained transport outage",
         );
         assert_eq!(
@@ -4022,13 +4251,13 @@ mod remote_reconnect_tests {
         ts.session.attach_hup_fd = Some(std::os::fd::OwnedFd::from(a));
         app.workspaces.push(workspace_with(ts));
         // Generation is CURRENT — so the HUP (not staleness) is the trigger.
-        app.attached_tunnel_generation.insert("uid-hup".into(), 1);
+        { let key = test_key(&app, "uid-hup"); app.attached_tunnel_generation.insert(key, 1) };
         app.host_pool.set_tunnel_generation_for_test(&ghost, 1);
 
         app.requeue_stale_generation_remote_sessions();
 
         assert!(
-            app.reconnecting_sessions.contains("uid-hup"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-hup")),
             "a hung-up attach socket must be re-queued even at the current gen",
         );
         assert!(
@@ -4037,7 +4266,7 @@ mod remote_reconnect_tests {
                 .any(|p| p.entry.uid == "uid-hup"),
         );
         assert!(
-            !app.attached_tunnel_generation.contains_key("uid-hup"),
+            !app.attached_tunnel_generation.contains_key(&test_key(&app, "uid-hup")),
             "the generation record is cleared on requeue",
         );
     }
@@ -4071,7 +4300,7 @@ mod remote_reconnect_tests {
         app.requeue_stale_generation_remote_sessions();
 
         assert!(
-            app.reconnecting_sessions.contains("uid-local-hup"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-local-hup")),
             "a hung-up LOCAL attach socket must be re-queued (⟳), not frozen",
         );
         assert!(
@@ -4085,7 +4314,7 @@ mod remote_reconnect_tests {
         );
         // Locals stay out of the tunnel-generation records (no tunnel).
         assert!(
-            !app.attached_tunnel_generation.contains_key("uid-local-hup"),
+            !app.attached_tunnel_generation.contains_key(&test_key(&app, "uid-local-hup")),
         );
     }
 
@@ -4108,7 +4337,7 @@ mod remote_reconnect_tests {
 
         app.requeue_stale_generation_remote_sessions();
 
-        assert!(!app.reconnecting_sessions.contains("uid-local-ok"));
+        assert!(!app.reconnecting_sessions.contains(&test_key(&app, "uid-local-ok")));
         assert!(app.pending_remote_reattach.is_empty());
         drop(b); // keep the peer alive across the poll above
     }
@@ -4127,13 +4356,13 @@ mod remote_reconnect_tests {
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         ts.session.attach_hup_fd = Some(std::os::fd::OwnedFd::from(a));
         app.workspaces.push(workspace_with(ts));
-        app.attached_tunnel_generation.insert("uid-ok".into(), 1);
+        { let key = test_key(&app, "uid-ok"); app.attached_tunnel_generation.insert(key, 1) };
         app.host_pool.set_tunnel_generation_for_test(&ghost, 1);
 
         app.requeue_stale_generation_remote_sessions();
 
         assert!(
-            !app.reconnecting_sessions.contains("uid-ok"),
+            !app.reconnecting_sessions.contains(&test_key(&app, "uid-ok")),
             "a connected attach socket must NOT be torn down",
         );
         assert!(app.pending_remote_reattach.is_empty());
@@ -4157,15 +4386,15 @@ mod remote_reconnect_tests {
             let mut workspace = workspace_with(ts);
             workspace.id = format!("ws-{uid}");
             app.workspaces.push(workspace);
-            app.attached_tunnel_generation.insert(uid.into(), 1);
+            { let key = test_key(&app, uid); app.attached_tunnel_generation.insert(key, 1) };
             peers.push(b);
         }
         app.host_pool.set_tunnel_generation_for_test(&ghost, 1);
         app.requeue_stale_generation_remote_sessions();
         app.requeue_stale_generation_remote_sessions();
-        assert!(app.reconnecting_sessions.contains("stalled"));
-        assert!(!app.reconnecting_sessions.contains("fresh"));
-        assert!(!app.reconnecting_sessions.contains("legacy"));
+        assert!(app.reconnecting_sessions.contains(&test_key(&app, "stalled")));
+        assert!(!app.reconnecting_sessions.contains(&test_key(&app, "fresh")));
+        assert!(!app.reconnecting_sessions.contains(&test_key(&app, "legacy")));
         assert_eq!(app.pending_remote_reattach.iter().filter(|p| p.entry.uid == "stalled").count(), 1);
         drop(peers);
     }
@@ -4188,15 +4417,15 @@ mod remote_reconnect_tests {
         let (ts, _tx, _teof) = session_with_injected_exit("uid-r", ghost.clone(), false);
         app.workspaces.push(workspace_with(ts));
         // Attached under generation 1...
-        app.attached_tunnel_generation.insert("uid-r".into(), 1);
+        { let key = test_key(&app, "uid-r"); app.attached_tunnel_generation.insert(key, 1) };
         // ...but the host's tunnel has since respawned (generation 2).
         app.host_pool.set_tunnel_generation_for_test(&ghost, 2);
-        assert!(!app.reconnecting_sessions.contains("uid-r"));
+        assert!(!app.reconnecting_sessions.contains(&test_key(&app, "uid-r")));
 
         app.requeue_stale_generation_remote_sessions();
 
         assert!(
-            app.reconnecting_sessions.contains("uid-r"),
+            app.reconnecting_sessions.contains(&test_key(&app, "uid-r")),
             "a stale-generation remote session must be marked reconnecting",
         );
         assert_eq!(
@@ -4206,7 +4435,7 @@ mod remote_reconnect_tests {
         );
         assert_eq!(app.pending_remote_reattach[0].entry.uid, "uid-r");
         assert!(
-            !app.attached_tunnel_generation.contains_key("uid-r"),
+            !app.attached_tunnel_generation.contains_key(&test_key(&app, "uid-r")),
             "the stale record is cleared until the next successful attach \
              (else the watchdog would re-fire every tick)",
         );
@@ -4222,17 +4451,17 @@ mod remote_reconnect_tests {
         let (mut app, ghost) = app_with_ghost_unix_host(&cm_dir);
         let (ts, _tx, _teof) = session_with_injected_exit("uid-r", ghost.clone(), false);
         app.workspaces.push(workspace_with(ts));
-        app.attached_tunnel_generation.insert("uid-r".into(), 3);
+        { let key = test_key(&app, "uid-r"); app.attached_tunnel_generation.insert(key, 3) };
         app.host_pool.set_tunnel_generation_for_test(&ghost, 3);
 
         app.requeue_stale_generation_remote_sessions();
 
         assert!(
-            !app.reconnecting_sessions.contains("uid-r"),
+            !app.reconnecting_sessions.contains(&test_key(&app, "uid-r")),
             "a session on the current generation must NOT be requeued",
         );
         assert!(app.pending_remote_reattach.is_empty());
-        assert_eq!(app.attached_tunnel_generation.get("uid-r"), Some(&3));
+        assert_eq!(app.attached_tunnel_generation.get(&test_key(&app, "uid-r")), Some(&3));
     }
 
     /// An attached remote session with NO recorded generation is baselined at
@@ -4252,10 +4481,10 @@ mod remote_reconnect_tests {
 
         app.requeue_stale_generation_remote_sessions();
 
-        assert!(!app.reconnecting_sessions.contains("uid-r"));
+        assert!(!app.reconnecting_sessions.contains(&test_key(&app, "uid-r")));
         assert!(app.pending_remote_reattach.is_empty());
         assert_eq!(
-            app.attached_tunnel_generation.get("uid-r"),
+            app.attached_tunnel_generation.get(&test_key(&app, "uid-r")),
             Some(&5),
             "an unrecorded live remote session is baselined at the current gen",
         );
@@ -4277,13 +4506,13 @@ mod remote_reconnect_tests {
         let local = cm_daemon::host_id::HostId::local();
         let (ts, _tx, _teof) = session_with_injected_exit("uid-local", local.clone(), false);
         app.workspaces.push(workspace_with(ts));
-        app.attached_tunnel_generation.insert("uid-local".into(), 1);
+        { let key = test_key(&app, "uid-local"); app.attached_tunnel_generation.insert(key, 1) };
         app.host_pool.set_tunnel_generation_for_test(&local, 9);
 
         app.requeue_stale_generation_remote_sessions();
 
         assert!(
-            !app.reconnecting_sessions.contains("uid-local"),
+            !app.reconnecting_sessions.contains(&test_key(&app, "uid-local")),
             "local sessions have no tunnel and must be ignored",
         );
         assert!(app.pending_remote_reattach.is_empty());
@@ -4321,7 +4550,7 @@ mod remote_reconnect_tests {
         let mut ws = workspace_with(ts);
         ws.worktree_path = Some(wt);
         app.workspaces.push(ws);
-        app.reconnecting_sessions.insert("uid-gone".to_string());
+        { let key = test_key(&app, "uid-gone"); app.reconnecting_sessions.insert(key) };
         // One short of the bound, no throttle delay → this drain is the FINAL
         // (cap-hitting) attempt.
         let mut item = PendingRemoteReattach::new(
@@ -4401,7 +4630,7 @@ mod remote_reconnect_tests {
         );
         assert_eq!(app.workspaces[0].sessions.len(), 1, "the worker's row stays");
         assert!(!app.workspaces[0].sessions[0].session.exited);
-        assert!(app.reconnecting_sessions.contains("uid-rot"));
+        assert!(app.reconnecting_sessions.contains(&test_key(&app, "uid-rot")));
         assert!(app.pending_remote_reattach.iter().any(|p| p.entry.uid == "uid-rot"));
         // The daemon has no such session yet (the gap): far past the give-up
         // bound, the slot is still reconnecting, not exited or failed.
@@ -4413,7 +4642,7 @@ mod remote_reconnect_tests {
         }
         assert!(!app.workspaces[0].sessions[0].session.exited, "a respawn gap never settles to exited");
         assert!(app.pending_remote_reattach.iter().any(|p| p.entry.uid == "uid-rot"), "still trying");
-        assert!(!app.revive_failed.contains_key("uid-rot"));
+        assert!(!app.revive_failed.contains_key(&test_key(&app, "uid-rot")));
         // The daemon says the rotation failed and left it down: the gap
         // ends, the row stays (Owner is told to A-R it) and shows exited.
         let exited = |killed_by: &str| cm_daemon::manifest::ManifestDiff::Exited {
@@ -4429,13 +4658,13 @@ mod remote_reconnect_tests {
         app.apply_manifest_diff_from_host(host.clone(), exited("transcript-rotation failed"));
         assert_eq!(app.workspaces[0].sessions.len(), 1, "a failed rotation keeps the worker's row");
         assert!(app.workspaces[0].sessions[0].session.exited);
-        assert!(!app.respawn_pending("uid-rot"));
+        assert!(!app.respawn_pending(&host, "uid-rot"));
         assert!(!app.pending_remote_reattach.iter().any(|p| p.entry.uid == "uid-rot"));
-        assert!(!app.reconnecting_sessions.contains("uid-rot"));
+        assert!(!app.reconnecting_sessions.contains(&test_key(&app, "uid-rot")));
         // Any other exit ends a gap too.
         app.apply_manifest_diff_from_host(host.clone(), exited("transcript-rotation"));
-        assert!(app.respawn_pending("uid-rot"));
-        app.respawning.insert("uid-x".into(), std::time::Instant::now());
+        assert!(app.respawn_pending(&host, "uid-rot"));
+        app.respawning.insert(session_key(&host, "uid-x"), std::time::Instant::now());
         app.apply_manifest_diff_from_host(
             host.clone(),
             cm_daemon::manifest::ManifestDiff::Exited {
@@ -4449,15 +4678,15 @@ mod remote_reconnect_tests {
                 },
             },
         );
-        assert!(!app.respawn_pending("uid-x"));
+        assert!(!app.respawn_pending(&host, "uid-x"));
         // A-R in a gap goes to the daemon as a revive (never a kill: the row
         // only looks live), which decides; the gap record is dropped.
         app.cursor = Cursor::Session(0, 0);
         app.revive_active_session();
-        assert!(!app.revive_failed.contains_key("uid-rot"));
+        assert!(!app.revive_failed.contains_key(&test_key(&app, "uid-rot")));
         assert_eq!(app.restarts.len(), 1, "a revive was started");
         assert!(!app.restarts[0].was_live, "no kill in a respawn gap");
-        assert!(!app.respawn_pending("uid-rot"));
+        assert!(!app.respawn_pending(&host, "uid-rot"));
         use super::super::restart::{classify_revive_refusal, ReviveRefusal};
         let running = "session 'uid-rot' is still running — revive applies only to an exited session";
         assert_eq!(classify_revive_refusal(running, false), ReviveRefusal::Running);
@@ -4541,7 +4770,7 @@ mod remote_reconnect_tests {
         app.pending_remote_reattach
             .push(PendingRemoteReattach::new("ws-remote".into(), entry));
         app.sessions_restored = false;
-        assert!(!app.reconnecting_sessions.contains("uid-gone"));
+        assert!(!app.reconnecting_sessions.contains(&test_key(&app, "uid-gone")));
 
         // First drain: NotFound (session gone) but it's the FIRST failure →
         // re-queued, NOT stranded, attempt counted.
@@ -4788,7 +5017,7 @@ mod remote_reconnect_tests {
         let mut ws = workspace_with(caller);
         ws.sessions.push(target);
         app.workspaces.push(ws);
-        app.reconnecting_sessions.insert("uid-remote".to_string());
+        { let key = test_key(&app, "uid-remote"); app.reconnecting_sessions.insert(key) };
         app.pending_remote_reattach.push(PendingRemoteReattach::new(
             "ws-remote".to_string(),
             app.workspaces[0].sessions[1].to_manifest_entry(),
@@ -5004,7 +5233,7 @@ mod remote_reconnect_tests {
         // caught by the watchdog probe on the dup'd fd. Both route into the
         // same `requeue_remote_reconnect`.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !app.reconnecting_sessions.contains(&uid) {
+        while !app.reconnecting_sessions.contains(&test_key(&app, &uid)) {
             if Instant::now() >= deadline {
                 let s = &app.workspaces[0].sessions[0].session;
                 panic!(
@@ -5064,7 +5293,7 @@ mod remote_reconnect_tests {
 
         // --- rebind in place ---------------------------------------------
         let deadline = Instant::now() + Duration::from_secs(15);
-        while app.reconnecting_sessions.contains(&uid) {
+        while app.reconnecting_sessions.contains(&test_key(&app, &uid)) {
             assert!(
                 Instant::now() < deadline,
                 "the deferred reattach never rebound the local slot",

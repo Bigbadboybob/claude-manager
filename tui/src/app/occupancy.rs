@@ -12,7 +12,7 @@ impl App {
     pub(crate) fn receive_occupancy_launches(&mut self,host:&cm_daemon::host_id::HostId,rows:&[Value]) {
         let focused_ws=self.active_workspace_index().and_then(|wi|self.workspaces.get(wi)).map(|w|w.id.clone());
         let focused_session=match self.cursor {
-            Cursor::Session(wi,si)=>self.workspaces.get(wi).and_then(|w|w.sessions.get(si)).map(|s|s.uid.clone()),
+            Cursor::Session(wi,si)=>self.workspaces.get(wi).and_then(|w|w.sessions.get(si)).map(|s|session_key(&s.host_id,&s.uid)),
             _=>None,
         };
         let ids:HashSet<String>=rows.iter().filter_map(|r|r["uid"].as_str().map(str::to_owned)).collect();
@@ -32,8 +32,8 @@ impl App {
                     sessions:Vec::new(),tombstones:Vec::new()});
             }
         }
-        if let Some(uid)=focused_session {
-            if let Some((wi,si))=self.workspaces.iter().enumerate().find_map(|(wi,w)|w.sessions.iter().position(|s|s.uid==uid).map(|si|(wi,si))) {
+        if let Some(key)=focused_session {
+            if let Some((wi,si))=self.workspaces.iter().enumerate().find_map(|(wi,w)|w.sessions.iter().position(|s|s.host_id==key.0 && s.uid==key.1).map(|si|(wi,si))) {
                 self.cursor=Cursor::Session(wi,si);
             }
         }else if let Some(id)=focused_ws {

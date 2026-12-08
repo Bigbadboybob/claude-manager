@@ -612,8 +612,8 @@ pub(crate) enum LastAgentClose {
 pub(crate) struct LastAgentVerdict {
     pub(crate) ws_id: String,
     pub(crate) trigger: LastAgentClose,
-    pub(crate) checked: Vec<String>,
-    pub(crate) busy: Result<Vec<(String, String)>, String>,
+    pub(crate) checked: Vec<SessionKey>,
+    pub(crate) busy: Result<Vec<(SessionKey, String)>, String>,
 }
 
 impl App {
@@ -1087,6 +1087,11 @@ impl App {
             self.clamp_cursor();
             return;
         }
+        // A local workspace may also contain tombstones originating on other
+        // hosts. Restore those through their own daemon, not the local spawn.
+        let has_remote_tombstones = self.workspaces[wi].tombstones.iter().any(|t|
+            t.entry.as_ref().is_some_and(|e| e.host_id != active_host));
+        if has_remote_tombstones { self.start_remote_restore(wi); }
         // Below this point the spawn sends local-only paths (worktree +
         // per-session MCP config); the guard keeps that invariant explicit.
         if let Err(e) = guard_local_host_only(
@@ -1099,9 +1104,16 @@ impl App {
 
         // Move tombstones out so the spawn loop can call &mut self helpers
         // without aliasing through `self.workspaces[wi]`.
-        let tombstones: Vec<SessionTombstone> =
-            std::mem::take(&mut self.workspaces[wi].tombstones);
+        let all_tombstones = std::mem::take(&mut self.workspaces[wi].tombstones);
+        let (tombstones, remote): (Vec<SessionTombstone>, Vec<SessionTombstone>) = all_tombstones
+            .into_iter().partition(|t| t.entry.as_ref().is_none_or(|e| e.host_id == active_host));
+        self.workspaces[wi].tombstones = remote;
         let total = tombstones.len();
+        if total == 0 && has_remote_tombstones {
+            self.cursor = Cursor::Workspace(wi);
+            self.clamp_cursor();
+            return;
+        }
         let mut restored = 0;
         let mut failed: Vec<SessionTombstone> = Vec::new();
 
@@ -1297,13 +1309,13 @@ impl App {
     }
 
     /// Cleanup may close only non-shell sessions confirmed in its preview.
-    pub(super) fn close_cleanup_workspace(&mut self, approved: &std::collections::HashSet<String>) {
+    pub(super) fn close_cleanup_workspace(&mut self, approved: &std::collections::HashSet<SessionKey>) {
         let Some(wi) = self.active_workspace_index() else { return; };
         self.tombstone_and_remove(wi, |ts| {
             ts.continuous_task_id.is_none() && ts.workflow_run_id.is_none()
                 && ts.session_type != "bash" && ts.session_type != "shell"
                 && !is_open_assistant_row(ts)
-                && approved.contains(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
+                && approved.contains(&session_key(&ts.host_id, ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid)))
         });
         if self.workspaces[wi].sessions.is_empty() {
             self.workspaces[wi].is_closed = true;
@@ -1377,14 +1389,14 @@ impl App {
             if self.workspaces[wi]
                 .sessions
                 .iter()
-                .any(|s| s.uid == uid)
+                .any(|s| s.uid == uid && s.host_id == active_host)
             {
                 continue;
             }
             let Some(ti) = self.workspaces[wi]
                 .tombstones
                 .iter()
-                .position(|t| t.uid == uid)
+                .position(|t| t.uid == uid && t.entry.as_ref().is_none_or(|e| e.host_id == active_host))
             else {
                 continue;
             };
@@ -2143,6 +2155,7 @@ impl App {
                         Self::kill_daemon_session_for_close(&pool, &ws.sessions[si]);
                         Self::tombstone_session(ws, si);
                         let closed_uid = ws.sessions[si].uid.clone();
+                        let closed_host = ws.sessions[si].host_id.clone();
                         let was_agent = ws.sessions[si].session_type != "bash";
                         ws.sessions.remove(si);
                         if ws.sessions.is_empty() {
@@ -2153,7 +2166,7 @@ impl App {
                         }
                         // Cancel any reconnect/reattach for the closed session
                         // so it isn't resurrected once the tunnel returns.
-                        self.forget_reconnect_state(&closed_uid);
+                        self.forget_reconnect_state_for_host(&closed_host, &closed_uid);
                         self.save_session_manifest();
                         self.set_status_msg("Session closed");
                         if was_agent {
@@ -2171,11 +2184,12 @@ impl App {
                     Self::kill_daemon_session_for_close(&pool, &ws.sessions[0]);
                     Self::tombstone_session(ws, 0);
                     let closed_uid = ws.sessions[0].uid.clone();
+                    let closed_host = ws.sessions[0].host_id.clone();
                     let was_agent = ws.sessions[0].session_type != "bash";
                     ws.sessions.remove(0);
                     self.cursor = Cursor::Workspace(wi);
                     // Cancel any reconnect/reattach for the closed session.
-                    self.forget_reconnect_state(&closed_uid);
+                    self.forget_reconnect_state_for_host(&closed_host, &closed_uid);
                     self.save_session_manifest();
                     self.set_status_msg("Session closed");
                     if was_agent {
@@ -2674,13 +2688,13 @@ impl App {
              compaction in a fresh transcript. [y/N]",
             sanitize_for_display(&ts.label)
         );
-        self.input_mode = InputMode::Confirm { prompt, action: ConfirmAction::RotateTranscript { uid: ts.uid.clone() } };
+        self.input_mode = InputMode::Confirm { prompt, action: ConfirmAction::RotateTranscript { uid: ts.uid.clone(), host: ts.host_id.clone() } };
     }
 
     /// The confirmed Alt+T: a forced rotation (the idle and Owner-quiet waits
     /// are skipped; anything in flight still refuses).
-    pub(super) fn rotate_session(&mut self, uid: &str) {
-        let Some(ts) = self.workspaces.iter().flat_map(|w| w.sessions.iter()).find(|s| s.uid == uid) else {
+    pub(super) fn rotate_session(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+        let Some(ts) = self.workspaces.iter().flat_map(|w| w.sessions.iter()).find(|s| s.uid == uid && &s.host_id == host) else {
             self.set_status_msg("Session no longer in the sidebar");
             return;
         };
@@ -2753,7 +2767,7 @@ impl App {
         // daemon decide. It refuses while CM is still bringing the session
         // back (the row then keeps waiting) and revives one the rotation or
         // handoff left down.
-        let in_respawn_gap = self.respawning.remove(&ts.uid).is_some();
+        let in_respawn_gap = self.respawning.remove(&session_key(&ts.host_id, &ts.uid)).is_some();
         if ws.worktree_path.is_none() {
             self.set_status_msg("Workspace has no worktree path — can't revive");
             return;
@@ -2765,7 +2779,9 @@ impl App {
         let was_live = !ts.session.exited && !in_respawn_gap;
         if in_respawn_gap {
             let uid = ts.uid.clone();
-            self.pending_remote_reattach.retain(|p| p.entry.uid != uid);
+            let host = ts.host_id.clone();
+            self.pending_remote_reattach.retain(|p| p.entry.uid != uid || p.entry.host_id != host);
+            self.attaching.remove(&session_key(&host, &uid));
         }
         if was_live || ts.host_id != cm_daemon::host_id::HostId::local()
             || matches!(ts.session_type.as_str(), "claude" | "claude-code" | "antigravity") {
@@ -2805,7 +2821,7 @@ impl App {
         };
         match spawned {
             Some((mut fresh, outcome)) => {
-                self.revive_failed.remove(&fresh.uid);
+                self.revive_failed.remove(&session_key(&fresh.host_id, &fresh.uid));
                 // Same post-swap kick as the workflow respawn path: force
                 // the daemon PTY to the pane size so the pane repaints.
                 fresh.session.resize(cols, rows);
@@ -2824,8 +2840,9 @@ impl App {
                 });
             }
             None => {
-                let uid = self.workspaces[wi].sessions[si].uid.clone();
-                self.note_revive_failure(&uid, "could not respawn the session (details in the TUI log)");
+                let ts = &self.workspaces[wi].sessions[si];
+                let (host, uid) = (ts.host_id.clone(), ts.uid.clone());
+                self.note_revive_failure(&host, &uid, "could not respawn the session (details in the TUI log)");
             }
         }
     }
@@ -2835,9 +2852,9 @@ impl App {
     /// forced restart whose revive failed (its worktree had been deleted)
     /// lost the row to the next exit prune and the error to a transient
     /// status line Owner never saw (2026-10-08).
-    pub(super) fn note_revive_failure(&mut self, uid: &str, error: &str) {
+    pub(super) fn note_revive_failure(&mut self, host: &cm_daemon::host_id::HostId, uid: &str, error: &str) {
         eprintln!("cm-tui: revive of {uid} failed: {error}");
-        self.revive_failed.insert(uid.to_owned(), error.to_owned());
+        self.revive_failed.insert(session_key(host, uid), error.to_owned());
         self.set_status_msg(&format!("Revive failed: {error} — the row is kept; fix and press A-R again"));
         self.needs_redraw = true;
     }
@@ -3496,7 +3513,7 @@ impl App {
                 // session whose attach failed.
                 self.set_status_msg(&format!("Session resumed; attach will retry: {}", e));
                 if let Some(entry) = restored_entry {
-                    self.forget_reconnect_state(&entry.uid);
+                    self.forget_reconnect_state_for_host(&entry.host_id, &entry.uid);
                     self.pending_remote_reattach.push(super::remote::PendingRemoteReattach::new(workspace_id.clone(), entry.clone()));
                     self.skipped_manifest_entries.entry(workspace_id.clone()).or_default().push(entry);
                     self.workspaces[ws_index].is_closed = false;
@@ -3522,10 +3539,14 @@ impl App {
         };
         self.workspaces[ws_index].is_closed = false;
         // Replace any exited row for this UID, including a still-queued attach.
-        self.forget_reconnect_state(&ts.uid);
+        self.forget_reconnect_state_for_host(&ts.host_id, &ts.uid);
         for ws in &mut self.workspaces {
             ws.sessions.retain(|s| s.uid != ts.uid || s.host_id != *host);
-            if ws.host_id == *host { ws.tombstones.retain(|t| t.uid != ts.uid); }
+            let workspace_host = ws.host_id.clone();
+            ws.tombstones.retain(|t| {
+                let tomb_host = t.entry.as_ref().map(|e| &e.host_id).unwrap_or(&workspace_host);
+                t.uid != ts.uid || tomb_host != host
+            });
         }
         for entries in self.skipped_manifest_entries.values_mut() {
             entries.retain(|e| e.uid != ts.uid || e.host_id != *host);
@@ -3554,11 +3575,11 @@ impl App {
         self.mark_done_in_workspace_inner(scoped_tid, None);
     }
 
-    pub(super) fn mark_done_in_workspace_confirmed(&mut self, scoped_tid: Option<String>, confirmed: &std::collections::HashSet<String>) {
+    pub(super) fn mark_done_in_workspace_confirmed(&mut self, scoped_tid: Option<String>, confirmed: &std::collections::HashSet<SessionKey>) {
         self.mark_done_in_workspace_inner(scoped_tid, Some(confirmed));
     }
 
-    fn mark_done_in_workspace_inner(&mut self, scoped_tid: Option<String>, confirmed: Option<&std::collections::HashSet<String>>) {
+    fn mark_done_in_workspace_inner(&mut self, scoped_tid: Option<String>, confirmed: Option<&std::collections::HashSet<SessionKey>>) {
         let Some(wi) = self.active_workspace_index() else {
             return;
         };
@@ -3592,7 +3613,7 @@ impl App {
                             ts.session_type != "bash" && ts.session_type != "shell"
                                 && ts.continuous_task_id.is_none() && ts.workflow_run_id.is_none()
                                 && !is_open_assistant_row(ts)
-                                && ids.contains(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
+                                && ids.contains(&session_key(&ts.host_id, ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid)))
                         }));
                         self.cursor = Cursor::Workspace(wi);
                         self.clamp_cursor();
@@ -3630,7 +3651,7 @@ impl App {
                 && confirmed.is_none_or(|ids| {
                     ts.session_type != "bash" && ts.session_type != "shell"
                         && ts.continuous_task_id.is_none() && ts.workflow_run_id.is_none()
-                        && ids.contains(ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid))
+                        && ids.contains(&session_key(&ts.host_id, ts.session.daemon_session_uid.as_deref().unwrap_or(&ts.uid)))
                 })
         });
         // Spent-workspace cleanup is no longer a per-site call here: the
@@ -3806,7 +3827,7 @@ impl App {
         let tx = self.last_agent_close_tx.clone();
         let pool = std::sync::Arc::clone(&self.host_pool);
         let ws_id = ws_id.to_string();
-        let ask = move || -> Result<(Vec<String>, Vec<(String, String)>), String> {
+        let ask = move || -> Result<(Vec<SessionKey>, Vec<(SessionKey, String)>), String> {
             let mut checked = Vec::new();
             let mut busy = Vec::new();
             for (host, uids) in by_host {
@@ -3819,9 +3840,9 @@ impl App {
                     // A uid missing from the answer is not known to be idle.
                     if row.and_then(|r| r["busy"].as_bool()).unwrap_or(true) {
                         let command = row.and_then(|r| r["command"].as_str()).unwrap_or("unknown");
-                        busy.push((uid.clone(), command.to_string()));
+                        busy.push((session_key(&host, &uid), command.to_string()));
                     }
-                    checked.push(uid);
+                    checked.push(session_key(&host, &uid));
                 }
             }
             Ok((checked, busy))
@@ -3852,13 +3873,13 @@ impl App {
             let name = ws.name.clone();
             let unasked = ws.sessions.iter().any(|ts| {
                 !ts.session.exited
-                    && ts.session.daemon_session_uid.as_ref().is_some_and(|u| !v.checked.contains(u))
+                    && ts.session.daemon_session_uid.as_ref().is_some_and(|u| !v.checked.contains(&session_key(&ts.host_id, u)))
             });
             let kept = match (&v.busy, self.last_agent_gone(ws), unasked) {
                 (Err(e), ..) => Some(format!("couldn't check its bash panes ({e})")),
                 (_, false, _) | (_, _, true) => Some("it has a new session".to_string()),
-                (Ok(busy), ..) => busy.first().map(|(uid, command)| {
-                    let label = ws.sessions.iter().find(|ts| ts.session.daemon_session_uid.as_deref() == Some(uid.as_str()))
+                (Ok(busy), ..) => busy.first().map(|((host, uid), command)| {
+                    let label = ws.sessions.iter().find(|ts| &ts.host_id == host && ts.session.daemon_session_uid.as_deref() == Some(uid.as_str()))
                         .map_or(uid.as_str(), |ts| ts.label.as_str());
                     format!("{label} is running {command}")
                 }),
@@ -4140,10 +4161,10 @@ impl App {
         // BEFORE the Workspace (and its Sessions) drop — Drop is
         // detach-only by design.
         let pool = std::sync::Arc::clone(&self.host_pool);
-        let removed_uids: Vec<String> = self.workspaces[wi]
+        let removed_sessions: Vec<_> = self.workspaces[wi]
             .sessions
             .iter()
-            .map(|ts| ts.uid.clone())
+            .map(|ts| (ts.host_id.clone(), ts.uid.clone()))
             .collect();
         for ts in &self.workspaces[wi].sessions {
             Self::kill_daemon_session_for_close(&pool, ts);
@@ -4152,8 +4173,8 @@ impl App {
         // Cancel reconnect/reattach for every session in the deleted
         // workspace — otherwise a reconnecting entry would stay queued in
         // `pending_remote_reattach` forever (its workspace is gone).
-        for uid in &removed_uids {
-            self.forget_reconnect_state(uid);
+        for (host, uid) in &removed_sessions {
+            self.forget_reconnect_state_for_host(host, uid);
         }
         self.cursor = Cursor::Workspace(wi.min(self.workspaces.len().saturating_sub(1)));
         // Sub-2a Finding #1: workspace delete removed all bound
@@ -6767,6 +6788,10 @@ remote_socket = "/remote/manager.sock"
             .unwrap_or(rest.len());
         let body = &rest[..end];
         assert!(
+            body.contains("for host in &self.hosts.hosts"),
+            "the session snapshot must include every configured host, including empty buckets",
+        );
+        assert!(
             body.contains("per_host.get_mut(&ts.host_id)"),
             "push_tui_sessions_to_daemon MUST route each session \
              into its pinned host's bucket (12e-r8 F2 — preserved \
@@ -6806,7 +6831,7 @@ remote_socket = "/remote/manager.sock"
     /// 12e-r3 F2 preserved post-async: each `_to_daemon` method
     /// MUST enumerate every host in `hosts.toml` when building
     /// its payload (task tree / workflow defs collect a
-    /// `Vec<HostId>`; tui sessions seeds a per-host bucket map),
+    /// `Vec<HostId>`; tui sessions calls the separately checked bucket helper),
     /// and MUST hand off to `self.push_worker`. The per-host
     /// fanout itself lives in `push_worker.rs`; this test pins
     /// the main-thread half (everyone-enumerated + worker-routed).
@@ -6817,7 +6842,7 @@ remote_socket = "/remote/manager.sock"
         for (sig, host_iter_marker, worker_marker) in &[
             (
                 "pub(crate) fn push_tui_sessions_to_daemon(",
-                "for host in &self.hosts.hosts",
+                "self.tui_sessions_to_push()",
                 "self.push_worker.push_tui_sessions",
             ),
             (
@@ -7719,7 +7744,7 @@ mod migrate_tui_local_tests {
             .expect("SaveWorkspaceSettings arm follows");
         let arm = &src[arm_start..arm_end];
         assert!(
-            arm.contains("perms_push = Some((ts.uid.clone(), global_perms, local_changed))"),
+            arm.contains("perms_push = Some((ts.host_id.clone(), ts.uid.clone(), global_perms, local_changed))"),
             "the settings save must ALWAYS queue the daemon push (perms_push), \
              not only when ts.global_perms differs; arm:\n{arm}",
         );
@@ -7728,7 +7753,7 @@ mod migrate_tui_local_tests {
             "the pre-fix diff-gated `perms_change` path must be gone; arm:\n{arm}",
         );
         assert!(
-            arm.contains("self.set_session_global_perms(&uid, value, local_changed)"),
+            arm.contains("self.set_session_global_perms(&host, &uid, value, local_changed)"),
             "the settings save must call set_session_global_perms; arm:\n{arm}",
         );
 
@@ -8433,6 +8458,34 @@ pub(crate) mod revive_session_tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[test]
+    fn review_rotation_confirmation_preserves_focused_host() {
+        use crate::app::sections::layout_tests::{bare_ws, test_app};
+        let mut app = test_app();
+        let a = cm_daemon::host_id::HostId::new("missing-a");
+        let b = cm_daemon::host_id::HostId::new("missing-b");
+        let make = |host| {
+            let session = crate::session::Session::new("/bin/true", &[], 80, 24, None, HashMap::new(), None).unwrap();
+            let mut ts = make_simple_session_with_uid("same".into(), "test", "claude", session, None);
+            ts.host_id = host;
+            ts
+        };
+        let mut ws = bare_ws("ws");
+        ws.sessions.push(make(a));
+        ws.sessions.push(make(b.clone()));
+        app.workspaces = vec![ws];
+        app.cursor = Cursor::Session(0, 1);
+        app.rotate_active_session();
+        let (uid, host) = match &app.input_mode {
+            InputMode::Confirm { action: ConfirmAction::RotateTranscript { uid, host }, .. } => (uid.clone(), host.clone()),
+            _ => panic!("rotation confirmation was not shown"),
+        };
+        app.rotate_session(&host, &uid);
+        let status = status_text(&app);
+        println!("focused host={b}; status={status}");
+        assert!(status.contains("missing-b"), "rotation must address the host that was confirmed");
+    }
+
     pub(crate) fn dummy_ts(uid: &str, exited: bool, host: cm_daemon::host_id::HostId) -> TerminalSession {
         let mut session = crate::session::Session::new(
             "/bin/true",
@@ -8670,8 +8723,8 @@ pub(crate) mod revive_session_tests {
         let mut app = app_with_session(ts);
         app.revive_active_session();
         assert!(!app.workspaces[0].sessions[0].session.exited);
-        assert!(app.restart_in_flight(uid));
-        assert!(app.restart_suppressed_exit_uids.contains(uid));
+        assert!(app.restart_in_flight(&cm_daemon::host_id::HostId::local(), uid));
+        assert!(app.restart_suppressed_exit_uids.contains(&session_key(&cm_daemon::host_id::HostId::local(), uid)));
     }
 
     #[test]
@@ -8761,7 +8814,7 @@ pub(crate) mod revive_session_tests {
         let mut app = live_app_on(socket, uid);
         app.revive_active_session();
         // The Exited diff consumed the marker while the worker ran.
-        assert!(app.restart_suppressed_exit_uids.remove(uid));
+        assert!(app.restart_suppressed_exit_uids.remove(&session_key(&cm_daemon::host_id::HostId::new("scripted"), uid)));
         settle_restarts(&mut app);
         assert!(status_text(&app).starts_with("Revive failed"), "{}", status_text(&app));
         assert_eq!(revives.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -8828,7 +8881,8 @@ pub(crate) mod revive_session_tests {
         let (mut app, _dir) = app_on_silent_host("ts-aaaaaaaaaaaaaa10-0");
         app.workspaces[0].sessions[0].session.exited = false;
         let started = Instant::now();
-        app.set_session_global_perms("ts-aaaaaaaaaaaaaa10-0", true, true);
+        let host = app.workspaces[0].sessions[0].host_id.clone();
+        app.set_session_global_perms(&host, "ts-aaaaaaaaaaaaaa10-0", true, true);
         assert_prompt(started, "global-perms save");
         assert!(status_text(&app).contains("applying global permissions"), "{}", status_text(&app));
         assert!(!app.workspaces[0].sessions[0].global_perms, "not granted before the daemon answers");
@@ -9145,7 +9199,7 @@ pub(crate) mod revive_session_tests {
             "nothing queued for reattach on RPC failure",
         );
         assert!(
-            !app.reconnecting_sessions.contains(&ts.uid),
+            !app.reconnecting_sessions.contains(&session_key(&ts.host_id, &ts.uid)),
             "not marked reconnecting on RPC failure",
         );
     }

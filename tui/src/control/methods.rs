@@ -31,14 +31,31 @@ fn public_session_type(internal: &str) -> &str {
 
 /// Locate a live session by uid. Returns (workspace_index, session_index).
 pub fn find_live_session(workspaces: &[Workspace], uid: &str) -> Option<(usize, usize)> {
+    let mut found = None;
+    let mut host = None;
     for (wi, ws) in workspaces.iter().enumerate() {
-        for (si, ts) in ws.sessions.iter().enumerate() {
-            if ts.uid == uid {
-                return Some((wi, si));
-            }
+        for (si, ts) in ws.sessions.iter().enumerate().filter(|(_, ts)| ts.uid == uid) {
+            if host.is_some_and(|h| h != &ts.host_id) { return None; }
+            host = Some(&ts.host_id);
+            if found.is_none() { found = Some((wi, si)); }
         }
     }
-    None
+    found
+}
+
+/// Legacy TUI RPCs carry only a UID. Refuse to infer a host when the
+/// same UID names rows or tombstones on different daemons.
+fn uid_cross_host_ambiguous(workspaces: &[Workspace], uid: &str) -> bool {
+    let mut host: Option<&crate::hosts::HostId> = None;
+    for ws in workspaces {
+        for candidate in ws.sessions.iter().filter(|s| s.uid == uid).map(|s| &s.host_id)
+            .chain(ws.tombstones.iter().filter(|t| t.uid == uid).map(|t| t.entry.as_ref().map(|e| &e.host_id).unwrap_or(&ws.host_id)))
+        {
+            if host.is_some_and(|h| h != candidate) { return true; }
+            host = Some(candidate);
+        }
+    }
+    false
 }
 
 fn normalize_filer_agent(session_type: &str) -> &'static str {
@@ -105,14 +122,9 @@ fn filer_metadata_for_caller(
 
 /// Locate a tombstone by uid. Returns (workspace_index, tombstone_index).
 pub fn find_tombstone(workspaces: &[Workspace], uid: &str) -> Option<(usize, usize)> {
-    for (wi, ws) in workspaces.iter().enumerate() {
-        for (ti, t) in ws.tombstones.iter().enumerate() {
-            if t.uid == uid {
-                return Some((wi, ti));
-            }
-        }
-    }
-    None
+    if uid_cross_host_ambiguous(workspaces, uid) { return None; }
+    workspaces.iter().enumerate().find_map(|(wi, ws)|
+        ws.tombstones.iter().position(|t| t.uid == uid).map(|ti| (wi, ti)))
 }
 
 /// Where the target session lives — used for both auth checks and the
@@ -124,6 +136,7 @@ pub enum TargetLocation {
 
 /// Locate either a live session or a tombstone for `uid`.
 pub fn locate_target(workspaces: &[Workspace], uid: &str) -> Option<TargetLocation> {
+    if uid_cross_host_ambiguous(workspaces, uid) { return None; }
     if let Some((wi, si)) = find_live_session(workspaces, uid) {
         return Some(TargetLocation::Live { wi, si });
     }
@@ -160,6 +173,7 @@ pub struct CallerCtx {
 /// Look up the caller, allowing tombstoned identities. Used by read
 /// methods (`resolve_authorized_session`, `list_sessions`).
 pub fn caller_ctx_or_tombstone(workspaces: &[Workspace], caller_uid: &str) -> Option<CallerCtx> {
+    if uid_cross_host_ambiguous(workspaces, caller_uid) { return None; }
     if let Some((wi, si)) = find_live_session(workspaces, caller_uid) {
         return Some(CallerCtx {
             uid: caller_uid.to_string(),
@@ -189,6 +203,9 @@ pub fn live_caller_ctx(
     workspaces: &[Workspace],
     caller_uid: &str,
 ) -> Result<CallerCtx, (ErrorCode, String)> {
+    if uid_cross_host_ambiguous(workspaces, caller_uid) {
+        return Err((ErrorCode::NotFound, "ambiguous caller session host".into()));
+    }
     if let Some((wi, si)) = find_live_session(workspaces, caller_uid) {
         return Ok(CallerCtx {
             uid: caller_uid.to_string(),
@@ -1052,6 +1069,9 @@ pub fn kill_session(app: &mut App, caller_uid: &str, params: &Value) -> MethodRe
         .map_err(|e| (ErrorCode::InvalidParams, format!("params: {}", e)))?;
     // Mutation — caller must be live, not tombstoned.
     let caller = live_caller_ctx(&app.workspaces, caller_uid)?;
+    if uid_cross_host_ambiguous(&app.workspaces, &p.session_uid) {
+        return Err((ErrorCode::Conflict, format!("session '{}' exists on multiple hosts; a host-specific target is required", p.session_uid)));
+    }
     // UX item 5b (TUI twin of the daemon's kill path): a bare
     // "session_uid not found" reads as "bad uid" and sends the caller
     // hunting for a typo, when the far likelier truth — one the TUI can
@@ -1083,6 +1103,7 @@ pub fn kill_session(app: &mut App, caller_uid: &str, params: &Value) -> MethodRe
     // so without this MCP `kill_session` succeeds locally but
     // leaves the daemon's PTY child running. The same helper
     // the operator-driven `A-w` path uses.
+    let removed_host = app.workspaces[wi].sessions[si].host_id.clone();
     {
         let pool = std::sync::Arc::clone(&app.host_pool);
         let ws = &mut app.workspaces[wi];
@@ -1097,7 +1118,7 @@ pub fn kill_session(app: &mut App, caller_uid: &str, params: &Value) -> MethodRe
     // session killed mid-reconnect (via this MCP/control path) isn't
     // resurrected by `drain_deferred_remote_reattach` when the tunnel
     // returns — the same resurrection guard the operator close paths use.
-    app.forget_reconnect_state(&p.session_uid);
+    app.forget_reconnect_state_for_host(&removed_host, &p.session_uid);
     // Persist immediately so a TUI crash between this kill and the next
     // unrelated save can't lose the tombstone (which would let the
     // killed session restore as live on next boot, breaking Phase 2b).
@@ -3592,6 +3613,21 @@ mod tests {
             unknown.contains("not found") && !unknown.contains("already exited"),
             "no tombstone → generic message: {unknown}",
         );
+    }
+
+    #[test]
+    fn kill_session_refuses_a_uid_shared_by_hosts() {
+        let mut app = App::new(crate::config::Config {
+            api_url: String::new(), api_token: String::new(), gcp_project: String::new(),
+            gcp_zone: String::new(), repos: HashMap::new(),
+        });
+        let mut remote = live_ts("target", None);
+        remote.host_id = crate::hosts::HostId::new("remote");
+        app.workspaces = vec![workspace_with(vec![live_ts("caller", None), live_ts("target", None), remote], vec![])];
+        let err = kill_session(&mut app, "caller", &json!({"session_uid":"target"})).unwrap_err();
+        assert_eq!(err.0, ErrorCode::Conflict);
+        assert!(err.1.contains("multiple hosts"));
+        assert_eq!(app.workspaces[0].sessions.len(), 3);
     }
 
     #[test]

@@ -65,22 +65,22 @@ impl App {
     /// first, each tagged with the sidebar row that already holds it
     /// (`bound_to = Some("")` for the row being rebound itself).
     pub(super) fn open_transcript_picker(&mut self, target: TranscriptPickTarget) {
-        let (workspace_id, engine): (&str, String) = match &target {
-            TranscriptPickTarget::BindSession { workspace_id, session_uid } => {
+        let (workspace_id, engine, target_host): (&str, String, Option<cm_daemon::host_id::HostId>) = match &target {
+            TranscriptPickTarget::BindSession { workspace_id, session_uid, host } => {
                 let engine = self
                     .workspaces
                     .iter()
                     .find(|w| w.id == *workspace_id)
-                    .and_then(|w| w.sessions.iter().find(|s| s.uid == *session_uid))
+                    .and_then(|w| w.sessions.iter().find(|s| s.uid == *session_uid && s.host_id == *host))
                     .map(|s| s.session_type.clone());
                 let Some(engine) = engine else {
                     self.set_status_msg("Session no longer in the sidebar");
                     return;
                 };
-                (workspace_id.as_str(), engine)
+                (workspace_id.as_str(), engine, Some(host.clone()))
             }
             TranscriptPickTarget::NewTerminalSession { workspace_id, session_type, .. } => {
-                (workspace_id.as_str(), session_type.clone())
+                (workspace_id.as_str(), session_type.clone(), None)
             }
         };
         if matches!(target, TranscriptPickTarget::NewTerminalSession { .. }) && self.alternate_form_host(workspace_id).is_some() {
@@ -95,14 +95,15 @@ impl App {
             self.set_status_msg("Workspace has no worktree — nothing to resume");
             return;
         };
-        if ws.host_id == cm_daemon::host_id::HostId::local() {
+        let target_host = target_host.unwrap_or_else(|| ws.host_id.clone());
+        if target_host == cm_daemon::host_id::HostId::local() {
             let candidates = list_transcript_candidates(&wt, &engine);
             self.show_transcript_picker(target, candidates);
             return;
         }
         // Remote: the catalog is an RPC over the host's link, so it runs on
         // a worker (`background.rs`) and the picker opens when it answers.
-        let host = ws.host_id.clone();
+        let host = target_host;
         let pool = std::sync::Arc::clone(&self.host_pool);
         let workspace_id = workspace_id.to_owned();
         let started = self.run_in_background(Some(format!("transcripts:{workspace_id}")), move || {
@@ -139,9 +140,9 @@ impl App {
     /// Tag each candidate with the sidebar row already holding it and open
     /// the picker, starting on the row's current binding when rebinding.
     fn show_transcript_picker(&mut self, target: TranscriptPickTarget, mut candidates: Vec<TranscriptCandidate>) {
-        let (workspace_id, self_uid) = match &target {
-            TranscriptPickTarget::BindSession { workspace_id, session_uid } => {
-                (workspace_id.clone(), Some(session_uid.clone()))
+        let (workspace_id, self_key) = match &target {
+            TranscriptPickTarget::BindSession { workspace_id, session_uid, host } => {
+                (workspace_id.clone(), Some(session_key(host, session_uid)))
             }
             TranscriptPickTarget::NewTerminalSession { workspace_id, .. } => (workspace_id.clone(), None),
         };
@@ -150,13 +151,14 @@ impl App {
                 cand.bound_to = ws
                     .sessions
                     .iter()
-                    .find(|s| s.transcript_id.as_deref() == Some(cand.id.as_str()))
-                    .map(|s| if Some(&s.uid) == self_uid.as_ref() { String::new() } else { s.label.clone() });
+                    .find(|s| self_key.as_ref().is_none_or(|key| s.host_id == key.0)
+                        && s.transcript_id.as_deref() == Some(cand.id.as_str()))
+                    .map(|s| if self_key.as_ref().is_some_and(|key| key.0 == s.host_id && key.1 == s.uid) { String::new() } else { s.label.clone() });
             }
         }
         // Start on the row's current binding when rebinding, so Enter
         // without moving is a no-op rather than a surprise.
-        let selected = self_uid
+        let selected = self_key
             .and_then(|_| candidates.iter().position(|c| c.bound_to.as_deref() == Some("")))
             .unwrap_or(0);
         self.input_mode = InputMode::TranscriptPicker { candidates, selected, target };
@@ -169,13 +171,13 @@ impl App {
         ws_index: usize,
         session_index: usize,
     ) {
-        let Some((workspace_id, session_uid, session_type)) = self
+        let Some((workspace_id, session_uid, session_type, host)) = self
             .workspaces
             .get(ws_index)
             .and_then(|ws| {
                 ws.sessions
                     .get(session_index)
-                    .map(|ts| (ws.id.clone(), ts.uid.clone(), ts.session_type.clone()))
+                    .map(|ts| (ws.id.clone(), ts.uid.clone(), ts.session_type.clone(), ts.host_id.clone()))
             })
         else {
             self.set_status_msg("Session no longer in the sidebar");
@@ -188,6 +190,7 @@ impl App {
         self.open_transcript_picker(TranscriptPickTarget::BindSession {
             workspace_id,
             session_uid,
+            host,
         });
     }
 
@@ -207,6 +210,7 @@ impl App {
     pub(super) fn bind_session_transcript(
         &mut self,
         workspace_id: &str,
+        host: &cm_daemon::host_id::HostId,
         session_uid: &str,
         id: &str,
     ) {
@@ -217,7 +221,7 @@ impl App {
         let Some(si) = self.workspaces[wi]
             .sessions
             .iter()
-            .position(|s| s.uid == session_uid)
+            .position(|s| s.uid == session_uid && &s.host_id == host)
         else {
             self.set_status_msg("Session no longer in the sidebar — not bound");
             return;

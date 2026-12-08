@@ -74,6 +74,7 @@ pub(super) enum InputMode {
         ws_index: usize,
         session_index: usize,
         session_uid: String,
+        session_host: cm_daemon::host_id::HostId,
         name: String,
         idle_timeout: String,
         burst_threshold: String,
@@ -353,7 +354,7 @@ pub enum ConfirmAction {
     /// The one-time startup offer (`maybe_offer_bash_only_sweep`).
     CloseBashOnlyWorkspaces { ws_ids: Vec<String> },
     /// Alt+T (#24): move this session's conversation to a fresh transcript.
-    RotateTranscript { uid: String },
+    RotateTranscript { uid: String, host: cm_daemon::host_id::HostId },
     /// Explicit operator authorization for this exact background identity.
     BackgroundRecovery { uid: String, host: crate::hosts::HostId, identity: serde_json::Value, prompt: String },
     ReconcileBackground { uid: String, host: crate::hosts::HostId, identity: serde_json::Value, prompt: String },
@@ -490,7 +491,7 @@ pub(crate) enum SubmitAction {
     /// A-F form submitted; the form itself rides in the replaced input mode.
     ForkSession,
     /// Alt+T confirmed: rotate `uid`'s transcript now.
-    RotateTranscript { uid: String },
+    RotateTranscript { uid: String, host: cm_daemon::host_id::HostId },
     BackgroundRecovery { uid: String, host: crate::hosts::HostId, identity: serde_json::Value, prompt: String },
     ReconcileBackground { uid: String, host: crate::hosts::HostId, identity: serde_json::Value, prompt: String },
     /// Alt+Shift+E form submitted (the form rides in the replaced mode).
@@ -841,6 +842,7 @@ pub(crate) enum TranscriptPickTarget {
     BindSession {
         workspace_id: String,
         session_uid: String,
+        host: cm_daemon::host_id::HostId,
     },
     /// A-s → Resume: return to the Add Session form with `resume_from`
     /// set. Carries the form's other state so a pick/cancel round-trip
@@ -2540,7 +2542,7 @@ pub(crate) fn handle_confirm(
                 }
                 ConfirmAction::CloseAfterLastAgent { ws_id } => SubmitAction::CloseAfterLastAgent { ws_id },
                 ConfirmAction::CloseBashOnlyWorkspaces { ws_ids } => SubmitAction::CloseBashOnlyWorkspaces { ws_ids },
-                ConfirmAction::RotateTranscript { uid } => SubmitAction::RotateTranscript { uid },
+                ConfirmAction::RotateTranscript { uid, host } => SubmitAction::RotateTranscript { uid, host },
                 ConfirmAction::BackgroundRecovery { uid, host, identity, prompt } => SubmitAction::BackgroundRecovery { uid, host, identity, prompt },
                 ConfirmAction::ReconcileBackground { uid, host, identity, prompt } => SubmitAction::ReconcileBackground { uid, host, identity, prompt },
             };
@@ -2877,11 +2879,11 @@ impl App {
     /// recoloring RM-ES2 recolored RM-ES2-473). Returns false, closing
     /// the form, when the session is gone.
     pub(super) fn refresh_session_settings_indices(&mut self) -> bool {
-        let InputMode::SessionSettings { ws_index, session_index, session_uid, .. } = &mut self.input_mode else {
+        let InputMode::SessionSettings { ws_index, session_index, session_uid, session_host, .. } = &mut self.input_mode else {
             return true;
         };
         let found = self.workspaces.iter().enumerate().find_map(|(wi, w)| {
-            w.sessions.iter().position(|s| &s.uid == session_uid).map(|si| (wi, si))
+            w.sessions.iter().position(|s| &s.uid == session_uid && &s.host_id == session_host).map(|si| (wi, si))
         });
         match found {
             Some((wi, si)) => {
@@ -2911,6 +2913,7 @@ impl App {
                             ws_index: wi,
                             session_index: si,
                             session_uid: ts.uid.clone(),
+                            session_host: ts.host_id.clone(),
                             name: ts.label.clone(),
                             idle_timeout: if timeout == 0 {
                                 DEFAULT_IDLE_TIMEOUT_SECS.to_string()
@@ -3811,7 +3814,7 @@ impl App {
         // keystroke. The session rebinds on its own; queued workflow prompts
         // are preserved by the pending-write gate in `drain_terminal_events`.
         let active_reconnecting = match self.active_session() {
-            Some((_, ts)) => self.reconnecting_sessions.contains(&ts.uid),
+            Some((_, ts)) => self.reconnecting_sessions.contains(&session_key(&ts.host_id, &ts.uid)),
             None => false,
         };
 
@@ -4194,6 +4197,7 @@ impl App {
                 ws_index,
                 session_index,
                 session_uid: _,
+                session_host: _,
                 name,
                 idle_timeout,
                 burst_threshold,
@@ -4480,9 +4484,9 @@ impl App {
                     match (action, target) {
                         (
                             SubmitAction::TranscriptPicked { id },
-                            TranscriptPickTarget::BindSession { workspace_id, session_uid },
+                            TranscriptPickTarget::BindSession { workspace_id, session_uid, host },
                         ) => {
-                            self.bind_session_transcript(&workspace_id, &session_uid, &id);
+                            self.bind_session_transcript(&workspace_id, &host, &session_uid, &id);
                         }
                         (SubmitAction::TranscriptPicked { id }, target) => {
                             self.input_mode = rebuild_form_from_transcript_pick(target, Some(id));
@@ -4697,7 +4701,7 @@ impl App {
                     Ok(enrolled) => enrolled,
                     Err(e) => { self.set_status_msg(&e); return; }
                 };
-                let mut perms_push: Option<(String, bool, bool)> = None;
+                let mut perms_push = None;
                 let mut edited_session = None;
                 if let Some(ws) = self.workspaces.get_mut(ws_index) {
                     if let Some(ts) = ws.sessions.get_mut(session_index) {
@@ -4715,7 +4719,7 @@ impl App {
                         self.conflicted_session_preferences.remove(&(ts.host_id.clone(), ts.uid.clone()));
                         edited_session = Some((ts.host_id.clone(), ts.uid.clone()));
                         let local_changed = ts.global_perms != global_perms;
-                        perms_push = Some((ts.uid.clone(), global_perms, local_changed));
+                        perms_push = Some((ts.host_id.clone(), ts.uid.clone(), global_perms, local_changed));
                     }
                 }
                 if let Some((host, uid)) = edited_session {
@@ -4729,8 +4733,8 @@ impl App {
                 }
                 self.save_session_manifest();
                 match perms_push {
-                    Some((uid, value, local_changed)) => {
-                        self.set_session_global_perms(&uid, value, local_changed);
+                    Some((host, uid, value, local_changed)) => {
+                        self.set_session_global_perms(&host, &uid, value, local_changed);
                     }
                     None => self.set_status_msg("Settings saved"),
                 }
@@ -4902,7 +4906,7 @@ impl App {
             SubmitAction::RestoreTombstones { ws_id } => {
                 self.restore_tombstones_for_workspace(&ws_id);
             }
-            SubmitAction::RotateTranscript { uid } => self.rotate_session(&uid),
+            SubmitAction::RotateTranscript { uid, host } => self.rotate_session(&host, &uid),
             SubmitAction::BackgroundRecovery { uid, host, identity, prompt } => self.start_background_recovery(uid, host, identity, prompt),
             SubmitAction::ReconcileBackground { uid, host, identity, prompt } => self.start_background_reconcile(uid, host, identity, prompt),
             SubmitAction::PaletteJump { target } => {
@@ -6951,7 +6955,7 @@ exec /bin/sleep 30\n", argv_file.display())).unwrap();
         // A bind target has no form to return to.
         assert!(matches!(
             super::rebuild_form_from_transcript_pick(
-                TranscriptPickTarget::BindSession { workspace_id: "w".into(), session_uid: "u".into() },
+                TranscriptPickTarget::BindSession { workspace_id: "w".into(), session_uid: "u".into(), host: cm_daemon::host_id::HostId::local() },
                 None,
             ),
             InputMode::Normal
@@ -8133,6 +8137,27 @@ exec /bin/sleep 30\n", argv_file.display())).unwrap();
         assert!(
             super::resolve_session_by_ids(&workspaces, "ws-A", "uid-A1").is_none()
         );
+    }
+
+    #[test]
+    fn session_settings_keep_the_selected_host_after_reorder() {
+        let mut app = App::new(crate::config::Config {
+            api_url: String::new(), api_token: String::new(),
+            gcp_project: String::new(), gcp_zone: String::new(), repos: HashMap::new(),
+        });
+        let mut ws = ws_fixture("ws", &[("same", "claude"), ("same", "claude")]);
+        ws.sessions[0].host_id = cm_daemon::host_id::HostId::new("a");
+        ws.sessions[1].host_id = cm_daemon::host_id::HostId::new("b");
+        app.workspaces = vec![ws];
+        app.cursor = Cursor::Session(0, 1);
+        app.open_session_settings();
+        app.workspaces[0].sessions.swap(0, 1);
+        assert!(app.refresh_session_settings_indices());
+        match &app.input_mode {
+            InputMode::SessionSettings { ws_index, session_index, .. } =>
+                assert_eq!(app.workspaces[*ws_index].sessions[*session_index].host_id.as_str(), "b"),
+            _ => panic!("settings unexpectedly closed"),
+        }
     }
 
     #[test]

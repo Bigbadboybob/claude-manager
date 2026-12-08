@@ -782,18 +782,18 @@ impl App {
     /// need its tunnel warmed, and an older daemon that lacks the method
     /// just answers an error nobody needs to see.
     pub(crate) fn report_viewed_session(&mut self) {
-        let Some((ws, ts)) = self.active_session() else { return };
+        let Some((_, ts)) = self.active_session() else { return };
         if ts.session.exited {
             return;
         }
-        if self.viewed_report.as_ref().is_some_and(|(uid, at)| {
-            *uid == ts.uid && at.elapsed() < VIEWED_REPORT_INTERVAL
+        if self.viewed_report.as_ref().is_some_and(|(key, at)| {
+            *key == session_key(&ts.host_id, &ts.uid) && at.elapsed() < VIEWED_REPORT_INTERVAL
         }) {
             return;
         }
         let uid = ts.uid.clone();
-        let host = ws.host_id.clone();
-        self.viewed_report = Some((uid.clone(), std::time::Instant::now()));
+        let host = ts.host_id.clone();
+        self.viewed_report = Some((session_key(&host, &uid), std::time::Instant::now()));
         {
             // Latest selection wins; a sender already running for this host
             // picks it up after its current RPC.
@@ -1039,16 +1039,18 @@ impl App {
                     }
                 }
 
-                let in_flight = self.session_uids_in_flight();
-                let removed = self.recently_removed_uids();
+                let in_flight = self.session_uids_in_flight(&local);
+                let removed = self.recently_removed_uids(&local);
                 let tracked: std::collections::HashSet<&str> = self
                     .workspaces
                     .iter()
-                    .flat_map(|w| w.sessions.iter().map(|s| s.uid.as_str()))
+                    .flat_map(|w| w.sessions.iter())
+                    .filter(|s| s.host_id == local)
+                    .map(|s| s.uid.as_str())
                     .chain(removed.iter().map(String::as_str))
                     .collect();
                 let settled = Self::settle_taskless(
-                    &mut self.taskless_seen,
+                    self.taskless_seen.entry(local.clone()).or_default(),
                     &summaries.iter().collect::<Vec<_>>(),
                     &|uid| tracked.contains(uid),
                     &in_flight,
@@ -1132,37 +1134,28 @@ impl App {
         if remote.is_empty() {
             return;
         }
-        let tracked: std::collections::HashSet<String> = self
-            .workspaces
-            .iter()
-            .flat_map(|w| w.sessions.iter().map(|s| s.uid.clone()))
-            .collect();
-        let pending: std::collections::HashSet<String> = self
-            .pending_remote_reattach
-            .iter()
-            .map(|p| p.entry.uid.clone())
-            .chain(self.plan_launches.iter().map(|f| f.spec.uid.clone()))
-            .chain(self.recently_removed_uids())
-            .collect();
-        // In-flight uids: dispatched to the attach worker but not yet bound into
-        // a slot (so absent from BOTH `tracked` and `pending`). Without this set
-        // the 5s poll re-adopts a uid during the dispatch→result window, and
-        // because no workspace holds it yet, `resolve_adopt_workspace` mints a
-        // FRESH synthetic workspace each time — one phantom duplicate (and, for
-        // continuous sessions, a duplicate orchestrator) per poll until it binds.
-        let attaching: std::collections::HashSet<String> =
-            self.attaching.keys().cloned().collect();
-        let in_flight = self.session_uids_in_flight();
-        let all: Vec<&crate::client_session::DaemonSessionSummary> =
-            remote.iter().flat_map(|(_, summaries)| summaries.iter()).collect();
-        let settled = Self::settle_taskless(
-            &mut self.taskless_seen,
-            &all,
-            &|uid| tracked.contains(uid) || pending.contains(uid) || attaching.contains(uid),
-            &in_flight,
-            Instant::now(),
-        );
         for (host, summaries) in remote {
+            // Every dedup set belongs to this host. Equal uids on another host
+            // represent different sessions and must not suppress adoption.
+            let tracked: std::collections::HashSet<String> = self.workspaces.iter()
+                .flat_map(|w| w.sessions.iter())
+                .filter(|s| s.host_id == host)
+                .map(|s| s.uid.clone()).collect();
+            let pending: std::collections::HashSet<String> = self.pending_remote_reattach.iter()
+                .filter(|p| p.entry.host_id == host)
+                .map(|p| p.entry.uid.clone())
+                .chain(self.plan_launches.iter().filter(|f| f.spec.host == host).map(|f| f.spec.uid.clone()))
+                .chain(self.recently_removed_uids(&host)).collect();
+            let attaching: std::collections::HashSet<String> = self.attaching.values()
+                .filter(|p| p.entry.host_id == host)
+                .map(|p| p.entry.uid.clone()).collect();
+            let in_flight = self.session_uids_in_flight(&host);
+            let all: Vec<_> = summaries.iter().collect();
+            let settled = Self::settle_taskless(
+                self.taskless_seen.entry(host.clone()).or_default(), &all,
+                &|uid| tracked.contains(uid) || pending.contains(uid) || attaching.contains(uid),
+                &in_flight, Instant::now(),
+            );
             for s in summaries {
                 if let Some(prefs) = &s.viewer_preferences {
                     self.converge_unknown_preferences(&host, &s.session_uid, prefs);
@@ -1188,15 +1181,16 @@ impl App {
     /// workspaces the bash-only sweep closed). A session still listed after
     /// the hold is really alive and is adopted as before; a new session
     /// (another uid) still lands at once and reopens its workspace.
-    fn recently_removed_uids(&self) -> std::collections::HashSet<String> {
+    fn recently_removed_uids(&self, host: &cm_daemon::host_id::HostId) -> std::collections::HashSet<String> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64());
         self.workspaces
             .iter()
-            .flat_map(|w| &w.tombstones)
-            .filter(|t| now - t.exited_at < READOPT_HOLD_SECS)
-            .map(|t| t.uid.clone())
+            .flat_map(|w| w.tombstones.iter().map(move |t| (w, t)))
+            .filter(|(w, t)| t.entry.as_ref().map_or(&w.host_id, |e| &e.host_id) == host
+                && now - t.exited_at < READOPT_HOLD_SECS)
+            .map(|(_, t)| t.uid.clone())
             .collect()
     }
 
@@ -1502,8 +1496,8 @@ impl App {
                 prefs.apply(&mut pending.entry); found = true;
             }
         }
-        if let Some(pending) = self.attaching.get_mut(uid) {
-            if &pending.entry.host_id == host { prefs.apply(&mut pending.entry); found = true; }
+        if let Some(pending) = self.attaching.get_mut(&session_key(host, uid)) {
+            prefs.apply(&mut pending.entry); found = true;
         }
         for entries in self.skipped_manifest_entries.values_mut() {
             for entry in entries.iter_mut().filter(|e| e.uid == uid && &e.host_id == host) {

@@ -28,6 +28,13 @@ use crate::workflow::observer::{
 };
 use cm_daemon::worktree;
 
+/// A session UID is only unique within its producing daemon host.
+type SessionKey = (cm_daemon::host_id::HostId, String);
+
+fn session_key(host: &cm_daemon::host_id::HostId, uid: &str) -> SessionKey {
+    (host.clone(), uid.to_owned())
+}
+
 mod archive;
 mod backtests;
 use backtests::*;
@@ -592,13 +599,13 @@ pub struct App {
     /// Remote sessions whose attach is in-flight on the worker (uid → the queued
     /// entry, kept so a failed attach can be re-queued / capped). Prevents
     /// re-dispatching an attach that's already running.
-    pub attaching: std::collections::HashMap<String, PendingRemoteReattach>,
+    pub attaching: std::collections::HashMap<SessionKey, PendingRemoteReattach>,
     plan_launches: Vec<plan_launch::PlanLaunchFlight>,
     remote_creates: Vec<remote_create::RemoteCreateFlight>,
     /// When the adopt pass first saw each untracked TASKLESS daemon session
     /// (uid → instant). One is adopted only after `TASKLESS_ADOPT_GRACE`,
     /// so a spawn whose own response is still on its way lands once.
-    taskless_seen: HashMap<String, Instant>,
+    taskless_seen: HashMap<cm_daemon::host_id::HostId, HashMap<String, Instant>>,
     /// A-R restarts/revives whose daemon RPCs are in flight (`restart.rs`).
     restarts: Vec<restart::RestartFlight>,
     /// A-O remote restores in flight.
@@ -631,18 +638,18 @@ pub struct App {
     /// the wrong session. Inserted by `start_restart` before the kill is
     /// sent (removed again if the kill fails); consumed one-shot in
     /// `apply_manifest_diff_from_host`.
-    pub(crate) restart_suppressed_exit_uids: std::collections::HashSet<String>,
+    pub(crate) restart_suppressed_exit_uids: std::collections::HashSet<SessionKey>,
     /// Sessions whose last A-R failed, with the error: the row stays (no
     /// exit prune) and shows the failure until a later revive succeeds.
-    pub(crate) revive_failed: HashMap<String, String>,
+    pub(crate) revive_failed: HashMap<SessionKey, String>,
     /// #24/#25: uids CM stopped to bring straight back (a transcript
     /// rotation or a handoff), with when the stop was seen. While fresh, a
     /// NotFound from the daemon is the gap before the new process, not a
     /// gone session, and A-R leaves it to the automatic reattach.
-    pub(crate) respawning: HashMap<String, std::time::Instant>,
+    pub(crate) respawning: HashMap<SessionKey, std::time::Instant>,
     /// Last `session.viewed` report: which session, and when. See
     /// `report_viewed_session`.
-    pub(crate) viewed_report: Option<(String, std::time::Instant)>,
+    pub(crate) viewed_report: Option<(SessionKey, std::time::Instant)>,
     /// `session.viewed` reports waiting per host. A host present here has a
     /// sender thread running, which sends the latest uid (if any) and exits
     /// when none is left, so quick selection changes cost one RPC at a time.
@@ -753,7 +760,7 @@ pub struct App {
     /// is lost while connectivity is restored. Mirrors the transient
     /// per-uid shape of [`Self::alerts`]; the matching reattach
     /// worklist entry rides in [`Self::pending_remote_reattach`].
-    reconnecting_sessions: std::collections::HashSet<String>,
+    reconnecting_sessions: std::collections::HashSet<SessionKey>,
     /// Per-uid record of the host tunnel-generation each ATTACHED remote
     /// session was dialed under (see `HostPool::tunnel_generation`). Written
     /// when a remote attach succeeds (`drain_attach_results` /
@@ -764,16 +771,16 @@ pub struct App {
     /// never produced a clean EOF (the half-open freeze this closes, S3).
     /// Transient + in-memory only. Cleared when the session is re-queued (and
     /// re-inserted on the next successful attach).
-    attached_tunnel_generation: std::collections::HashMap<String, u64>,
+    attached_tunnel_generation: std::collections::HashMap<SessionKey, u64>,
     /// Per-uid reconnect backoff (`remote::ReattachBackoff`).
-    reattach_backoff: std::collections::HashMap<String, remote::ReattachBackoff>,
+    reattach_backoff: std::collections::HashMap<SessionKey, remote::ReattachBackoff>,
     /// Scrollback loads Owner asked for by scrolling up in a screen-first
     /// pane (`load_deferred_history`); that pane's next attach replays the
     /// whole ring.
-    pub(crate) history_fetches: std::collections::HashMap<String, remote::HistoryFetch>,
+    pub(crate) history_fetches: std::collections::HashMap<SessionKey, remote::HistoryFetch>,
     /// Panes whose scrollback just loaded: scroll them up a page once the
     /// replay has been read, so the gesture that asked for it takes effect.
-    scroll_after_load: std::collections::HashMap<String, Instant>,
+    scroll_after_load: std::collections::HashMap<SessionKey, Instant>,
 }
 
 /// Phase 6 activity-feed entry. Logged from each mutating control-socket
