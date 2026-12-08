@@ -262,8 +262,12 @@ hidden), and `stage` carries at most 64 MiB. Jobs that need large
 dependencies use a read-only runtime the operator provisions under
 `/opt/cm-toolchains/`, which units can read. For Python,
 `/opt/cm-toolchains/py312-canonical/bin/python` (CPython 3.12 with the
-canonical export's locked dependencies) is installed on regen2b, d6, d7 and
-d8: give the entry script that shebang and stage only your source tarball.
+canonical export's locked dependencies) is installed on d6, d7, d8 and jd
+(and regen2b when it runs): give the entry script that shebang and stage only
+your source tarball. `/opt/cm-toolchains/py312-x5-st1/bin/python` is the same
+CPython 3.12 with the X5 scraper closure added (80 hashed uv.lock pins, manifest
+`MANIFEST.sha256` 1264957f66f4be5b, d6/d7/d8/jd since 12-08); canonical stays
+slim, so units pinned to it keep their identity.
 For another dependency set, send the box operator a hashed requirements
 export (`uv export --frozen --no-dev --no-emit-project --format
 requirements-txt`).
