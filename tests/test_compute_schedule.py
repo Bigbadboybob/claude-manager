@@ -370,3 +370,12 @@ def test_the_body_cap_bounds_the_serialized_request_including_the_envelope():
         assert len(json.dumps(payload, **kwargs).encode()) <= cap
         bigger = {'events': payload['events'] + [api._body(rows[sent])]}
         assert len(json.dumps(bigger).encode()) > cap  # the next event would not have fit
+
+
+def test_each_batch_logs_its_delivery_receipt(caplog):
+    import logging
+    with caplog.at_level(logging.INFO, logger='cm.api.compute_schedule'):
+        _batch_run([[event(5), event(6)]], [_acks((5, 'appended'), (6, 'duplicate'))])
+    lines = [r.getMessage() for r in caplog.records if 'compute schedule batch:' in r.getMessage()]
+    assert len(lines) == 1
+    assert '2 events seq 5-6' in lines[0] and "acked 2 {'appended': 1, 'duplicate': 1}" in lines[0]

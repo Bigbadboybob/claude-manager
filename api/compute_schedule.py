@@ -207,6 +207,13 @@ async def _deliver_batches(conn, size, delivered):
                                      role='agent', payload={'events': events},
                                      timeout=DELIVERY_TIMEOUT)
         acked = acknowledged_prefix(rows, response)
+        statuses = {}
+        for result in response['results'][:len(acked)]:
+            statuses[result['status']] = statuses.get(result['status'], 0) + 1
+        # The delivery receipt: what was sent and what the portal acknowledged.
+        logger.info('compute schedule batch: %d events seq %d-%d, %d body bytes (json.dumps), acked %d %s',
+                    len(rows), rows[0]['seq'], rows[-1]['seq'], len(json.dumps({'events': events}).encode()),
+                    len(acked), statuses)
         if acked:
             await conn.execute('UPDATE compute_schedule_outbox SET delivered_at=now() WHERE seq = ANY($1::bigint[])',
                                acked)
