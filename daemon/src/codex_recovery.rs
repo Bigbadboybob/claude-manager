@@ -471,6 +471,28 @@ fn same_failure(target: &Target, receipt: &Receipt) -> bool {
         && target.relay_turn_seq == receipt.relay_turn_seq
 }
 
+fn same_extra_failure(target: &Target, receipt: &Receipt) -> bool {
+    if same_failure(target, receipt) { return true; }
+    // A relay restart can make the daemon count the restored start again.
+    // The persisted park binds the original thread, relay counter and failure
+    // time, so the same quota receipt must not become a fresh episode.
+    if receipt.reason != Reason::Quota || !failed_boundary(&target.agent)
+        || target.agent.detail.turn_start_observed != Some(true)
+        || target.transcript != receipt.source_transcript
+        || target.agent.last_turn.ended_at != receipt.failure_at
+        || target.relay_turn_seq.is_none() || target.relay_turn_seq != receipt.relay_turn_seq {
+        return false;
+    }
+    let Some(thread) = crate::session::transcript_id_from_path(&target.transcript) else { return false; };
+    let path = crate::notifications::directory(&target.messaging_root, &target.uid).join("codex-park");
+    std::fs::read(path).ok().and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+        .is_some_and(|park| park["thread_id"].as_str() == Some(thread.as_str())
+            && park["turn_id"].as_str().is_some_and(|id| !id.is_empty())
+            && park["turn_start_observed"] == true
+            && park["failed_at"].as_f64() == receipt.failure_at
+            && park["relay_turn_seq"].as_u64() == receipt.relay_turn_seq)
+}
+
 fn cancel_retry_at(receipt: &Receipt, config: &Config) -> Option<f64> {
     let step = receipt.attempts.saturating_add(receipt.cancel_count).min(2) as usize;
     receipt.failure_at.map(|at| (at + config.backoff_secs[step] as f64)
@@ -958,7 +980,7 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
         return Ok(old.is_some());
     };
     let Some(failure_at) = target.agent.last_turn.ended_at else { return Ok(true); };
-    let same = old.as_ref().is_some_and(|r| same_failure(target, r));
+    let same = old.as_ref().is_some_and(|r| same_extra_failure(target, r));
     if old.as_ref().is_some_and(|r| r.phase == "resume_queued" && same) {
         let r = old.as_mut().unwrap();
         let id = format!("codex-reconcile-{}-{}", (failure_at * 1e6) as u64, r.attempts);
@@ -1516,6 +1538,35 @@ mod tests {
         assert_eq!(receipt.phase, "parked");
         assert_eq!(receipt.attempts, 0);
         assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restored_quota_park_retains_failure_identity_after_relay_epoch_change() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut target, _) = fixture(d.path());
+        target.transcript = d.path().join("11111111-2222-3333-4444-555555555555.jsonl").to_string_lossy().into_owned();
+        target.agent.detail.error_kind = Some("usageLimitExceeded".into());
+        target.agent.detail.turn_start_observed = Some(true);
+        let at = target.agent.last_turn.ended_at.unwrap();
+        let receipt = Receipt { version: 6, source_transcript: target.transcript.clone(), claimed_at: at + 1.0,
+            phase: "parked".into(), attempts: 2, reason: Reason::Quota, failure_at: Some(at),
+            turn_seq: target.agent.turn_seq, relay_turn_seq: target.relay_turn_seq, ..Default::default() };
+        target.agent.turn_seq += 1; // The daemon counted the restored relay start in a new epoch.
+        let dir = crate::notifications::directory(&target.messaging_root, &target.uid);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("codex-park");
+        let mut park = json!({"thread_id":"11111111-2222-3333-4444-555555555555", "turn_id":"turn",
+            "turn_start_observed":true, "failed_at":at, "relay_turn_seq":target.relay_turn_seq});
+        std::fs::write(&path, park.to_string()).unwrap();
+        assert!(!same_failure(&target, &receipt));
+        assert!(same_extra_failure(&target, &receipt));
+        park["failed_at"] = json!(at + 1.0);
+        std::fs::write(&path, park.to_string()).unwrap();
+        assert!(!same_extra_failure(&target, &receipt));
+        park["failed_at"] = json!(at);
+        park["turn_start_observed"] = json!(false);
+        std::fs::write(&path, park.to_string()).unwrap();
+        assert!(!same_extra_failure(&target, &receipt));
     }
 
     #[test]

@@ -21,9 +21,10 @@ async def run():
         r.ready.set()
         r.state.connection(True)
         r.state.load_thread({'id':'thread-a','status':{'type':'idle'}}, 100, select=True)
-        if sys.argv[1] == 'after_completed':
+        if sys.argv[1] in ('after_completed', 'during_active'):
             r.observe({'result': {'turn': {'id':'old','status':'inProgress'}}},
                       method='turn/start', params={'threadId':'thread-a'})
+        if sys.argv[1] == 'after_completed':
             r.observe({'method':'turn/completed','params':{'threadId':'thread-a',
                        'turn':{'id':'old','status':'completed'}}})
         info = {'codexErrorInfo': sys.argv[2]}
@@ -55,7 +56,7 @@ class NarrowEquivalenceTests(unittest.TestCase):
         if not baseline:
             self.skipTest('set CM_151_BASELINE_SOURCE to the f1723def checkout')
         candidate = str(Path(__file__).resolve().parents[2])
-        for scenario in ('fresh', 'after_completed'):
+        for scenario in ('fresh', 'after_completed', 'during_active'):
             for kind in ('usageLimitExceeded', 'other', 'rateLimitExceeded',
                          'serverOverloaded', 'previous_response_not_found'):
                 with self.subTest(scenario=scenario, kind=kind):

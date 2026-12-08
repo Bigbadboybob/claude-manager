@@ -34,7 +34,7 @@ from websockets.exceptions import ConnectionClosed
 from mcp_server import control_client
 from mcp_server.codex_capacity import CapacityFork
 from mcp_server.codex_startup import UPDATE_OFF, dismiss_cached_update
-from mcp_server.codex_state import CodexState
+from mcp_server.codex_state import CodexState, error_kind
 from mcp_server.notifications import (
     NotSubmitted,
     Queue,
@@ -470,6 +470,52 @@ class Relay:
             with suppress(ConnectionClosed):
                 await self.frontend.send(json.dumps(message))
 
+    def _restore_parked_start(self, message, method, params):
+        """Restore a parked boundary only from the same failed history turn."""
+        if method not in {"thread/resume", "thread/read"}:
+            return
+        result = message.get("result")
+        value = result.get("thread") if isinstance(result, dict) else None
+        uid = value.get("id") if isinstance(value, dict) else None
+        turns = value.get("turns") if isinstance(value, dict) else None
+        if (not uid or uid != self.state.foreground or uid != (params or {}).get("threadId")
+                or not isinstance(turns, list) or not turns or not isinstance(turns[-1], dict)):
+            return
+        latest = turns[-1]
+        thread = self.state.threads.get(uid)
+        if (not thread or latest.get("status") != "failed"
+                or thread.turn_id != thread.completed_id or thread.turn_id != latest.get("id")):
+            return
+        path = getattr(self.queue, "path", None)
+        if path is None:
+            return
+        try:
+            with self.queue.locked():
+                park = json.loads((path / "codex-park").read_text())
+        except (OSError, ValueError, TypeError):
+            return
+        if not isinstance(park, dict):
+            return
+        failed_at, started_at, seq = park.get("failed_at"), park.get("turn_started_at"), park.get("relay_turn_seq")
+        reason = park.get("reason")
+        history_kind = error_kind(latest.get("error"))
+        if (park.get("thread_id") != uid or park.get("turn_id") != latest.get("id")
+                or park.get("turn_start_observed") is not True
+                or reason not in {"usageLimitExceeded", "usage_limit_exceeded", "accounts_unavailable", "owner_account_unavailable"}
+                or history_kind not in {None, "other", reason}
+                or not isinstance(failed_at, (int, float)) or isinstance(failed_at, bool)
+                or not math.isfinite(failed_at) or failed_at <= 0
+                or not isinstance(started_at, (int, float)) or isinstance(started_at, bool)
+                or not math.isfinite(started_at) or not 0 < started_at <= failed_at
+                or not isinstance(seq, int) or isinstance(seq, bool) or not 0 < seq <= 2**63):
+            return
+        thread.turn_start_observed = True
+        thread.started_at = started_at
+        thread.ended_at = failed_at
+        thread.error_kind = reason
+        thread.resumes_at = park.get("resumes_at")
+        self.state.turn_seq = max(self.state.turn_seq, seq)
+
     def observe(self, message, *, method=None, params=None, select=False):
         event = message.get("params", {})
         item = event.get("item", {}) if isinstance(event, dict) else {}
@@ -498,6 +544,7 @@ class Relay:
                 self.state.observe(
                     message, time.time(), method=method, params=params, select=select
                 )
+                self._restore_parked_start(message, method, params)
                 thread = self.state.threads.get(completed_uid)
                 if (message.get("method") == "turn/completed" and completed_uid == self.state.foreground
                         and isinstance(completed_turn, dict) and thread
@@ -521,6 +568,9 @@ class Relay:
                                     "version": 1, "thread_id": completed_uid,
                                     "turn_id": thread.turn_id, "reason": thread.error_kind,
                                     "failed_at": thread.ended_at, "resumes_at": thread.resumes_at,
+                                    "turn_start_observed": True,
+                                    "turn_started_at": thread.started_at,
+                                    "relay_turn_seq": self.state.turn_seq,
                                 })
                     elif queue_path is not None and thread and thread.last_status == "completed":
                         # A later independently completed turn is positive

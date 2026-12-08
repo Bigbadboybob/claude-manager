@@ -469,6 +469,11 @@ also clears the park and releases held wakes. Receipt history is checked in
 bounded pages, restarting on changes; a durable input watermark continues to
 fence later input after completed receipt buckets are pruned. A still-pending
 reconciliation is alerted after a minute but remains eligible for admission.
+For a quota failure whose start was observed, the park retains its thread, turn,
+start and relay counter. A resume with the same failed turn as its newest history
+entry restores that boundary; a park without this provenance stays held for an
+operator. Unmatched completions follow main's behavior unless the relay has
+already seen that turn start or complete before the current active turn.
 
 The native app-server relay owns a pure thread-tree model and one ordered
 snapshot publisher. It sends the latest value on changes and every 30 seconds;

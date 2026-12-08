@@ -41,6 +41,7 @@ class MatchedTurnTests(unittest.TestCase):
     def test_unmatched_completion_does_not_replace_active_turn(self):
         with tempfile.TemporaryDirectory() as tmp:
             relay = self.relay(tmp)
+            self.start(relay, 'older')
             self.start(relay, 'current')
             self.finish(relay, 'older', 'failed', {'codexErrorInfo': 'usageLimitExceeded'})
             self.assertEqual(relay.state.threads['thread-a'].turn_id, 'current')

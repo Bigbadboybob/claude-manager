@@ -12,6 +12,7 @@ class LateCompletionRegression(unittest.TestCase):
             r.thread = {'id':'thread-a'}
             r.state.load_thread({'id':'thread-a', 'status':{'type':'idle'}}, 100, select=True)
             r.observe({'method':'turn/completed','params':{'threadId':'thread-a','turn':{'id':'failure','status':'failed','error':{'codexErrorInfo':'usageLimitExceeded'}}}})
+            r.observe({'result':{'turn':{'id':'old-late','status':'inProgress'}}}, method='turn/start', params={'threadId':'thread-a'})
             r.observe({'result':{'turn':{'id':'manual','status':'inProgress'}}}, method='turn/start', params={'threadId':'thread-a'})
             r.observe({'method':'turn/completed','params':{'threadId':'thread-a','turn':{'id':'old-late','status':'completed'}}})
             self.assertEqual(r.state.threads['thread-a'].turn_id, 'manual')
@@ -23,6 +24,8 @@ class LateCompletionRegression(unittest.TestCase):
             r = Relay('unused', Queue('fixture', Path(tmp)))
             r.thread = {'id': 'thread-a'}
             r.state.load_thread({'id': 'thread-a', 'status': {'type': 'idle'}}, 100, select=True)
+            r.observe({'result': {'turn': {'id': 'old-failed', 'status': 'inProgress'}}},
+                      method='turn/start', params={'threadId': 'thread-a'})
             r.observe({'result': {'turn': {'id': 'active', 'status': 'inProgress'}}},
                       method='turn/start', params={'threadId': 'thread-a'})
             r.observe({'method': 'turn/completed', 'params': {'threadId': 'thread-a', 'turn': {

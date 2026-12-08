@@ -148,6 +148,7 @@ class Thread:
     turn_id: str | None = None
     completed_id: str | None = None
     completed_ids: list = field(default_factory=list)
+    started_ids: list = field(default_factory=list)
     turn_start_observed: bool = False
     started_at: float | None = None
     ended_at: float | None = None
@@ -243,15 +244,21 @@ class CodexState:
             return
         if active and start_observed and thread.turn_id == turn["id"]:
             thread.turn_start_observed = True
+            if turn["id"] not in thread.started_ids:
+                thread.started_ids.append(turn["id"])
+                del thread.started_ids[:-LIMIT]
         if completed and thread.turn_id != turn["id"] and turn["id"] in thread.completed_ids:
             return  # A previously observed older completion cannot rewind state.
         if (completed and thread.turn_id is not None and thread.turn_id != thread.completed_id
-                and thread.turn_id != turn["id"]):
-            # Preserve a known in-progress turn when a different completion arrives.
+                and thread.turn_id != turn["id"] and turn["id"] in thread.started_ids):
+            # A previously started turn is older than the active turn.
             return
         if active and thread.turn_id != turn["id"]:
             thread.turn_id = turn["id"]
             thread.turn_start_observed = start_observed
+            if start_observed and turn["id"] not in thread.started_ids:
+                thread.started_ids.append(turn["id"])
+                del thread.started_ids[:-LIMIT]
             thread.started_at = timestamp(turn.get("startedAt"), now)
             thread.retrying = False
             thread.error_kind = None
