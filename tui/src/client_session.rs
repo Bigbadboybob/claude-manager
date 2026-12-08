@@ -730,19 +730,32 @@ pub(crate) fn rpc_shell_busy(socket: &Path, token: &str, uids: &[String]) -> any
     response.result.and_then(|r| r.get("shells").cloned()).ok_or_else(|| anyhow::anyhow!("daemon returned no shells"))
 }
 
-/// Forward a TUI-authorized agent's key with its origin preserved.
-pub(crate) fn rpc_send_key(socket: &Path, token: &str, origin_uid: &str, uids: &[String], key: &str) -> anyhow::Result<serde_json::Value> {
-    let request = Request {
-        id: next_request_id(),
-        caller: Caller::operator(token),
-        method: "session.send_key_from_tui_agent".into(),
-        params: serde_json::json!({ "origin_uid": origin_uid, "session_uids": uids, "key": key }),
+pub(crate) fn daemon_unknown_method(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<DaemonRpcError>().is_some_and(|e| e.code == ErrorCode::UnknownMethod)
+}
+
+/// Preserve agent origin for Codex keys. Older hosts fall back only when
+/// they explicitly report that the new endpoint does not exist.
+pub(crate) fn rpc_send_key(socket: &Path, token: &str, origin_uid: &str, uids: &[String], key: &str, codex: bool) -> anyhow::Result<serde_json::Value> {
+    let send = |method: &str| -> anyhow::Result<serde_json::Value> {
+        let request = Request {
+            id: next_request_id(),
+            caller: Caller::operator(token),
+            method: method.into(),
+            params: if method == "session.send_key" {
+                serde_json::json!({ "session_uids": uids, "key": key })
+            } else {
+                serde_json::json!({ "origin_uid": origin_uid, "session_uids": uids, "key": key })
+            },
+        };
+        rpc_round_trip_with_read_timeout(socket, &request, Duration::from_secs(10))?
+            .result.context("send_key response missing result")
     };
-    let response = rpc_round_trip_with_read_timeout(socket, &request, Duration::from_secs(10))?;
-    if let Some(e) = response.error {
-        anyhow::bail!("{}", e.message);
+    if !codex { return send("session.send_key"); }
+    match send("session.send_key_from_tui_agent") {
+        Err(e) if daemon_unknown_method(&e) => send("session.send_key"),
+        result => result,
     }
-    response.result.context("send_key response missing result")
 }
 
 /// Forward a TUI-authorized agent's Codex prompt through daemon admission.

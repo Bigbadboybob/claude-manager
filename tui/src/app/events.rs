@@ -9182,6 +9182,148 @@ mod send_key_tests {
         }
     }
 
+    /// A wire-compatible old host: scope checks and legacy keys work, while
+    /// the new agent-origin methods return the selected error.
+    fn mixed_version_daemon(error: Option<cm_daemon::control::protocol::ErrorCode>) -> (
+        tempfile::TempDir, std::path::PathBuf,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>,
+    ) {
+        use cm_daemon::control::{protocol::Response, wire};
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("legacy.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let log = calls.clone();
+        let finished = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(value) => value,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                };
+                let req = wire::read_request(&mut stream).unwrap().unwrap();
+                log.lock().unwrap().push(req.method.clone());
+                if error.is_none() && matches!(req.method.as_str(), "session.send_key_from_tui_agent" | "session.send_input_from_tui_agent") {
+                    continue; // transport closes without a response
+                }
+                let response = match req.method.as_str() {
+                    "session.scope_check" => Response::ok(req.id, serde_json::json!({"allowed":true})),
+                    "session.send_key" => {
+                        let results: Vec<_> = req.params["session_uids"].as_array().unwrap().iter()
+                            .map(|uid| serde_json::json!({"session_uid":uid,"status":"ok"})).collect();
+                        Response::ok(req.id, serde_json::json!({"results":results}))
+                    }
+                    "session.send_key_from_tui_agent" | "session.send_input_from_tui_agent" =>
+                        Response::err(req.id, error.unwrap(), "fixture response"),
+                    _ => Response::err(req.id, cm_daemon::control::protocol::ErrorCode::UnknownMethod, "unknown"),
+                };
+                wire::write_response(&mut stream, &response).unwrap();
+            }
+        });
+        (dir, socket, calls, stop, thread)
+    }
+
+    fn mixed_version_app(socket: &std::path::Path) -> App {
+        let mut app = test_app();
+        let hosts = crate::hosts::HostsConfig { hosts: vec![crate::hosts::HostConfig {
+            id: cm_daemon::host_id::HostId::local(),
+            transport: crate::hosts::HostTransport::Unix { socket: socket.into() },
+            default: true, operator_token: None, operator_token_file: None,
+        }] };
+        app.host_pool = std::sync::Arc::new(crate::host_pool::HostPool::from_config(&hosts).unwrap());
+        app.workspaces = vec![bare_ws("a")];
+        row(&mut app, 0, "caller", None);
+        row(&mut app, 0, "codex-target", Some("codex-target"));
+        row(&mut app, 0, "claude-target", Some("claude-target"));
+        app.workspaces[0].sessions[2].session_type = "claude-code".into();
+        row(&mut app, 0, "shell-target", Some("shell-target"));
+        app.workspaces[0].sessions[3].session_type = "bash".into();
+        row(&mut app, 0, "local-codex", None);
+        app
+    }
+
+    #[test]
+    fn mixed_version_agent_input_uses_legacy_only_for_unknown_method() {
+        use cm_daemon::control::protocol::ErrorCode;
+        let (_dir, socket, calls, stop, thread) = mixed_version_daemon(Some(ErrorCode::UnknownMethod));
+        let mut app = mixed_version_app(&socket);
+        let codex = crate::control::methods::send_input(&mut app, "caller", &serde_json::json!({"session_uid":"codex-target","text":"continue"}));
+        let claude = crate::control::methods::send_input(&mut app, "caller", &serde_json::json!({"session_uid":"claude-target","text":"continue"}));
+        let shell = crate::control::methods::send_input(&mut app, "caller", &serde_json::json!({"session_uid":"shell-target","text":"continue"}));
+        let local = crate::control::methods::send_input(&mut app, "caller", &serde_json::json!({"session_uid":"local-codex","text":"continue"}));
+        let codex_pending = app.workspaces[0].sessions[1].pending_prompt.is_some();
+        let claude_pending = app.workspaces[0].sessions[2].pending_prompt.is_some();
+        let local_pending = app.workspaces[0].sessions[4].pending_prompt.is_some();
+        let methods = calls.lock().unwrap().clone();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        thread.join().unwrap();
+        assert!(codex.is_ok(), "{codex:?}");
+        assert!(claude.is_ok(), "{claude:?}");
+        assert!(local.is_ok(), "{local:?}");
+        assert_eq!(shell.unwrap_err().0, ErrorCode::Unauthorized);
+        assert!(codex_pending && claude_pending && local_pending);
+        assert_eq!(methods.iter().filter(|m| *m == "session.send_input_from_tui_agent").count(), 1);
+    }
+
+    #[test]
+    fn mixed_version_local_codex_keeps_the_local_prompt_path() {
+        use cm_daemon::control::protocol::ErrorCode;
+        let (_dir, socket, calls, stop, thread) = mixed_version_daemon(Some(ErrorCode::UnknownMethod));
+        let mut app = mixed_version_app(&socket);
+        let result = crate::control::methods::send_input(&mut app, "caller", &serde_json::json!({"session_uid":"local-codex","text":"continue"}));
+        let pending = app.workspaces[0].sessions[4].pending_prompt.is_some();
+        let methods = calls.lock().unwrap().clone();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        thread.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(pending);
+        assert!(!methods.iter().any(|m| m == "session.send_input_from_tui_agent"));
+    }
+
+    #[test]
+    fn mixed_version_agent_keys_use_legacy_for_unknown_method_and_non_codex() {
+        use cm_daemon::control::protocol::ErrorCode;
+        let (_dir, socket, calls, stop, thread) = mixed_version_daemon(Some(ErrorCode::UnknownMethod));
+        let mut app = mixed_version_app(&socket);
+        let result = crate::control::methods::send_key(&mut app, "caller", &serde_json::json!({
+            "session_uids":["codex-target", "claude-target", "shell-target"],"key":"enter"
+        })).unwrap();
+        let methods = calls.lock().unwrap().clone();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        thread.join().unwrap();
+        let statuses: Vec<_> = result["results"].as_array().unwrap().iter().map(|r| r["status"].as_str().unwrap()).collect();
+        assert_eq!(statuses, ["ok", "ok", "unauthorized"]);
+        assert_eq!(methods.iter().filter(|m| *m == "session.send_key_from_tui_agent").count(), 1);
+        assert_eq!(methods.iter().filter(|m| *m == "session.send_key").count(), 2);
+    }
+
+    #[test]
+    fn mixed_version_agent_input_and_keys_do_not_fallback_on_refusal() {
+        use cm_daemon::control::protocol::ErrorCode;
+        for error in [Some(ErrorCode::Conflict), Some(ErrorCode::Internal), None] {
+            let (_dir, socket, calls, stop, thread) = mixed_version_daemon(error);
+            let mut app = mixed_version_app(&socket);
+            let input = crate::control::methods::send_input(&mut app, "caller", &serde_json::json!({"session_uid":"codex-target","text":"continue"}));
+            let key = crate::control::methods::send_key(&mut app, "caller", &serde_json::json!({"session_uids":"codex-target","key":"enter"})).unwrap();
+            let pending = app.workspaces[0].sessions[1].pending_prompt.is_some();
+            let methods = calls.lock().unwrap().clone();
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            thread.join().unwrap();
+            assert_eq!(input.unwrap_err().0, error.unwrap_or(ErrorCode::Internal));
+            assert!(!pending);
+            assert_eq!(key["results"][0]["status"], "error");
+            assert!(!methods.iter().any(|m| m == "session.send_key"));
+        }
+    }
+
     #[test]
     fn review_agent_tui_send_key_respects_durable_codex_park() {
         let (socket, dir, state, stop, _handle) = crate::client_session::tests::start_test_daemon("ws-k");
