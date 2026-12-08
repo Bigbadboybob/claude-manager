@@ -104,10 +104,18 @@ lease owner still receives a notice and the executor logs quarantine changes.
 
 A node capacity refusal, repeated transport failures, or an unconfirmed expired
 node operation disables and quarantines the box persistently.
-After investigating and draining it, an operator can explicitly clear the
-quarantine through the executor enable endpoint with `clear_quarantine=true`,
-the drain checks and the verified node limit; the executor does not clear it
-automatically on restart. `compute_status` reports `quarantined` and
+After investigating it, the quarantine operator (or a session in
+`queue_cancel_pids`) clears it with `compute_clear_quarantine(box, reason)`.
+The call is refused while any lease on the box is still granting, active or
+releasing; confirm those releases first. A rebooted node can pass its
+drain-check while a release is still pending in the API. The box stays disabled:
+the executor enables it on its next pass, after its own node drain-check and the
+verified node limit. The reason and the caller are kept in the box evidence
+(`cleared_quarantines`), and the quarantine operator gets a notice. The executor
+never clears a quarantine on its own, including on restart. Its enable endpoint
+still accepts `clear_quarantine=true`, but that path needs the executor's
+credential and is no longer the operator route (EP-REGEN1B-CLEAR-1208).
+`compute_status` reports `quarantined` and
 `quarantine_reason` and `quarantine_reasons` for recorded node failures and
 reservations that no longer match the configured slots.
 
