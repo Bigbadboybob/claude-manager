@@ -654,6 +654,20 @@
     "reason"
    ]
   },
+  "compute_clear_quarantine": {
+   "params": {
+    "box": {
+     "type": "string"
+    },
+    "reason": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "box",
+    "reason"
+   ]
+  },
   "compute_extend": {
    "params": {
     "duration": {
