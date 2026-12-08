@@ -454,6 +454,79 @@ async def _schedule(conn, policy_data, boxes):
             row['iteration_affinity_box'] = box.name
 
 
+def _queue_waits(rows, policy, boxes):
+    """Why each queued request is not granted, by walking the queue as _schedule does.
+
+    Read-only: runs on copies, so a request _schedule would grant on its next
+    pass occupies its slots for the requests behind it here too. ``boxes`` are
+    the enabled boxes; rows come from _rows (with iteration_affinity_box).
+    Keep the order of checks identical to _schedule.
+    """
+    rows = [dict(row) for row in rows]
+    held_boxes, deferred_teams, waits = set(), set(), {}
+    for row in queue_order(rows):
+        affinity = row.get('iteration_affinity_box') if row.get('iteration') else None
+        admitting = [b for b in boxes if (not affinity or b.name == affinity) and box_admits(row, b, policy)]
+        eligible_boxes = [b for b in admitting if not session_cap_blocked(row, rows, effective_policy(policy, b))]
+        if not eligible_boxes:
+            waits[row['id']] = (f'session cap ({policy.max_slots_per_session} slots per session)' if admitting else
+                                f'its iteration box {affinity} cannot take it' if affinity else
+                                'no enabled box fits')
+            continue
+        if row['team'] in deferred_teams:
+            waits[row['id']] = 'behind an earlier request of its team held by the team cap'
+            continue
+        eligible_boxes = [b for b in eligible_boxes if limit_reason(row, rows, policy, boxes, box=b) is None]
+        if not eligible_boxes:
+            deferred_teams.add(row['team'])
+            waits[row['id']] = ('justification required' if justification_missing(row, policy) else
+                                f'team soft cap ({policy.max_slots_per_team} slots per team)')
+            continue
+        free_boxes = [b for b in eligible_boxes if b.name not in held_boxes]
+        choice = select_box(row, rows, free_boxes, policy, enabled_boxes=boxes)
+        if not choice:
+            names = ', '.join(b.name for b in eligible_boxes)
+            waits[row['id']] = (f'capacity on {names}' if free_boxes else
+                                f'capacity on {names}, held for an earlier request')
+            held_boxes.update(b.name for b in eligible_boxes)
+            continue
+        box, selected = choice
+        waits[row['id']] = f'grantable now on {box.name}'
+        row.update(status='granting', box=box.name, slot_ids=list(selected))
+    return waits
+
+
+def _queue_summary(rows, policy, boxes, now, *, head=10):
+    """All-holder queue depth, oldest wait and the first entries with their rule."""
+    ordered = queue_order(rows)
+    waits = _queue_waits(rows, policy, boxes) if ordered else {}
+    by_priority = {}
+    for row in ordered:
+        by_priority[row['priority']] = by_priority.get(row['priority'], 0) + 1
+    oldest = min((row['created_at'] for row in ordered), default=None)
+    return {
+        'depth': len(ordered),
+        'by_priority': by_priority,
+        'oldest_queued_at': oldest,
+        'oldest_wait_seconds': int((now - oldest).total_seconds()) if oldest else None,
+        'head': [{'position': i + 1, 'lease_id': row['id'], 'priority': row['priority'],
+                  'holder': row.get('holder_name') or row['owner'], 'team': row['team'],
+                  'cpus': row['cpus'], 'mem_gb': row['mem_gb'], 'class': row.get('class'),
+                  'duration': row.get('duration_seconds'), 'queued_at': row['created_at'],
+                  'waiting_for': waits.get(row['id'])}
+                 for i, row in enumerate(ordered[:head])],
+    }
+
+
+def _safe_queue_summary(rows, policy, boxes, now):
+    """The summary is advisory; a fault in it must not take compute_status down."""
+    try:
+        return _queue_summary(rows, policy, boxes, now)
+    except Exception:  # logged; every caller's own status still answers
+        logger.exception('compute queue summary failed')
+        return {'unavailable': True}
+
+
 def _public(row, boxes):
     result = dict(row)
     result.pop('holder_name', None)  # Schedule-only metadata; preserve compute_status wire shape.
@@ -693,8 +766,10 @@ async def status(body: StatusRequest, request: Request):
                               'occupied_slots': sum(len(set(r['slot_ids'] or []) - b.reserved_slots) for r in live),
                               'quarantined': bool(reason), 'quarantine_reason': reason,
                               'quarantine_reasons': (evidence or {}).get('quarantine_reasons', [reason] if reason else [])})
+        now = datetime.now(timezone.utc)
         return _bounded_status_response({'leases': mine, 'queue': queue, 'pool': occupancy,
-                'eta': queue_eta(rows, datetime.now(timezone.utc)), 'next_cursor': next_cursor})
+                'eta': queue_eta(rows, now), 'next_cursor': next_cursor,
+                'queue_summary': _safe_queue_summary(rows, policy, enabled_boxes, now)})
 
 
 @router.post('/release')

@@ -220,6 +220,50 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 action = (await api.executor_poll(self.request))['action']
                 self.assertEqual(action['payload']['pin'], '1,9')
 
+    async def test_status_summarises_the_whole_queue_with_each_waiting_rule(self):
+        """CM 78df0efa: the caller's own queue hid every other holder's waiters."""
+        boxes = [{'name': 'qb', 'ssh_target': 'qb', 'enabled': True, 'slots': ['0,8']}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            self.assertEqual((await api.request_lease(self.body('holder'), self.request))['status'], 'granting')
+            first = await api.request_lease(self.body('first'), self.request)
+            second = await api.request_lease(self.body('second'), self.request)
+            self.assertEqual((first['status'], second['status']), ('queued', 'queued'))
+            status = await api.status(api.StatusRequest(actor=self.body('second').actor), self.request)
+            self.assertEqual([str(q['lease_id']) for q in status['queue']], [str(second['lease_id'])])
+            summary = status['queue_summary']
+            self.assertEqual((summary['depth'], summary['by_priority']), (2, {'normal': 2}))
+            self.assertEqual([str(h['lease_id']) for h in summary['head']],
+                             [str(first['lease_id']), str(second['lease_id'])])
+            self.assertEqual([h['waiting_for'] for h in summary['head']],
+                             ['capacity on qb', 'capacity on qb, held for an earlier request'])
+            self.assertEqual(summary['head'][0]['holder'], 'agent:d:first')
+            self.assertNotIn('purpose', summary['head'][0])
+            self.assertNotIn('justification', summary['head'][0])
+            self.assertGreaterEqual(summary['oldest_wait_seconds'], 0)
+
+    async def test_queue_summary_names_a_request_whose_box_was_disabled_while_it_waited(self):
+        boxes = [{'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']},
+                 {'name': 'two', 'ssh_target': 'two', 'enabled': True, 'slots': ['1,9', '2,10']}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            for uid in ('a', 'b', 'c'):
+                self.assertEqual((await api.request_lease(self.body(uid), self.request))['status'], 'granting')
+            wide = self.body('wide').model_copy(update={'cpus': 4})
+            self.assertEqual((await api.request_lease(wide, self.request))['status'], 'queued')
+            summary = (await api.status(api.StatusRequest(actor=wide.actor), self.request))['queue_summary']
+            self.assertEqual([h['waiting_for'] for h in summary['head']], ['capacity on two'])
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_boxes SET enabled=false WHERE name='two'")
+            summary = (await api.status(api.StatusRequest(actor=wide.actor), self.request))['queue_summary']
+            self.assertEqual([h['waiting_for'] for h in summary['head']], ['no enabled box fits'])
+
+    async def test_a_fault_in_the_queue_summary_leaves_status_answering(self):
+        with patch.object(api, '_queue_summary', side_effect=ValueError('bad row')):
+            status = await api.status(api.StatusRequest(actor=self.body('anyone').actor), self.request)
+        self.assertEqual(status['queue_summary'], {'unavailable': True})
+        self.assertIn('pool', status)
+
     async def test_reserved_slots_must_be_the_box_own_slots(self):
         boxes = [{'name': 'bad', 'ssh_target': 'bad', 'enabled': True, 'slots': ['0,8'], 'reserved_slots': ['1,9']}]
         with self.override_config(boxes):
