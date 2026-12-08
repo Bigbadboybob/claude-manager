@@ -701,6 +701,9 @@
     "mem_gb": {
      "type": "integer"
     },
+    "pin_strict": {
+     "type": "boolean"
+    },
     "pinned": {
      "type": "boolean"
     },
@@ -1130,6 +1133,33 @@
    },
    "required": [
     "run_id"
+   ]
+  },
+  "input_receipt": {
+   "params": {
+    "delivery_id": {
+     "type": "string"
+    },
+    "session_uid": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "delivery_id",
+    "session_uid"
+   ]
+  },
+  "input_uncertain": {
+   "params": {
+    "cursor": {
+     "type": "integer"
+    },
+    "session_uid": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_uid"
    ]
   },
   "interrupt": {
@@ -1626,8 +1656,14 @@
     "continuous": {
      "type": "object"
     },
+    "decision": {
+     "type": "string"
+    },
     "division": {
      "type": "string"
+    },
+    "entry_id": {
+     "type": "integer"
     },
     "epic": {
      "type": "string"
