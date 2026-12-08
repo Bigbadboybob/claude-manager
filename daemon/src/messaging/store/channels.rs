@@ -35,8 +35,8 @@ impl Store {
             // The old projection examines data.channels for every metadata
             // event, even non-channel types. Preserve that behavior while
             // skipping events that cannot affect any channel.
-            if !published.event.has_channels && !matches!(&*published.event.kind, "channel.update" | "channel.membership.initialize") { continue; }
-            let e = &published.event;
+            if !published.event.channel_targets.iter().any(|id| by_id.contains_key(&**id)) { continue; }
+            published.event.with_value(|e| {
             let mut seen = BTreeSet::new();
             for created in e["data"]["channels"].as_array().into_iter().flatten() {
                 // As before, only a record's first entry for a channel applies.
@@ -73,6 +73,7 @@ impl Store {
                     states[index].1["default_join"] = e["data"]["default_join"].clone();
                 }
             }
+            });
         }
     }
     fn channel_admin(&self, actor: &str, c: &Value) -> bool {
@@ -175,9 +176,7 @@ impl Store {
             self.channel_at(
                 strv(c, "path"),
                 strv(c, "id"),
-                self.events
-                    .iter()
-                    .find(|p| p.event["id"] == e["id"])
+                self.published(strv(e, "id"))
                     .unwrap()
                     .position,
             )
@@ -366,16 +365,14 @@ impl Store {
             .read_model.pins.iter().map(|i| &self.events[*i])
             .filter(|p| p.position <= high)
         {
-            let e = &p.event;
-            let id = strv(&e["data"], "target_id");
-            if e["data"]["pinned"] == true {
-                pins.insert(
-                    id.into(),
-                    json!({"actor":e["actor"],"created_at":e["created_at"],"revision":e["id"]}),
-                );
-            } else {
-                pins.remove(id);
-            }
+            p.event.with_value(|e| {
+                let id = strv(&e["data"], "target_id");
+                if e["data"]["pinned"] == true {
+                    pins.insert(id.into(), json!({"actor":e["actor"],"created_at":e["created_at"],"revision":e["id"]}));
+                } else {
+                    pins.remove(id);
+                }
+            });
         }
         pins
     }
@@ -383,10 +380,10 @@ impl Store {
         self.read_model.pins.iter().rev().map(|i| &self.events[*i])
             .find(|e| {
                 e.position <= high
-                    && e.event["conversation_id"] == cid
-                    && e.event["type"] == "conversation.pin"
+                    && e.event.has_conversation && &*e.event.conversation == cid
+                    && &*e.event.kind == "conversation.pin"
             })
-            .map(|e| strv(&e.event, "id"))
+            .map(|e| &*e.event.id)
             .unwrap_or(cid)
             .into()
     }
@@ -421,10 +418,9 @@ impl Store {
             }
         }
         let target = required(p, "message_id")?;
-        if !self.events.iter().any(|e| {
-            e.event["id"] == target
-                && e.event["type"] == "message.create"
-                && e.event["conversation_id"] == cid
+        if !self.published(&target).is_some_and(|e| {
+            &*e.event.kind == "message.create"
+                && e.event.has_conversation && &*e.event.conversation == cid
         }) {
             return Err(err("not_found", "Message not found in this conversation"));
         }
@@ -439,9 +435,8 @@ impl Store {
             && self
                 .events
                 .iter()
-                .filter(|e| {
-                    e.event["conversation_id"] == cid && active.contains_key(strv(&e.event, "id"))
-                })
+                .filter(|e| e.event.has_conversation && &*e.event.conversation == cid
+                    && active.contains_key(&*e.event.id))
                 .count()
                 >= 100
         {

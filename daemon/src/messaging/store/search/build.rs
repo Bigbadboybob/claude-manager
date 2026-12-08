@@ -15,12 +15,12 @@ struct Document {
 impl Document {
     fn copy(store: &Store, i: usize) -> Self {
         let e = &store.events[i].event;
-        Self {
-            key: ReadCursor::of(e),
+        e.with_value(|value| Self {
+            key: ReadCursor::of_indexed(e),
             event_index: i,
-            sender: strv(&e["actor"], "id").into(),
-            body: strv(e, "body").into(),
-        }
+            sender: strv(&value["actor"], "id").into(),
+            body: strv(value, "body").into(),
+        })
     }
     fn index(self, index: &mut ConversationSearch, sorted: bool) {
         index.document(self.key, self.event_index, &self.sender, &self.body, sorted);
@@ -92,7 +92,7 @@ impl Build {
             let i = self.delta;
             self.delta += 1;
             let e = &store.events[i].event;
-            if &*e.conversation == self.cid && Store::readable_event(e) {
+            if &*e.conversation == self.cid && Store::readable_indexed(e) {
                 let doc = Document::copy(store, i);
                 bytes += doc.body.len();
                 batch.push(doc);
@@ -330,7 +330,7 @@ impl Store {
     // They drive the same snapshot/delta builder synchronously; RPC tests cover
     // production scheduling and concurrent sends.
     #[cfg(test)]
-    pub(super) fn finish_search_for_test(&mut self) {
+    pub(in crate::messaging::store) fn finish_search_for_test(&mut self) {
         while let Some(cid) = self.read_model.search.pending.front().cloned() {
             let mut build = Build::new(self, cid);
             loop {

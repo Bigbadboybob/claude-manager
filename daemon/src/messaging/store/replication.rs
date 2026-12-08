@@ -221,28 +221,30 @@ impl Store {
         if !self.is_coordinator() {
             return Ok(());
         }
-        let missing = self
+        let missing: Vec<usize> = self
             .events
             .iter()
-            .filter(|e| {
-                !self.replication.receipts.contains_key(strv(&e.event, "id"))
+            .enumerate()
+            .filter(|(_, e)| {
+                !self.replication.receipts.contains_key(&e.event.id)
                     && !self
                         .replication
                         .rejections
-                        .contains_key(strv(&e.event, "id"))
+                        .contains_key(&*e.event.id)
             })
-            .map(|e| (e.event.value().clone(), e.position, e.event_sha256.clone()))
-            .collect::<Vec<_>>();
-        for (event, position, digest) in missing {
-            if event["origin_daemon_id"] != self.daemon_id {
+            .map(|(i, _)| i)
+            .collect();
+        for i in missing {
+            let event = &self.events[i];
+            if &*event.event.origin != self.daemon_id {
                 return Err(err(
                     "invalid_receipt",
                     "Foreign publication has no retained acceptance",
                 ));
             }
             let receipt = json!({"space_id":self.space_id,"coordinator_id":self.daemon_id,
-                "generation":self.generation,"position":format!("{position:020}"),
-                "event_id":event["id"],"event_sha256":digest});
+                "generation":self.generation,"position":format!("{:020}",event.position),
+                "event_id":&*event.event.id,"event_sha256":event.event_sha256});
             self.record_receipt(&receipt)?;
         }
         Ok(())
@@ -302,19 +304,19 @@ impl Store {
         let now = Utc::now();
         let cutoff = now - chrono::Duration::seconds(OUTBOX_GRACE_S);
         let mut acc: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
-        for e in &self.events {
-            if e.event["origin_daemon_id"] != self.daemon_id {
+        for e in self.read_model.pending_local.iter().map(|i| &self.events[*i]) {
+            if &*e.event.origin != self.daemon_id {
                 continue;
             }
-            let id = strv(&e.event, "id");
+            let id = &*e.event.id;
             if self.replication.receipts.contains_key(id) || self.replication.rejections.contains_key(id) {
                 continue;
             }
-            let at = strv(&e.event, "created_at");
+            let at = &*e.event.created_at;
             if DateTime::parse_from_rfc3339(at).is_ok_and(|t| t.with_timezone(&Utc) > cutoff) {
                 continue;
             }
-            let entry = acc.entry(strv(&e.event["actor"], "id")).or_insert((0, at));
+            let entry = acc.entry(e.event.actor.as_deref().unwrap_or("")).or_insert((0, at));
             entry.0 += 1;
             if at < entry.1 {
                 entry.1 = at;
@@ -336,15 +338,15 @@ impl Store {
         let mut pending = 0usize;
         let mut oldest: Option<(&str, &str)> = None;
         for e in self.read_model.pending_local.iter().map(|i| &self.events[*i]) {
-            let id = strv(&e.event, "id");
-            if e.event["origin_daemon_id"] != self.daemon_id
-                || e.event["actor"]["id"] != actor
+            let id = &*e.event.id;
+            if &*e.event.origin != self.daemon_id
+                || e.event.actor.as_deref() != Some(actor)
                 || self.replication.receipts.contains_key(id)
                 || self.replication.rejections.contains_key(id)
             {
                 continue;
             }
-            let at = strv(&e.event, "created_at");
+            let at = &*e.event.created_at;
             if DateTime::parse_from_rfc3339(at).is_ok_and(|t| t.with_timezone(&Utc) > cutoff) {
                 continue;
             }
@@ -618,10 +620,10 @@ impl Store {
             .events
             .iter()
             .filter(|e| {
-                e.event["data"]["reply_to"] == id
-                    && !self.replication.receipts.contains_key(strv(&e.event, "id"))
+                e.event.reply_to.as_deref() == Some(id)
+                    && !self.replication.receipts.contains_key(&e.event.id)
             })
-            .map(|e| required(&e.event, "id"))
+            .map(|e| if e.event.id.is_empty() { Err(err("invalid_params", "id is required")) } else { Ok(e.event.id.to_string()) })
             .collect::<Result<_>>()?;
         for child in children {
             self.reject_replication(&child, "dependency_rejected")?;
@@ -632,7 +634,10 @@ impl Store {
         let e = self
             .published(id)
             .ok_or_else(|| err("not_found", "Event not found"))?;
-        let bytes = fs::read(self.event_path(&e.event)?)?;
+        let bytes = fs::read(self.event_path_indexed(&e.event)?)?;
+        if hash(&bytes) != e.event_sha256 {
+            return Err(err("corrupt_event", "Retained event digest mismatch"));
+        }
         let body =
             String::from_utf8(bytes).map_err(|_| err("invalid_record", "Event is not UTF-8"))?;
         Ok(json!({"event":body,"receipt":self.replication.receipts.get(id),"position":e.position}))
@@ -640,15 +645,15 @@ impl Store {
     pub fn pending_uploads(&self, limit: usize) -> Result<Vec<Value>> {
         self.read_model.pending_local.iter().map(|i| &self.events[*i])
             .filter(|e| {
-                e.event["origin_daemon_id"] == self.daemon_id
-                    && !self.replication.receipts.contains_key(strv(&e.event, "id"))
+                &*e.event.origin == self.daemon_id
+                    && !self.replication.receipts.contains_key(&e.event.id)
                     && !self
                         .replication
                         .rejections
-                        .contains_key(strv(&e.event, "id"))
+                        .contains_key(&*e.event.id)
             })
             .take(limit.min(64))
-            .map(|e| self.wire_event(strv(&e.event, "id")))
+            .map(|e| self.wire_event(&e.event.id))
             .collect()
     }
     /// Caller must be an authenticated coordinator transport. Preserve the exact
@@ -1422,7 +1427,8 @@ impl Store {
         let mut members = BTreeSet::new();
         for p in &self.events {
             let e = &p.event;
-            match strv(e, "type") {
+            if !matches!(&*e.kind, "channel.create" | "channel.membership.initialize" | "membership.enrollment" | "channel.membership" | "member.routes") { continue; }
+            let found = e.with_value(|e| -> Result<bool> { match strv(e, "type") {
                 "channel.create"
                     if e["data"]["channels"]
                         .as_array()
@@ -1454,9 +1460,11 @@ impl Store {
                     && e["data"]["channel_state"]["memberships"].get(channel).is_some() => {
                     members = serde_json::from_value(e["data"]["channel_state"]["memberships"][channel].clone())?;
                 }
-                _ => continue,
+                _ => return Ok(false),
             }
-            if e["id"] == revision {
+            Ok(e["id"] == revision)
+            })?;
+            if found {
                 return Ok(members);
             }
         }
@@ -1506,17 +1514,18 @@ impl Store {
     pub fn space_descriptor(&self) -> Value {
         json!({"protocol":1,"space_id":self.space_id,"coordinator_id":self.coordinator_id(),"owner_identity_revision":self.owner_identity_revision,"coordinator_lineage":self.replication.coordinator_lineage})
     }
-    fn eligible_for_host(&self, host: &str, interests: &BTreeSet<String>, e: &Value) -> bool {
-        if matches!(strv(e,"type"), "read.ack" | "read.cursor") {
+    fn eligible_for_host(&self, host: &str, interests: &BTreeSet<String>, e: &lazy_event::LazyEvent) -> bool {
+        if matches!(&*e.kind, "read.ack" | "read.cursor") {
             return self
                 .replication
                 .hosts
                 .get(host)
                 .is_some_and(|h| h["owner_access"] == true);
         }
-        let Some(conv) = e["conversation_id"].as_str() else {
+        if !e.has_conversation {
             return true;
-        };
+        }
+        let conv = &*e.conversation;
         let owns = |actor: &str| {
             actor.starts_with(&format!("agent:{host}:"))
                 || actor == "owner"
@@ -1532,7 +1541,7 @@ impl Store {
         if !self.channels.values().any(|id| id == conv) {
             return false;
         }
-        if e["type"] != "message.create" {
+        if &*e.kind != "message.create" {
             return true;
         }
         interests.contains(conv)
@@ -1541,7 +1550,7 @@ impl Store {
                 .memberships
                 .get(conv)
                 .is_some_and(|members| members.iter().any(|m| owns(m)))
-            || mention_recipients(e).iter().any(|m| owns(m))
+            || e.recipients.iter().any(|m| owns(m))
     }
     fn dependency_ids(&self, e: &Value) -> Result<Vec<String>> {
         // Parent chains are walked iteratively. Pages can stop within a chain;
@@ -1560,11 +1569,18 @@ impl Store {
             let p = self
                 .published(id)
                 .ok_or_else(|| err("dependency_missing", "Missing retained parent"))?;
-            if p.event["conversation_id"] != e["conversation_id"] {
+            let same_conversation = if let Some(cid) = e["conversation_id"].as_str() {
+                p.event.has_conversation && &*p.event.conversation == cid
+            } else if e["conversation_id"].is_null() {
+                p.event.conversation_is_null
+            } else {
+                p.event.with_value(|parent| parent["conversation_id"] == e["conversation_id"])
+            };
+            if !same_conversation {
                 return Err(err("invalid_reply", "Cross-conversation dependency"));
             }
             ids.push(id.to_owned());
-            parent = p.event["data"]["reply_to"].as_str();
+            parent = p.event.reply_to.as_deref();
         }
         ids.reverse();
         Ok(ids)
@@ -1608,11 +1624,11 @@ impl Store {
         let mut scanned = after;
         for p in self.events_between(after, through) {
             let e = &p.event;
-            let conv = strv(e, "conversation_id");
-            if e["type"] == "message.create"
+            let conv = &*e.conversation;
+            if &*e.kind == "message.create"
                 && self.eligible_for_host(host, interests, e)
                 && (self.conversations.contains_key(conv)
-                    || mention_recipients(e).iter().any(|m| owns(m)))
+                    || e.recipients.iter().any(|m| owns(m)))
             {
                 let creation = self
                     .lookups
@@ -1630,14 +1646,16 @@ impl Store {
                 }
                 let mut ids = Vec::new();
                 if let Some(c) = creation.filter(|v| v.position > covered) {
-                    ids.push(required(&c.event, "id")?);
+                    if c.event.id.is_empty() { return Err(err("invalid_params", "id is required")); }
+                    ids.push(c.event.id.to_string());
                 }
                 ids.extend(
-                    self.dependency_ids(e)?
+                    e.with_value(|value| self.dependency_ids(value))?
                         .into_iter()
                         .filter(|id| self.published(id).is_some_and(|v| v.position > covered)),
                 );
-                ids.push(required(e, "id")?);
+                if e.id.is_empty() { return Err(err("invalid_params", "id is required")); }
+                ids.push(e.id.to_string());
                 let mut extra = Vec::new();
                 let mut extra_ids = BTreeSet::new();
                 let mut size = 0;
@@ -1702,7 +1720,7 @@ impl Store {
         self.export_slice_by(host, after, through, dependency_offset, limit, |p| {
             self.eligible_for_host(host, covered, &p.event)
                 || singles
-                    .get(strv(&p.event, "conversation_id"))
+                    .get(&*p.event.conversation)
                     .is_some_and(|(from, single)| {
                         p.position > *from && self.eligible_for_host(host, single, &p.event)
                     })
@@ -1726,8 +1744,8 @@ impl Store {
                 && self.eligible_for_host(host, &single, &p.event)
         })
     }
-    fn backfill_member(scope: &str, e: &Value) -> bool {
-        matches!(strv(e,"type"), "message.create" | "reaction") && strv(e, "conversation_id") == scope
+    fn backfill_member(scope: &str, e: &lazy_event::LazyEvent) -> bool {
+        matches!(&*e.kind, "message.create" | "reaction") && &*e.conversation == scope
     }
     /// Messages of `scope` in `(after, through]`, for backfill progress.
     pub fn scope_message_count(&self, scope: &str, after: u64, through: u64) -> u64 {
@@ -1765,8 +1783,9 @@ impl Store {
         let mut visited = BTreeSet::new();
         for p in self.events_between(after, through) {
             if eligible(p) {
-                let mut ids = self.dependency_ids(&p.event)?;
-                ids.push(required(&p.event, "id")?);
+                let mut ids = p.event.with_value(|value| self.dependency_ids(value))?;
+                if p.event.id.is_empty() { return Err(err("invalid_params", "id is required")); }
+                ids.push(p.event.id.to_string());
                 if dependency_offset >= ids.len() {
                     return Err(err(
                         "invalid_cursor",

@@ -686,7 +686,7 @@ fn sweep(root: &Path, handle: &Weak<Mutex<Option<Store>>>) -> io::Result<()> {
                 .and_then(|s| s.split_once("--"))
                 .map(|(origin, event)| format!("{origin}:{event}"));
             if let Some(p) = id.as_deref().and_then(|id| store.published(id)) {
-                if store.event_path(&p.event).map_err(io::Error::other)? == path {
+                if store.event_path_indexed(&p.event).map_err(io::Error::other)? == path {
                     continue;
                 }
             }

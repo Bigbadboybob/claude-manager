@@ -93,9 +93,8 @@ impl Store {
 
     fn norm_event(&self, scope: &str, revision: &str) -> Option<&Published> {
         self.read_model.metadata.iter().map(|i| &self.events[*i]).find(|e| {
-            e.event["type"] == "norms.update"
-                && e.event["data"]["scope"] == scope
-                && e.event["data"]["revision"] == revision
+            &*e.event.kind == "norms.update"
+                && e.event.with_value(|v| v["data"]["scope"] == scope && v["data"]["revision"] == revision)
         })
     }
 
@@ -317,9 +316,11 @@ impl Store {
             let last = cursor
                 .and_then(|c| c["last_position"].as_u64())
                 .unwrap_or(u64::MAX);
-            let items: Vec<Value> = self.events.iter().rev().filter(|e| e.position <= high && e.position < last && e.event["type"] == "norms.update" && e.event["data"]["scope"] == scope).map(|e| {
-                json!({"id":e.event["data"]["revision"],"revision":e.event["data"]["revision"],"parent_revision":e.event["data"]["parent_revision"],"summary":e.event["data"]["summary"].as_str().unwrap_or("Initial shared norms"),"actor":e.event["actor"],"created_at":e.event["created_at"],"position":e.position})
-            }).collect();
+            let items: Vec<Value> = self.events.iter().rev()
+                .filter(|e| e.position <= high && e.position < last && &*e.event.kind == "norms.update")
+                .filter_map(|e| e.event.with_value(|v| (v["data"]["scope"] == scope).then(|| {
+                    json!({"id":v["data"]["revision"],"revision":v["data"]["revision"],"parent_revision":v["data"]["parent_revision"],"summary":v["data"]["summary"].as_str().unwrap_or("Initial shared norms"),"actor":v["actor"],"created_at":v["created_at"],"position":e.position})
+                }))).collect();
             let limit = p["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
             let mut out = Vec::new();
             let mut chars = 0;

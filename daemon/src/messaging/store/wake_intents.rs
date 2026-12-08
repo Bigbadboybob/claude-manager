@@ -105,20 +105,19 @@ impl ConversationWake<'_> {
     ) {
         #[cfg(test)]
         tests::count_candidate();
-        // Each candidate is decoded/read-checked once, regardless of how many
-        // follows or monitors contributed it. Own messages are always read.
+        // Own messages are always read. Candidate checks use indexed fields
+        // so a long catch-up does not retain a decoded tree for every hit.
         let v = &e.event;
-        let id = strv(v, "id");
-        if v["actor"]["id"] == actor
+        let id = &*v.id;
+        if v.actor.as_deref() == Some(actor)
             || store.replication.rejections.contains_key(id)
             || read.is_some_and(|r| {
-                (strv(v, "logical_time").parse::<u64>().unwrap_or(0), id)
-                    <= (r.logical_time, r.event_id.as_str())
+                (v.logical_time, id) <= (r.logical_time, r.event_id.as_str())
             })
         {
             return;
         }
-        let root = v["data"]["thread_root"].as_str();
+        let root = v.thread_root.as_deref();
         let mut wake = default_wake;
         for rule in &self.rules {
             if thread_matches(&rule.scope, id, root) {
@@ -161,7 +160,7 @@ impl Store {
     /// retain their own opt-in transports without duplicating inbox/mute rules.
     fn owner_inbox_notification(&self, e: &Published) -> bool {
         let (inbox, _, muted) = self.preference_for_event("owner", e);
-        inbox && !muted && !self.is_read("owner", &e.event)
+        inbox && !muted && !self.is_read_indexed("owner", &e.event)
     }
 
     pub(super) fn owner_message_notification(&self, e: &Published) -> Option<crate::owner_notifications::Notification> {
@@ -361,8 +360,8 @@ impl Store {
         e: &Published,
         intents: &mut Vec<WakeIntent>,
     ) {
-        let cid = strv(&e.event, "conversation_id");
-        if e.event["type"] != "message.create"
+        let cid = &*e.event.conversation;
+        if &*e.event.kind != "message.create"
             || !self.visible(actor, cid)
             || personal.is_some_and(|p| p.preferences.dnd)
         {
@@ -371,7 +370,7 @@ impl Store {
         let plan = WakeRules::new(self, actor, personal);
         let default_wake = actor != "owner"
             && (self.conversations.contains_key(cid)
-                || mention_recipients(&e.event).contains(&actor));
+                || e.event.recipients.iter().any(|id| &**id == actor));
         plan.conversation(self, actor, cid).evaluate(
             self,
             actor,

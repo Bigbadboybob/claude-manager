@@ -638,3 +638,20 @@ fn checkpoint_startup_benchmark() {
         json!({"events":count,"full_open_s":full_seconds,"save_s":save_seconds,"fast_open_s":fast_seconds,"checkpoint_bytes":bytes,"open_report":fast.open_report})
     );
 }
+#[test]
+fn review_checkpoint_reopen_refuses_corrupted_event_wire_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let result = send(&mut store, "review-corrupt-wire", "original message");
+    let id = result["event_id"].as_str().unwrap().to_owned();
+    let event_path = store.event_path(&store.published(&id).unwrap().event).unwrap();
+    let original = store.wire_event(&id).unwrap();
+    store.save_startup_checkpoint().unwrap();
+    drop(store);
+    fs::write(&event_path, br#"{"changed":"after-checkpoint"}"#).unwrap();
+    let reopened = Store::open(dir.path()).unwrap();
+    println!("open report: {}", reopened.open_report);
+    let wire = reopened.wire_event(&id);
+    println!("original digest={} returned={wire:?}",original["receipt"]["event_sha256"]);
+    assert_eq!(wire.unwrap_err().code, "corrupt_event", "a wire response must not return event bytes inconsistent with the receipt digest");
+}
