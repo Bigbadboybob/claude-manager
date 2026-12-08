@@ -575,11 +575,11 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
         if not choice:
             names = ', '.join(b.name for b in eligible_boxes)
             waits[row['id']] = (f'capacity on {names}' if free_boxes else
-                                f'capacity on {names}, held for an earlier request')
+                                f'capacity on {names}, held for an earlier request') + pinned
             held_boxes.update(b.name for b in eligible_boxes)
             continue
         box, selected = choice
-        waits[row['id']] = f'grantable now on {box.name}'
+        waits[row['id']] = f'grantable now on {box.name}' + pinned
         row.update(status='granting', box=box.name, slot_ids=list(selected))
     return waits
 
