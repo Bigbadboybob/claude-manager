@@ -1,7 +1,7 @@
 //! Optional startup cache. The immutable journal/event tree remains intact.
 use super::*;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use serde::ser::SerializeSeq;
@@ -37,12 +37,56 @@ impl Write for ModelBuffer {
 
 struct PeriodicCapture {
     root: PathBuf,
+    journal: PathBuf,
     instance: String,
     position: u64,
     event_count: usize,
     identity: [u8; 32],
     anchor: [u8; 32],
     model: Vec<u8>,
+}
+
+/// Only a newer, intact checkpoint can supersede the just-written capture.
+/// Hashing happens outside the store mutex; the caller verifies that the same
+/// inode is still installed before deciding to skip publication.
+fn verified_newer(path: &Path, captured: &PeriodicCapture) -> io::Result<Option<(u64, fs::Metadata)>> {
+    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() { return Ok(None); }
+    let mut header = [0u8; HEADER as usize];
+    file.read_exact(&mut header)?;
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let length = u64::from_le_bytes(header[12..20].try_into().unwrap());
+    let position = u64::from_le_bytes(header[20..28].try_into().unwrap());
+    let count = u32::from_le_bytes(header[124..128].try_into().unwrap()) as usize;
+    if &header[..8] != MAGIC || ![LEGACY_VERSION, CONTINUITY_VERSION].contains(&version)
+        || length > MAX_BYTES || meta.len() != HEADER + length
+        || position <= captured.position || header[28..60] != captured.identity
+        || !(2..=EVENT_SECTIONS + 1).contains(&count) { return Ok(None); }
+    let mut sum = 0u64;
+    for i in 0..count {
+        let n = u64::from_le_bytes(header[128 + i * 8..136 + i * 8].try_into().unwrap());
+        if n == 0 { return Ok(None); }
+        sum = match sum.checked_add(n) { Some(sum) => sum, None => return Ok(None) };
+    }
+    if sum != length { return Ok(None); }
+    let anchor: [u8; 32] = Sha256::digest(fs::read(captured.journal.join(format!("{position:020}.json")))?).into();
+    if header[60..92] != anchor { return Ok(None); }
+    let mut digest = Sha256::new();
+    let mut block = [0; 64 * 1024];
+    loop {
+        let n = file.read(&mut block)?;
+        if n == 0 { break; }
+        digest.update(&block[..n]);
+    }
+    if header[92..124] != digest.finalize()[..] { return Ok(None); }
+    Ok(Some((position, meta)))
+}
+
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+        && a.len() == b.len() && a.mtime() == b.mtime() && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
 }
 
 // One field list keeps the borrowed writer and owned decoder in agreement.
@@ -390,7 +434,7 @@ impl Store {
             let mut model = ModelBuffer(Vec::new());
             let encoded = s.checkpoint_view().serialize(&mut rmp_serde::Serializer::new(&mut model));
             let capture = encoded.map_err(|e| err("checkpoint_unavailable", format!("Encode checkpoint model: {e}"))).and_then(|()|
-                Ok(PeriodicCapture { root: s.root.clone(), instance: s.open_instance.clone(),
+                Ok(PeriodicCapture { root: s.root.clone(), journal: s.journal_dir(), instance: s.open_instance.clone(),
                 position: s.position, event_count: s.events.len(), identity: s.checkpoint_identity()?,
                 anchor: s.checkpoint_anchor(s.position)?, model: std::mem::take(&mut model.0) }));
             let size = capture.as_ref().map_or(model.0.len(), |c| c.model.len());
@@ -461,6 +505,7 @@ impl Store {
                 file.write_all(&lengths.get(i).copied().unwrap_or(0).to_le_bytes())?;
             }
             file.sync_all()?;
+            let newer = verified_newer(&path, &captured).ok().flatten();
             let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
             let s = slot.as_ref().ok_or_else(|| invalid("store closed before checkpoint publish"))?;
             if s.open_instance != captured.instance || s.checkpoint_identity()? != captured.identity
@@ -469,17 +514,9 @@ impl Store {
             }
             // A planned restart may have saved a newer checkpoint while the
             // background writer was streaming events. Do not replace it.
-            if let Ok(mut old) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path) {
-                let mut header = [0u8; HEADER as usize];
-                if old.read_exact(&mut header).is_ok() && &header[..8] == MAGIC {
-                    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-                    let old_pos = u64::from_le_bytes(header[20..28].try_into().unwrap());
-                    if [LEGACY_VERSION, CONTINUITY_VERSION].contains(&version)
-                        && old_pos >= captured.position && old_pos <= s.position
-                        && header[28..60] == captured.identity
-                        && (old_pos > captured.position || header[60..92] == captured.anchor) {
-                        return Ok(0);
-                    }
+            if let Some((old_pos, verified)) = newer {
+                if old_pos <= s.position && fs::symlink_metadata(&path).is_ok_and(|current| same_file(&verified, &current)) {
+                    return Ok(0);
                 }
             }
             #[cfg(test)]

@@ -48,6 +48,12 @@ receipts and referenced event bytes outside the lock. Both the lock hold and
 the full verification cost must be measured before enabling the later deletion
 rollout.
 
+Fold publication, marker sync and deletion run without the messaging store
+mutex. A separate nonblocking fold lock serializes publishers with store
+installation and coordinator handoff; these operations can return busy and be
+retried. A duplicate of the writer lock pins the original store across the
+unlocked publication so it cannot be reopened while its files are changing.
+
 For an offline safety restore, stop the messaging writer and run the fold-aware
 binary with the CM state root:
 

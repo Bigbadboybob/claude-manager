@@ -496,6 +496,19 @@ pub fn rehydrate_offline(cm_root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Exclude concurrent folds and operator transactions that replace the store
+/// root or its space metadata. Never wait here while holding the store mutex.
+pub(super) fn try_fold_lock(root: &Path) -> Result<File> {
+    let replication_dir = root.join("_replication");
+    mkdir(&replication_dir)?;
+    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .mode(0o600).open(replication_dir.join("journal-fold.lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(err("checkpoint_busy", "Another messaging fold or store transaction is running"));
+    }
+    Ok(lock)
+}
+
 /// Freeze the committed cutoff under the store lock, then copy immutable
 /// records without holding it. Only the small manifest/guard commit needs
 /// the lock again. Failed scans leave unreferenced segments harmless.
@@ -515,6 +528,10 @@ fn fold_once_with_fault(
         (s.root.clone(), s.journal_dir(), s.daemon_id.clone(), s.generation.clone(), s.open_instance.clone(), s.position, s.journal_fold_required)
     };
     let dir = root.join("_replication/journal-fold");
+    // Serialize publishers independently of the store mutex. The writer lock
+    // prevents a second Store for this root, but multiple background callers
+    // in the same process could otherwise overwrite each other's guard.
+    let _fold_lock = try_fold_lock(&root)?;
     let mut manifest = load_manifest(&dir, &replica, &generation)?.unwrap_or(Manifest {
         version: 1, replica_id: replica.clone(), generation: generation.clone(),
         covered_through: 0, deletion_started: false, deleted_through: 0, segments: Vec::new(), receipts: None,
@@ -594,26 +611,31 @@ fn fold_once_with_fault(
     }
     manifest.receipts = Some(write_receipts_with_fault(&dir, &receipts, &mut fault)?);
     manifest.deletion_started |= delete;
-    let publish_lock;
-    {
-        let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
-        let lock_started = std::time::Instant::now();
-        let Some(s) = slot.as_mut() else { return Ok(()) };
+    // Pin the writer lock across publication and deletion. If the Store is
+    // removed after this check, a replacement cannot open the same root until
+    // all durable steps finish. No filesystem sync holds the store mutex.
+    let _writer_pin = {
+        let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(s) = slot.as_ref() else { return Ok(()) };
         if s.root != root || s.generation != generation || s.open_instance != instance || s.position < cutoff
             || s.degraded.is_some() || s.ingest_batch.is_some() { return Ok(()); }
-        publish_manifest_with_fault(&dir, &manifest, &mut fault)?;
-        fault("after_manifest")?;
-        if delete {
-            let path = root.join("space.json");
-            let mut meta = load(&path)?;
-            meta["journal_fold_required"] = Value::Bool(true);
-            atomic_replace(&path, &meta)?;
+        s._lock.try_clone()?
+    };
+    publish_manifest_with_fault(&dir, &manifest, &mut fault)?;
+    fault("after_manifest")?;
+    if delete {
+        let path = root.join("space.json");
+        let mut meta = load(&path)?;
+        meta["journal_fold_required"] = Value::Bool(true);
+        atomic_replace(&path, &meta)?;
+        {
+            let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(s) = slot.as_mut() else { return Ok(()) };
+            if s.open_instance != instance { return Ok(()); }
             s.journal_fold_required = true;
-            fault("after_marker")?;
         }
-        publish_lock = lock_started.elapsed();
+        fault("after_marker")?;
     }
-    eprintln!("cm-daemon: messaging fold publication lock {:.3}s", publish_lock.as_secs_f64());
     if delete {
         // Every deletion is covered by the durable guard. Keep the newest
         // position so position allocation and existing anchor files survive.
@@ -641,6 +663,7 @@ fn fold_once_with_fault(
         let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
         let s = slot.as_ref().ok_or_else(|| err("checkpoint_unavailable", "Store closed during fold"))?;
         if s.open_instance != instance { return Err(err("checkpoint_unavailable", "Store changed during fold")); }
+        drop(slot);
         publish_manifest_with_fault(&dir, &manifest, &mut fault)?;
         fault("after_delete_manifest")?;
     }
@@ -854,6 +877,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_manifest_publication_keeps_store_available_during_fsync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        send(&mut store, "review-fsync");
+        store.wait_for_compaction();
+        let handle = Arc::new(Mutex::new(Some(store)));
+        let mut samples = Vec::new();
+        fold_once_with_fault(&handle, false, |point| {
+            if ["manifest_file_sync", "manifest_dir_sync", "guard_file_sync", "guard_dir_sync"].contains(&point) {
+                samples.push((point.to_string(), handle.try_lock().is_ok()));
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(samples.len(), 4);
+        assert!(samples.iter().all(|(_, available)| *available), "durable fold publication must not hold the messaging lock across filesystem syncs");
+    }
+
+    #[test]
     fn checkpoint_schedule_uses_interval_or_unfolded_tail() {
         let interval = Duration::from_secs(6 * 3600);
         assert!(checkpoint_due(20, None, Duration::ZERO, interval, 100_000));
@@ -983,6 +1024,58 @@ mod tests {
         assert!(!fold_dir.join("guard.json").exists());
         assert!(journal.join(format!("{position:020}.json")).exists());
         assert_eq!(fingerprint(handle.lock().unwrap().as_ref().unwrap()), expected);
+    }
+
+    #[test]
+    fn publication_and_deletion_syncs_do_not_hold_the_store_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        send(&mut store, "before-publication");
+        let root = store.root.clone();
+        let handle = Arc::new(Mutex::new(Some(store)));
+        let mut seen = HashSet::new();
+        fold_once_with_fault(&handle, true, |point| {
+            let mut slot = handle.try_lock().expect("fold held the store lock at a filesystem boundary");
+            if point == "manifest_file_sync" && seen.insert("appended".to_owned()) {
+                assert_eq!(try_fold_lock(&root).unwrap_err().code, "checkpoint_busy");
+                send(slot.as_mut().unwrap(), "during-publication");
+            }
+            seen.insert(point.to_owned());
+            Ok(())
+        }).unwrap();
+        for point in ["manifest_write", "manifest_file_sync", "manifest_link", "manifest_dir_sync",
+            "guard_write", "guard_file_sync", "guard_rename", "guard_dir_sync", "after_marker",
+            "after_delete", "after_dir_sync", "after_delete_manifest"] {
+            assert!(seen.contains(point), "missing boundary {point}");
+        }
+        let expected = fingerprint(handle.lock().unwrap().as_ref().unwrap());
+        drop(handle);
+        let reopened = Store::open(tmp.path()).unwrap();
+        assert!(reopened.degraded.is_none());
+        assert_eq!(fingerprint(&reopened), expected);
+    }
+
+    #[test]
+    fn writer_pin_prevents_reopen_during_unlocked_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        send(&mut store, "before-close");
+        store.wait_for_compaction();
+        let expected = fingerprint(&store);
+        let handle = Arc::new(Mutex::new(Some(store)));
+        let mut closed = false;
+        fold_once_with_fault(&handle, false, |point| {
+            if point == "manifest_file_sync" && !closed {
+                drop(handle.lock().unwrap().take());
+                let error = match Store::open(tmp.path()) { Ok(_) => panic!("reopened during publication"), Err(e) => e };
+                assert_eq!(error.code, "writer_busy");
+                closed = true;
+            }
+            Ok(())
+        }).unwrap();
+        assert!(closed);
+        let reopened = Store::open(tmp.path()).unwrap();
+        assert_eq!(fingerprint(&reopened), expected);
     }
 
     #[test]

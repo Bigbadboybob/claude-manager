@@ -254,6 +254,7 @@ impl Store {
         )
     }
     fn join_space(&mut self, p: &Value) -> Result<Value> {
+        let _fold_lock = journal_fold::try_fold_lock(&self.root)?;
         self.ensure_messaging_writable()?;
         if !self.empty_for_enrollment() {
             return Err(err(
@@ -391,6 +392,7 @@ impl Store {
         )
     }
     fn install_seed(&mut self, p: &Value) -> Result<Value> {
+        let _fold_lock = journal_fold::try_fold_lock(&self.root)?;
         let seed = PathBuf::from(required(p, "seed")?);
         let manifest = load(&seed.join("SEED.json"))?;
         let handoff = &manifest["handoff"];
@@ -521,6 +523,7 @@ impl Store {
         Ok(ack)
     }
     fn activate_replica(&mut self, p: &Value) -> Result<Value> {
+        let _fold_lock = journal_fold::try_fold_lock(&self.root)?;
         let marker = self.cm_root().join("messaging-handoff.json");
         let ack = &p["destination_ack"];
         if !marker.exists() {
@@ -572,6 +575,18 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_replacement_defers_before_staging_when_a_fold_is_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let lock = journal_fold::try_fold_lock(&store.root).unwrap();
+        assert_eq!(store.join_space(&json!({})).unwrap_err().code, "checkpoint_busy");
+        assert_eq!(store.install_seed(&json!({})).unwrap_err().code, "checkpoint_busy");
+        assert_eq!(store.activate_replica(&json!({})).unwrap_err().code, "checkpoint_busy");
+        assert!(!fs::read_dir(tmp.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("messaging-stage-")));
+        drop(lock);
+    }
     #[test]
     fn messaging_legacy_history_gains_receipts_before_handoff_without_rewriting_events() {
         let tmp = tempfile::tempdir().unwrap();

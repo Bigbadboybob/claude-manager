@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn review_periodic_capture_replaces_corrupt_same_position_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    send(&mut store, "review-corrupt", "survives");
+    let path = store.root.join(FILE);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    Store::save_periodic_checkpoint(&handle).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let saved = Store::save_periodic_checkpoint(&handle).unwrap();
+    assert!(saved > 0);
+    drop(handle);
+    let restored = Store::open(dir.path()).unwrap();
+    assert!(restored.degraded.is_none());
+    assert!(restored.open_report.contains("checkpoint=hit"), "a corrupt old checkpoint must be replaced by the healthy new capture");
+}
+
+#[test]
 fn periodic_checkpoint_defers_for_an_old_messaging_request_and_retries() {
     let dir = tempfile::tempdir().unwrap();
     let handle = Arc::new(Mutex::new(Some(Store::open(dir.path()).unwrap())));
@@ -244,6 +264,47 @@ fn periodic_checkpoint_does_not_replace_a_newer_restart_checkpoint() {
     let current = handle.lock().unwrap().as_ref().unwrap().position;
     let header = fs::read(&path).unwrap();
     assert_eq!(u64::from_le_bytes(header[20..28].try_into().unwrap()), current);
+}
+
+#[test]
+fn periodic_checkpoint_replaces_a_corrupt_checkpoint_at_the_same_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    send(&mut store, "corrupt-same", "survives");
+    let path = store.root.join(FILE);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    Store::save_periodic_checkpoint(&handle).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(Store::save_periodic_checkpoint(&handle).unwrap() > 0);
+    drop(handle);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert!(reopened.degraded.is_none());
+    assert!(reopened.open_report.contains("checkpoint=hit"));
+}
+
+#[test]
+fn periodic_checkpoint_does_not_trust_a_corrupt_newer_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    send(&mut store, "capture-before", "before");
+    let path = store.root.join(FILE);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    let written = Store::save_periodic_checkpoint_with_hook(&handle, || {
+        let mut slot = handle.lock().unwrap();
+        let store = slot.as_mut().unwrap();
+        send(store, "capture-after", "after");
+        store.save_startup_checkpoint().unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+    }).unwrap();
+    assert!(written > 0, "a corrupt newer payload must not suppress a valid capture");
+    drop(handle);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert!(reopened.degraded.is_none());
+    assert!(reopened.open_report.contains("checkpoint=hit"));
 }
 
 #[test]
