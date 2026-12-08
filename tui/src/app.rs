@@ -598,7 +598,7 @@ pub struct App {
     /// When the adopt pass first saw each untracked TASKLESS daemon session
     /// (uid → instant). One is adopted only after `TASKLESS_ADOPT_GRACE`,
     /// so a spawn whose own response is still on its way lands once.
-    taskless_seen: HashMap<String, Instant>,
+    taskless_seen: HashMap<cm_daemon::host_id::HostId, HashMap<String, Instant>>,
     /// A-R restarts/revives whose daemon RPCs are in flight (`restart.rs`).
     restarts: Vec<restart::RestartFlight>,
     /// A-O remote restores in flight.

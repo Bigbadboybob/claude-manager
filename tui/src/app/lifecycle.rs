@@ -2143,6 +2143,7 @@ impl App {
                         Self::kill_daemon_session_for_close(&pool, &ws.sessions[si]);
                         Self::tombstone_session(ws, si);
                         let closed_uid = ws.sessions[si].uid.clone();
+                        let closed_host = ws.sessions[si].host_id.clone();
                         let was_agent = ws.sessions[si].session_type != "bash";
                         ws.sessions.remove(si);
                         if ws.sessions.is_empty() {
@@ -2153,7 +2154,7 @@ impl App {
                         }
                         // Cancel any reconnect/reattach for the closed session
                         // so it isn't resurrected once the tunnel returns.
-                        self.forget_reconnect_state(&closed_uid);
+                        self.forget_reconnect_state_for_host(&closed_host, &closed_uid);
                         self.save_session_manifest();
                         self.set_status_msg("Session closed");
                         if was_agent {
@@ -2171,11 +2172,12 @@ impl App {
                     Self::kill_daemon_session_for_close(&pool, &ws.sessions[0]);
                     Self::tombstone_session(ws, 0);
                     let closed_uid = ws.sessions[0].uid.clone();
+                    let closed_host = ws.sessions[0].host_id.clone();
                     let was_agent = ws.sessions[0].session_type != "bash";
                     ws.sessions.remove(0);
                     self.cursor = Cursor::Workspace(wi);
                     // Cancel any reconnect/reattach for the closed session.
-                    self.forget_reconnect_state(&closed_uid);
+                    self.forget_reconnect_state_for_host(&closed_host, &closed_uid);
                     self.save_session_manifest();
                     self.set_status_msg("Session closed");
                     if was_agent {
@@ -3496,7 +3498,7 @@ impl App {
                 // session whose attach failed.
                 self.set_status_msg(&format!("Session resumed; attach will retry: {}", e));
                 if let Some(entry) = restored_entry {
-                    self.forget_reconnect_state(&entry.uid);
+                    self.forget_reconnect_state_for_host(&entry.host_id, &entry.uid);
                     self.pending_remote_reattach.push(super::remote::PendingRemoteReattach::new(workspace_id.clone(), entry.clone()));
                     self.skipped_manifest_entries.entry(workspace_id.clone()).or_default().push(entry);
                     self.workspaces[ws_index].is_closed = false;
@@ -3522,7 +3524,7 @@ impl App {
         };
         self.workspaces[ws_index].is_closed = false;
         // Replace any exited row for this UID, including a still-queued attach.
-        self.forget_reconnect_state(&ts.uid);
+        self.forget_reconnect_state_for_host(&ts.host_id, &ts.uid);
         for ws in &mut self.workspaces {
             ws.sessions.retain(|s| s.uid != ts.uid || s.host_id != *host);
             if ws.host_id == *host { ws.tombstones.retain(|t| t.uid != ts.uid); }
@@ -4140,10 +4142,10 @@ impl App {
         // BEFORE the Workspace (and its Sessions) drop — Drop is
         // detach-only by design.
         let pool = std::sync::Arc::clone(&self.host_pool);
-        let removed_uids: Vec<String> = self.workspaces[wi]
+        let removed_sessions: Vec<_> = self.workspaces[wi]
             .sessions
             .iter()
-            .map(|ts| ts.uid.clone())
+            .map(|ts| (ts.host_id.clone(), ts.uid.clone()))
             .collect();
         for ts in &self.workspaces[wi].sessions {
             Self::kill_daemon_session_for_close(&pool, ts);
@@ -4152,8 +4154,8 @@ impl App {
         // Cancel reconnect/reattach for every session in the deleted
         // workspace — otherwise a reconnecting entry would stay queued in
         // `pending_remote_reattach` forever (its workspace is gone).
-        for uid in &removed_uids {
-            self.forget_reconnect_state(uid);
+        for (host, uid) in &removed_sessions {
+            self.forget_reconnect_state_for_host(host, uid);
         }
         self.cursor = Cursor::Workspace(wi.min(self.workspaces.len().saturating_sub(1)));
         // Sub-2a Finding #1: workspace delete removed all bound
@@ -6767,6 +6769,10 @@ remote_socket = "/remote/manager.sock"
             .unwrap_or(rest.len());
         let body = &rest[..end];
         assert!(
+            body.contains("for host in &self.hosts.hosts"),
+            "the session snapshot must include every configured host, including empty buckets",
+        );
+        assert!(
             body.contains("per_host.get_mut(&ts.host_id)"),
             "push_tui_sessions_to_daemon MUST route each session \
              into its pinned host's bucket (12e-r8 F2 — preserved \
@@ -6806,7 +6812,7 @@ remote_socket = "/remote/manager.sock"
     /// 12e-r3 F2 preserved post-async: each `_to_daemon` method
     /// MUST enumerate every host in `hosts.toml` when building
     /// its payload (task tree / workflow defs collect a
-    /// `Vec<HostId>`; tui sessions seeds a per-host bucket map),
+    /// `Vec<HostId>`; tui sessions calls the separately checked bucket helper),
     /// and MUST hand off to `self.push_worker`. The per-host
     /// fanout itself lives in `push_worker.rs`; this test pins
     /// the main-thread half (everyone-enumerated + worker-routed).
@@ -6817,7 +6823,7 @@ remote_socket = "/remote/manager.sock"
         for (sig, host_iter_marker, worker_marker) in &[
             (
                 "pub(crate) fn push_tui_sessions_to_daemon(",
-                "for host in &self.hosts.hosts",
+                "self.tui_sessions_to_push()",
                 "self.push_worker.push_tui_sessions",
             ),
             (

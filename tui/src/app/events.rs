@@ -2642,7 +2642,7 @@ impl App {
         // label, and transcript are already correct). A non-workflow
         // re-broadcast (run_id None) is a plain no-op.
         //
-        // Dedup by uid across ALL workspaces, not just `ws_idx` — every other
+        // Dedup by host and uid across ALL workspaces, not just `ws_idx` — every other
         // adopt/bind path (drain_attach_results, is_remote_adoptee,
         // adopt_untracked_daemon_sessions) does. The 5s remote-adoption poll can
         // mint a synthetic `agent:<label>` workspace for the same uid (e.g. after
@@ -2653,7 +2653,7 @@ impl App {
             .workspaces
             .iter_mut()
             .flat_map(|w| w.sessions.iter_mut())
-            .find(|s| s.uid == uid)
+            .find(|s| s.uid == uid && &s.host_id == host)
         {
             if let Some(rid) = run_id.as_deref() {
                 if existing.workflow_run_id.as_deref() != Some(rid)
@@ -2677,8 +2677,8 @@ impl App {
         let Some(summary) = crate::client_session::parse_daemon_session_summary(&value) else { return; };
         let (manifest_entry, known) = self.manifest_entry_for_adoption(&summary, host);
         if self.attach_worker.is_some() {
-            if self.attaching.contains_key(uid)
-                || self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid)
+            if self.attaching.get(uid).is_some_and(|p| &p.entry.host_id == host)
+                || self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid && &p.entry.host_id == host)
             {
                 return;
             }
@@ -6018,6 +6018,21 @@ pub(super) mod pending_workflow_events_tests {
         );
     }
 
+    // These integration tests need a live PTY, not a real model provider.
+    // Give the stub the expected engine name and declared launch flags so it
+    // exercises adoption after the daemon's model/effort validation.
+    fn test_claude_argv(worktree: &std::path::Path) -> Vec<String> {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = worktree.join("claude");
+        std::fs::write(&stub, "#!/bin/sh\nexec /bin/bash\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        vec![
+            stub.to_string_lossy().into_owned(),
+            "--model".into(), "test-model".into(),
+            "--effort".into(), "xhigh".into(),
+        ]
+    }
+
     fn test_workspace(id: &str, worktree: std::path::PathBuf) -> Workspace {
         Workspace {
             org: None,
@@ -6242,7 +6257,7 @@ pub(super) mod pending_workflow_events_tests {
         // Spawn a real participant session on the daemon (creates the uid the
         // consumer will attach to).
         let uid = new_session_uid();
-        let argv = vec!["/bin/bash".to_string()];
+        let argv = test_claude_argv(&wt);
         let cfg = crate::client_session::ClientSessionConfig {
             managed_by_uid: None,
             model: Some("test-model"),
@@ -6729,11 +6744,12 @@ pub(super) mod pending_workflow_events_tests {
         app.host_pool =
             std::sync::Arc::new(crate::host_pool::HostPool::from_config(&hosts).expect("pool"));
         app.workspaces.push(test_workspace("ws-mgr", wt.clone()));
+        app.sessions_restored = true;
 
         // Spawn a NON-workflow session on the manager daemon (the uid the
         // adopt path attaches to).
         let uid = new_session_uid();
-        let argv = vec!["/bin/bash".to_string()];
+        let argv = test_claude_argv(&wt);
         let cfg = crate::client_session::ClientSessionConfig {
             managed_by_uid: None,
             model: Some("test-model"),
@@ -6923,7 +6939,7 @@ pub(super) mod pending_workflow_events_tests {
         // Spawn the live session on the manager daemon (the uid restore
         // will reattach to).
         let uid = new_session_uid();
-        let argv = vec!["/bin/bash".to_string()];
+        let argv = test_claude_argv(&wt);
         let cfg = crate::client_session::ClientSessionConfig {
             managed_by_uid: None,
             model: Some("test-model"),
@@ -7166,7 +7182,7 @@ pub(super) mod pending_workflow_events_tests {
 
         // Live session on the manager daemon (spawned WITHOUT workflow ctx).
         let uid = new_session_uid();
-        let argv = vec!["/bin/bash".to_string()];
+        let argv = test_claude_argv(&wt);
         let cfg = crate::client_session::ClientSessionConfig {
             managed_by_uid: None,
             model: Some("test-model"),
@@ -7406,7 +7422,7 @@ pub(super) mod pending_workflow_events_tests {
         // Spawn ONLY the live session on the manager daemon.
         let uid_live = new_session_uid();
         let uid_gone = new_session_uid(); // never spawned → attach will fail
-        let argv = vec!["/bin/bash".to_string()];
+        let argv = test_claude_argv(&wt);
         let cfg = crate::client_session::ClientSessionConfig {
             managed_by_uid: None,
             model: Some("test-model"),
@@ -8060,7 +8076,7 @@ pub(super) mod pending_workflow_events_tests {
 
         // A genuinely live session on the manager daemon — the reattach target.
         let uid = new_session_uid();
-        let argv = vec!["/bin/bash".to_string()];
+        let argv = test_claude_argv(&wt);
         let cfg = crate::client_session::ClientSessionConfig {
             managed_by_uid: None,
             model: Some("test-model"),

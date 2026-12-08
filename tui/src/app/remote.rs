@@ -636,8 +636,8 @@ impl App {
         if self
             .pending_remote_reattach
             .iter()
-            .any(|p| p.entry.uid == entry.uid)
-            || self.attaching.contains_key(&entry.uid)
+            .any(|p| p.entry.uid == entry.uid && p.entry.host_id == entry.host_id)
+            || self.attaching.get(&entry.uid).is_some_and(|p| p.entry.host_id == entry.host_id)
         {
             return false;
         }
@@ -1227,23 +1227,11 @@ impl App {
         });
     }
 
-    /// Cancel queued/in-flight viewing requests when a session is removed.
-    /// Late worker results carry their request identity and are discarded;
-    /// they must not resurrect a closed pane or replace a newer attach.
-    pub(crate) fn forget_reconnect_state(&mut self, uid: &str) {
-        self.reconnecting_sessions.remove(uid);
-        self.pending_remote_reattach.retain(|p| p.entry.uid != uid);
-        self.attaching.remove(uid);
-        self.attached_tunnel_generation.remove(uid);
-        self.reattach_backoff.remove(uid);
-        self.history_fetches.remove(uid);
-        self.scroll_after_load.remove(uid);
-    }
-
     /// Closing one host's row must not discard another host's pending attach
     /// for an equal uid. The remaining reconnect caches are uid-keyed, so keep
     /// them whenever another host still has a row or request for that uid.
-    pub(super) fn forget_reconnect_state_for_host(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
+    /// Late results from a cancelled request cannot replace a newer request.
+    pub(crate) fn forget_reconnect_state_for_host(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) {
         self.pending_remote_reattach.retain(|p| p.entry.uid != uid || &p.entry.host_id != host);
         if self.attaching.get(uid).is_some_and(|p| &p.entry.host_id == host) {
             self.attaching.remove(uid);
@@ -1420,8 +1408,8 @@ impl App {
 
     pub(crate) fn reattach_respawned(&mut self, host: &cm_daemon::host_id::HostId, uid: &str) -> bool {
         if self.restart_in_flight(uid)
-            || self.attaching.contains_key(uid)
-            || self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid)
+            || self.attaching.get(uid).is_some_and(|p| &p.entry.host_id == host)
+            || self.pending_remote_reattach.iter().any(|p| p.entry.uid == uid && &p.entry.host_id == host)
         {
             return false;
         }
@@ -1613,6 +1601,140 @@ impl App {
 /// returns.
 #[cfg(test)]
 mod remote_reconnect_tests {
+    #[test]
+    fn watch_queues_other_host_while_same_uid_is_in_flight() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, _, _) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let (row, _, _) = session_with_injected_exit("same", manager_host(), false);
+        let mut ws = workspace_with(row);
+        let entry_a = ws.sessions.remove(0).to_manifest_entry();
+        app.attaching.insert("same".into(), PendingRemoteReattach::new(ws.id.clone(), entry_a));
+        app.workspaces.push(ws);
+        app.sessions_restored = true;
+        let host_b = cm_daemon::host_id::HostId::new("other");
+        let entry = serde_json::json!({"workspace_id":"ws-remote", "session_type":"codex", "task_id":"task-b"});
+        app.adopt_daemon_workflow_participant_on_host(&host_b, "same", &entry);
+        app.adopt_daemon_workflow_participant_on_host(&host_b, "same", &entry);
+        assert_eq!(app.pending_remote_reattach.iter().filter(|p| p.entry.uid == "same" && p.entry.host_id == host_b).count(), 1);
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn poll_adopts_other_hosts_taskless_same_uid_after_its_own_grace() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, _, _) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let (row, _, _) = session_with_injected_exit("same", manager_host(), false);
+        let mut ws = workspace_with(row);
+        ws.worktree_path = Some(home.path().to_path_buf());
+        app.workspaces.push(ws);
+        app.sessions_restored = true;
+        let host_b = cm_daemon::host_id::HostId::new("other");
+        let summary = crate::client_session::parse_daemon_session_summary(&serde_json::json!({
+            "session_uid":"same", "workspace_id":"ws-remote", "type":"codex"
+        })).unwrap();
+        app.remote_session_lists.insert(host_b.clone(), vec![summary]);
+        app.taskless_seen.entry(host_b.clone()).or_default().insert("same".into(), Instant::now() - Duration::from_secs(31));
+        app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
+        assert!(app.pending_remote_reattach.iter().any(|p| p.entry.uid == "same" && p.entry.host_id == host_b));
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn closing_one_host_preserves_other_hosts_in_flight_attach() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let host_a = manager_host();
+        let host_b = cm_daemon::host_id::HostId::new("other");
+        let (row, _, _) = session_with_injected_exit("same", host_a.clone(), false);
+        let mut pending_b = row.to_manifest_entry();
+        pending_b.host_id = host_b.clone();
+        let flight = PendingRemoteReattach::new("ws-remote".into(), pending_b);
+        let request_id = flight.request_id;
+        app.attaching.insert("same".into(), flight);
+        app.workspaces.push(workspace_with(row));
+        app.cursor = Cursor::Session(0, 0);
+        app.close_active_session();
+        assert!(app.attaching.get("same").is_some_and(|p|
+            p.entry.host_id == host_b && p.request_id == request_id));
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn review_poll_keeps_saved_other_host_same_uid_visible() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, _, _) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let (existing, _, _) = session_with_injected_exit("same", manager_host(), false);
+        let mut ws = workspace_with(existing);
+        ws.worktree_path = Some(home.path().to_path_buf());
+        let other = cm_daemon::host_id::HostId::new("other");
+        let mut saved = ws.sessions[0].to_manifest_entry();
+        saved.host_id = other.clone();
+        app.skipped_manifest_entries.insert(ws.id.clone(), vec![saved]);
+        app.workspaces.push(ws); app.sessions_restored = true;
+        let row = crate::client_session::parse_daemon_session_summary(&serde_json::json!({
+            "session_uid":"same", "workspace_id":"ws-remote", "type":"codex", "task_id":"task-b"
+        })).unwrap();
+        app.remote_session_lists.insert(other.clone(), vec![row]);
+        app.adopt_cached_via_deferred_reattach(&cm_daemon::host_id::HostId::local());
+        assert!(app.pending_remote_reattach.iter().any(|p| p.entry.uid == "same" && p.entry.host_id == other),
+            "a same-uid row on a different host must not suppress saved-session adoption");
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn review_watch_keeps_other_host_same_uid_visible() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (worker, _, _) = crate::attach_worker::AttachWorker::for_test();
+        app.attach_worker = Some(worker);
+        let (existing, _, _) = session_with_injected_exit("same", manager_host(), false);
+        app.workspaces.push(workspace_with(existing)); app.sessions_restored = true;
+        let other = cm_daemon::host_id::HostId::new("other");
+        let entry = serde_json::json!({"workspace_id":"ws-remote", "session_type":"codex", "task_id":"task-b"});
+        app.adopt_daemon_workflow_participant_on_host(&other, "same", &entry);
+        assert!(app.pending_remote_reattach.iter().any(|p| p.entry.uid == "same" && p.entry.host_id == other),
+            "a same-uid row on a different host must not suppress watch adoption");
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+    #[test]
+    fn review_uid_only_forget_cancels_other_hosts_saved_attach() {
+        let _guard = crate::test_support::home_lock();
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let mut app = app_with_manager_host(&home.path().join("daemon.sock"));
+        let (existing, _, _) = session_with_injected_exit("same", manager_host(), false);
+        let mut saved = existing.to_manifest_entry();
+        saved.host_id = cm_daemon::host_id::HostId::new("other");
+        app.pending_remote_reattach.push(PendingRemoteReattach::new("ws-remote".into(), saved));
+        app.forget_reconnect_state_for_host(&manager_host(), "same");
+        assert_eq!(app.pending_remote_reattach.len(), 1, "resuming one host must not cancel another host's saved attach");
+        match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    }
+
+
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -1713,7 +1835,7 @@ mod remote_reconnect_tests {
         let old_id = old.request_id;
         app.attaching.insert(entry.uid.clone(), old);
         app.workspaces = vec![ws];
-        app.forget_reconnect_state(&entry.uid);
+        app.forget_reconnect_state_for_host(&entry.host_id, &entry.uid);
         let fresh = PendingRemoteReattach::new("ws-remote".into(), entry.clone());
         let fresh_id = fresh.request_id;
         app.attaching.insert(entry.uid.clone(), fresh);

@@ -505,14 +505,15 @@ impl App {
 
     /// Uids a worker is spawning, reviving or restarting right now; their own
     /// result binds them, so the adopt pass must not.
-    pub(super) fn session_uids_in_flight(&self) -> HashSet<String> {
+    pub(super) fn session_uids_in_flight(&self, host: &HostId) -> HashSet<String> {
         self.restarts
             .iter()
+            .filter(|f| &f.host_id == host)
             .map(|f| f.uid.clone())
-            .chain(self.restores.iter().flat_map(|f| f.uids.iter().cloned()))
-            .chain(self.remote_adds.iter().map(|f| f.job.uid.clone()))
-            .chain(self.remote_creates.iter().map(|f| f.spec.uid.clone()))
-            .chain(self.plan_launches.iter().map(|f| f.spec.uid.clone()))
+            .chain(self.restores.iter().filter(|f| &f.host_id == host).flat_map(|f| f.uids.iter().cloned()))
+            .chain(self.remote_adds.iter().filter(|f| &f.job.host == host).map(|f| f.job.uid.clone()))
+            .chain(self.remote_creates.iter().filter(|f| &f.spec.host == host).map(|f| f.spec.uid.clone()))
+            .chain(self.plan_launches.iter().filter(|f| &f.spec.host == host).map(|f| f.spec.uid.clone()))
             .collect()
     }
 

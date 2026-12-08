@@ -1083,6 +1083,7 @@ pub fn kill_session(app: &mut App, caller_uid: &str, params: &Value) -> MethodRe
     // so without this MCP `kill_session` succeeds locally but
     // leaves the daemon's PTY child running. The same helper
     // the operator-driven `A-w` path uses.
+    let removed_host = app.workspaces[wi].sessions[si].host_id.clone();
     {
         let pool = std::sync::Arc::clone(&app.host_pool);
         let ws = &mut app.workspaces[wi];
@@ -1097,7 +1098,7 @@ pub fn kill_session(app: &mut App, caller_uid: &str, params: &Value) -> MethodRe
     // session killed mid-reconnect (via this MCP/control path) isn't
     // resurrected by `drain_deferred_remote_reattach` when the tunnel
     // returns — the same resurrection guard the operator close paths use.
-    app.forget_reconnect_state(&p.session_uid);
+    app.forget_reconnect_state_for_host(&removed_host, &p.session_uid);
     // Persist immediately so a TUI crash between this kill and the next
     // unrelated save can't lose the tombstone (which would let the
     // killed session restore as live on next boot, breaking Phase 2b).
