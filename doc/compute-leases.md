@@ -410,6 +410,7 @@ whole batch. Each batch logs `compute schedule batch: <n> events seq <a>-<b>,
 on (50) and folding off since 2026-12-08 07:29Z (#5251); the fold archives
 from before stay under `~/.local/share/lease-owner/schedule-fold-1208/` until
 their retention owner releases them.
+
 Node slices use `cmlease-<32 hex digits>.slice` under `cmlease.slice`. Job
 scopes use `CollectMode=inactive-or-failed`, and after a job exits the node
 also resets any failed job scope. One-off release deletes exactly the lease's
