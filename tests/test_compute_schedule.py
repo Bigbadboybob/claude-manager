@@ -341,3 +341,17 @@ def test_batches_are_spaced_but_a_single_batch_is_sent_at_once():
     assert error is None and marks == [[1, 2], [3]] and sleeps == [5.0]
     _, _, _, sleeps, _ = _batch_run([[event(4)]], [_acks((4, 'appended'))], gap='5')
     assert sleeps == []
+
+
+def test_a_batch_stays_under_the_body_cap_but_always_carries_one_event():
+    big = {'available': True, 'bookings': [{'holder': 'x' * 400}]}
+    rows = [{**event(seq), 'schedule': big} for seq in (1, 2, 3)]
+    with patch.object(api, 'BATCH_MAX_BYTES', 1400):  # two ~550-byte events fit, three do not
+        call, marks, _, _, error = _batch_run([rows], [_acks((1, 'appended'), (2, 'appended'))])
+        assert error is None
+        assert [e['event_id'] for e in call.call_args.kwargs['payload']['events']] == [
+            'cm-lease:event-1', 'cm-lease:event-2']
+        assert marks == [[1, 2]]
+    with patch.object(api, 'BATCH_MAX_BYTES', 10):
+        call, marks, _, _, _ = _batch_run([rows[:2]], [_acks((1, 'appended'))])
+        assert len(call.call_args.kwargs['payload']['events']) == 1 and marks == [[1]]

@@ -122,6 +122,9 @@ async def _next_event(conn):
 
 BATCH_ENV = 'CM_COMPUTE_SCHEDULE_BATCH'
 BATCH_MAX = 50
+# Request body cap: common proxies refuse bodies over 1 MiB, and one event is
+# a full-table snapshot (~36 KB on 12-08). A single event is always sent.
+BATCH_MAX_BYTES = 900_000
 ACKNOWLEDGED = ('appended', 'duplicate')
 
 
@@ -174,6 +177,16 @@ def acknowledged_prefix(rows, response):
     return acked
 
 
+def _within_bytes(events):
+    """The longest leading run of events whose batch body fits BATCH_MAX_BYTES (at least one)."""
+    size = len(b'{"events": []}')
+    for count, event in enumerate(events):
+        size += len(json.dumps(event).encode()) + 2
+        if size > BATCH_MAX_BYTES and count:
+            return events[:count]
+    return events
+
+
 async def _pending(conn, size):
     if (directory := fold_dir()) is not None:
         await fold_backlog(conn, directory)
@@ -188,8 +201,10 @@ async def _deliver_batches(conn, size, delivered):
             await asyncio.sleep(gap)
             if not (rows := await _pending(conn, size)):
                 break
+        events = _within_bytes([_body(row) for row in rows])
+        rows = rows[:len(events)]
         response = await portal_call('POST', '/api/resources/booking-events', actor='cm-lease-authority',
-                                     role='agent', payload={'events': [_body(row) for row in rows]},
+                                     role='agent', payload={'events': events},
                                      timeout=DELIVERY_TIMEOUT)
         acked = acknowledged_prefix(rows, response)
         if acked:
