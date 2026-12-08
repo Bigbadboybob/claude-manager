@@ -282,7 +282,7 @@ That is fine for our own agents, but don't treat them as isolated.
 
 Node is installed the same way: `/usr/local/bin/{node,npm,npx}` wrap
 `/opt/cm-toolchains/node-v22.22.1` (node v22.22.1 and npm 10.9.4, matching the
-portal's prod build host) on d6, d7, d8 and regen1b (jd once its x12 hold ends). Inside a lease workdir
+portal's prod build host) on every pool box (d6, d7, d8, jd). Inside a lease workdir
 the npm/npx wrappers default `npm_config_cache` to `<workdir>/.cm-npm-cache`, so
 each lease gets its own npm cache and release removes it. Leases share the
 `cmlease` user, so a shared `~/.npm` would let one lease seed packages for
