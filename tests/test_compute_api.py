@@ -246,6 +246,60 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('justification', summary['head'][0])
             self.assertGreaterEqual(summary['oldest_wait_seconds'], 0)
 
+    async def test_a_head_that_cannot_fit_holds_only_its_soonest_box_and_smaller_requests_backfill(self):
+        """EP-LEASE-BACKFILL-1208: a 4-CPU head held every box it could use, so 14
+        single-pair requests waited behind it while pairs sat free."""
+        from datetime import UTC, datetime, timedelta
+        boxes = [{'name': 'soon', 'ssh_target': 'soon', 'enabled': True, 'slots': ['0,8', '1,9']},
+                 {'name': 'late', 'ssh_target': 'late', 'enabled': True, 'slots': ['2,10', '3,11']}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            busy = [await api.request_lease(self.body(uid), self.request) for uid in ('s1', 's2', 'l1')]
+            self.assertEqual([b['status'] for b in busy], ['granting'] * 3)
+            now = datetime.now(UTC)
+            async with self.pool.acquire() as conn:
+                boxes_of = {str(b['lease_id']): await conn.fetchval('SELECT box FROM compute_leases WHERE id=$1', b['lease_id'])
+                            for b in busy}
+                self.assertEqual(sorted(boxes_of.values()), ['late', 'soon', 'soon'])
+                for lease_id, box in boxes_of.items():
+                    # 'soon' frees both pairs in 5 min; 'late' frees its one busy pair only in 50 min.
+                    await conn.execute('UPDATE compute_leases SET expires_at=$2 WHERE id=$1', lease_id,
+                                       now + timedelta(minutes=5 if box == 'soon' else 50))
+            head = self.body('wide').model_copy(update={'cpus': 4, 'mem_gb': 32})
+            self.assertEqual((await api.request_lease(head, self.request))['status'], 'queued')
+            small = await api.request_lease(self.body('small'), self.request)
+            self.assertEqual(small['status'], 'granting')
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT box FROM compute_leases WHERE id=$1', small['lease_id']), 'late')
+            # The head keeps its claim on 'soon': once it frees, nobody behind can take it.
+            later = await api.request_lease(self.body('later'), self.request)
+            self.assertEqual(later['status'], 'queued')
+            summary = (await api.status(api.StatusRequest(actor=head.actor), self.request))['queue_summary']
+            self.assertEqual([h['waiting_for'] for h in summary['head']],
+                             ['capacity on soon, late', 'capacity on soon, late'])
+
+    async def test_a_head_holds_the_box_that_frees_first_even_if_another_has_a_free_pair(self):
+        from datetime import UTC, datetime, timedelta
+        boxes = [{'name': 'soon', 'ssh_target': 'soon', 'enabled': True, 'slots': ['0,8', '1,9']},
+                 {'name': 'late', 'ssh_target': 'late', 'enabled': True, 'slots': ['2,10', '3,11']}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            busy = [await api.request_lease(self.body(uid), self.request) for uid in ('s1', 's2', 'l1')]
+            now = datetime.now(UTC)
+            async with self.pool.acquire() as conn:
+                for b in busy:
+                    box = await conn.fetchval('SELECT box FROM compute_leases WHERE id=$1', b['lease_id'])
+                    # Now 'late' (one pair free, one ending in 2 min) fits the head first.
+                    await conn.execute('UPDATE compute_leases SET expires_at=$2 WHERE id=$1', b['lease_id'],
+                                       now + timedelta(minutes=40 if box == 'soon' else 2))
+            head = self.body('wide').model_copy(update={'cpus': 4, 'mem_gb': 32})
+            self.assertEqual((await api.request_lease(head, self.request))['status'], 'queued')
+            small = await api.request_lease(self.body('small'), self.request)
+            self.assertEqual(small['status'], 'queued')
+            summary = (await api.status(api.StatusRequest(actor=head.actor), self.request))['queue_summary']
+            self.assertEqual([h['waiting_for'] for h in summary['head']],
+                             ['capacity on soon, late', 'capacity on soon, late'])
+
     async def test_queue_summary_names_a_request_whose_box_was_disabled_while_it_waited(self):
         boxes = [{'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']},
                  {'name': 'two', 'ssh_target': 'two', 'enabled': True, 'slots': ['1,9', '2,10']}]

@@ -5,7 +5,7 @@ and written under the same database advisory lock by the caller. In particular,
 absence of a confirmed node release is never treated as free capacity.
 """
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 import logging
 from typing import Mapping, Sequence
 
@@ -181,6 +181,41 @@ def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
         if len(free) >= count:
             return box, free[:count]
     return None
+
+
+def earliest_fit_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
+                     policy: Policy) -> Box | None:
+    """The box on which `lease` can be placed soonest, from current lease expiries.
+
+    EP-LEASE-BACKFILL-1208: a request that cannot be placed now holds only this
+    box, so smaller later requests may still use the others. Leases without an
+    expiry never free their slots here; a box with a configuration fault is skipped.
+    """
+    best: tuple[tuple, Box] | None = None
+    for box in boxes:
+        used, reason = reservation_state(box, leases, policy)
+        if reason:
+            continue
+        grantable = set(box.grantable_slots)
+        need = slots_needed(lease, effective_policy(policy, box)) - len(grantable - used)
+        when = None
+        if need <= 0:
+            when = datetime.min
+        else:
+            freeing = sorted((x['expires_at'], len(grantable.intersection(x.get('slot_ids') or ())))
+                             for x in leases if x['status'] in OCCUPYING and x.get('box') == box.name
+                             and x.get('expires_at') is not None)
+            for expires, slots in freeing:
+                need -= slots
+                if need <= 0:
+                    when = expires.astimezone(UTC).replace(tzinfo=None) if expires.tzinfo else expires
+                    break
+        if when is None:
+            continue
+        key = (when, box.name)
+        if best is None or key < best[0]:
+            best = (key, box)
+    return best[1] if best else None
 
 
 def queue_eta(leases: Sequence[Mapping], now: datetime) -> datetime | None:

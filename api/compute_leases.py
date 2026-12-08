@@ -19,7 +19,7 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api.auth import verify_token
-from dispatch.compute_scheduler import Box, Policy, box_admits, duration_exceeded, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
+from dispatch.compute_scheduler import Box, Policy, box_admits, duration_exceeded, earliest_fit_box, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
 from dispatch.compute_idle import Sample, idle_average, next_idle_action
 
 router = APIRouter(prefix='/compute', dependencies=[Depends(verify_token)])
@@ -490,10 +490,9 @@ async def _schedule(conn, policy_data, boxes):
         choice = select_box(row, rows, [b for b in eligible_boxes if b.name not in held_boxes], policy,
                             enabled_boxes=boxes)
         if not choice:
-            # Keep all boxes that could accommodate this request available for
-            # it, even if their current free slots would fit a later request.
-            # Boxes too small for it may still serve later requests.
-            held_boxes.update(b.name for b in eligible_boxes)
+            # Hold for it only the box where it fits soonest; the others may
+            # still serve later, smaller requests (EP-LEASE-BACKFILL-1208).
+            held_boxes.update(_capacity_hold(row, rows, eligible_boxes, held_boxes, policy))
             continue
         box, selected = choice
         expires = datetime.now(timezone.utc) + timedelta(seconds=row['duration_seconds'])
@@ -530,6 +529,18 @@ def _affinity_fallback(row, pinned_box, wait_max, now):
     if not pinned_box or not wait_max or row.get('pin_strict'):
         return False
     return (now - row['created_at']).total_seconds() >= wait_max
+
+
+def _capacity_hold(row, rows, eligible_boxes, held_boxes, policy):
+    """Box names a request that cannot be placed now keeps for itself.
+
+    Only the not-yet-held box where it can be placed soonest, so later, smaller
+    requests may use the rest (EP-LEASE-BACKFILL-1208). When no expiry says
+    where it would fit first, it keeps every box it could use, as before.
+    """
+    open_boxes = [b for b in eligible_boxes if b.name not in held_boxes]
+    first = earliest_fit_box(row, rows, open_boxes, policy)
+    return {first.name} if first else {b.name for b in open_boxes}
 
 
 def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
@@ -576,7 +587,7 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
             names = ', '.join(b.name for b in eligible_boxes)
             waits[row['id']] = (f'capacity on {names}' if free_boxes else
                                 f'capacity on {names}, held for an earlier request') + pinned
-            held_boxes.update(b.name for b in eligible_boxes)
+            held_boxes.update(_capacity_hold(row, rows, eligible_boxes, held_boxes, policy))
             continue
         box, selected = choice
         waits[row['id']] = f'grantable now on {box.name}' + pinned
