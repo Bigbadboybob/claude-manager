@@ -56,6 +56,8 @@ class LeaseRequest(BaseModel):
     justification: str = Field(default='', max_length=2000)
     iteration: bool = False
     fresh: bool = False
+    # Keep waiting for the warm box even past policy.affinity_wait_max_seconds.
+    pin_strict: bool = False
 
 
 class LeaseChange(BaseModel):
@@ -222,6 +224,10 @@ def settings():
         if operator is not None:
             if not isinstance(operator, str) or not re.fullmatch(r'agent:[^:]+:[^:]+', operator):
                 raise ValueError('quarantine_operator_pid must be an agent:daemon_id:session_uid or null')
+        p.setdefault('affinity_wait_max_seconds', 0)
+        if (not isinstance(p['affinity_wait_max_seconds'], int) or isinstance(p['affinity_wait_max_seconds'], bool)
+                or p['affinity_wait_max_seconds'] < 0):
+            raise ValueError('affinity_wait_max_seconds must be a non-negative integer (0 = never fall back)')
         cancellers = p.get('queue_cancel_pids', [])
         if (not isinstance(cancellers, list) or len(cancellers) > 10 or
                 any(not isinstance(pid, str) or not re.fullmatch(r'agent:[^:]+:[^:]+', pid) for pid in cancellers)):
@@ -451,9 +457,18 @@ async def _schedule(conn, policy_data, boxes):
     rows = await _rows(conn)
     held_boxes = set()
     deferred_boxes = {}
+    now = datetime.now(timezone.utc)
+    wait_max = policy_data.get('affinity_wait_max_seconds', 0)
     for row in queue_order(rows):
-        affinity = await conn.fetchrow('SELECT box,slug FROM compute_iteration_affinity WHERE owner=$1', row['owner']) if row.get('iteration') else None
-        eligible_boxes = [b for b in boxes if (not affinity or not affinity['box'] or b.name == affinity['box'])
+        affinity = await conn.fetchrow('SELECT box,slug,workdir FROM compute_iteration_affinity WHERE owner=$1', row['owner']) if row.get('iteration') else None
+        pinned_box = affinity['box'] if affinity and affinity['box'] else None
+        unpinned_from = None
+        if _affinity_fallback(row, pinned_box, wait_max, now):
+            # Waited past the limit: any box that fits, the warm one first.
+            unpinned_from, pinned_box = pinned_box, None
+            row['iteration_affinity_box'] = None
+        candidates = sorted(boxes, key=lambda b: b.name != unpinned_from) if unpinned_from else boxes
+        eligible_boxes = [b for b in candidates if (not pinned_box or b.name == pinned_box)
                           and box_admits(row, b, policy)
                           and not session_cap_blocked(row, rows, effective_policy(policy, b))]
         # A box that is disabled or too small cannot help this request yet;
@@ -485,6 +500,16 @@ async def _schedule(conn, policy_data, boxes):
         cpuset = ','.join(selected)
         await conn.execute("UPDATE compute_leases SET status='granting', box=$2, cpuset=$3, slot_ids=$4, expires_at=$5, ssh_target=$6, pinned=true WHERE id=$1",
                            row['id'], box.name, cpuset, list(selected), expires, box.ssh_target)
+        if unpinned_from and box.name != unpinned_from:
+            waited = int((now - row['created_at']).total_seconds())
+            fallback = {'from_box': unpinned_from, 'waited_s': waited, 'to_box': box.name, 'at': now.isoformat()}
+            # Like fresh=true: a new workspace on the new box; the warm one stays where it was.
+            await conn.execute("""UPDATE compute_leases SET affinity_fallback=$2::jsonb,
+                previous_iteration_box=$3, previous_iteration_workdir=$4 WHERE id=$1""",
+                row['id'], fallback, unpinned_from,
+                affinity['workdir'] or '/home/cmlease/owners/' + affinity['slug'])
+            logger.info('compute lease %s unpinned from %s after %ds queued; granted on %s',
+                        row['id'], unpinned_from, waited, box.name)
         if row.get('iteration'):
             await conn.execute("""INSERT INTO compute_iteration_affinity(owner,slug,box)
                 VALUES ($1,$2,$3) ON CONFLICT(owner) DO UPDATE SET slug=EXCLUDED.slug,box=EXCLUDED.box""",
@@ -498,7 +523,16 @@ async def _schedule(conn, policy_data, boxes):
             row['iteration_affinity_box'] = box.name
 
 
-def _queue_waits(rows, policy, boxes):
+def _affinity_fallback(row, pinned_box, wait_max, now):
+    """A queued iteration request pinned to a box may go anywhere once it has
+    waited wait_max seconds (policy.affinity_wait_max_seconds; 0 = never),
+    unless it asked for pin_strict. EP-LEASE-AFFINITY-WAIT-600-1208."""
+    if not pinned_box or not wait_max or row.get('pin_strict'):
+        return False
+    return (now - row['created_at']).total_seconds() >= wait_max
+
+
+def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
     """Why each queued request is not granted, by walking the queue as _schedule does.
 
     Read-only: runs on copies, so a request _schedule would grant on its next
@@ -507,11 +541,18 @@ def _queue_waits(rows, policy, boxes):
     Keep the order of checks identical to _schedule.
     """
     rows = [dict(row) for row in rows]
+    now = now or datetime.now(timezone.utc)
     held_boxes, deferred_boxes, waits = set(), {}, {}
     for row in queue_order(rows):
         affinity = row.get('iteration_affinity_box') if row.get('iteration') else None
-        pinned = f' (pinned to {affinity})' if affinity else ''
-        admitting = [b for b in boxes if (not affinity or b.name == affinity) and box_admits(row, b, policy)]
+        unpinned_from = None
+        if _affinity_fallback(row, affinity, wait_max, now):
+            unpinned_from, affinity = affinity, None
+            row['iteration_affinity_box'] = None
+        pinned = (f' (pinned to {affinity})' if affinity else
+                  f' (unpinned from {unpinned_from} after {wait_max}s)' if unpinned_from else '')
+        candidates = sorted(boxes, key=lambda b: b.name != unpinned_from) if unpinned_from else boxes
+        admitting = [b for b in candidates if (not affinity or b.name == affinity) and box_admits(row, b, policy)]
         eligible_boxes = [b for b in admitting if not session_cap_blocked(row, rows, effective_policy(policy, b))]
         if not eligible_boxes:
             waits[row['id']] = (f'session cap ({policy.max_slots_per_session} slots per session)' if admitting else
@@ -543,10 +584,10 @@ def _queue_waits(rows, policy, boxes):
     return waits
 
 
-def _queue_summary(rows, policy, boxes, now, *, head=10):
+def _queue_summary(rows, policy, boxes, now, *, head=10, wait_max=0):
     """All-holder queue depth, oldest wait and the first entries with their rule."""
     ordered = queue_order(rows)
-    waits = _queue_waits(rows, policy, boxes) if ordered else {}
+    waits = _queue_waits(rows, policy, boxes, wait_max, now) if ordered else {}
     by_priority = {}
     for row in ordered:
         by_priority[row['priority']] = by_priority.get(row['priority'], 0) + 1
@@ -565,10 +606,10 @@ def _queue_summary(rows, policy, boxes, now, *, head=10):
     }
 
 
-def _safe_queue_summary(rows, policy, boxes, now):
+def _safe_queue_summary(rows, policy, boxes, now, wait_max=0):
     """The summary is advisory; a fault in it must not take compute_status down."""
     try:
-        return _queue_summary(rows, policy, boxes, now)
+        return _queue_summary(rows, policy, boxes, now, wait_max=wait_max)
     except Exception:  # logged; every caller's own status still answers
         logger.exception('compute queue summary failed')
         return {'unavailable': True}
@@ -605,6 +646,8 @@ async def request_lease(body: LeaseRequest, request: Request):
     _check_admission(body, requested, policy, boxes)
     if body.fresh and not body.iteration:
         raise HTTPException(422, 'fresh requires iteration=true')
+    if body.pin_strict and (not body.iteration or body.fresh):
+        raise HTTPException(422, 'pin_strict requires iteration=true without fresh')
     ident = uuid.uuid4()
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
@@ -649,12 +692,12 @@ async def request_lease(body: LeaseRequest, request: Request):
         team = await conn.fetchval("""SELECT m.primary_team_id::text FROM incarnations i
             JOIN members m ON m.id=i.member_id WHERE i.pid=$1 AND i.ended_at IS NULL""", owner)
         await conn.execute("""INSERT INTO compute_leases
-            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16)""", ident, owner,
+            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name,pin_strict)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17)""", ident, owner,
             team, body.purpose, body.priority, body.lease_class, body.cpus,
             body.mem_gb, body.duration, body.pinned, body.justification.strip() or None, body.iteration, iteration_slug,
             previous['box'] if body.fresh and previous else None, (previous['workdir'] or '/home/cmlease/owners/' + previous['slug']) if body.fresh and previous else None,
-            body.actor.name or owner)
+            body.actor.name or owner, body.pin_strict)
         await _schedule(conn, p, boxes)
         rows = await _rows(conn)
         row = next(x for x in rows if x['id'] == ident)
@@ -815,9 +858,13 @@ async def status(body: StatusRequest, request: Request):
                               'quarantined': bool(reason), 'quarantine_reason': reason,
                               'quarantine_reasons': (evidence or {}).get('quarantine_reasons', [reason] if reason else [])})
         now = datetime.now(timezone.utc)
+        summary = _safe_queue_summary(rows, policy, enabled_boxes, now, p['affinity_wait_max_seconds'])
+        if 'unavailable' not in summary:
+            summary['affinity_wait_max_seconds'] = p['affinity_wait_max_seconds']
+            summary['affinity_fallbacks_24h'] = await conn.fetchval("""SELECT count(*) FROM compute_leases
+                WHERE affinity_fallback IS NOT NULL AND created_at > now() - interval '24 hours'""")
         return _bounded_status_response({'leases': mine, 'queue': queue, 'pool': occupancy,
-                'eta': queue_eta(rows, now), 'next_cursor': next_cursor,
-                'queue_summary': _safe_queue_summary(rows, policy, enabled_boxes, now)})
+                'eta': queue_eta(rows, now), 'next_cursor': next_cursor, 'queue_summary': summary})
 
 
 def _queue_cancellers(p):

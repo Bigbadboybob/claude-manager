@@ -159,6 +159,8 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             schedule_sql = (ROOT / 'sql/046_compute_schedule_outbox.sql').read_text()
             await conn.execute(schedule_sql)
             await conn.execute(schedule_sql)
+            for extra in ('sql/056_compute_affinity_fallback.sql',):
+                await conn.execute((ROOT / extra).read_text())
             cleanup_sql = (ROOT / 'sql/047_compute_checkout_cleanup.sql').read_text()
             await conn.execute(cleanup_sql)
             await conn.execute(cleanup_sql)
@@ -333,6 +335,78 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(api.HTTPException) as exc:
                     api.settings()
                 self.assertIn('queue_cancel_pids', exc.exception.detail)
+
+    async def _pinned_waiter(self, *, pin_strict):
+        """owner's iteration workspace lives on `warm`; `warm` is then full and `cold` free."""
+        warm = {'name': 'warm', 'ssh_target': 'warm', 'enabled': True, 'slots': ['0,8']}
+        cold = {'name': 'cold', 'ssh_target': 'cold', 'enabled': True, 'slots': ['1,9']}
+        await self.enable_test_boxes([warm, cold])
+        owner = self.body('owner')
+        owner.actor.name = 'Aff-Owner'
+        owner.iteration = True
+        first = await api.request_lease(owner, self.request)
+        grant = (await api.executor_poll(self.request))['action']
+        self.assertEqual(grant['payload']['box'], 'warm')
+        await api.executor_complete(api.ActionReceipt(action_id=grant['action_id'], result={
+            'lease_id': str(first['lease_id']), 'configured': True,
+            'workdir': '/home/cmlease/owners/Aff-Owner'}), self.request)
+        await api.release(api.LeaseChange(actor=owner.actor, lease_id=first['lease_id']), self.request)
+        release = (await api.executor_poll(self.request))['action']
+        await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+            'lease_id': str(first['lease_id']), 'released': True}), self.request)
+        blocker = await api.request_lease(self.body('blocker'), self.request)
+        self.assertEqual(blocker['status'], 'granting')
+        owner.pin_strict = pin_strict
+        waiting = await api.request_lease(owner, self.request)
+        self.assertEqual(waiting['status'], 'queued')
+        summary = (await api.status(api.StatusRequest(actor=owner.actor), self.request))['queue_summary']
+        self.assertIn('(pinned to warm)', summary['head'][0]['waiting_for'])
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE compute_leases SET created_at=now()-interval '700 seconds' WHERE id=$1",
+                               waiting['lease_id'])
+            async with conn.transaction():
+                await api._lock(conn)
+                p, boxes = api.settings()
+                await api._schedule(conn, p, boxes)
+        return owner, waiting
+
+    async def test_a_pinned_request_falls_back_to_any_box_after_the_affinity_wait(self):
+        """EP-LEASE-AFFINITY-WAIT-600-1208: 12-08 two requests waited 20+ min pinned to a full d7."""
+        with self.override_config([{'name': 'warm', 'ssh_target': 'warm', 'enabled': True, 'slots': ['0,8']},
+                                   {'name': 'cold', 'ssh_target': 'cold', 'enabled': True, 'slots': ['1,9']}],
+                                  affinity_wait_max_seconds=600):
+            owner, waiting = await self._pinned_waiter(pin_strict=False)
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow('SELECT status,box,affinity_fallback,previous_iteration_box,'
+                                          'previous_iteration_workdir FROM compute_leases WHERE id=$1',
+                                          waiting['lease_id'])
+            self.assertEqual((row['status'], row['box']), ('granting', 'cold'))
+            fallback = row['affinity_fallback']
+            fallback = json.loads(fallback) if isinstance(fallback, str) else fallback
+            self.assertEqual((fallback['from_box'], fallback['to_box']), ('warm', 'cold'))
+            self.assertGreaterEqual(fallback['waited_s'], 700)
+            self.assertEqual((row['previous_iteration_box'], row['previous_iteration_workdir']),
+                             ('warm', '/home/cmlease/owners/Aff-Owner'))
+            summary = (await api.status(api.StatusRequest(actor=owner.actor), self.request))['queue_summary']
+            self.assertEqual((summary['affinity_fallbacks_24h'], summary['affinity_wait_max_seconds']), (1, 600))
+
+    async def test_pin_strict_keeps_waiting_for_the_warm_box(self):
+        with self.override_config([{'name': 'warm', 'ssh_target': 'warm', 'enabled': True, 'slots': ['0,8']},
+                                   {'name': 'cold', 'ssh_target': 'cold', 'enabled': True, 'slots': ['1,9']}],
+                                  affinity_wait_max_seconds=600):
+            owner, waiting = await self._pinned_waiter(pin_strict=True)
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow('SELECT status,affinity_fallback FROM compute_leases WHERE id=$1',
+                                          waiting['lease_id'])
+            self.assertEqual((row['status'], row['affinity_fallback']), ('queued', None))
+            summary = (await api.status(api.StatusRequest(actor=owner.actor), self.request))['queue_summary']
+            self.assertIn('(pinned to warm)', summary['head'][0]['waiting_for'])
+
+    async def test_pin_strict_needs_a_plain_iteration_request(self):
+        for update in ({'pin_strict': True}, {'pin_strict': True, 'iteration': True, 'fresh': True}):
+            with self.subTest(update=update), self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(self.body('strict').model_copy(update=update), self.request)
+            self.assertEqual(exc.exception.status_code, 422)
 
     async def test_reserved_slots_must_be_the_box_own_slots(self):
         boxes = [{'name': 'bad', 'ssh_target': 'bad', 'enabled': True, 'slots': ['0,8'], 'reserved_slots': ['1,9']}]
