@@ -446,6 +446,10 @@ pub struct DaemonConfig {
     /// Host-local chat latency window and alarm thresholds.
     #[serde(default)]
     pub messaging_health: crate::messaging::health::Config,
+    /// Journal deletion is a separate rollout: leave original records for
+    /// automatic rollback until all rollback images understand folded stores.
+    #[serde(default)]
+    pub messaging: MessagingConfig,
     /// Project Claude presence into the legacy idle boolean. Disable and call
     /// daemon.reload_config to restore PTY-based idle while keeping agent_state.
     #[serde(default = "default_presence_idle_enabled")]
@@ -545,6 +549,23 @@ pub struct DaemonConfig {
     /// fresh transcript at a safe idle point (#24, `crate::rotation`).
     #[serde(default)]
     pub transcript_rotation: TranscriptRotationConfig,
+}
+
+/// Messaging journal maintenance. Deletion changes what older brains can
+/// read and must remain disabled until the rollback fleet supports folds.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MessagingConfig {
+    pub journal_fold_delete: bool,
+    /// Maximum time between settled checkpoints, in seconds.
+    pub journal_fold_interval_secs: u64,
+    /// Capture earlier when the journal tail reaches this many positions.
+    pub journal_fold_tail_records: u64,
+}
+impl Default for MessagingConfig {
+    fn default() -> Self {
+        Self { journal_fold_delete: false, journal_fold_interval_secs: 6 * 60 * 60, journal_fold_tail_records: 100_000 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -675,6 +696,7 @@ impl Default for DaemonConfig {
             s4_min_write: false,
             chat_search_budget_bytes: default_chat_search_budget_bytes(),
             messaging_health: crate::messaging::health::Config::default(),
+            messaging: MessagingConfig::default(),
             presence_idle_enabled: default_presence_idle_enabled(),
             workflow_state_gate: false,
             mcp_server_path: String::new(),
@@ -974,6 +996,20 @@ mode = "ssh-trust"
     /// — the doc-prescribed shape parses back to byte-equal
     /// values across the field set.
     #[test]
+    fn journal_fold_deletion_requires_explicit_opt_in() {
+        assert!(!DaemonConfig::default().messaging.journal_fold_delete);
+        assert!(!toml::from_str::<DaemonConfig>("").unwrap().messaging.journal_fold_delete);
+        let defaults = MessagingConfig::default();
+        assert_eq!(defaults.journal_fold_interval_secs, 21_600);
+        assert_eq!(defaults.journal_fold_tail_records, 100_000);
+        let configured: MessagingConfig = toml::from_str("journal_fold_interval_secs = 3600\njournal_fold_tail_records = 5000").unwrap();
+        assert_eq!((configured.journal_fold_interval_secs, configured.journal_fold_tail_records), (3600, 5000));
+        assert!(toml::from_str::<DaemonConfig>("[messaging]\njournal_fold_delete = true")
+            .unwrap().messaging.journal_fold_delete);
+        assert!(toml::from_str::<DaemonConfig>("[messaging]\njournal_fold_delet = true").is_err());
+    }
+
+    #[test]
     fn task_object_scope_defaults_to_shadow_and_accepts_hot_modes() {
         assert_eq!(toml::from_str::<DaemonConfig>("").unwrap().task_object_scope, TaskObjectScope::Shadow);
         for (name, expected) in [("task_tree", TaskObjectScope::TaskTree), ("shadow", TaskObjectScope::Shadow), ("item", TaskObjectScope::Item)] {
@@ -1006,6 +1042,7 @@ mode = "ssh-trust"
             transcript_rotation: Default::default(),
             chat_search_budget_bytes: 128 * 1024 * 1024,
             messaging_health: Default::default(),
+            messaging: MessagingConfig { journal_fold_delete: true, ..Default::default() },
             presence_idle_enabled: false,
             workflow_state_gate: true,
             mcp_server_path: "/opt/x.py".into(),

@@ -515,7 +515,7 @@ impl Store {
         self.replication.signal.signal();
         Ok(())
     }
-    fn validate_receipt(&self, receipt: &Value, id: &str, digest: &str) -> Result<()> {
+    pub(super) fn validate_receipt(&self, receipt: &Value, id: &str, digest: &str) -> Result<()> {
         if receipt["space_id"] != self.space_id
             || !self.receipt_coordinator_valid(receipt)
             || receipt["event_id"] != id

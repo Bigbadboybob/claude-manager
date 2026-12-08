@@ -31,6 +31,12 @@ fn main() -> anyhow::Result<()> {
     // its strict parse with a diagnosis.
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("--messaging-fold-rehydrate") => {
+            let root = args.next().map(std::path::PathBuf::from)
+                .unwrap_or_else(cm_daemon::messaging::rpc::default_root);
+            cm_daemon::messaging::rehydrate_journal_fold(&root)?;
+            return Ok(());
+        }
         Some("--messaging-sync-stdio") => {
             let root = args.next().map(std::path::PathBuf::from).unwrap_or_else(cm_daemon::messaging::rpc::default_root);
             cm_daemon::messaging::sync::stdio_bridge(&root)?;

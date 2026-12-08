@@ -25962,6 +25962,7 @@ mod tests {
                 transcript_rotation: Default::default(),
                 chat_search_budget_bytes: 512 * 1024 * 1024,
                 messaging_health: Default::default(),
+                messaging: Default::default(),
                 presence_idle_enabled: true,
                 workflow_state_gate: false,
                 mcp_server_path:

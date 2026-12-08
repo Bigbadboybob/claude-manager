@@ -1,5 +1,50 @@
 use super::*;
 
+#[test]
+fn review_periodic_capture_replaces_corrupt_same_position_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    send(&mut store, "review-corrupt", "survives");
+    let path = store.root.join(FILE);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    Store::save_periodic_checkpoint(&handle).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let saved = Store::save_periodic_checkpoint(&handle).unwrap();
+    assert!(saved > 0);
+    drop(handle);
+    let restored = Store::open(dir.path()).unwrap();
+    assert!(restored.degraded.is_none());
+    assert!(restored.open_report.contains("checkpoint=hit"), "a corrupt old checkpoint must be replaced by the healthy new capture");
+}
+
+#[test]
+fn periodic_checkpoint_defers_for_an_old_messaging_request_and_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = Arc::new(Mutex::new(Some(Store::open(dir.path()).unwrap())));
+    let health = Arc::new(crate::messaging::health::Health::default());
+    let old = Instant::now() - std::time::Duration::from_secs(2);
+    crate::messaging::health::measure(health.clone(), Default::default(), "messaging.send", old, || {
+        let error = Store::save_periodic_checkpoint_when_idle(&handle, &health).unwrap_err();
+        assert_eq!(error.code, "checkpoint_busy");
+        Ok(())
+    }).unwrap();
+    assert!(Store::save_periodic_checkpoint_when_idle(&handle, &health).is_ok());
+}
+
+#[test]
+fn periodic_checkpoint_does_not_queue_behind_the_store_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = Arc::new(Mutex::new(Some(Store::open(dir.path()).unwrap())));
+    let health = crate::messaging::health::Health::default();
+    let held = handle.lock().unwrap();
+    assert_eq!(Store::save_periodic_checkpoint_when_idle(&handle, &health).unwrap_err().code, "checkpoint_busy");
+    drop(held);
+    assert!(Store::save_periodic_checkpoint_when_idle(&handle, &health).is_ok());
+}
+
 // Frozen pre-C3 model layout, independent of the current snapshot field list.
 // A rollback's v2 decoder must consume exactly these fields and model bytes.
 macro_rules! v2_reference {
@@ -176,6 +221,152 @@ fn fingerprint(store: &Store) -> Vec<u8> {
         "receipts":store.replication.receipts,"rejections":store.replication.rejections,"norms":store.norms,
         "reactions":store.read_model.reactions,"reads":store.reads.iter().filter(|(_, s)| !s.cursors.is_empty() || !s.legacy_pending.is_empty()).collect::<BTreeMap<_, _>>()});
     serde_json::to_vec(&value).unwrap()
+}
+
+#[test]
+fn periodic_checkpoint_preserves_v2_format_and_replays_a_concurrent_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    send(&mut store, "periodic-before", "before capture");
+    let expected_v2 = v2_bytes(&store);
+    let path = store.root.join(FILE);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    Store::save_periodic_checkpoint_with_hook(&handle, || {
+        let mut slot = handle.try_lock().expect("capture kept the store lock");
+        send(slot.as_mut().unwrap(), "periodic-tail", "after capture");
+    }).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), expected_v2);
+    let expected = fingerprint(handle.lock().unwrap().as_ref().unwrap());
+    drop(handle);
+    let fast = Store::open(dir.path()).unwrap();
+    assert!(fast.open_report.contains("checkpoint=hit"), "{}", fast.open_report);
+    assert_eq!(fingerprint(&fast), expected);
+    drop(fast);
+    fs::remove_file(&path).unwrap();
+    let raw = Store::open(dir.path()).unwrap();
+    assert_eq!(fingerprint(&raw), expected);
+}
+
+#[test]
+fn periodic_checkpoint_does_not_replace_a_newer_restart_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    send(&mut store, "periodic-old", "old");
+    let path = store.root.join(FILE);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    let bytes = Store::save_periodic_checkpoint_with_hook(&handle, || {
+        let mut slot = handle.lock().unwrap();
+        let store = slot.as_mut().unwrap();
+        send(store, "periodic-new", "new");
+        store.save_startup_checkpoint().unwrap();
+    }).unwrap();
+    assert_eq!(bytes, 0, "a newer checkpoint must remain in place");
+    let current = handle.lock().unwrap().as_ref().unwrap().position;
+    let header = fs::read(&path).unwrap();
+    assert_eq!(u64::from_le_bytes(header[20..28].try_into().unwrap()), current);
+}
+
+#[test]
+fn periodic_checkpoint_replaces_a_corrupt_checkpoint_at_the_same_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    send(&mut store, "corrupt-same", "survives");
+    let path = store.root.join(FILE);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    Store::save_periodic_checkpoint(&handle).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(Store::save_periodic_checkpoint(&handle).unwrap() > 0);
+    drop(handle);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert!(reopened.degraded.is_none());
+    assert!(reopened.open_report.contains("checkpoint=hit"));
+}
+
+#[test]
+fn periodic_checkpoint_does_not_trust_a_corrupt_newer_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    send(&mut store, "capture-before", "before");
+    let path = store.root.join(FILE);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    let written = Store::save_periodic_checkpoint_with_hook(&handle, || {
+        let mut slot = handle.lock().unwrap();
+        let store = slot.as_mut().unwrap();
+        send(store, "capture-after", "after");
+        store.save_startup_checkpoint().unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+    }).unwrap();
+    assert!(written > 0, "a corrupt newer payload must not suppress a valid capture");
+    drop(handle);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert!(reopened.degraded.is_none());
+    assert!(reopened.open_report.contains("checkpoint=hit"));
+}
+
+#[test]
+fn periodic_checkpoint_failure_keeps_the_previous_cache() {
+    for phase in ["before_rename", "after_rename"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        send(&mut store, "periodic-one", "one");
+        store.save_startup_checkpoint().unwrap();
+        let path = store.root.join(FILE);
+        let previous = fs::read(&path).unwrap();
+        send(&mut store, "periodic-two", "two");
+        let handle = Arc::new(Mutex::new(Some(store)));
+        tests_alloc56::with_fault(path.clone(), phase, || {
+            assert!(Store::save_periodic_checkpoint(&handle).is_err());
+        });
+        if phase == "before_rename" { assert_eq!(fs::read(&path).unwrap(), previous); }
+        let expected = fingerprint(handle.lock().unwrap().as_ref().unwrap());
+        drop(handle);
+        let reopened = Store::open(dir.path()).unwrap();
+        assert!(reopened.open_report.contains("checkpoint=hit"));
+        assert_eq!(fingerprint(&reopened), expected, "{phase}");
+    }
+}
+
+#[test]
+fn periodic_checkpoint_aborts_if_the_store_instance_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    send(&mut store, "instance-one", "one");
+    let path = store.root.join(FILE);
+    let handle = Arc::new(Mutex::new(Some(store)));
+    let result = Store::save_periodic_checkpoint_with_hook(&handle, || {
+        let old = handle.lock().unwrap().take();
+        drop(old);
+        let replacement = Store::open(dir.path()).unwrap();
+        *handle.lock().unwrap() = Some(replacement);
+    });
+    assert!(result.is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn periodic_v2_checkpoint_preserves_member_continuity_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let pid = store.participant_id("main");
+    let route = json!({"revision":1,"enabled":true,"members":[{"id":"mem_main","org_id":"main",
+        "handle":"main","aliases":["main"],"pid":pid,"occupancy_id":1,
+        "main_history":[pid],"participants":[pid]}]});
+    store.absorb_api_member_projection(&route).unwrap();
+    let expected_routes = store.member_routes.clone();
+    let expected_channels = store.member_channels.clone();
+    let expected_sources = store.member_channel_sources.clone();
+    let handle = Arc::new(Mutex::new(Some(store)));
+    Store::save_periodic_checkpoint(&handle).unwrap();
+    drop(handle);
+    let restored = Store::open(dir.path()).unwrap();
+    assert!(restored.open_report.contains("checkpoint=hit"));
+    assert_eq!(restored.member_routes, expected_routes);
+    assert_eq!(restored.member_channels, expected_channels);
+    assert_eq!(restored.member_channel_sources, expected_sources);
 }
 
 #[test]

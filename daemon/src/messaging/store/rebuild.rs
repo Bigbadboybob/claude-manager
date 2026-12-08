@@ -26,6 +26,10 @@ pub(super) struct Prepared {
 
 fn prepare(root: &Path, path: &Path) -> Result<Prepared> {
     let journal = load(path)?;
+    prepare_journal(root, journal)
+}
+
+pub(super) fn prepare_journal(root: &Path, journal: Value) -> Result<Prepared> {
     let event = (journal["kind"] == "publish").then(|| {
         let rel = required(&journal["data"], "event_path")?;
         if Path::new(&rel).is_absolute()
@@ -83,6 +87,49 @@ pub(super) fn replay(
         }
         // On error these receivers drop before scope joins the workers, so
         // no producer remains stuck in a bounded send.
+        Ok(())
+    })
+}
+
+/// Prepare a bounded batch read sequentially from a fold segment in parallel,
+/// while applying it in original journal order. The caller bounds the batch.
+pub(super) fn replay_fold_batch(
+    store: &mut Store,
+    records: &[(PathBuf, Value)],
+    workers: usize,
+    scan: &mut replication::JournalScan,
+    compact_receipts: bool,
+) -> Result<()> {
+    let workers = workers.clamp(1, MAX_READERS).min(records.len());
+    if workers <= 1 {
+        for (path, journal) in records {
+            let prepared = prepare_journal(&store.root, journal.clone())?;
+            if compact_receipts && prepared.journal["kind"] == "replication.status" {
+                store.apply_folded_status(path, &prepared.journal, scan)?;
+            } else { store.apply_rebuilt(path, prepared, scan)?; }
+        }
+        return Ok(());
+    }
+    let root = &store.root.clone();
+    std::thread::scope(|scope| {
+        let mut readers = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            let (send, receive) = mpsc::sync_channel(8);
+            readers.push(receive);
+            std::thread::Builder::new().name(format!("cm-fold-read-{worker}"))
+                .spawn_scoped(scope, move || {
+                    for (_, journal) in records.iter().skip(worker).step_by(workers) {
+                        if send.send(prepare_journal(root, journal.clone())).is_err() { break; }
+                    }
+                })?;
+        }
+        for (i, (path, _)) in records.iter().enumerate() {
+            let prepared = readers[i % workers].recv()
+                .map_err(|_| err("storage_error", "Fold reader stopped"))??;
+            if compact_receipts && prepared.journal["kind"] == "replication.status" {
+                store.apply_folded_status(path, &prepared.journal, scan)?;
+            } else { store.apply_rebuilt(path, prepared, scan)?; }
+        }
         Ok(())
     })
 }
