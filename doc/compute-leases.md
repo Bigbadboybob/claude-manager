@@ -397,6 +397,8 @@ Before setting `enabled: true`, run these checks as the lease user. A box that l
 - `cm-lease-pg --pg 16` and `--pg 17` with `--timescaledb` run `select 1`;
 - `go version` reports the wrapper's Go;
 - `/usr/bin/python3.12` exists;
+- the full `/opt/cm-toolchains` set is present: `py312-canonical` (its `bin/python` is 3.12), `uv-python`, `rust`, `cargo-vendor`, `protoc-25.3`, `gomodcache`, `go1.26.10`, `node-v22.22.1` and `typesense-27.1`. A system `python3.12` is not enough: on 12-07, jd was re-enabled with Go and Node only, and a `py312-canonical` lease landed there;
+- `/etc/cm-lease.json` maps the `replica_ro` credential;
 - the mirror resolves `main`;
 - `/home` has room for the first grants.
 
