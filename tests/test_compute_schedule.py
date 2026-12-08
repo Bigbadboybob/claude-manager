@@ -355,3 +355,18 @@ def test_a_batch_stays_under_the_body_cap_but_always_carries_one_event():
     with patch.object(api, 'BATCH_MAX_BYTES', 10):
         call, marks, _, _, _ = _batch_run([rows[:2]], [_acks((1, 'appended'))])
         assert len(call.call_args.kwargs['payload']['events']) == 1 and marks == [[1]]
+
+
+def test_the_body_cap_bounds_the_serialized_request_including_the_envelope():
+    import json
+    cap = 5000
+    rows = [{**event(seq), 'schedule': {'bookings': [{'holder': 'é✓' * (40 + 17 * seq)}]}} for seq in range(1, 12)]
+    with patch.object(api, 'BATCH_MAX_BYTES', cap):
+        call, _, _, _, _ = _batch_run([rows], [_acks(*[(s, 'appended') for s in range(1, 12)])] * 1)
+    payload = call.call_args_list[0].kwargs['payload']
+    sent = len(payload['events'])
+    assert 1 < sent < len(rows)
+    for kwargs in ({}, {'ensure_ascii': False, 'separators': (',', ':')}):
+        assert len(json.dumps(payload, **kwargs).encode()) <= cap
+        bigger = {'events': payload['events'] + [api._body(rows[sent])]}
+        assert len(json.dumps(bigger).encode()) > cap  # the next event would not have fit
