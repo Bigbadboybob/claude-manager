@@ -11,8 +11,10 @@
 #
 # The token goes into the request from the environment through a bash builtin
 # (printf) and a process substitution, so it is in no argv. No set -x, no curl
-# -v, no environment dump. Output: the drain-check evidence, the HTTP status
-# and the API response ({enabled, box} or an error detail).
+# -v, no environment dump. Output: the drain-check summary, the API reply
+# filtered to {enabled, box} (EP-REGEN1B-CLEAR-1208.x1) and the HTTP status.
+# Run only after compute_status shows the box with 0 occupied slots: a
+# rebooted node can pass drain-check while a DB release is still pending.
 set -euo pipefail
 set +x
 BOX=${1:?usage: compute-clear-quarantine-once.sh <box>}
@@ -32,6 +34,9 @@ printf '%s' "$EV" | jq -e '.drained == true and (.max_slots | type == "number")
 
 BODY=$(printf '%s' "$EV" | jq -c --arg b "$BOX" '{box: $b, local_drained: true, node_drained: true,
     node_max_slots: .max_slots, node_max_duration_seconds: .max_duration_seconds, clear_quarantine: true}')
-curl -sS -X POST "${CM_API_URL%/}/compute/executor/enable" \
+RESP=$(curl -sS -X POST "${CM_API_URL%/}/compute/executor/enable" \
   -H @<(printf 'Authorization: Bearer %s\n' "$CM_API_TOKEN") \
-  -H 'Content-Type: application/json' --data "$BODY" -w '\nhttp %{http_code}\n'
+  -H 'Content-Type: application/json' --data "$BODY" -w '\n%{http_code}')
+CODE=${RESP##*$'\n'}
+printf '%s' "${RESP%$'\n'*}" | jq -c '{enabled, box}' 2>/dev/null || echo '{"enabled":null,"box":null}'
+echo "http $CODE"
