@@ -263,6 +263,16 @@ and jd since 2026-12-07; regen2b at its next start). Operator setup is in
    `PGUSER`, `PGPASSWORD` and `PGDATABASE` for `psql`, or hand it to your
    database driver inside the process. The replica is a read-only standby:
    `pg_is_in_recovery()` is true and writes are refused.
+
+   `"network": "none"` (optional, the only accepted value) runs the unit in
+   its own network namespace with loopback only (`PrivateNetwork=yes`): every
+   process in it, native code included, gets no route to any external IP.
+   Unix sockets addressed by path still work, so a private PG reached through
+   cm-lease-pg's socket directory is fine; abstract sockets and TCP to the
+   replica are not, so don't combine it with `credential`. Unset keeps the
+   host network. unit-status reports `network` and systemd's
+   `PrivateNetwork` for each unit; unit-preflight reports
+   `network_none_supported: true` on boxes that have it.
 4. Start, then inspect:
 
    ```sh

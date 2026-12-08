@@ -223,7 +223,7 @@ class DisposableNode(unittest.TestCase):
         node.save(ident, row)
         return ident, work, row, cpus
 
-    def start(self, lifetime, label, race=False, foreign=None, stdout_override=None):
+    def start(self, lifetime, label, race=False, foreign=None, stdout_override=None, network=None):
         ident, work, row, cpus = self.new_lease(lifetime)
         rundir = self.out / (label + '-' + ident)
         stdout = Path(stdout_override) if stdout_override else self.out / (label + '-' + ident + '.out')
@@ -290,6 +290,15 @@ try:
     s = socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect(lxd); s.close(); result['lxd_connect_state'] = 'present'
 except OSError as exc:
     result['lxd_connect_state'] = 'denied' if exc.errno == errno.ENOTSOCK else denied_state(exc)
+# /proc/self/net follows this process's network namespace (/sys/class/net follows sysfs's).
+result['net_ifaces'] = sorted(line.split(':', 1)[0].strip() for line in
+                              Path('/proc/self/net/dev').read_text().splitlines()[2:] if ':' in line)
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(1)
+    try: s.connect(('192.0.2.1', 9)); result['ip_connect_state'] = 'connected'
+    finally: s.close()
+except OSError as exc:
+    result['ip_connect_state'] = 'unreachable' if exc.errno == errno.ENETUNREACH else 'other:' + type(exc).__name__
 try:
     info = os.stat(lxd, follow_symlinks=False)
     result['lxd_path_state'] = 'masked' if [info.st_dev, info.st_ino] != lxd_identity else 'present'
@@ -320,6 +329,8 @@ while True: time.sleep(1)
                       'stdout': str(stdout), 'stderr': str(stderr), 'credential': 'dummy',
                       'runtime_max_seconds': 600, 'memory_max_mb': 512, 'allowed_cpus': ','.join(map(str, cpus)),
                       'delegate_memory': True}
+        if network is not None:
+            definition['network'] = network
         data = json.dumps(definition).encode()
         specfile = work / 'spec.json'; specfile.write_bytes(data)
         os.chown(specfile, self.lease_user.pw_uid, self.lease_user.pw_gid)
@@ -481,6 +492,25 @@ sys.argv=['cm-lease','unit-read','--lease-id',%r,'--path',%r]
         self.assert_dead(probes['child_pid'])
         self.assertTrue(node.release(ident, self.cfg)['released'])
         self.assertFalse(node.probe(ident)['exists'])
+
+    def test_network_none_unit_has_only_loopback_and_no_ip_route(self):
+        ident, _row, _cpus, stdout, result = self.start(600, 'netnone', network='none')
+        probes = self.wait_output(ident, stdout)
+        self.assertEqual(probes['net_ifaces'], ['lo'])
+        self.assertEqual(probes['ip_connect_state'], 'unreachable')
+        self.assertEqual(result['network'], 'none')
+        self.assertEqual(cmd('/usr/bin/systemctl', 'show', result['unit'], '--property=PrivateNetwork',
+                             '--value').stdout.strip(), 'yes')
+        self.assertEqual(node.unit_status(ident, self.cfg, 'netnone')['units'][0]['PrivateNetwork'], 'yes')
+        self.assertTrue(node.release(ident, self.cfg)['released'])
+        # The same probe without the key still sees the host network (today's behaviour).
+        ident, _row, _cpus, stdout, result = self.start(600, 'nethost')
+        probes = self.wait_output(ident, stdout)
+        self.assertNotEqual(probes['net_ifaces'], ['lo'])
+        self.assertNotEqual(probes['ip_connect_state'], 'unreachable')
+        self.assertEqual(result['network'], 'host')
+        self.assertEqual(node.unit_status(ident, self.cfg, 'nethost')['units'][0]['PrivateNetwork'], 'no')
+        self.assertTrue(node.release(ident, self.cfg)['released'])
 
     def test_refused_unit_read_does_not_poison_reap_without_unit_config(self):
         ident, _work, _row, _cpus = self.new_lease(600)

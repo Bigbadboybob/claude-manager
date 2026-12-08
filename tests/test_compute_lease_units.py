@@ -166,6 +166,19 @@ def test_start_seals_script_clips_runtime_and_records_no_environment(context):
     assert 'RUN_LABEL' not in node.LOG.read_text()
     assert c.users[0][0] == 'lease-user'
     assert next(user for user, request in c.users if request['op'] == 'outputs') == 'unit-user'
+    assert not any(arg.startswith('--property=PrivateNetwork') for arg in argv)
+    assert saved['units'][0]['network'] == 'host'
+
+
+def test_network_none_adds_private_network_and_is_recorded(context):
+    c = context
+    c.definition['network'] = 'none'
+    result = c.start()
+    assert '--property=PrivateNetwork=yes' in c.calls[-1]
+    assert result['network'] == 'none'
+    assert node.load(LEASE)['units'][0]['network'] == 'none'
+    audit = [json.loads(line) for line in node.LOG.read_text().splitlines() if '"unit-start"' in line]
+    assert audit and audit[-1]['detail']['network'] == 'none'
 
 
 @pytest.mark.parametrize('action', ['start', 'status', 'stop', 'read'])
@@ -253,6 +266,7 @@ def test_unknown_lease(context):
     ({'memory_max_mb': 8193}, 'memory_max_mb'), ({'memory_max_mb': 0}, 'memory_max_mb'),
     ({'memory_max_mb': True}, 'memory_max_mb'), ({'nice': -1}, 'nice'), ({'nice': 20}, 'nice'),
     ({'nice': True}, 'nice'), ({'delegate_memory': 1}, 'delegate_memory'),
+    ({'network': 'host'}, 'network'), ({'network': None}, 'network'), ({'network': True}, 'network'),
     ({'mkdirs': ['/etc/new']}, 'output_roots'), ({'mkdirs': 'bad'}, 'mkdirs'),
     ({'stage': 'bad'}, 'stage'), ({'stage': [{}]}, 'stage keys'),
 ])
@@ -487,7 +501,8 @@ def test_status_has_only_allowlisted_fields_and_memory_counters(context, monkeyp
     result = node.unit_status(LEASE, c.cfg, 'run')['units'][0]
     assert result['memory.stat'] == {'anon': 123, 'file': 456}
     assert result['memory.events']['oom'] == 0
-    assert set(result) == {'name', 'unit', 'memory.stat', 'memory.events', *node.UNIT_FIELDS}
+    assert set(result) == {'name', 'unit', 'network', 'memory.stat', 'memory.events', *node.UNIT_FIELDS}
+    assert result['network'] == 'host' and result['PrivateNetwork'] == '0'
     assert 'SECRET' not in json.dumps(result)
     monkeypatch.setattr(node, 'run', lambda *args, **kwargs: 'ControlGroup=/system.slice/unrelated.service')
     with pytest.raises(node.Refused, match='outside the lease'): node.unit_status(LEASE, c.cfg)
@@ -958,7 +973,7 @@ def test_preflight_reports_valid_config_and_never_credential_contents(context):
     c = context
     result = node.unit_preflight(c.cfg)
     assert result == {'enabled': True, 'user': 'unit-user', 'output_roots': [str(c.out)],
-                      'credential_names': [], 'sandbox_ready': True}
+                      'credential_names': [], 'sandbox_ready': True, 'network_none_supported': True}
     c.cfg['unit']['user'] = ''
     with pytest.raises(node.Refused, match='unit.user is required'):
         node.unit_preflight(c.cfg)
