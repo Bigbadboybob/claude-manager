@@ -77,7 +77,15 @@ This does not install keys or authorize a new route from cm-manager.
 when a shell is needed.
 An iteration request (`iteration=true`) retains its owner directory and waits
 for its previously assigned box. A `fresh=true` iteration request starts a new
-directory and reports the old one. The node checks `owner_dir_cap_gb` (default
+directory and reports the old one. The pool policy `affinity_wait_max_seconds`
+(600 since 2026-12-08, EP-LEASE-AFFINITY-WAIT-600-1208; 0 turns it off) limits
+that wait: a pinned request queued longer than this is placed on any box that
+fits, with a fresh directory there, and the old box and workdir are reported
+as with `fresh=true`. The request records the fallback in `affinity_fallback`
+(`from_box`, `waited_s`, `to_box`, `at`), and `queue_summary` counts the
+last 24 hours in `affinity_fallbacks_24h`. `pin_strict=true` (iteration
+requests without `fresh`) keeps waiting for the warm box.
+The node checks `owner_dir_cap_gb` (default
 20 GiB) before grant and run, and `min_free_gb` (default 15 GiB) before new
 grants. These are checks at those boundaries, not filesystem quotas.
 
@@ -392,7 +400,9 @@ requests of any holder with holder, team, size, class, duration, `queued_at`
 and `waiting_for`. `waiting_for` follows the scheduler's own order of checks:
 `capacity on <boxes>` (with `held for an earlier request` when an earlier
 request already holds those boxes), `no enabled box fits`, `session cap`,
-`team soft cap`, `justification required`, or `grantable now on <box>`.
+`team soft cap`, `justification required`, or `grantable now on <box>`. A pinned
+iteration request adds `(pinned to <box>)`, or `(unpinned from <box> after Ns)`
+once `affinity_wait_max_seconds` has passed.
 Purpose and justification are not shown. `compute_schedule` (the portal's
 all-holder schedule) carries the same queue as `queued` bookings; its
 `observed_at` says how current it is.
