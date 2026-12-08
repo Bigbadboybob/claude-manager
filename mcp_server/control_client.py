@@ -112,7 +112,7 @@ DAEMON_METHODS: frozenset[str] = frozenset({
     "session.handoff_many",
     # One key to one or more sessions, for direct daemon clients. The MCP
     # tool calls `send_key` (TUI-routed, like send_input).
-    "session.send_key",
+    "session.send_key", "session.send_key_from_tui_agent", "session.send_input_from_tui_agent",
     "session.input_receipt",
     "session.input_uncertain",
     "session.send_bound_escape",
@@ -423,27 +423,14 @@ DAEMON_METHODS: frozenset[str] = frozenset({
 
 
 # Methods that exist as daemon dispatch arms but are deliberately
-# routed to the TUI by Python. The daemon's `send_input` writes
-# `text + b'\n'` raw to the PTY, which is the wrong Enter
-# encoding for any agent that has pushed kitty keyboard mode
-# (kitty Enter = `\x1b[13u`, not `\n`/`\r`). The body lands in
-# the input box but the agent never submits — the recurring
-# "Enter didn't work for some reason" symptom that breaks
-# orchestrator-driven `send_input` against Claude Code workers.
-# Routing back to the TUI's `send_input` puts the call through
-# the encoding-aware drainer (`enter_bytes_for_mode` +
-# `format_body_for_delivery` + the ENTER_GAP separator that
-# stops codex classifying the trailing keystroke as paste tail).
-# The daemon-side dispatch arm is retained as an
-# Operator-callable surface for direct daemon clients (no
-# kitty-mode concern for those use cases); MCP just doesn't
-# route there.
+# routed to the TUI by Python. The TUI checks scope for local and
+# remote sessions. It retains its existing prompt delivery for Claude;
+# for Codex it forwards the agent origin to the host daemon, which
+# enforces the durable quota park and uses confirmed agent delivery.
 DAEMON_DISPATCHED_BUT_TUI_ROUTED: frozenset[str] = frozenset({
     "send_input",
-    # Same routing as send_input: the laptop TUI holds every session it
-    # shows (local and remote) and writes the key through its own terminal,
-    # in that terminal's keyboard mode; a headless host pins CM_TUI_SOCKET
-    # to its daemon, which serves `send_key` too (daemon/src/control/send_key.rs).
+    # The TUI checks scope, then forwards agent-origin keys to the owning
+    # daemon. A headless host pins CM_TUI_SOCKET to its daemon directly.
     "send_key",
     # Subtask CRUD: daemon-dispatched (API-backed, so headless orchestrators
     # work — CM_TUI_SOCKET is pinned to daemon.sock on a headless host), but

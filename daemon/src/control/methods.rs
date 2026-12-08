@@ -2585,6 +2585,25 @@ pub fn send_input(
     params: &Value,
     caller_uid: Option<&str>,
 ) -> MethodResult {
+    send_input_with_origin(state_arc, params, caller_uid, None)
+}
+
+/// The TUI has already checked this agent's scope, including cross-host scope.
+/// The operator-only dispatcher carries the origin across that boundary.
+pub(crate) fn send_input_from_tui_agent(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    params: &Value,
+    origin_uid: &str,
+) -> MethodResult {
+    send_input_with_origin(state_arc, params, None, Some(origin_uid))
+}
+
+fn send_input_with_origin(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    params: &Value,
+    caller_uid: Option<&str>,
+    tui_agent_uid: Option<&str>,
+) -> MethodResult {
     let p: SendInputParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("send_input params: {}", e)))?;
 
@@ -2609,6 +2628,10 @@ pub fn send_input(
     let _recovery_read = recovery_gate.try_write().map_err(|_| (
         ErrorCode::Conflict, "session lifecycle is reserved for background recovery".into()
     ))?;
+    let recovery_base = state_arc.lock().unwrap_or_else(|p| p.into_inner()).daemon_sessions_path.clone();
+    if recovery_base.as_deref().is_some_and(|base| crate::codex_recovery::reconcile_input_busy(base, &p.session_uid)) {
+        return Err((ErrorCode::Conflict, "Codex reconciliation is in flight; wait for its receipt".into()));
+    }
     let input_gate = crate::continuous::retirement::gate(&p.session_uid);
     let _input_admission = input_gate.try_read().map_err(|_| (
         ErrorCode::Conflict, "session input is reserved for recovery or retirement".into()
@@ -2647,12 +2670,20 @@ pub fn send_input(
             );
             return_auth_error_if_denied_with_state(decision, cuid, &p.session_uid, Some(&state))?;
         }
+        let messaging_root = state.messaging_root.clone();
         let session = state.sessions.get_mut(&p.session_uid).ok_or_else(|| {
             (
                 ErrorCode::NotFound,
                 format!("session '{}' not in daemon registry", p.session_uid),
             )
         })?;
+        if (caller_uid.is_some() || tui_agent_uid.is_some()) && session.session_type == "codex"
+            && (crate::agent_state::current(session).detail.parked_reason.is_some()
+                || super::codex_park_exists(&messaging_root, &p.session_uid))
+        {
+            return Err((ErrorCode::Conflict,
+                "Codex session is parked on a quota or account failure; wait for readiness recovery".into()));
+        }
         if p.expected_pid.is_some_and(|pid| session.pid as i64 != pid || session.holder_incarnation != p.expected_incarnation) {
             return Err((ErrorCode::Conflict, "session incarnation changed".into()));
         }
@@ -2703,7 +2734,7 @@ pub fn send_input(
     if is_agent {
         let receipt_id = super::input_receipt::allocate_id();
         pending.as_mut().unwrap().bind_delivery(&receipt_id);
-        let receipt = super::input_receipt::create(&input_root, &p.session_uid, &receipt_id, caller_uid, accepted_pid as i64, accepted_incarnation)
+        let receipt = super::input_receipt::create(&input_root, &p.session_uid, &receipt_id, caller_uid.or(tui_agent_uid), accepted_pid as i64, accepted_incarnation)
             .map_err(|e| (ErrorCode::Internal, format!("cannot persist input receipt; input not queued: {e}")))?;
         let mut spawn_failure_receipt = receipt.clone();
         let failure_root = input_root.clone();
@@ -28165,6 +28196,125 @@ while True:
     /// short-circuit signal — verify the error code AND that
     /// the target's writer Arc strong count is unchanged (no
     /// rogue clone leaked from the method body).
+    #[test]
+    fn send_input_from_agent_is_refused_at_codex_quota_park() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_workspace("ws-si-park", &dir);
+        let uid = spawn_bash(&state, "ws-si-park");
+        {
+            let mut st = state.lock().unwrap();
+            let s = st.sessions.get_mut(&uid).unwrap();
+            s.session_type = "codex".into();
+            s.agent_state.lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
+                "backend_connected": true, "foreground": "idle", "observed_at": now_unix_f64(),
+                "turn_seq": 1, "last_turn": {"ended_at": now_unix_f64()-1.0, "status":"failed"},
+                "error_kind":"usageLimitExceeded", "turn_start_observed":true, "background":{"complete":true}
+            })).unwrap());
+        }
+        let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid));
+        assert_eq!(result.unwrap_err().0, ErrorCode::Conflict);
+        let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), Some(&uid)).unwrap();
+        assert_eq!(keys["sent"], 0);
+        assert_eq!(keys["results"][0]["status"], "retry");
+        let base = dir.path().join("sessions.json");
+        state.lock().unwrap().daemon_sessions_path = Some(base.clone());
+        std::fs::write(base.with_file_name(format!("daemon-codex-extra-recovery-{uid}.json")), json!({
+            "version":6, "source_transcript":"thread", "claimed_at":now_unix_f64(),
+            "phase":"resume_queued", "attempts":1, "reason":"transport"
+        }).to_string()).unwrap();
+        let result = send_input(&state, &json!({"session_uid": &uid, "text":"operator input"}), None);
+        assert_eq!(result.unwrap_err().0, ErrorCode::Conflict);
+        let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), None).unwrap();
+        assert_eq!(keys["results"][0]["status"], "retry");
+        kill_all_sessions(&state);
+    }
+
+    fn durable_codex_park_fences_input(key: bool) {
+        for relay in [None, Some(json!({
+            "backend_connected": true, "foreground": "idle", "observed_at": now_unix_f64(),
+            "turn_seq": 1, "last_turn": {"ended_at": now_unix_f64()-1.0, "status":"failed"},
+            "error_kind":"usageLimitExceeded", "turn_start_observed":false, "background":{"complete":true}
+        }))] {
+            let dir = TempDir::new().unwrap();
+            let state = state_with_workspace("ws-durable-park", &dir);
+            let uid = spawn_bash(&state, "ws-durable-park");
+            let root = {
+                let mut st = state.lock().unwrap();
+                let s = st.sessions.get_mut(&uid).unwrap();
+                s.session_type = "codex".into();
+                s.agent_state.lock().unwrap().inputs.relay = relay.map(|v| serde_json::from_value(v).unwrap());
+                st.messaging_root.clone()
+            };
+            let path = crate::notifications::directory(&root, &uid);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("codex-park"), "{}").unwrap();
+            if key {
+                let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), Some(&uid)).unwrap();
+                assert_eq!(keys["results"][0]["status"], "retry");
+                let forwarded = crate::control::send_key::send_key_from_tui_agent(&state, &json!({"session_uids": &uid, "key":"enter"})).unwrap();
+                assert_eq!(forwarded["results"][0]["status"], "retry");
+            } else {
+                let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid));
+                assert_eq!(result.unwrap_err().0, ErrorCode::Conflict);
+                let forwarded = send_input_from_tui_agent(&state, &json!({"session_uid": &uid, "text":"wake"}), "remote-agent");
+                assert_eq!(forwarded.unwrap_err().0, ErrorCode::Conflict);
+            }
+            let operator = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), None).unwrap();
+            assert_eq!(operator["results"][0]["status"], "ok");
+            kill_all_sessions(&state);
+        }
+    }
+
+    #[test]
+    fn durable_codex_park_fences_send_input_without_relay_provenance() {
+        durable_codex_park_fences_input(false);
+    }
+
+    #[test]
+    fn durable_codex_park_fences_send_key_without_relay_provenance() {
+        durable_codex_park_fences_input(true);
+    }
+
+    #[test]
+    fn durable_codex_park_allows_operator_text_input() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_workspace("ws-operator-park", &dir);
+        let uid = spawn_bash(&state, "ws-operator-park");
+        let root = {
+            let mut st = state.lock().unwrap();
+            st.sessions.get_mut(&uid).unwrap().session_type = "codex".into();
+            st.messaging_root.clone()
+        };
+        let path = crate::notifications::directory(&root, &uid);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("codex-park"), "{}").unwrap();
+        let result = send_input(&state, &json!({"session_uid": &uid, "text":"operator input"}), None);
+        assert!(result.is_ok(), "operator input must remain available: {result:?}");
+        kill_all_sessions(&state);
+    }
+
+    #[test]
+    fn unmatched_codex_failure_without_durable_park_allows_agent_input() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_workspace("ws-unmatched", &dir);
+        let uid = spawn_bash(&state, "ws-unmatched");
+        {
+            let mut st = state.lock().unwrap();
+            let s = st.sessions.get_mut(&uid).unwrap();
+            s.session_type = "codex".into();
+            s.agent_state.lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
+                "backend_connected": true, "foreground": "idle", "observed_at": now_unix_f64(),
+                "turn_seq": 1, "last_turn": {"ended_at": now_unix_f64()-1.0, "status":"failed"},
+                "error_kind":"usageLimitExceeded", "turn_start_observed":false, "background":{"complete":true}
+            })).unwrap());
+        }
+        let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), Some(&uid)).unwrap();
+        assert_eq!(keys["results"][0]["status"], "ok");
+        let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid));
+        assert!(result.is_ok(), "unmatched failure should follow the unparked input path: {result:?}");
+        kill_all_sessions(&state);
+    }
+
     #[test]
     fn send_input_auth_failure_does_not_clone_writer() {
         let state = Arc::new(Mutex::new(DaemonState::new()));

@@ -708,10 +708,37 @@ pub fn dispatch_request_with_peer_pid(
         // own locking inside `methods::*`; the dispatcher just
         // does the Caller-authorization shape check.
         "send_input" => DispatchOutcome::Done(dispatch_send_input(state, req)),
+        // TUI has authorized the originating agent, including cross-host scope.
+        // Keep that origin at the daemon admission boundary instead of treating
+        // its input as an operator override.
+        "session.send_input_from_tui_agent" => {
+            if let Err(response) = require_operator(req, "forwarding agent input requires an operator") {
+                return DispatchOutcome::Done(response);
+            }
+            let Some(origin) = req.params["origin_uid"].as_str().filter(|s| !s.is_empty()) else {
+                return DispatchOutcome::Done(Response::err(req.id.clone(), ErrorCode::InvalidParams, "origin_uid is required"));
+            };
+            DispatchOutcome::Done(match methods::send_input_from_tui_agent(state, &req.params, origin) {
+                Ok(value) => Response::ok(req.id.clone(), value),
+                Err((code, message)) => Response::err(req.id.clone(), code, message),
+            })
+        },
         // One key (no body, no Enter) to one or more sessions; per-target
         // results. `send_key` is the MCP tool's name for it (TUI-routed on
         // a laptop, like send_input; a headless host's daemon serves it).
         "session.send_key" | "send_key" => DispatchOutcome::Done(dispatch_send_key(state, req)),
+        "session.send_key_from_tui_agent" => {
+            if let Err(response) = require_operator(req, "forwarding agent keys requires an operator") {
+                return DispatchOutcome::Done(response);
+            }
+            if req.params["origin_uid"].as_str().filter(|s| !s.is_empty()).is_none() {
+                return DispatchOutcome::Done(Response::err(req.id.clone(), ErrorCode::InvalidParams, "origin_uid is required"));
+            }
+            DispatchOutcome::Done(match super::send_key::send_key_from_tui_agent(state, &req.params) {
+                Ok(value) => Response::ok(req.id.clone(), value),
+                Err((code, message)) => Response::err(req.id.clone(), code, message),
+            })
+        },
         "session.input_receipt" => {
             let caller = match &req.caller { Caller::Session(s) => Some(s.session_uid.as_str()), Caller::Operator(_) => None };
             match methods::input_receipt(state, &req.params, caller) {
@@ -3854,19 +3881,9 @@ fn dispatch_events_subscribe(
 /// (sub-2a TUI-mirror rule: self / same-task / descendant-task /
 /// taskless+same-workspace). Operator callers bypass auth.
 ///
-/// ## Not the MCP path
-///
-/// The Python MCP `send_input` tool deliberately routes to the
-/// TUI socket (see `mcp_server/control_client.py`'s
-/// `DAEMON_DISPATCHED_BUT_TUI_ROUTED`). This handler writes
-/// `text + b'\n'` raw to the PTY, which is wrong Enter for any
-/// agent that has pushed kitty keyboard mode — kitty Enter is
-/// `\x1b[13u`, and `\n` is just a literal newline that lands in
-/// the agent's input box without submitting. The TUI's
-/// `send_input` runs the body through the encoding-aware drainer
-/// (`enter_bytes_for_mode` + the ENTER_GAP separator) and is the
-/// only path with correct kitty/codex behavior. This arm exists
-/// for direct daemon clients (no MCP routing concern) and tests.
+/// The laptop MCP route still reaches the TUI first. For Codex the TUI
+/// forwards an authorized agent request to the dedicated daemon endpoint,
+/// preserving its origin and using the daemon's confirmed agent delivery.
 ///
 /// ## Sub-2a Finding #2 TOCTOU fix
 ///
@@ -6772,6 +6789,18 @@ mod tests {
     // Full method-body tests live in `crate::control::methods::tests`
     // (real PTY spawns, real bytes through the fanout). Tests here
     // focus on dispatcher routing + Session-caller Unauthorized.
+
+    #[test]
+    fn tui_agent_forwarding_is_operator_only_and_requires_origin() {
+        let state = make_state();
+        for method in ["session.send_input_from_tui_agent", "session.send_key_from_tui_agent"] {
+            let params = serde_json::json!({"origin_uid":"ts-caller", "session_uid":"ts-target", "session_uids":"ts-target", "text":"wake", "key":"enter"});
+            let denied = dispatch_request(&state, &session_request(method, params, "ts-caller")).into_response();
+            assert_eq!(denied.error.unwrap().code, ErrorCode::Unauthorized);
+            let missing = dispatch_request(&state, &operator_request(method, serde_json::json!({}))).into_response();
+            assert_eq!(missing.error.unwrap().code, ErrorCode::InvalidParams);
+        }
+    }
 
     /// Sub-2a: Session-caller `send_input` is auth-checked via
     /// the TUI-mirror rule. A caller targeting their own

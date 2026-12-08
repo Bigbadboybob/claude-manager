@@ -834,6 +834,24 @@ pub fn send_input(app: &mut App, caller_uid: &str, params: &Value) -> MethodResu
         ));
     }
     let session_type = app.workspaces[wi].sessions[si].session_type.clone();
+    if session_type == "codex" && app.workspaces[wi].sessions[si].session.daemon_session_uid.is_some() {
+        let target = &app.workspaces[wi].sessions[si];
+        let daemon_uid = target.session.daemon_session_uid.as_deref().unwrap();
+        let (cwi, csi) = find_live_session(&app.workspaces, caller_uid).ok_or((ErrorCode::Unauthorized, "caller is no longer live".into()))?;
+        let source = &app.workspaces[cwi].sessions[csi];
+        let origin = source.session.daemon_session_uid.as_deref().unwrap_or(caller_uid);
+        let host = app.host_pool.for_host(&target.host_id)
+            .map_err(|e| (ErrorCode::Internal, format!("host unavailable: {e}")))?;
+        let socket = host.socket_path().ok_or((ErrorCode::Internal, "no live daemon socket".into()))?;
+        match crate::client_session::rpc_send_codex_input(&socket, &app.host_pool.operator_token_for(&target.host_id), origin, daemon_uid, &p.text) {
+            Ok(result) => return Ok(result),
+            Err(e) if crate::client_session::daemon_unknown_method(&e) => {},
+            Err(e) => {
+                let code = e.downcast_ref::<crate::client_session::DaemonRpcError>().map(|e| e.code).unwrap_or(ErrorCode::Internal);
+                return Err((code, format!("send_input: {e}")));
+            }
+        }
+    }
     if session_type == "bash" {
         let mut payload = p.text.into_bytes();
         payload.push(b'\n');
@@ -877,7 +895,7 @@ struct SendKeyParams {
 /// Press exactly one key (no body, no Enter) in each target session: the
 /// TUI-socket route of `send_key`, with `send_input`'s scope. Scope and
 /// liveness are checked here; the allowed targets are then forwarded, per
-/// host, to that daemon's `session.send_key` (operator), which encodes the
+/// host, to that daemon's agent-origin endpoint, which encodes the
 /// key for the session's tracked keyboard mode and writes it without
 /// stamping input. Writing through the attach stream instead would count an
 /// Enter as Owner submitting. Each target gets its own result (`ok`,
@@ -908,10 +926,13 @@ pub fn send_key(app: &mut App, caller_uid: &str, params: &Value) -> MethodResult
         ));
     }
     let caller = live_caller_ctx(&app.workspaces, caller_uid)?;
+    let (cwi, csi) = find_live_session(&app.workspaces, caller_uid).ok_or((ErrorCode::Unauthorized, "caller is no longer live".into()))?;
+    let source = &app.workspaces[cwi].sessions[csi];
+    let origin_uid = source.session.daemon_session_uid.as_deref().unwrap_or(caller_uid).to_string();
     let outcome = |uid: &str, status: &str, message: String| json!({"session_uid": uid, "status": status, "message": message});
     let mut results: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
-    // host → [(our uid, the daemon's uid)]
-    let mut by_host: Vec<(cm_daemon::host_id::HostId, Vec<(String, String)>)> = Vec::new();
+    // (host, is Codex) → [(our uid, the daemon's uid)]
+    let mut by_host: Vec<(cm_daemon::host_id::HostId, bool, Vec<(String, String)>)> = Vec::new();
     for uid in &uids {
         let Some((wi, si)) = find_live_session(&app.workspaces, uid) else {
             let r = if find_tombstone(&app.workspaces, uid).is_some() {
@@ -935,12 +956,13 @@ pub fn send_key(app: &mut App, caller_uid: &str, params: &Value) -> MethodResult
             results.insert(uid.clone(), outcome(uid, "error", "session is not attached to a daemon".into()));
             continue;
         };
-        match by_host.iter_mut().find(|(h, _)| *h == ts.host_id) {
-            Some((_, v)) => v.push((uid.clone(), daemon_uid)),
-            None => by_host.push((ts.host_id.clone(), vec![(uid.clone(), daemon_uid)])),
+        let codex = ts.session_type == "codex";
+        match by_host.iter_mut().find(|(h, is_codex, _)| *h == ts.host_id && *is_codex == codex) {
+            Some((_, _, v)) => v.push((uid.clone(), daemon_uid)),
+            None => by_host.push((ts.host_id.clone(), codex, vec![(uid.clone(), daemon_uid)])),
         }
     }
-    for (host, targets) in by_host {
+    for (host, codex, targets) in by_host {
         let daemon_uids: Vec<String> = targets.iter().map(|(_, d)| d.clone()).collect();
         let reply = app
             .host_pool
@@ -948,7 +970,7 @@ pub fn send_key(app: &mut App, caller_uid: &str, params: &Value) -> MethodResult
             .map_err(|e| anyhow::anyhow!("{e}"))
             .and_then(|h| h.socket_path().ok_or_else(|| anyhow::anyhow!("no live socket for host {}", host.as_str())))
             .and_then(|socket| {
-                crate::client_session::rpc_send_key(&socket, &app.host_pool.operator_token_for(&host), &daemon_uids, &p.key)
+                crate::client_session::rpc_send_key(&socket, &app.host_pool.operator_token_for(&host), &origin_uid, &daemon_uids, &p.key, codex)
             });
         for (uid, daemon_uid) in targets {
             let r = match &reply {

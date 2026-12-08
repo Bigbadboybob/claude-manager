@@ -236,6 +236,66 @@ pub(crate) fn publish_recovery_if(
     publish_locked(root, uid, id, "claude-limit-recovery", text, marker, Some(scope)).map(Some)
 }
 
+/// Claim and publish a Codex recovery notice under the same queue lock used
+/// by native consumers. A crash after `commit` is deliberately ambiguous.
+pub(crate) fn publish_codex_recovery_if(
+    root: &Path, uid: &str, id: &str, text: &str, marker: &str,
+    failed_at: f64, scope: &Value, parked: bool,
+    commit: impl FnOnce() -> io::Result<bool>, final_check: impl FnOnce() -> bool,
+) -> io::Result<Option<Value>> {
+    validate_notice(text, marker)?;
+    let _guard = lock(root, uid)?;
+    let (events, transport) = snapshot_locked(&directory(root, uid), uid, true)?;
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    let Some(t) = transport else { return Ok(None); };
+    if t["engine"] != "codex" || t["status"] != "ready"
+        || !t["updated_at"].as_f64().is_some_and(|at| at <= now && now - at < 15.0)
+        || t["thread_id"] != scope["thread_id"] { return Ok(None); }
+    if events.iter().any(|e| {
+        let status = e["status"].as_str();
+        let at = e["updated_at"].as_f64().or_else(|| e["created_at"].as_f64()).unwrap_or(f64::INFINITY);
+        (!parked && status == Some("pending")) || matches!(status, Some("submitting" | "uncertain"))
+            || (status == Some("submitted") && at >= failed_at)
+    }) { return Ok(None); }
+    let park = if parked {
+        let park_path = directory(root, uid).join("codex-park");
+        let Some(park) = read(&park_path)? else { return Ok(None); };
+        if park["thread_id"] != scope["thread_id"]
+            || park["failed_at"].as_f64() != Some(failed_at)
+            || scope["failed_at"].as_f64() != Some(failed_at) { return Ok(None); }
+        Some((park_path, park))
+    } else { None };
+    if !final_check() || !commit()? { return Ok(None); }
+    if let Some((park_path, mut park)) = park {
+        park["allowed_event"] = json!(id);
+        atomic_replace(&park_path, &park)?;
+    }
+    let mut event = publish_locked(root, uid, id, "codex-reconcile", text, marker, None)?;
+    event["codex_scope"] = scope.clone();
+    atomic_replace(&path(root, uid, id), &event)?;
+    Ok(Some(event))
+}
+
+pub(crate) fn stop_codex_recovery(root: &Path, uid: &str, id: &str) -> io::Result<()> {
+    let _guard = lock(root, uid)?;
+    let event_path = path(root, uid, id);
+    if let Some(mut event) = read(&event_path)? {
+        if event["source"] == "codex-reconcile" && event["status"] == "pending" {
+            event["status"] = json!("cancelled");
+            event["updated_at"] = json!(chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
+            atomic_replace(&event_path, &event)?;
+        }
+    }
+    let park_path = directory(root, uid).join("codex-park");
+    if let Some(mut park) = read(&park_path)? {
+        if park["allowed_event"] == id {
+            if let Some(object) = park.as_object_mut() { object.remove("allowed_event"); }
+            atomic_replace(&park_path, &park)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn recovery_transport_ready(transport: Option<&Value>, native_id: &str, now: f64) -> bool {
     let Some(t) = transport else { return false; };
     let recent = t["updated_at"].as_f64().is_some_and(|at| at <= now && now - at < 15.0);
@@ -497,6 +557,38 @@ pub fn update_pending(
 mod tests {
     use super::*;
     #[test]
+    fn codex_reconcile_is_scoped_and_stop_retracts_only_pending() {
+        let d = tempfile::tempdir().unwrap(); let root = d.path(); let uid = "uid";
+        let dir = directory(root, uid); std::fs::create_dir_all(&dir).unwrap();
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        atomic_replace(&dir.join("transport.json"), &json!({"engine":"codex", "status":"ready", "thread_id":"thread", "updated_at":now})).unwrap();
+        atomic_replace(&dir.join("codex-park"), &json!({"thread_id":"thread", "turn_id":"turn", "failed_at":now - 1.0})).unwrap();
+        let scope = json!({"thread_id":"thread", "relay_turn_seq":7, "failed_at":now - 1.0});
+        let event = publish_codex_recovery_if(root, uid, "reconcile", "[m] continue", "[m]", now - 1.0,
+            &scope, true, || Ok(true), || true).unwrap().unwrap();
+        assert_eq!(event["codex_scope"], scope);
+        assert_eq!(read(&dir.join("codex-park")).unwrap().unwrap()["allowed_event"], "reconcile");
+        stop_codex_recovery(root, uid, "reconcile").unwrap();
+        assert_eq!(get(root, uid, "reconcile").unwrap().unwrap()["status"], "cancelled");
+        assert!(read(&dir.join("codex-park")).unwrap().unwrap().get("allowed_event").is_none());
+    }
+
+    #[test]
+    fn codex_reconcile_will_not_commit_over_an_uncertain_notification() {
+        let d = tempfile::tempdir().unwrap(); let root = d.path(); let uid = "uid";
+        let dir = directory(root, uid); std::fs::create_dir_all(&dir).unwrap();
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        atomic_replace(&dir.join("transport.json"), &json!({"engine":"codex", "status":"ready", "thread_id":"thread", "updated_at":now})).unwrap();
+        publish(root, uid, "prior", "chat", "[prior] wake", "[prior]").unwrap();
+        let event_path = path(root, uid, "prior");
+        let mut prior = read(&event_path).unwrap().unwrap(); prior["status"] = json!("uncertain");
+        atomic_replace(&event_path, &prior).unwrap();
+        assert!(publish_codex_recovery_if(root, uid, "next", "[m] resume", "[m]", now - 1.0,
+            &json!({"thread_id":"thread", "relay_turn_seq":1}), false,
+            || panic!("uncertain earlier write must block commit"), || true).unwrap().is_none());
+    }
+
+    #[test]
     fn recovery_publication_requires_fresh_owned_transport_and_never_duplicates() {
         let tmp = tempfile::tempdir().unwrap(); let root = tmp.path(); let uid = "uid";
         let native = "93686392-56ae-455c-803d-6ce59cc55e29";
@@ -661,5 +753,43 @@ mod tests {
             get(tmp.path(), "uid", "from-python").unwrap().unwrap()["source"],
             "session_monitor"
         );
+    }
+}
+#[cfg(test)]
+mod review_151_notifications_regressions {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn fixture() -> (tempfile::TempDir, f64) {
+        let d = tempfile::tempdir().unwrap();
+        let dir = directory(d.path(), "uid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        atomic_replace(&dir.join("transport.json"), &json!({
+            "engine":"codex", "status":"ready", "thread_id":"thread", "updated_at":now
+        })).unwrap();
+        (d, now)
+    }
+
+    #[test]
+    fn changed_boundary_must_not_leave_a_durable_claim_without_a_notice() {
+        let (d, now) = fixture();
+        let claimed = AtomicBool::new(false);
+        let published = publish_codex_recovery_if(d.path(), "uid", "reconcile", "[m] continue", "[m]", now - 1.0,
+            &json!({"thread_id":"thread", "relay_turn_seq":7}), false,
+            || { claimed.store(true, Ordering::SeqCst); Ok(true) }, || false).unwrap();
+        assert!(published.is_none());
+        assert!(!claimed.load(Ordering::SeqCst), "a rejected final boundary still persisted the claim");
+    }
+
+    #[test]
+    fn missing_quota_park_must_not_leave_a_durable_claim_without_a_notice() {
+        let (d, now) = fixture();
+        let claimed = AtomicBool::new(false);
+        let published = publish_codex_recovery_if(d.path(), "uid", "reconcile", "[m] continue", "[m]", now - 1.0,
+            &json!({"thread_id":"thread", "relay_turn_seq":7}), true,
+            || { claimed.store(true, Ordering::SeqCst); Ok(true) }, || true).unwrap();
+        assert!(published.is_none());
+        assert!(!claimed.load(Ordering::SeqCst), "missing quota park still persisted the claim");
     }
 }

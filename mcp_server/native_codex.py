@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -33,7 +34,7 @@ from websockets.exceptions import ConnectionClosed
 from mcp_server import control_client
 from mcp_server.codex_capacity import CapacityFork
 from mcp_server.codex_startup import UPDATE_OFF, dismiss_cached_update
-from mcp_server.codex_state import CodexState
+from mcp_server.codex_state import CodexState, error_kind
 from mcp_server.notifications import (
     NotSubmitted,
     Queue,
@@ -83,6 +84,83 @@ HANDSHAKE_TIMEOUT_SECS = 10
 INITIALIZE_TIMEOUT_SECS = 60
 FRONTEND_DETACH_GRACE_SECS = 45.0
 FRONTEND_RESPAWN_LIMIT = 6
+
+
+class _CompletedInputScan:
+    """Bound work per poll without treating an unscanned receipt as safe.
+
+    Input receipts are atomically renamed into day buckets. Directory identity
+    and timestamps fence concurrent creation, replacement, and retention; any
+    mutation restarts the cursor. Completed scans remain cached only while all
+    those directory signatures still match.
+    """
+
+    BUDGET = 512
+    MAX_BUCKETS = 512
+
+    def __init__(self, path, failed_at):
+        self.path = path
+        self.failed_at = failed_at
+        self.signatures = {path: self.signature(path)}
+        self.dirs = os.scandir(path)
+        self.files = None
+        self.done = False
+        self.blocked = False
+
+    @staticmethod
+    def signature(path):
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def unchanged(self):
+        return all(self.signature(path) == sig for path, sig in self.signatures.items())
+
+    def close(self):
+        if self.files is not None:
+            self.files.close()
+            self.files = None
+        if self.dirs is not None:
+            self.dirs.close()
+            self.dirs = None
+
+    def poll(self):
+        if not self.unchanged():
+            raise OSError("input receipt directory changed")
+        if self.blocked:
+            return False
+        if self.done:
+            return True
+        for _ in range(self.BUDGET):
+            if self.files is not None:
+                entry = next(self.files, None)
+                if entry is None:
+                    self.files.close()
+                    self.files = None
+                    continue
+                if entry.name.endswith(".json") and entry.stat(follow_symlinks=False).st_mtime >= self.failed_at:
+                    self.close()
+                    self.blocked = True
+                    return False
+                continue
+            entry = next(self.dirs, None)
+            if entry is None:
+                if not self.unchanged():
+                    raise OSError("input receipt directory changed")
+                self.close()
+                self.done = True
+                return True
+            # A delivery allocated before the failure can complete later in
+            # its original day bucket, so inspect every retained bucket.
+            if not entry.name.isdecimal() or len(entry.name) > 20:
+                continue
+            if not entry.is_dir(follow_symlinks=False):
+                raise OSError("invalid input receipt bucket")
+            bucket = Path(entry.path)
+            if len(self.signatures) >= self.MAX_BUCKETS:
+                raise OSError("too many input receipt buckets")
+            self.signatures[bucket] = self.signature(bucket)
+            self.files = os.scandir(bucket)
+        return False
 
 
 class FrontendAttachment:
@@ -268,6 +346,100 @@ class Relay:
     def can_claim(self):
         return not self.delivery_lock.locked() and not self.interrupt_waiters
 
+    def reconcile_input_safe(self, failed_at):
+        """Fail closed if an input was unresolved or written after failure."""
+        if (not isinstance(failed_at, (int, float)) or isinstance(failed_at, bool)
+                or not math.isfinite(failed_at) or failed_at <= 0):
+            return False
+        path = getattr(self.queue, "path", None)
+        if path is None:
+            return False
+        base = path.parent.parent / "input-deliveries" / path.name
+        try:
+            try:
+                watermark = json.loads((base / "last-input.json").read_text())
+            except FileNotFoundError:
+                watermark = {}  # Older receipts are checked below.
+            else:
+                at = watermark.get("at") if isinstance(watermark, dict) else None
+                if (not isinstance(watermark, dict) or watermark.get("version") != 1
+                        or watermark.get("session_uid") != self.queue.uid
+                        or not isinstance(at, (int, float)) or isinstance(at, bool)
+                        or not math.isfinite(at) or at <= 0 or at >= failed_at):
+                    return False
+            unresolved = base / "unresolved"
+            try:
+                with os.scandir(unresolved) as entries:
+                    for index, item in enumerate(entries):
+                        if index >= 256 or item.name.endswith(".json"):
+                            return False
+            except FileNotFoundError:
+                pass
+            completed = base / "completed"
+            try:
+                completed.stat()
+            except FileNotFoundError:
+                scan = getattr(self, "_completed_input_scan", None)
+                if scan is not None:
+                    scan.close()
+                    self._completed_input_scan = None
+                return True
+            if failed_at > time.time():
+                return False
+            scan = getattr(self, "_completed_input_scan", None)
+            if scan is None or scan.path != completed or scan.failed_at != failed_at:
+                if scan is not None:
+                    scan.close()
+                scan = _CompletedInputScan(completed, failed_at)
+                self._completed_input_scan = scan
+            return scan.poll()
+        except (OSError, ValueError, TypeError, OverflowError):
+            scan = getattr(self, "_completed_input_scan", None)
+            if scan is not None:
+                scan.close()
+                self._completed_input_scan = None
+            return False
+
+    def can_claim_event(self, event):
+        if event.get("source") == "codex-reconcile":
+            scope = event.get("codex_scope")
+            thread = self.state.threads.get(self.state.foreground)
+            if not (isinstance(scope, dict) and thread
+                    and scope.get("thread_id") == self.state.foreground
+                    and scope.get("relay_turn_seq") == self.state.turn_seq
+                    and self.reconcile_input_safe(scope.get("failed_at"))
+                    and thread.last_status == "failed"
+                    and thread.turn_start_observed
+                    and thread.turn_id == thread.completed_id
+                    and not any(method == "turn/start" and isinstance(params, dict) and params.get("threadId") == self.state.foreground
+                                for method, params in self.requests.values())):
+                return False
+        if not self.quota_parked():
+            return True
+        # A uniquely identified, authorized reconciliation event is
+        # the sole exception to a durable quota hold. Recheck the bound turn.
+        try:
+            park = json.loads((self.queue.path / "codex-park").read_text())
+        except (OSError, ValueError, AttributeError):
+            return False
+        if not isinstance(park, dict):
+            return False
+        thread = self.state.threads.get(self.state.foreground)
+        return bool(event.get("source") == "codex-reconcile"
+                    and event.get("id") == park.get("allowed_event")
+                    and park.get("allowed_event")
+                    and park.get("thread_id") == self.state.foreground
+                    and park.get("failed_at") == event["codex_scope"].get("failed_at")
+                    and thread and thread.last_status == "failed"
+                    and thread.turn_id == thread.completed_id == park.get("turn_id"))
+
+    def quota_parked(self):
+        thread = self.state.threads.get(self.state.foreground)
+        queue_path = getattr(self.queue, "path", None)
+        return ((queue_path is not None and queue_path.joinpath("codex-park").exists()) or bool(thread and thread.last_status == "failed"
+                    and thread.error_kind in {"usageLimitExceeded", "usage_limit_exceeded", "accounts_unavailable", "owner_account_unavailable"}
+                    and thread.turn_start_observed and thread.turn_id == thread.completed_id))
+
     async def connect(self):
         self.upstream = await unix_connect(
             self.socket,
@@ -306,6 +478,52 @@ class Relay:
             with suppress(ConnectionClosed):
                 await self.frontend.send(json.dumps(message))
 
+    def _restore_parked_start(self, message, method, params):
+        """Restore a parked boundary only from the same failed history turn."""
+        if method not in {"thread/resume", "thread/read"}:
+            return
+        result = message.get("result")
+        value = result.get("thread") if isinstance(result, dict) else None
+        uid = value.get("id") if isinstance(value, dict) else None
+        turns = value.get("turns") if isinstance(value, dict) else None
+        if (not uid or uid != self.state.foreground or uid != (params or {}).get("threadId")
+                or not isinstance(turns, list) or not turns or not isinstance(turns[-1], dict)):
+            return
+        latest = turns[-1]
+        thread = self.state.threads.get(uid)
+        if (not thread or latest.get("status") != "failed"
+                or thread.turn_id != thread.completed_id or thread.turn_id != latest.get("id")):
+            return
+        path = getattr(self.queue, "path", None)
+        if path is None:
+            return
+        try:
+            with self.queue.locked():
+                park = json.loads((path / "codex-park").read_text())
+        except (OSError, ValueError, TypeError):
+            return
+        if not isinstance(park, dict):
+            return
+        failed_at, started_at, seq = park.get("failed_at"), park.get("turn_started_at"), park.get("relay_turn_seq")
+        reason = park.get("reason")
+        history_kind = error_kind(latest.get("error"))
+        if (park.get("thread_id") != uid or park.get("turn_id") != latest.get("id")
+                or park.get("turn_start_observed") is not True
+                or reason not in {"usageLimitExceeded", "usage_limit_exceeded", "accounts_unavailable", "owner_account_unavailable"}
+                or history_kind not in {None, "other", reason}
+                or not isinstance(failed_at, (int, float)) or isinstance(failed_at, bool)
+                or not math.isfinite(failed_at) or failed_at <= 0
+                or not isinstance(started_at, (int, float)) or isinstance(started_at, bool)
+                or not math.isfinite(started_at) or not 0 < started_at <= failed_at
+                or not isinstance(seq, int) or isinstance(seq, bool) or not 0 < seq <= 2**63):
+            return
+        thread.turn_start_observed = True
+        thread.started_at = started_at
+        thread.ended_at = failed_at
+        thread.error_kind = reason
+        thread.resumes_at = park.get("resumes_at")
+        self.state.turn_seq = max(self.state.turn_seq, seq)
+
     def observe(self, message, *, method=None, params=None, select=False):
         event = message.get("params", {})
         item = event.get("item", {}) if isinstance(event, dict) else {}
@@ -323,9 +541,62 @@ class Relay:
                 or method in {"thread/start", "thread/resume", "thread/fork"},
             )
             if self.state_enabled:
+                completed_uid = (event.get("threadId") or event.get("conversationId")) if isinstance(event, dict) else None
+                completed_turn = event.get("turn") if isinstance(event, dict) else None
+                before = self.state.threads.get(completed_uid)
+                # A start observed on this exact thread and turn is evidence
+                # of an operator turn, even when it was not our notification.
+                started_at = (before.started_at if before and isinstance(completed_turn, dict)
+                              and before.turn_id == completed_turn.get("id")
+                              and before.completed_id != before.turn_id else None)
                 self.state.observe(
                     message, time.time(), method=method, params=params, select=select
                 )
+                self._restore_parked_start(message, method, params)
+                thread = self.state.threads.get(completed_uid)
+                if (message.get("method") == "turn/completed" and completed_uid == self.state.foreground
+                        and isinstance(completed_turn, dict) and thread
+                        and thread.turn_id == thread.completed_id == completed_turn.get("id")):
+                    queue_path = getattr(self.queue, "path", None)
+                    if (queue_path is not None and thread and thread.last_status == "failed"
+                            and thread.error_kind in {"usageLimitExceeded", "usage_limit_exceeded", "accounts_unavailable", "owner_account_unavailable"}
+                            and thread.turn_start_observed and thread.turn_id == thread.completed_id):
+                        # Persist before the next notification can start a turn.
+                        # No prompt or provider error text is stored here.
+                        with self.queue.locked():
+                            park = queue_path / "codex-park"
+                            try:
+                                previous = json.loads(park.read_text())
+                            except FileNotFoundError:
+                                previous = None
+                            if previous is None or (isinstance(previous, dict)
+                                    and previous.get("thread_id") == completed_uid
+                                    and previous.get("turn_id") != thread.turn_id):
+                                atomic_write(park, {
+                                    "version": 1, "thread_id": completed_uid,
+                                    "turn_id": thread.turn_id, "reason": thread.error_kind,
+                                    "failed_at": thread.ended_at, "resumes_at": thread.resumes_at,
+                                    "turn_start_observed": True,
+                                    "turn_started_at": thread.started_at,
+                                    "relay_turn_seq": self.state.turn_seq,
+                                })
+                    elif queue_path is not None and thread and thread.last_status == "completed":
+                        # A later independently completed turn is positive
+                        # evidence that an operator-driven resume succeeded.
+                        park = queue_path / "codex-park"
+                        with self.queue.locked():
+                            try:
+                                previous = json.loads(park.read_text())
+                                if (previous.get("thread_id") == completed_uid
+                                        and thread.turn_id != previous.get("turn_id")
+                                        and isinstance(previous.get("failed_at"), (int, float))
+                                        and thread.ended_at > previous["failed_at"]
+                                        and (previous.get("recovery_turn_id") == thread.turn_id
+                                             or (isinstance(started_at, (int, float))
+                                                 and started_at > previous["failed_at"]))):
+                                    park.unlink()
+                            except (OSError, ValueError, AttributeError, TypeError):
+                                pass
         except (
             Exception
         ) as exc:  # State reporting must never break native wake routing.
@@ -397,6 +668,9 @@ class Relay:
             )
             # Same lock as native wakes: never race a manager's interrupt-and-stop.
             async with self.delivery_lock:
+                if self.quota_parked():
+                    print("CM Codex compaction recovery skipped: quota hold", file=sys.stderr)
+                    return
                 if self.interrupt_waiters:
                     print("CM Codex compaction recovery skipped: interrupt in progress", file=sys.stderr)
                     return
@@ -467,6 +741,18 @@ class Relay:
             self.report_seq += 1
             snapshot = self.state.snapshot()
             snapshot["transcript_path"] = (self.thread or {}).get("path")
+            park_path = getattr(self.queue, "path", None)
+            if park_path is not None:
+                try:
+                    park = json.loads((park_path / "codex-park").read_text())
+                    if park.get("reason") in {"usageLimitExceeded", "usage_limit_exceeded", "accounts_unavailable", "owner_account_unavailable"}:
+                        snapshot["parked_reason"] = park["reason"]
+                        if (isinstance(park.get("resumes_at"), (float, int))
+                                and not isinstance(park["resumes_at"], bool)
+                                and math.isfinite(park["resumes_at"]) and park["resumes_at"] > 0):
+                            snapshot["resumes_at"] = park["resumes_at"]
+                except (OSError, ValueError, AttributeError):
+                    pass
             params = {
                 "session_uid": self.queue.uid,
                 "kind": "snapshot",
@@ -829,6 +1115,10 @@ class Relay:
     async def _send_locked(self, event):
         if not self.ready.is_set() or self.selecting or not self.thread:
             raise NotSubmitted("no selected live thread")
+        # A scheduled or chat wake is itself a turn/start. A quota refusal is
+        # not cleared by submitting another turn; leave it pending instead.
+        if not self.can_claim_event(event):
+            raise NotSubmitted("Codex quota or account pool unavailable")
         # An event claimed before a thread switch must not drift to that thread.
         if event["binding"].get("thread_id") != self.thread["id"]:
             raise NotSubmitted("thread changed before submission")
@@ -845,6 +1135,23 @@ class Relay:
                 },
             },
         )
+        if event.get("source") == "codex-reconcile" and self.quota_parked():
+            with self.queue.locked():
+                park_path = self.queue.path / "codex-park"
+                try:
+                    park = json.loads(park_path.read_text())
+                    if park.get("allowed_event") == event.get("id"):
+                        park["recovery_turn_id"] = result["turn"]["id"]
+                        thread = self.state.threads.get(self.state.foreground)
+                        if (thread and thread.last_status == "completed"
+                                and thread.completed_id == park["recovery_turn_id"]):
+                            park_path.unlink()
+                            self.report_dirty.set()
+                        else:
+                            atomic_write(park_path, park)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    # The submission may have happened; never re-submit it.
+                    raise RuntimeError("could not persist Codex recovery turn") from None
         return {
             "kind": "app_server_accepted",
             "turn_id": result["turn"]["id"],

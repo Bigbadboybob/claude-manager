@@ -6,6 +6,7 @@ Times supplied by the caller make notification sequences deterministic in tests.
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime
 import math
 import re
 
@@ -42,12 +43,78 @@ def error_kind(error):
     message = error.get("message")
     if isinstance(message, str):
         message = message[:16384].lower()
+        if kind in {"other", "httpConnectionFailed", "serverOverloaded", None}:
+            if "flagged for possible cybersecurity risk" in message:
+                return "cyber_policy"
+            if "parallel_tool_calls" in message and "requires" in message:
+                return "invalid_request"
+            if re.search(r"\b(?:unauthorized|invalid_api_key|invalid_authentication|token_invalidated)\b", message):
+                return "auth"
         if (
             re.search(r"\bprevious_response_not_found\b", message)
             or "previous response was not found" in message
         ):
             return "previous_response_not_found"
+        if kind in {"other", "httpConnectionFailed", "serverOverloaded", None}:
+            if "previous response owner account is unavailable" in message:
+                return "owner_account_unavailable"
+            if (message == "stream disconnected before completion: no available accounts. service is operating in degraded mode: all upstream accounts are unavailable"
+                    or message.startswith("unexpected status 503 service unavailable: no available accounts")):
+                return "accounts_unavailable"
+        if kind in {"other", "httpConnectionFailed", None}:
+            if re.match(r"^unexpected status 5\d\d(?:\s|:)", message):
+                return "transient_transport"
+            if message in {
+                "websocket closed by server before response.completed",
+                "stream disconnected before completion: websocket closed by server before response.completed",
+                "websocket_connection_limit_reached",
+                "stream disconnected before completion: websocket_connection_limit_reached",
+                "stream disconnected before completion: connection reset by peer",
+                "stream disconnected before completion: connection reset",
+                "stream disconnected before completion: server disconnected",
+                "stream disconnected before completion: upstream closed",
+                "stream disconnected before completion: connection closed",
+                "stream disconnected before completion: timed out",
+                "connection reset by peer",
+                "connection reset",
+            }:
+                return "transient_transport"
+    if kind in {"websocket_connection_limit_reached", "websocketConnectionLimitReached"}:
+        return "transient_transport"
+    if kind == "httpConnectionFailed" and isinstance(info, dict):
+        detail = info.get("httpConnectionFailed")
+        status = detail.get("httpStatusCode") if isinstance(detail, dict) else None
+        if isinstance(status, int) and 500 <= status <= 599:
+            return "transient_transport"
     return kind
+
+
+def unmatched_error_kind(error):
+    """Preserve the pre-recovery relay's classification without a start."""
+    if not isinstance(error, dict):
+        return None
+    info = error.get("codexErrorInfo")
+    kind = short(next(iter(info), "unknown") if isinstance(info, dict) else info) or None
+    message = error.get("message")
+    if isinstance(message, str):
+        message = message[:16384].lower()
+        if re.search(r"\bprevious_response_not_found\b", message) or "previous response was not found" in message:
+            return "previous_response_not_found"
+    return kind
+
+
+def usage_reset_at(error):
+    """Parse only the CLI's explicit usage reset, in its local timezone."""
+    if not isinstance(error, dict) or not isinstance(error.get("message"), str):
+        return None
+    match = re.search(r"Try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th), (\d{4}) (\d{1,2}:\d{2}) (AM|PM)\.", error["message"])
+    if not match:
+        return None
+    try:
+        month, day, year, clock, meridiem = match.groups()
+        return datetime.strptime(f"{month} {day} {year} {clock} {meridiem}", "%b %d %Y %I:%M %p").astimezone().timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def timestamp(value, now):
@@ -80,10 +147,14 @@ class Thread:
     status_seen: bool = False
     turn_id: str | None = None
     completed_id: str | None = None
+    completed_ids: list = field(default_factory=list)
+    started_ids: list = field(default_factory=list)
+    turn_start_observed: bool = False
     started_at: float | None = None
     ended_at: float | None = None
     last_status: str | None = None
     error_kind: str | None = None
+    resumes_at: float | None = None
     retrying: bool = False
 
 
@@ -164,21 +235,39 @@ class CodexState:
             thread.flags = [short(f) for f in status.get("activeFlags", [])[:16]]
             thread.status_seen |= notification
 
-    def turn(self, uid, turn, now, *, completed=False):
+    def turn(self, uid, turn, now, *, completed=False, newer_from_history=False, start_observed=True):
         thread = self.thread(uid)
         if thread is None or not isinstance(turn, dict) or not turn.get("id"):
             return
         active = turn.get("status") == "inProgress"
         if active and thread.completed_id == turn["id"]:
             return
+        if active and start_observed and thread.turn_id == turn["id"]:
+            thread.turn_start_observed = True
+            if turn["id"] not in thread.started_ids:
+                thread.started_ids.append(turn["id"])
+                del thread.started_ids[:-LIMIT]
+        if completed and thread.turn_id != turn["id"] and turn["id"] in thread.completed_ids:
+            return  # A previously observed older completion cannot rewind state.
+        if (completed and thread.turn_id is not None and thread.turn_id != thread.completed_id
+                and thread.turn_id != turn["id"] and turn["id"] in thread.started_ids):
+            # A previously started turn is older than the active turn.
+            return
         if active and thread.turn_id != turn["id"]:
             thread.turn_id = turn["id"]
+            thread.turn_start_observed = start_observed
+            if start_observed and turn["id"] not in thread.started_ids:
+                thread.started_ids.append(turn["id"])
+                del thread.started_ids[:-LIMIT]
             thread.started_at = timestamp(turn.get("startedAt"), now)
             thread.retrying = False
             thread.error_kind = None
+            thread.resumes_at = None
             if uid == self.foreground:
                 self.turn_seq += 1
         if completed and turn.get("status") in {"completed", "interrupted", "failed"}:
+            if thread.turn_id != turn["id"]:
+                thread.turn_start_observed = False
             # A duplicate response must not move an ending forward to receipt time.
             if thread.completed_id != turn["id"]:
                 thread.ended_at = timestamp(turn.get("completedAt"), now)
@@ -186,7 +275,12 @@ class CodexState:
             thread.turn_id = turn["id"]
             thread.last_status = turn["status"]
             thread.retrying = False
-            thread.error_kind = error_kind(turn.get("error"))
+            thread.error_kind = (error_kind(turn.get("error")) if thread.turn_start_observed
+                                 else unmatched_error_kind(turn.get("error")))
+            thread.resumes_at = usage_reset_at(turn.get("error")) if thread.error_kind in {"usageLimitExceeded", "usage_limit_exceeded"} else None
+            if turn["id"] not in thread.completed_ids:
+                thread.completed_ids.append(turn["id"])
+                del thread.completed_ids[:-LIMIT]
         if not thread.status_seen:
             if active:
                 thread.status = "active"
@@ -209,7 +303,9 @@ class CodexState:
         turns = value.get("turns") or []
         if turns:
             latest = turns[-1]
-            self.turn(uid, latest, now, completed=latest.get("status") != "inProgress")
+            newer = bool(thread.turn_id and any(isinstance(t, dict) and t.get("id") == thread.turn_id for t in turns[:-1]))
+            self.turn(uid, latest, now, completed=latest.get("status") != "inProgress",
+                      newer_from_history=newer, start_observed=False)
         self.status(thread, value.get("status"))
 
     def observe(self, message, now, *, method=None, params=None, select=False):
@@ -340,6 +436,8 @@ class CodexState:
             ),
             "retrying": thread.retrying,
             "error_kind": thread.error_kind,
+            "turn_start_observed": thread.turn_start_observed,
+            "resumes_at": thread.resumes_at,
             "background": {
                 "complete": self.background_complete,
                 "observed_at": self.background_at,
