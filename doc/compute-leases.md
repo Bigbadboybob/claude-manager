@@ -264,6 +264,17 @@ Go is on every pool box without a PATH change: `/usr/local/bin/go` and
 at its next pool start). They default `GOTOOLCHAIN` to `local`, so a `go.mod`
 `toolchain` line never downloads another Go into the lease. A leg that sets
 `GOTOOLCHAIN` itself or puts another toolchain first on `PATH` still wins.
+Go's build and module caches are shared by every lease on a box (`~cmlease`).
+That is fine for our own agents, but don't treat them as isolated.
+
+Node is installed the same way: `/usr/local/bin/{node,npm,npx}` wrap
+`/opt/cm-toolchains/node-v22.22.1` (node v22.22.1 and npm 10.9.4, matching the
+portal's prod build host) on d6, d7, d8 and regen1b (jd once its x12 hold ends). Inside a lease workdir
+the npm/npx wrappers default `npm_config_cache` to `<workdir>/.cm-npm-cache`, so
+each lease gets its own npm cache and release removes it. Leases share the
+`cmlease` user, so a shared `~/.npm` would let one lease seed packages for
+another. An explicit `npm_config_cache` wins. The portal frontend gate is
+`cd portal/frontend && npm ci && npx tsc -b && npm run build` on a normal lease.
 
 Each lease may record up to `max_units_per_lease` units (4), including failed
 starts; use a fresh name for every start. `unit-read --path` returns at most
