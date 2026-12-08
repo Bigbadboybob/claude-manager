@@ -259,6 +259,19 @@ For another dependency set, send the box operator a hashed requirements
 export (`uv export --frozen --no-dev --no-emit-project --format
 requirements-txt`).
 
+For ordinary test legs (not units), each checkout builds its own environment;
+the shared `/home/cmlease/venv` is not a test environment. Two ways to set one
+up:
+- **The runner (preferred):** predictionTrading's `scripts/bash/lease_run_sheet.sh`.
+  An S line ships the pinned commit to `$W/repo/<sha12>` and runs
+  `uv sync --frozen --extra dev` there (falling back to `--group dev`). C lines
+  then run inside that checkout.
+- **By hand:** run `/usr/local/bin/uv sync --frozen --extra dev` in the
+  checkout, then `uv run --no-sync pytest ...`. The box's uv cache hardlinks
+  the packages, so a first sync is quick.
+
+Don't link another owner's `.venv`.
+
 Go is on every pool box without a PATH change: `/usr/local/bin/go` and
 `gofmt` are wrappers for `/opt/cm-toolchains/go1.26.10` (d6, d7, d8 and jd; regen2b
 at its next pool start). They default `GOTOOLCHAIN` to `local`, so a `go.mod`
