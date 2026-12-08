@@ -143,7 +143,7 @@ impl Store {
         if let Some(thread) = &child.thread {
             return self
                 .published(thread)
-                .is_some_and(|e| self.scope_matches(actor, parent, &e.event));
+                .is_some_and(|e| self.scope_matches_indexed(actor, parent, &e.event));
         }
         if let Some(cid) = &child.conversation {
             if let Some(e) = self
@@ -151,7 +151,7 @@ impl Store {
                 .iter()
                 .find(|e| e.event.has_conversation && &*e.event.conversation == cid)
             {
-                return self.scope_matches(actor, parent, &e.event);
+                return self.scope_matches_indexed(actor, parent, &e.event);
             }
         }
         if parent.dms && (child.dms || child.peer.is_some()) {

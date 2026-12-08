@@ -444,9 +444,9 @@ impl Store {
                         "Cursor message has not reached the hub",
                     )
                 })?;
-                if target.event["conversation_id"] != *cid
-                    || !Self::readable_event(&target.event)
-                    || ReadCursor::of(&target.event) != *cursor
+                if !target.event.has_conversation || &*target.event.conversation != cid
+                    || !Self::readable_indexed(&target.event)
+                    || ReadCursor::of_indexed(&target.event) != *cursor
                     || !self.visible("owner", cid)
                 {
                     return Err(err(

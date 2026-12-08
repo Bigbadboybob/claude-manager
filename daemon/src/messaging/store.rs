@@ -2424,7 +2424,7 @@ impl Store {
                     return false;
                 }
                 if let Some(thread) = p["thread"].as_str() {
-                    if &*v.id != thread && v.thread_root.as_deref() != Some(thread) {
+                    if !(v.id_is_string && &*v.id == thread) && v.thread_root.as_deref() != Some(thread) {
                         return false;
                     }
                 }

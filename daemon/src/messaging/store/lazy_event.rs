@@ -32,6 +32,7 @@ pub(super) struct LazyEvent {
     pub(super) has_conversation: bool,
     pub(super) conversation_is_null: bool,
     pub(super) id: Box<str>,
+    pub(super) id_is_string: bool,
     pub(super) space: Box<str>,
     pub(super) kind: Box<str>,
     pub(super) origin: Box<str>,
@@ -69,6 +70,7 @@ impl LazyEvent {
             has_conversation: value["conversation_id"].is_string(),
             conversation_is_null: value["conversation_id"].is_null(),
             id: strv(value, "id").into(),
+            id_is_string: value["id"].is_string(),
             space: strv(value, "space_id").into(),
             kind: strv(value, "type").into(),
             origin: strv(value, "origin_daemon_id").into(),
@@ -133,7 +135,7 @@ impl Clone for LazyEvent {
     fn clone(&self) -> Self {
         Self { model_json: self.model_json.clone(), source: self.source,
             conversation: self.conversation.clone(), has_conversation: self.has_conversation, conversation_is_null: self.conversation_is_null,
-            id: self.id.clone(), space: self.space.clone(), kind: self.kind.clone(),
+            id: self.id.clone(), id_is_string: self.id_is_string, space: self.space.clone(), kind: self.kind.clone(),
             origin: self.origin.clone(), actor: self.actor.clone(), created_at: self.created_at.clone(), logical_time: self.logical_time, reply_to: self.reply_to.clone(),
             thread_root: self.thread_root.clone(), has_attestation: self.has_attestation,
             channel_targets: self.channel_targets.clone(),
@@ -231,6 +233,32 @@ mod tests {
         ] {
             let event = LazyEvent::from(json!({"id":"event","type":kind,"data":data}));
             assert_eq!(event.channel_targets.iter().map(|id| &**id).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn indexed_filters_match_value_filters_for_extended_and_unusual_fields() {
+        use super::super::{Store, watches::Scope};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let cid = store.channels["general"].clone();
+        for id in [json!(null), json!(""), json!("root"), json!(17)] {
+            for thread_root in [json!(null), json!(""), json!("root"), json!(false)] {
+                for conversation in [json!(null), json!(cid), json!(9)] {
+                    for kind in [json!("message.create"), json!("reaction"), json!(null)] {
+                        let value = json!({"id":id,"type":kind,"conversation_id":conversation,
+                            "data":{"thread_root":thread_root,"future":{"nested":[1,true,null]}},
+                            "extensions":{"unrecognized":"preserved"}});
+                        let event = LazyEvent::from(value.clone());
+                        assert_eq!(Store::readable_indexed(&event), Store::readable_event(&value));
+                        for thread in [None, Some(""), Some("root")] {
+                            let scope = Scope { thread: thread.map(str::to_owned), ..Scope::default() };
+                            assert_eq!(store.scope_matches_indexed("owner", &scope, &event),
+                                store.scope_matches("owner", &scope, &value));
+                        }
+                    }
+                }
+            }
         }
     }
 

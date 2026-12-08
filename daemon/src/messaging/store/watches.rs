@@ -146,13 +146,12 @@ impl Store {
                 .filter(|e| &*e.event.kind == "message.create"
                     && self.visible(actor, &e.event.conversation))
                 .ok_or_else(|| err("not_found", "Thread not found"))?;
-            let cid = strv(&root.event, "conversation_id");
-            let root_id = root.event["data"]["thread_root"]
-                .as_str()
+            let cid = &*root.event.conversation;
+            let root_id = root.event.thread_root.as_deref()
                 .unwrap_or(&thread)
                 .to_owned();
             let saved = scope.thread.take();
-            if selectors > 0 && !self.scope_matches(actor, &scope, &root.event) {
+            if selectors > 0 && !self.scope_matches_indexed(actor, &scope, &root.event) {
                 return Err(err("not_found", "Thread not found in that conversation"));
             }
             let _ = saved;
@@ -186,7 +185,7 @@ impl Store {
         self.visible(actor, cid)
             && self.scope_matches_conversation(actor, scope, cid)
             && scope.thread.as_deref().is_none_or(|root| {
-                &*event.id == root || event.thread_root.as_deref() == Some(root)
+                (event.id_is_string && &*event.id == root) || event.thread_root.as_deref() == Some(root)
             })
     }
 
