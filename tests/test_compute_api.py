@@ -278,6 +278,41 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([h['waiting_for'] for h in summary['head']],
                              ['capacity on soon, late', 'capacity on soon, late'])
 
+    async def test_only_the_first_blocked_wide_request_holds_a_box(self):
+        """EP-LEASE-BACKFILL-1208.x2: three queued 4c heads used to hold a box each,
+        so single-pair requests still waited while pairs sat free."""
+        from datetime import UTC, datetime, timedelta
+        boxes = [{'name': name, 'ssh_target': name, 'enabled': True, 'slots': slots}
+                 for name, slots in (('a', ['0,8', '1,9']), ('b', ['2,10', '3,11']), ('c', ['4,12', '5,14']))]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            busy = [await api.request_lease(self.body(uid), self.request) for uid in ('a1', 'a2', 'b1', 'b2', 'c1', 'c2')]
+            now = datetime.now(UTC)
+            minutes = {'a': 5, 'b': 50, 'c': 60}
+            async with self.pool.acquire() as conn:
+                on = {}
+                for b in busy:
+                    box = await conn.fetchval('SELECT box FROM compute_leases WHERE id=$1', b['lease_id'])
+                    on.setdefault(box, []).append(b['lease_id'])
+                    await conn.execute('UPDATE compute_leases SET expires_at=$2 WHERE id=$1', b['lease_id'],
+                                       now + timedelta(minutes=minutes[box]))
+                self.assertEqual(sorted((k, len(v)) for k, v in on.items()), [('a', 2), ('b', 2), ('c', 2)])
+                # One pair free on 'b' and on 'c'; 'a' is full but frees both pairs first.
+                for box in ('b', 'c'):
+                    await conn.execute("UPDATE compute_leases SET status='released', released_at=now() WHERE id=$1",
+                                       on[box][0])
+            for uid in ('w1', 'w2', 'w3'):
+                wide = self.body(uid).model_copy(update={'cpus': 4, 'mem_gb': 32})
+                self.assertEqual((await api.request_lease(wide, self.request))['status'], 'queued')
+            placed = []
+            for uid in ('s1', 's2', 's3'):
+                small = await api.request_lease(self.body(uid), self.request)
+                async with self.pool.acquire() as conn:
+                    placed.append((small['status'], await conn.fetchval('SELECT box FROM compute_leases WHERE id=$1',
+                                                                         small['lease_id'])))
+            # w1 holds only 'a' (it frees first); 'b' and 'c' backfill; the third small one waits.
+            self.assertEqual(placed, [('granting', 'b'), ('granting', 'c'), ('queued', None)])
+
     async def test_a_head_holds_the_box_that_frees_first_even_if_another_has_a_free_pair(self):
         from datetime import UTC, datetime, timedelta
         boxes = [{'name': 'soon', 'ssh_target': 'soon', 'enabled': True, 'slots': ['0,8', '1,9']},

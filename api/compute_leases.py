@@ -534,11 +534,15 @@ def _affinity_fallback(row, pinned_box, wait_max, now):
 def _capacity_hold(row, rows, eligible_boxes, held_boxes, policy):
     """Box names a request that cannot be placed now keeps for itself.
 
-    Only the not-yet-held box where it can be placed soonest, so later, smaller
-    requests may use the rest (EP-LEASE-BACKFILL-1208). When no expiry says
-    where it would fit first, it keeps every box it could use, as before.
+    Only the FIRST capacity-blocked request in queue order holds anything, and
+    only the box where it can be placed soonest; later blocked requests wait
+    without holding, so every other free pair backfills (EP-LEASE-BACKFILL-1208
+    .x2). When no expiry says where it would fit first, it keeps every box it
+    could use, as before.
     """
-    open_boxes = [b for b in eligible_boxes if b.name not in held_boxes]
+    if held_boxes:
+        return set()
+    open_boxes = list(eligible_boxes)
     first = earliest_fit_box(row, rows, open_boxes, policy)
     return {first.name} if first else {b.name for b in open_boxes}
 
