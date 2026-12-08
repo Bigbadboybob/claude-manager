@@ -400,6 +400,16 @@ it), a backlog of at least `CM_COMPUTE_SCHEDULE_FOLD_MIN_PENDING` events
 order, to `compute-schedule-fold-<first>-<last>.jsonl` in that directory and
 marked `folded_at`, and only the newest is sent. Smaller backlogs are sent
 event by event, `CM_COMPUTE_SCHEDULE_MIN_INTERVAL_S` apart.
+
+With `CM_COMPUTE_SCHEDULE_BATCH=N` (2..50) the publisher sends pending events
+oldest first as `{"events": [...]}` (each element the unchanged single-event
+body), capped at 900 kB of request body, and marks delivered only the leading
+run the portal acknowledges `appended` or `duplicate`; any error retries the
+whole batch. Each batch logs `compute schedule batch: <n> events seq <a>-<b>,
+<bytes> body bytes, acked <k> {status: count}`. cm-manager runs with batching
+on (50) and folding off since 2026-12-08 07:29Z (#5251); the fold archives
+from before stay under `~/.local/share/lease-owner/schedule-fold-1208/` until
+their retention owner releases them.
 Node slices use `cmlease-<32 hex digits>.slice` under `cmlease.slice`. Job
 scopes use `CollectMode=inactive-or-failed`, and after a job exits the node
 also resets any failed job scope. One-off release deletes exactly the lease's
