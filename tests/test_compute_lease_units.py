@@ -267,6 +267,7 @@ def test_unknown_lease(context):
     ({'memory_max_mb': True}, 'memory_max_mb'), ({'nice': -1}, 'nice'), ({'nice': 20}, 'nice'),
     ({'nice': True}, 'nice'), ({'delegate_memory': 1}, 'delegate_memory'),
     ({'network': 'host'}, 'network'), ({'network': None}, 'network'), ({'network': True}, 'network'),
+    ({'network': 'none', 'credential': 'unknown'}, 'network "none" cannot reach'),
     ({'mkdirs': ['/etc/new']}, 'output_roots'), ({'mkdirs': 'bad'}, 'mkdirs'),
     ({'stage': 'bad'}, 'stage'), ({'stage': [{}]}, 'stage keys'),
 ])
@@ -503,6 +504,10 @@ def test_status_has_only_allowlisted_fields_and_memory_counters(context, monkeyp
     assert result['memory.events']['oom'] == 0
     assert set(result) == {'name', 'unit', 'network', 'memory.stat', 'memory.events', *node.UNIT_FIELDS}
     assert result['network'] == 'host' and result['PrivateNetwork'] == '0'
+    # A collected transient unit reads back systemd's default PrivateNetwork=no; report it as unknown.
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: 'LoadState=not-found\nPrivateNetwork=no\nControlGroup=')
+    gone = node.unit_status(LEASE, c.cfg, 'run')['units'][0]
+    assert gone['PrivateNetwork'] == '' and gone['network'] == 'host'
     assert 'SECRET' not in json.dumps(result)
     monkeypatch.setattr(node, 'run', lambda *args, **kwargs: 'ControlGroup=/system.slice/unrelated.service')
     with pytest.raises(node.Refused, match='outside the lease'): node.unit_status(LEASE, c.cfg)

@@ -740,6 +740,12 @@ def unit_spec(spec, row, cfg):
             raise Refused('invalid or secret environment variable name/value')
     for key in ('working_directory', 'stdout', 'stderr'):
         under_roots(spec[key], cfg['output_roots'])
+    # "none" runs the unit in a private, loopback-only network namespace: path-based
+    # AF_UNIX sockets (e.g. a private PG socket dir) still work, external IP does not.
+    if 'network' in spec and spec['network'] != 'none':
+        raise Refused('network must be "none" when set')
+    if spec.get('network') == 'none' and 'credential' in spec:
+        raise Refused('network "none" cannot reach a credential\'s database; drop one of them')
     if 'credential' in spec and (not isinstance(spec['credential'], str) or spec['credential'] not in cfg['credentials']):
         raise Refused('credential is not enabled on this box')
     runtime = spec['runtime_max_seconds']
@@ -759,10 +765,6 @@ def unit_spec(spec, row, cfg):
         raise Refused('nice must be an integer from 0 to 19')
     if 'delegate_memory' in spec and type(spec['delegate_memory']) is not bool:
         raise Refused('delegate_memory must be a boolean')
-    # "none" runs the unit in a private, loopback-only network namespace: path-based
-    # AF_UNIX sockets (e.g. a private PG socket dir) still work, external IP does not.
-    if 'network' in spec and spec['network'] != 'none':
-        raise Refused('network must be "none" when set')
     mkdirs = spec.get('mkdirs', [])
     if not isinstance(mkdirs, list):
         raise Refused('mkdirs must be a list')
@@ -1254,6 +1256,8 @@ def unit_status(ident, cfg, name=None):
         values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
         item = {'name': entry['name'], 'unit': entry['unit'], 'network': entry.get('network', 'host'),
                 **{key: values.get(key, '') for key in UNIT_FIELDS}}
+        if values.get('LoadState') == 'not-found':
+            item['PrivateNetwork'] = ''  # a collected unit reads back systemd's default, not its setting
         group = values.get('ControlGroup', '')
         item.update({'memory.stat': {}, 'memory.events': {}})
         if group:

@@ -269,7 +269,7 @@ and jd since 2026-12-07; regen2b at its next start). Operator setup is in
    process in it, native code included, gets no route to any external IP.
    Unix sockets addressed by path still work, so a private PG reached through
    cm-lease-pg's socket directory is fine; abstract sockets and TCP to the
-   replica are not, so don't combine it with `credential`. Unset keeps the
+   replica are not, so it is refused together with `credential`. Unset keeps the
    host network. unit-status reports `network` and systemd's
    `PrivateNetwork` for each unit; unit-preflight reports
    `network_none_supported: true` on boxes that have it.
