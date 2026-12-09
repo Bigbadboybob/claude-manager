@@ -225,6 +225,25 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 action = (await api.executor_poll(self.request))['action']
                 self.assertEqual(action['payload']['pin'], '1,9')
 
+    async def test_a_lease_on_a_box_disabled_in_the_pool_cannot_extend(self):
+        """EP 649e1385 (regen2b drain): disabling a box stops grants and extensions; the
+        lease runs to its expiry. Re-enabling restores extensions."""
+        box = {'name': 'dr', 'ssh_target': 'dr', 'enabled': True, 'slots': ['0,8', '1,9']}
+        with self.override_config([box]):
+            await self.enable_test_boxes([box])
+            holder = self.body('draining')
+            granted = await api.request_lease(holder, self.request)
+            await self._activate(granted)
+            with self.override_config([dict(box, enabled=False)]):
+                with self.assertRaises(api.HTTPException) as exc:
+                    await api.extend(api.LeaseChange(actor=holder.actor, lease_id=granted['lease_id'], duration=300),
+                                     self.request)
+                self.assertEqual(exc.exception.status_code, 409)
+                self.assertIn('box dr is disabled in the pool (draining)', exc.exception.detail)
+            extended = await api.extend(api.LeaseChange(actor=holder.actor, lease_id=granted['lease_id'], duration=300),
+                                        self.request)
+            self.assertNotIn('error', extended)
+
     async def test_status_summarises_the_whole_queue_with_each_waiting_rule(self):
         """CM 78df0efa: the caller's own queue hid every other holder's waiters."""
         boxes = [{'name': 'qb', 'ssh_target': 'qb', 'enabled': True, 'slots': ['0,8']}]

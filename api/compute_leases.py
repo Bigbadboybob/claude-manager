@@ -1125,6 +1125,11 @@ async def extend(body: LeaseChange, request: Request):
         target = next((box for box in boxes if box.name == row['box']), None)
         if target is None:
             raise HTTPException(503, 'lease box is missing from the pool configuration')
+        if not target.configured_enabled and not target.config_error:
+            # EP 12-09 (regen2b 23:30Z stop): an operator disables a box to drain it; an
+            # extension would outlive the drain. A config_error box keeps today's behaviour.
+            raise HTTPException(409, f'box {target.name} is disabled in the pool (draining); '
+                                     'this lease cannot be extended - release it and re-request')
         if set(row['slot_ids'] or []) & target.reserved_slots:
             raise HTTPException(409, 'lease CPU pair is reserved' +
                                 (f' for {target.reserved_note}' if target.reserved_note else '') +
