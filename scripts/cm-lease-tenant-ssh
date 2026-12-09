@@ -12,7 +12,10 @@ file MODE_FILE:
   the way sshd would have (the account's shell with -c, or a login shell;
   `internal-sftp` is served by the sftp-server binary).
 - "enforce": run only `sudo -n /usr/local/bin/cm-lease <tenant action>
-  --lease-id <id> ...` as an argv, with no shell. Everything else is refused,
+  --lease-id <id> ...` as an argv, with no shell, plus the lease runner's two
+  mirror operations (exact argv, MIRROR_FORMS: the pin push and a read-only
+  cat-file probe, run with hooks and config-driven commands switched off).
+  Everything else is refused,
   including interactive logins, scp/rsync/sftp, unquoted shell operators and
   anything the host shell would expand ($, backticks, globs, ~).
   A released lease has no node record, so cm-lease itself refuses it.
@@ -43,10 +46,24 @@ SHELL_OPERATOR_CHARS = frozenset('();<>|&\n')
 HOST_EXPANSION_CHARS = frozenset('*?[')
 DOC = 'doc/compute-leases.md "Lease SSH scope"'
 SFTP_SERVER = '/usr/lib/openssh/sftp-server'
+# The lease runner's two mirror operations (EP 923d0e1e, early enforce): the pin push and a
+# read-only object probe. Exact argv only. The mirror is still tenant-writable (M1), so its
+# hooks and repo config are tenant-controlled: command-line -c overrides (which beat repo
+# config) switch off hooks, alternate-ref commands and auto-gc for these out-of-lease runs.
+MIRROR = '/var/lib/cm-mirror/predictionTrading.git'
+GIT = '/usr/bin/git'
+GIT_SAFE = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.alternateRefsCommand=/bin/true',
+            '-c', 'core.alternateRefsPrefixes=', '-c', 'receive.autogc=false', '-c', 'gc.auto=0',
+            '-c', 'receive.procReceiveRefs=', '-c', 'core.fsmonitor=false']
+MIRROR_FORMS = {
+    ('git-receive-pack', MIRROR): ('mirror-push', [GIT, *GIT_SAFE, 'receive-pack', MIRROR]),
+    ('git', '--git-dir=' + MIRROR, 'cat-file', '--batch-check'):
+        ('mirror-probe', [GIT, *GIT_SAFE, '--git-dir=' + MIRROR, 'cat-file', '--batch-check']),
+}
 # Logged values are restricted to these, so the journal never carries command text.
 KNOWN_ACTIONS = frozenset({'run', 'unit-start', 'unit-status', 'unit-read', 'unit-stop', 'grant', 'extend',
                            'release', 'status', 'probe', 'cleanup', 'purge', 'drain-check', 'reap',
-                           'unit-preflight'})
+                           'unit-preflight', 'mirror-push', 'mirror-probe'})
 KNOWN_PROGS = frozenset({'sudo', 'bash', 'sh', 'dash', 'env', 'true', 'test', 'echo', 'cat', 'ls', 'stat', 'du',
                          'df', 'find', 'rm', 'mkdir', 'cp', 'mv', 'tar', 'scp', 'rsync', 'sftp-server',
                          'internal-sftp', 'git', 'git-receive-pack', 'git-upload-pack', 'python3', 'uv', 'ps',
@@ -134,6 +151,10 @@ def classify(original):
         info['flags'] = ','.join(f if FLAG_RE.fullmatch(f) else '?' for f in flags)
     if operators:
         info['shell_ops'] = 1
+    form = MIRROR_FORMS.get(tuple(args))
+    if form and not operators and not expansion:
+        info['action'] = form[0]
+        return list(form[1]), info
     if len(args) < 6 or args[0] not in ('sudo', '/usr/bin/sudo') or args[1] != '-n' or args[2] != CM_LEASE:
         info['reason'] = 'not a cm-lease command'
         return None, info

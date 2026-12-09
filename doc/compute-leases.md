@@ -490,6 +490,16 @@ for every `cmlease` login, and the root-owned file
   without group/other write access, counts as enforce: losing the file after
   cutover must not reopen direct SSH. The install writes `log` explicitly.
 
+The lease sheet runner's mirror operations are the only other commands
+enforce allows, each as one exact argv: `git-receive-pack
+'/var/lib/cm-mirror/predictionTrading.git'` (the pin push) and `git
+--git-dir=/var/lib/cm-mirror/predictionTrading.git cat-file --batch-check`
+(the read-only probe; EP 923d0e1e). The wrapper runs them with command-line
+`-c` overrides that switch off hooks, alternate-ref commands and auto-gc,
+because the mirror is still writable by `cmlease` (M1: a separate push
+identity and a root-owned mirror remain a follow-up). Any other git command,
+another path, or an extra argument is refused.
+
 What this means for jobs: pass a script, not a shell string (see the
 `cm-lease run` section); if you must inline a command, quote it once for the
 box, as the API's `run_prefix` examples do (`run_prefix bash -c "'cd x && pytest -q'"`).

@@ -218,3 +218,41 @@ def test_wrapper_runs_isolated_python():
     with open('scripts/cm-lease-tenant-ssh', encoding='utf-8') as handle:
         first = handle.readline().strip()
     assert first == '#!/usr/bin/python3 -I'
+
+
+# The runner's mirror operations (EP 923d0e1e early enforce): exactly two argv forms, hardened.
+MIRROR_PUSH = "git-receive-pack '/var/lib/cm-mirror/predictionTrading.git'"
+MIRROR_PROBE = 'git --git-dir=/var/lib/cm-mirror/predictionTrading.git cat-file --batch-check'
+
+
+@pytest.mark.parametrize('original, action, tail', [
+    (MIRROR_PUSH, 'mirror-push', ['receive-pack', '/var/lib/cm-mirror/predictionTrading.git']),
+    (MIRROR_PROBE, 'mirror-probe', ['--git-dir=/var/lib/cm-mirror/predictionTrading.git', 'cat-file', '--batch-check']),
+])
+def test_enforce_allows_the_two_mirror_forms_with_hooks_and_config_commands_off(harness, original, action, tail):
+    harness.set_mode('enforce')
+    kind, argv = harness.invoke(original)
+    assert kind == 'exec' and argv[0] == '/usr/bin/git' and argv[-len(tail):] == tail
+    pairs = dict(argv[i + 1].split('=', 1) for i in range(len(argv) - 1) if argv[i] == '-c')
+    assert pairs['core.hooksPath'] == '/dev/null' and pairs['receive.autogc'] == 'false'
+    assert pairs['core.alternateRefsCommand'] == '/bin/true' and pairs['gc.auto'] == '0'
+    assert argv.index('-c') < argv.index(tail[0])  # overrides precede the subcommand
+    assert f'action={action}' in harness.logged[-1] and 'verdict=allow' in harness.logged[-1]
+
+
+@pytest.mark.parametrize('original', [
+    "git-receive-pack '/var/lib/cm-mirror/other.git'",
+    "git-receive-pack '/home/cmlease/x.git'",
+    "git-upload-pack '/var/lib/cm-mirror/predictionTrading.git'",
+    "git-receive-pack '/var/lib/cm-mirror/predictionTrading.git' extra",
+    MIRROR_PROBE + ' --follow-symlinks',
+    'git --git-dir=/var/lib/cm-mirror/predictionTrading.git cat-file --batch',
+    'git -c core.hooksPath=/tmp/h --git-dir=/var/lib/cm-mirror/predictionTrading.git cat-file --batch-check',
+    'git --git-dir=/var/lib/cm-mirror/predictionTrading.git config core.hooksPath /tmp/h',
+    MIRROR_PUSH + '; id',
+    MIRROR_PROBE + ' > /tmp/x',
+])
+def test_enforce_refuses_anything_near_the_mirror_forms(harness, original):
+    harness.set_mode('enforce')
+    assert harness.invoke(original) == ('exit', 3)
+    assert 'verdict=refuse' in harness.logged[-1]
