@@ -24,6 +24,7 @@ from dispatch.compute_idle import Sample, idle_average, next_idle_action
 
 router = APIRouter(prefix='/compute', dependencies=[Depends(verify_token)])
 logger = logging.getLogger('cm.api.compute')
+EP_WORD = re.compile(r'\bEP-[A-Z0-9][A-Z0-9-]*-\d{4}\b')
 LOCK_KEY = 746392015
 RECENT_LEASE_LIMIT = 50
 STATUS_MAX_BYTES = 1024 * 1024
@@ -1041,9 +1042,22 @@ async def extend(body: LeaseChange, request: Request):
         policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
         target_policy = effective_policy(policy, target)
         queue_policy = scheduling_policy(policy, boxes)
+        queue_exception = False
         if any(r['status'] == 'queued' and r['owner'] != owner and box_admits(r, target, queue_policy) and
                not session_cap_blocked(r, rows, target_policy) for r in rows):
-            raise HTTPException(409, 'other sessions are waiting')
+            # EP-word exception (Phase 2 #1): a v221-gate lease whose purpose
+            # names an EP ruling may take ONE short extension past a queue, so
+            # an EP-gated run is not cut off minutes before its END. Logged.
+            limit = p.get('ep_extend_max_seconds', 1200)
+            used = await conn.fetchval(
+                "SELECT count(*) FROM compute_lease_actions WHERE lease_id=$1 AND kind='extend' "
+                "AND payload->>'queue_exception' = 'true'", body.lease_id)
+            if not (row['priority'] == 'v221-gate' and EP_WORD.search(row['purpose'] or '')
+                    and body.duration <= limit and used == 0):
+                raise HTTPException(409, 'other sessions are waiting' + (
+                    '' if row['priority'] != 'v221-gate' or not EP_WORD.search(row['purpose'] or '') else
+                    f'; the EP-word exception allows one extension of at most {limit} s per lease'))
+            queue_exception = True
         if duration_exceeded({'class': row['class'], 'duration': body.duration}, target_policy):
             raise HTTPException(422, 'extension exceeds class duration limit')
         expires = row['expires_at'] + timedelta(seconds=body.duration)
@@ -1053,8 +1067,16 @@ async def extend(body: LeaseChange, request: Request):
         if pending:
             raise HTTPException(409, 'extension already pending')
         await conn.execute('UPDATE compute_leases SET last_activity_at=now() WHERE id=$1', body.lease_id)
-        await _action(conn, body.lease_id, 'extend', {'box': row['box'], 'expires_epoch': int(expires.timestamp())})
-        return {'lease_id': body.lease_id, 'status': 'extending', 'requested_expires_at': expires}
+        payload = {'box': row['box'], 'expires_epoch': int(expires.timestamp())}
+        if queue_exception:
+            payload['queue_exception'] = True
+            logger.info('EP-word extend past queue lease=%s owner=%r seconds=%s purpose=%r',
+                        body.lease_id, owner, body.duration, row['purpose'])
+        await _action(conn, body.lease_id, 'extend', payload)
+        result = {'lease_id': body.lease_id, 'status': 'extending', 'requested_expires_at': expires}
+        if queue_exception:
+            result['queue_exception'] = True
+        return result
 
 
 def _jsonb_receipt_text(value):

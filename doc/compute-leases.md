@@ -11,6 +11,13 @@ and `long`. A granted lease identifies its box, CPU slots, expiry, SSH alias,
 workdir, and command prefix. Every newly scheduled grant is confined to its
 reserved CPUs by the node slice's AllowedCPUs and the run's taskset. The optional
 `pinned` argument remains compatible; false no longer permits unbound execution.
+
+`compute_extend` is refused while another session is queued for the lease's
+box ("other sessions are waiting"). One exception (Phase 2 #1): a `v221-gate`
+lease whose purpose names an EP ruling word (`EP-…-NNNN`) may take **one**
+extension of at most `ep_extend_max_seconds` (pool policy, default 1200) past
+that queue, so an EP-gated run is not cut off minutes before its END. The
+extension is logged and marked `queue_exception` in its action and response.
 Pending legacy grant actions also receive their authoritative reserved cpuset
 at executor poll. Active pre-cutover loose leases are unchanged until they end
 or an operator separately approves rebinding. Release

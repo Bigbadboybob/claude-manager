@@ -816,6 +816,54 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             async with self.pool.acquire() as conn:
                 self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', waiting['lease_id']), 'granting')
 
+    async def test_ep_word_v221_lease_gets_one_short_extension_past_a_queue(self):
+        boxes = [{'name': 'box', 'ssh_target': 'box', 'enabled': True, 'slots': ['0,8']}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            leases = {}
+            for uid, priority, purpose in (('gated', 'v221-gate', 'EP-X15-CPU-RESIGN-1208 row legs'),
+                                           ('plain', 'v221-gate', 'v221 without a ruling word')):
+                body = self.body(uid)
+                body.priority, body.purpose, body.duration, body.lease_class = priority, purpose, 3600, 'long'
+                leases[uid] = (body, await api.request_lease(body, self.request))
+            gated_body, gated = leases['gated']
+            action = (await api.executor_poll(self.request))['action']
+            await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+                'lease_id': str(gated['lease_id']), 'configured': True, 'workdir': '/work/box'}), self.request)
+            self.assertEqual(leases['plain'][1]['status'], 'queued')
+            change = lambda seconds: api.LeaseChange(actor=gated_body.actor, lease_id=gated['lease_id'], duration=seconds)
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.extend(change(1201), self.request)
+            self.assertIn('at most 1200 s', exc.exception.detail)
+            extended = await api.extend(change(900), self.request)
+            self.assertTrue(extended['queue_exception'])
+            async with self.pool.acquire() as conn:
+                payload = await conn.fetchval("SELECT payload FROM compute_lease_actions WHERE lease_id=$1 AND kind='extend'",
+                                              gated['lease_id'])
+                payload = json.loads(payload) if isinstance(payload, str) else payload
+                self.assertTrue(payload['queue_exception'])
+                await conn.execute("UPDATE compute_lease_actions SET status='done' WHERE lease_id=$1 AND kind='extend'",
+                                   gated['lease_id'])
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.extend(change(300), self.request)
+            self.assertIn('one extension', exc.exception.detail)
+
+    async def test_ep_word_exception_needs_v221_and_an_ep_word(self):
+        boxes = [{'name': 'box', 'ssh_target': 'box', 'enabled': True, 'slots': ['0,8']}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            busy_body = self.body('busy')
+            busy_body.purpose = 'EP-X15-CPU-RESIGN-1208 but normal priority'
+            busy = await api.request_lease(busy_body, self.request)
+            action = (await api.executor_poll(self.request))['action']
+            await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+                'lease_id': str(busy['lease_id']), 'configured': True, 'workdir': '/work/box'}), self.request)
+            waiting = await api.request_lease(self.body('waiting'), self.request)
+            self.assertEqual(waiting['status'], 'queued')
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.extend(api.LeaseChange(actor=busy_body.actor, lease_id=busy['lease_id'], duration=60), self.request)
+            self.assertEqual(exc.exception.detail, 'other sessions are waiting')
+
     async def test_all_documented_priorities_and_classes_are_accepted(self):
         for priority in ('v221-gate', 'normal', 'low'):
             for lease_class in ('burst', 'long'):
