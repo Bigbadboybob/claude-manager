@@ -13,7 +13,7 @@ pub(crate) fn heartbeat_facts(state: &Arc<Mutex<DaemonState>>) -> Vec<Value> {
     let mut facts = {
         // Resource observations are best effort. A busy messaging store must
         // never delay the existing holder heartbeat, including with C3 off.
-        let Ok(mut slot) = handle.try_lock() else { return Vec::new(); };
+        let Some(mut slot) = super::health::try_messaging_store_lock(&handle) else { return Vec::new(); };
         let Some(store) = slot.as_mut() else { return Vec::new(); };
         store.continuity_resource_facts().unwrap_or_else(|error| {
             eprintln!("cm messaging: member resource facts: {error}");
@@ -87,7 +87,7 @@ pub(crate) fn absorb_api_reply(state: &Arc<Mutex<DaemonState>>, reply: &Value) {
         && reply["org"].get("member_private_preferences").is_none() { return; }
     let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
     // No API call, state lock or per-UID lock is held while entering Store.
-    let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+    let mut slot = super::health::messaging_store_lock(&handle);
     let Some(store) = slot.as_mut() else { return; };
     let mut authority = super::task_authority::View::new(store);
     if let Some(private) = reply["org"].get("member_private_preferences") {

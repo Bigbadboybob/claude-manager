@@ -203,7 +203,7 @@ impl Runtime {
         if self.daemon_id != self.config.coordinator_id {
             return BTreeSet::new();
         }
-        let slot = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = crate::messaging::health::messaging_store_lock(&self.store);
         hosts
             .into_iter()
             .filter(|host| {
@@ -582,7 +582,7 @@ impl Runtime {
     fn publish_to_sessions(&self) {
         if let Some(state) = self.state.upgrade() {
             {
-                let slot = self.store.lock().unwrap_or_else(|p| p.into_inner());
+                let slot = crate::messaging::health::messaging_store_lock(&self.store);
                 if let Some(store) = slot.as_ref() {
                     super::rpc::project_names(&state, store, true);
                 }

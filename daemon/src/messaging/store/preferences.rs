@@ -86,11 +86,11 @@ impl Store {
         event: &Published,
     ) -> (bool, bool, bool) {
         let v = &event.event;
-        if v["type"] != "message.create" || !self.visible(actor, strv(v, "conversation_id")) {
+        if &*v.kind != "message.create" || !self.visible(actor, &v.conversation) {
             return (false, false, false);
         }
-        let dm = self.conversations.contains_key(strv(v, "conversation_id"));
-        let mention = mention_recipients(v).contains(&actor);
+        let dm = self.conversations.contains_key(&*v.conversation);
+        let mention = v.recipients.iter().any(|id| &**id == actor);
         let mut inbox = dm || mention;
         let mut wake = actor != "owner" && inbox;
         let default_wake = wake;
@@ -101,7 +101,7 @@ impl Store {
             let mut rules: Vec<_> = prefs
                 .rules
                 .values()
-                .filter(|r| self.scope_matches(actor, &r.scope, v))
+                .filter(|r| self.scope_matches_indexed(actor, &r.scope, v))
                 .collect();
             rules.sort_by_key(|r| r.scope.specificity());
             for rule in rules {
@@ -113,7 +113,7 @@ impl Store {
                     .and_then(|boundary| {
                         self.replication
                             .receipts
-                            .position(strv(v, "id"))
+                            .position(&v.id)
                             .and_then(|p| p.parse::<u64>().ok())
                             .map(|p| p > boundary)
                     })
@@ -127,8 +127,8 @@ impl Store {
             }
         }
         (
-            inbox && v["actor"]["id"] != actor,
-            wake && !muted && v["actor"]["id"] != actor,
+            inbox && v.actor.as_deref() != Some(actor),
+            wake && !muted && v.actor.as_deref() != Some(actor),
             muted,
         )
     }
@@ -142,18 +142,16 @@ impl Store {
         }
         if let Some(thread) = &child.thread {
             return self
-                .events
-                .iter()
-                .find(|e| e.event["id"] == *thread)
-                .is_some_and(|e| self.scope_matches(actor, parent, &e.event));
+                .published(thread)
+                .is_some_and(|e| self.scope_matches_indexed(actor, parent, &e.event));
         }
         if let Some(cid) = &child.conversation {
             if let Some(e) = self
                 .events
                 .iter()
-                .find(|e| e.event["conversation_id"] == *cid)
+                .find(|e| e.event.has_conversation && &*e.event.conversation == cid)
             {
-                return self.scope_matches(actor, parent, &e.event);
+                return self.scope_matches_indexed(actor, parent, &e.event);
             }
         }
         if parent.dms && (child.dms || child.peer.is_some()) {

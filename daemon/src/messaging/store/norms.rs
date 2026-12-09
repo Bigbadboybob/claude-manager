@@ -93,9 +93,8 @@ impl Store {
 
     fn norm_event(&self, scope: &str, revision: &str) -> Option<&Published> {
         self.read_model.metadata.iter().map(|i| &self.events[*i]).find(|e| {
-            e.event["type"] == "norms.update"
-                && e.event["data"]["scope"] == scope
-                && e.event["data"]["revision"] == revision
+            &*e.event.kind == "norms.update"
+                && e.event.with_value(|v| v["data"]["scope"] == scope && v["data"]["revision"] == revision)
         })
     }
 
@@ -111,7 +110,7 @@ impl Store {
 
     fn norm_revision(&self, scope: &str, revision: &str) -> Result<Value> {
         if let Some(event) = self.norm_event(scope, revision) {
-            return Ok(event.event.clone());
+            return Ok(event.event.value().clone());
         }
         if scope.strip_prefix("channel:") == Some(revision) {
             return Ok(
@@ -317,21 +316,29 @@ impl Store {
             let last = cursor
                 .and_then(|c| c["last_position"].as_u64())
                 .unwrap_or(u64::MAX);
-            let items: Vec<Value> = self.events.iter().rev().filter(|e| e.position <= high && e.position < last && e.event["type"] == "norms.update" && e.event["data"]["scope"] == scope).map(|e| {
-                json!({"id":e.event["data"]["revision"],"revision":e.event["data"]["revision"],"parent_revision":e.event["data"]["parent_revision"],"summary":e.event["data"]["summary"].as_str().unwrap_or("Initial shared norms"),"actor":e.event["actor"],"created_at":e.event["created_at"],"position":e.position})
-            }).collect();
+            let items = self.events.iter().rev()
+                .filter(|e| e.position <= high && e.position < last && &*e.event.kind == "norms.update")
+                .filter_map(|e| e.event.with_value(|v| (v["data"]["scope"] == scope).then(|| {
+                    json!({"id":v["data"]["revision"],"revision":v["data"]["revision"],"parent_revision":v["data"]["parent_revision"],"summary":v["data"]["summary"].as_str().unwrap_or("Initial shared norms"),"actor":v["actor"],"created_at":v["created_at"],"position":e.position})
+                })));
             let limit = p["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
             let mut out = Vec::new();
             let mut chars = 0;
-            for item in &items {
+            let mut has_more = false;
+            for item in items {
+                if out.len() == limit {
+                    has_more = true;
+                    break;
+                }
                 let size = item.to_string().chars().count();
-                if out.len() == limit || chars + size > 14000 {
+                if chars + size > 14000 {
+                    has_more = true;
                     break;
                 }
                 chars += size;
-                out.push(item.clone());
+                out.push(item);
             }
-            let next = if out.len() < items.len() {
+            let next = if has_more {
                 json!({"kind":"norms_history","scope":scope,"snapshot":self.position_token(high),"last_position":out.last().map(|i|i["position"].clone())})
             } else {
                 Value::Null
@@ -542,6 +549,43 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_pages_respect_size_limit_and_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let add = |store: &mut Store, revision: &str, summary: &str| {
+            store.position += 1;
+            let value = json!({"type":"norms.update", "actor":{"id":"owner"},
+                "created_at":"2000-01-01T00:00:00Z",
+                "data":{"scope":"global","revision":revision,"summary":summary}});
+            store.events.push(Published {event:value.into(), position:store.position,
+                received_at:String::new(), event_sha256:String::new()});
+        };
+        for revision in ["first", "second", "third"] {
+            add(&mut store, revision, &"é".repeat(6000));
+        }
+        let first = store.norms_document("owner", &json!({"action":"history","limit":200})).unwrap();
+        let items = first["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["revision"], "third");
+        assert_eq!(items[1]["revision"], "second");
+        assert!(!first["next_cursor"].is_null());
+        add(&mut store, "after-snapshot", "new");
+        let second = store.norms_document("owner", &json!({"action":"history","limit":200,
+            "cursor":first["next_cursor"]})).unwrap();
+        assert_eq!(second["items"][0]["revision"], "first");
+        assert!(second["items"].as_array().unwrap().iter().all(|v| v["revision"] != "after-snapshot"));
+        assert_eq!(second["position"], first["position"]);
+
+        // Preserve the existing oversized-first-item cursor behavior.
+        add(&mut store, "oversized", &"x".repeat(15000));
+        let oversized = store.norms_document("owner", &json!({"action":"history"})).unwrap();
+        assert!(oversized["items"].as_array().unwrap().is_empty());
+        assert!(!oversized["next_cursor"].is_null());
+        assert!(oversized["next_cursor"]["last_position"].is_null());
+    }
+
     fn channel(s: &mut Store, actor: &str, path: &str) -> Value {
         s.channel_action(
             actor,

@@ -72,15 +72,11 @@ impl Store {
             && self.conversations.is_empty()
             && self.personal.is_empty()
             && self.events.iter().all(|p| {
-                p.event["actor"]["id"] == "system"
+                p.event.actor.as_deref() == Some("system")
                     && matches!(
-                        p.event["type"].as_str(),
-                        Some(
-                            "channel.create"
-                                | "norms.update"
-                                | "channel.membership.initialize"
-                                | "membership.enrollment"
-                        )
+                        &*p.event.kind,
+                        "channel.create" | "norms.update"
+                            | "channel.membership.initialize" | "membership.enrollment"
                     )
             })
     }
@@ -357,7 +353,7 @@ impl Store {
             files.insert(rel, hash(&bytes));
         }
         for event in &self.events {
-            let path = self.event_path(&event.event)?;
+            let path = self.event_path_indexed(&event.event)?;
             let rel = path
                 .strip_prefix(&self.root)
                 .unwrap()

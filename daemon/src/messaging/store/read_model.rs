@@ -26,6 +26,9 @@ impl ReadCursor {
             event_id: strv(e, "id").into(),
         }
     }
+    pub fn of_indexed(e: &super::lazy_event::LazyEvent) -> Self {
+        Self { logical_time: e.logical_time, event_id: e.id.to_string() }
+    }
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct ReadState {
@@ -70,6 +73,10 @@ impl Store {
                 strv(event, "type"),
                 "conversation.pin" | "channel.membership" | "read.ack" | "read.cursor" | "reaction"
             )
+    }
+    pub(super) fn readable_indexed(event: &super::lazy_event::LazyEvent) -> bool {
+        event.has_conversation && !matches!(&*event.kind,
+            "conversation.pin" | "channel.membership" | "read.ack" | "read.cursor" | "reaction")
     }
     pub(super) fn index_read_model(&mut self, e: &Published, index: usize) {
         #[cfg(not(test))]
@@ -154,6 +161,12 @@ impl Store {
                 .and_then(|r| r.cursors.get(strv(event, "conversation_id")))
                 .is_some_and(|cursor| ReadCursor::of(event) <= *cursor)
     }
+    pub(super) fn is_read_indexed(&self, actor: &str, event: &super::lazy_event::LazyEvent) -> bool {
+        event.actor.as_deref() == Some(actor)
+            || self.reads.get(actor)
+                .and_then(|r| r.cursors.get(&*event.conversation))
+                .is_some_and(|cursor| (event.logical_time, &*event.id) <= (cursor.logical_time, cursor.event_id.as_str()))
+    }
     pub(super) fn read_cursor(&self, actor: &str, cid: &str) -> Value {
         json!(self.reads.get(actor).and_then(|r| r.cursors.get(cid)))
     }
@@ -223,8 +236,8 @@ impl Store {
     pub(super) fn merge_legacy_memory(&mut self, actor: &str, ids: BTreeSet<String>) {
         for id in ids {
             if let Some(e) = self.published(&id) {
-                let cid = strv(&e.event, "conversation_id").to_owned();
-                let cursor = ReadCursor::of(&e.event);
+                let cid = e.event.conversation.to_string();
+                let cursor = ReadCursor::of_indexed(&e.event);
                 self.merge_cursor_memory(actor, &cid, cursor);
             } else {
                 self.read_model
@@ -240,9 +253,9 @@ impl Store {
         let mut cursors: BTreeMap<String, ReadCursor> = BTreeMap::new();
         for id in ids {
             if let Some(e) = self.published(&id) {
-                let cursor = ReadCursor::of(&e.event);
+                let cursor = ReadCursor::of_indexed(&e.event);
                 let old = cursors
-                    .entry(strv(&e.event, "conversation_id").into())
+                    .entry(e.event.conversation.to_string())
                     .or_default();
                 if cursor > *old {
                     *old = cursor;
@@ -431,9 +444,9 @@ impl Store {
                         "Cursor message has not reached the hub",
                     )
                 })?;
-                if target.event["conversation_id"] != *cid
-                    || !Self::readable_event(&target.event)
-                    || ReadCursor::of(&target.event) != *cursor
+                if !target.event.has_conversation || &*target.event.conversation != cid
+                    || !Self::readable_indexed(&target.event)
+                    || ReadCursor::of_indexed(&target.event) != *cursor
                     || !self.visible("owner", cid)
                 {
                     return Err(err(

@@ -124,12 +124,11 @@ impl Store {
                 continue;
             }
             let mut members = BTreeSet::new();
-            if let Some(created) = self.events.iter().find(|e| {
-                e.event["data"]["channels"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|c| c["id"] == id))
-            }) {
-                let actor = strv(&created.event["actor"], "id");
+            if let Some(created) = self.lookups.channel_listings.get(&id)
+                .and_then(|(position, _)| self.events.binary_search_by_key(position, |e| e.position).ok())
+                .map(|i| &self.events[i])
+            {
+                let actor = created.event.actor.as_deref().unwrap_or("");
                 if actor != "system" {
                     members.insert(actor.to_owned());
                 }
@@ -137,9 +136,12 @@ impl Store {
             for published in self
                 .events
                 .iter()
-                .filter(|e| e.event["type"] == "message.create" && e.event["conversation_id"] == id)
+                .filter(|e| &*e.event.kind == "message.create"
+                    && e.event.has_conversation && &*e.event.conversation == id)
             {
-                members.insert(required(&published.event["actor"], "id")?);
+                let actor = published.event.actor.as_deref().filter(|id| !id.is_empty())
+                    .ok_or_else(|| err("invalid_params", "id is required"))?;
+                members.insert(actor.to_owned());
             }
             for (actor, state) in &self.personal {
                 if state.preferences.rules.values().any(|rule| {

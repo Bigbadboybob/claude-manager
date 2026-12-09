@@ -21,7 +21,7 @@ pub(super) fn worker_count() -> usize {
 pub(super) struct Prepared {
     pub journal: Value,
     // Defer event errors until after serial journal validation, just as before.
-    pub event: Option<Result<(String, Value)>>,
+    pub event: Option<Result<(String, Value, Vec<u8>)>>,
 }
 
 fn prepare(root: &Path, path: &Path) -> Result<Prepared> {
@@ -43,7 +43,8 @@ pub(super) fn prepare_journal(root: &Path, journal: Value) -> Result<Prepared> {
         if hash(&bytes) != strv(&journal, "event_sha256") {
             return Err(err("corrupt_event", "Event digest mismatch"));
         }
-        Ok((rel, serde_json::from_slice(&bytes)?))
+        let value = serde_json::from_slice(&bytes)?;
+        Ok((rel, value, bytes))
     });
     Ok(Prepared { journal, event })
 }

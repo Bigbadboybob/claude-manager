@@ -88,7 +88,7 @@ pub fn configuration(
         .unwrap_or_else(|p| p.into_inner())
         .messaging
         .clone();
-    let slot = store.lock().unwrap_or_else(|p| p.into_inner());
+    let slot = super::health::messaging_store_lock(&store);
     let store = slot.as_ref().unwrap();
     let Some(path) = store.channel_path_of(id) else {
         return Err(ChatError {
@@ -332,7 +332,7 @@ pub const CONTINUOUS_CHANNEL_PATH: &str = "continuous";
 /// and converge through messaging replication.
 pub fn ensure_continuous_channel(state: &Arc<Mutex<DaemonState>>) -> Result<(), ChatError> {
     let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
-    let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+    let mut slot = super::health::messaging_store_lock(&handle);
     let Some(store) = slot.as_mut() else { return Ok(()); };
     if store.channel_id_at_path(CONTINUOUS_CHANNEL_PATH).is_some() || store.messaging_frozen() {
         return Ok(());
@@ -359,7 +359,7 @@ pub fn post_continuous_notice(
 ) -> Result<bool, ChatError> {
     ensure_continuous_channel(state)?;
     let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
-    let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+    let mut slot = super::health::messaging_store_lock(&handle);
     let Some(store) = slot.as_mut() else { return Ok(false); };
     let Some(channel) = store.channel_id_at_path(CONTINUOUS_CHANNEL_PATH).map(str::to_owned) else {
         return Ok(false);
@@ -377,7 +377,7 @@ pub fn post_continuous_notice(
 /// which every daemon sees identically) run on the hub only.
 pub fn messaging_is_coordinator(state: &Arc<Mutex<DaemonState>>) -> bool {
     let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
-    let slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+    let slot = super::health::messaging_store_lock(&handle);
     slot.as_ref().is_some_and(|store| store.is_coordinator())
 }
 
@@ -574,7 +574,7 @@ pub(crate) fn refresh(state: &Arc<Mutex<DaemonState>>) -> Result<RefreshOutcome,
         .map(|t| (t.task_id.clone(), t))
         .collect();
     {
-        let slot = super::health::store_lock(&handle);
+        let slot = super::health::messaging_store_lock(&handle);
         if let Some(store) = slot.as_ref() {
             for id in store.configured_task_ids() {
                 if !records.contains_key(&id) {
@@ -585,7 +585,7 @@ pub(crate) fn refresh(state: &Arc<Mutex<DaemonState>>) -> Result<RefreshOutcome,
             }
         }
     }
-    let mut slot = super::health::store_lock(&handle);
+    let mut slot = super::health::messaging_store_lock(&handle);
     let Some(store) = slot.as_mut() else { return Ok(RefreshOutcome::Deferred); };
     if store.messaging_frozen() {
         return Ok(RefreshOutcome::Deferred);
@@ -673,7 +673,7 @@ pub(crate) fn ensure_for_task_locked(
     })?;
     let mut joins = Vec::new();
     let report = {
-        let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = super::health::messaging_store_lock(&handle);
         let store = slot.as_mut().ok_or_else(|| ChatError {
             code: "internal".into(),
             message: "messaging store is not open".into(),
@@ -794,7 +794,7 @@ pub fn notify_task_channel(
         .unwrap_or_else(|p| p.into_inner())
         .messaging
         .clone();
-    let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+    let mut slot = super::health::messaging_store_lock(&handle);
     let Some(store) = slot.as_mut() else {
         return Ok(false);
     };
@@ -816,7 +816,7 @@ pub fn archive_task_channel(state: &Arc<Mutex<DaemonState>>, task: &task::Contin
         .unwrap_or_else(|p| p.into_inner())
         .messaging
         .clone();
-    let mut slot = handle.lock().unwrap_or_else(|p| p.into_inner());
+    let mut slot = super::health::messaging_store_lock(&handle);
     let Some(store) = slot.as_mut() else {
         return;
     };

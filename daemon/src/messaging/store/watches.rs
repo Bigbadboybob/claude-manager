@@ -142,22 +142,16 @@ impl Store {
             ));
         }
         if let Some(thread) = scope.thread.clone() {
-            let root = self
-                .events
-                .iter()
-                .find(|e| {
-                    e.event["id"] == thread
-                        && e.event["type"] == "message.create"
-                        && self.visible(actor, strv(&e.event, "conversation_id"))
-                })
+            let root = self.published(&thread)
+                .filter(|e| &*e.event.kind == "message.create"
+                    && self.visible(actor, &e.event.conversation))
                 .ok_or_else(|| err("not_found", "Thread not found"))?;
-            let cid = strv(&root.event, "conversation_id");
-            let root_id = root.event["data"]["thread_root"]
-                .as_str()
+            let cid = &*root.event.conversation;
+            let root_id = root.event.thread_root.as_deref()
                 .unwrap_or(&thread)
                 .to_owned();
             let saved = scope.thread.take();
-            if selectors > 0 && !self.scope_matches(actor, &scope, &root.event) {
+            if selectors > 0 && !self.scope_matches_indexed(actor, &scope, &root.event) {
                 return Err(err("not_found", "Thread not found in that conversation"));
             }
             let _ = saved;
@@ -184,6 +178,15 @@ impl Store {
             }
         }
         true
+    }
+
+    pub(super) fn scope_matches_indexed(&self, actor: &str, scope: &Scope, event: &lazy_event::LazyEvent) -> bool {
+        let cid = &*event.conversation;
+        self.visible(actor, cid)
+            && self.scope_matches_conversation(actor, scope, cid)
+            && scope.thread.as_deref().is_none_or(|root| {
+                (event.id_is_string && &*event.id == root) || event.thread_root.as_deref() == Some(root)
+            })
     }
 
     /// Caller has already established visibility for this conversation.
@@ -215,10 +218,11 @@ impl Store {
     }
 
     pub(super) fn monitor_matches(&self, actor: &str, monitor: &Monitor, e: &Published) -> bool {
-        e.event["type"] == "message.create"
-            && self.task_monitor_matches(actor, monitor, strv(&e.event, "id"))
-            && (monitor.include_self || e.event["actor"]["id"] != actor)
-            && self.scope_matches(actor, &monitor.scope, &e.event)
+        let event = &e.event;
+        &*event.kind == "message.create"
+            && self.task_monitor_matches(actor, monitor, &event.id)
+            && (monitor.include_self || event.actor.as_deref() != Some(actor))
+            && self.scope_matches_indexed(actor, &monitor.scope, event)
     }
 
     pub(super) fn scan_monitor(
@@ -343,7 +347,7 @@ impl Store {
                 arrivals.iter().filter(|(_, i)| {
                     visit();
                     let e = &self.events[*i];
-                    read.is_none_or(|cursor| ReadCursor::of(&e.event) > *cursor) && self.monitor_matches(actor, m, e)
+                    read.is_none_or(|cursor| ReadCursor::of_indexed(&e.event) > *cursor) && self.monitor_matches(actor, m, e)
                 }).count()
             }
         }).sum()
@@ -626,7 +630,7 @@ impl Store {
         let mut out = Vec::new();
         let mut size = 0;
         for e in &matching {
-            let item = json!({"id":e.event["id"],"conversation_id":e.event["conversation_id"],"actor":e.event["actor"],"created_at":e.event["created_at"],"received_at":e.received_at,"preview":strv(&e.event,"body").chars().take(180).collect::<String>(),"position":e.position});
+            let item = e.event.with_value(|v| json!({"id":v["id"],"conversation_id":v["conversation_id"],"actor":v["actor"],"created_at":v["created_at"],"received_at":e.received_at,"preview":strv(v,"body").chars().take(180).collect::<String>(),"position":e.position}));
             let chars = item.to_string().chars().count();
             if out.len() == limit || size + chars > 14000 {
                 break;

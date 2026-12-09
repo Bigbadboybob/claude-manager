@@ -261,10 +261,10 @@ impl Store {
                 .iter()
                 .filter(|e| {
                     e.position <= m.acknowledged
-                        && e.event["type"] == "message.create"
-                        && self.scope_matches(actor, &m.scope, &e.event)
+                        && &*e.event.kind == "message.create"
+                        && self.scope_matches_indexed(actor, &m.scope, &e.event)
                 })
-                .map(|e| strv(&e.event, "id").to_owned()),
+                .map(|e| e.event.id.to_string()),
         );
         self.save_task_binding(binding)
     }

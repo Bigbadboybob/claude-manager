@@ -69,12 +69,10 @@ impl Store {
                         let order = if after.is_some() {
                             e.position.cmp(&old.position)
                         } else {
-                            let key = |e: &Published| {
-                                strv(&e.event, "logical_time").parse::<u64>().unwrap_or(0)
-                            };
+                            let key = |e: &Published| e.event.logical_time;
                             key(e)
                                 .cmp(&key(old))
-                                .then_with(|| strv(&e.event, "id").cmp(strv(&old.event, "id")))
+                                .then_with(|| e.event.id.cmp(&old.event.id))
                         };
                         if newest {
                             order.is_gt()
@@ -98,13 +96,12 @@ impl Store {
             visited += 1;
             #[cfg(test)]
             tests::visit();
-            page.scanned = Some(strv(&event.event, "id").into());
+            page.scanned = Some(event.event.id.to_string());
             if eligible
                 && matches(&event)
                 && (search.words.len() <= 1
-                    || words(strv(&event.event, "body"))
-                        .windows(search.words.len())
-                        .any(|w| w == search.words))
+                    || event.event.with_value(|value| words(strv(value, "body"))
+                        .windows(search.words.len()).any(|w| w == search.words)))
             {
                 page.items.push(event);
                 if page.items.len() > limit {

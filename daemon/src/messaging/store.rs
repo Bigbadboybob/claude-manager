@@ -22,6 +22,7 @@ mod owner_sync;
 mod private_sync;
 mod replication;
 mod receipt_map;
+mod lazy_event;
 mod rebuild;
 mod checkpoint;
 mod journal_fold;
@@ -395,7 +396,7 @@ impl EventLookups {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Published {
-    event: Value,
+    event: lazy_event::LazyEvent,
     position: u64,
     received_at: String,
     /// Digest of the exact retained bytes, verified on replay or computed at commit.
@@ -454,7 +455,15 @@ impl AttestationIndex {
     fn rebuild(events: &[Published], event_index: &HashMap<String, usize>) -> Self {
         let mut index = Self::default();
         for (i, published) in events.iter().enumerate() {
-            index.observe(&published.event, i, event_index);
+            let event = &published.event;
+            // Every event can settle a pending attestation, but only identity
+            // updates and events carrying attestations need full decoding.
+            if let Some(indices) = index.by_id.remove(&*event.id) {
+                for pending in indices { index.pending.remove(&pending); }
+            }
+            if &*event.kind == "identity.update" || event.has_attestation {
+                event.with_value(|value| index.observe(value, i, event_index));
+            }
         }
         index
     }
@@ -529,6 +538,16 @@ pub struct Store {
     open_instance: String,
 }
 impl Store {
+    /// Bound the retained decoded-event cache between operations. No caller may
+    /// hold references into events when invoking this method.
+    pub(crate) fn trim_lazy_event_cache(&mut self) {
+        if !lazy_event::LazyEvent::cache_over_budget() { return; }
+        for event in &mut self.events {
+            event.event.discard();
+            if !lazy_event::LazyEvent::cache_above_target() { break; }
+        }
+    }
+
     pub fn open(cm_root: &Path) -> Result<Self> {
         mkdir(cm_root)?;
         let lock = OpenOptions::new()
@@ -748,6 +767,7 @@ impl Store {
             s.degraded = Some(format!("Projection recovery failed: {e}"));
         }
         lap("recovery", &mut s.open_report);
+        s.trim_lazy_event_cache();
         Ok(s)
     }
     /// Unreferenced objects never become messages by directory scanning. Move
@@ -778,7 +798,7 @@ impl Store {
         let known: BTreeSet<_> = self
             .events
             .iter()
-            .map(|e| self.event_path(&e.event).map_err(io::Error::other))
+            .map(|e| self.event_path_indexed(&e.event).map_err(io::Error::other))
             .collect::<io::Result<_>>()?;
         let mut files = vec![];
         for folder in ["_events", "channels", "direct"] {
@@ -808,13 +828,20 @@ impl Store {
     }
     fn event_path(&self, e: &Value) -> Result<PathBuf> {
         let id = required(e, "id")?;
+        self.event_path_parts(&id, e["conversation_id"].as_str())
+    }
+    fn event_path_indexed(&self, e: &lazy_event::LazyEvent) -> Result<PathBuf> {
+        if e.id.is_empty() { return Err(err("invalid_params", "id is required")); }
+        self.event_path_parts(&e.id, e.has_conversation.then_some(&*e.conversation))
+    }
+    fn event_path_parts(&self, id: &str, conversation: Option<&str>) -> Result<PathBuf> {
         let (origin, event) = id
             .split_once(':')
             .ok_or_else(|| err("invalid_record", "Bad event ID"))?;
         Uuid::parse_str(origin)
             .and_then(|_| Uuid::parse_str(event))
             .map_err(|_| err("invalid_record", "Bad event UUID"))?;
-        let dir = if let Some(cid) = e["conversation_id"].as_str() {
+        let dir = if let Some(cid) = conversation {
             if let Some((path, _)) = self.channels.iter().find(|(_, v)| v.as_str() == cid) {
                 self.root.join("channels").join(path)
             } else {
@@ -958,7 +985,7 @@ impl Store {
             return Ok(());
         }
         scan.observe(pos, &j);
-        let (rel, event) = prepared.event.expect("publish was prepared")?;
+        let (rel, event, original_bytes) = prepared.event.expect("publish was prepared")?;
         if event["id"] != j["event_id"]
             || event["space_id"] != self.space_id
             || self.event_index.contains_key(&required(&event, "id")?)
@@ -1003,7 +1030,7 @@ impl Store {
         self.apply_replication_journal(&j)?;
         self.reduce(&event)?;
         self.push_published(Published {
-            event,
+            event: lazy_event::LazyEvent::from_original(&event, original_bytes),
             position: pos,
             received_at: required(&j["data"], "received_at")?,
             event_sha256: required(&j, "event_sha256")?,
@@ -1052,7 +1079,7 @@ impl Store {
         }
         Ok(())
     }
-    fn push_published(&mut self, published: Published) {
+    fn push_published(&mut self, mut published: Published) {
         self.index_read_model(&published, self.events.len());
         self.lookups
             .observe(&published.event, published.position, self.events.len());
@@ -1060,6 +1087,9 @@ impl Store {
             .insert(strv(&published.event, "id").to_owned(), self.events.len());
         self.attestations
             .observe(&published.event, self.events.len(), &self.event_index);
+        // Reducers need the event while indexing, but retaining that temporary
+        // tree for every replayed publication would undo lazy loading.
+        published.event.discard();
         self.events.push(published);
     }
     /// O(1) lookup of a retained publication by event ID.
@@ -1370,7 +1400,7 @@ impl Store {
             return Err(e);
         }
         self.push_published(Published {
-            event: event.clone(),
+            event: lazy_event::LazyEvent::from_original(&event, bytes),
             position: pos,
             received_at: received,
             event_sha256: digest,
@@ -1488,7 +1518,7 @@ impl Store {
     fn prior_system_event(&self, key: &str) -> Option<Value> {
         let (id, _, _) = self.requests.get(&format!("system\n{key}"))?;
         self.published(id)
-            .map(|x| x.event.clone())
+            .map(|x| x.event.value().clone())
     }
     /// Scheduler-only: give `actor` (the session bound as a continuous task's
     /// parent) the task's `<task>-orchestrator` name. Prior holders listed in
@@ -1849,7 +1879,7 @@ impl Store {
                 key,
                 digest,
                 self.published(id)
-                    .map(|x| x.event.clone()),
+                    .map(|x| x.event.value().clone()),
             ));
         }
         Ok((key, digest, None))
@@ -2081,7 +2111,7 @@ impl Store {
             _ => self.attestations.identity_updates.as_slice(),
         };
         let published = claim.is_null()
-            || candidates.iter().any(|i| self.events[*i].event["data"]["identity"] == *claim);
+            || candidates.iter().any(|i| self.events[*i].event.with_value(|event| event["data"]["identity"] == *claim));
         json!({"event":e,"event_id":e["id"],"created_at":e["created_at"],"name":e["actor"]["name"],"operation":{"space_id":self.space_id,"actor_id":e["actor"]["id"],"origin_daemon_id":e["request"]["origin_daemon_id"],"request_id":e["request"]["key"]},"position":self.position_token(self.position),"replication":self.event_replication(strv(e,"id"))["status"],"sync":self.sync_status(),"notification":self.notification_status(e),"name_publication":if published {"published"} else {"pending"},"norms":self.norms})
     }
     pub fn rename(&mut self, actor: &str, uid: &str, p: &Value) -> Result<Value> {
@@ -2241,7 +2271,7 @@ impl Store {
             return Err(err("invalid_receipt", "Receipt too large"));
         }
         for id in &ids {
-            if !self.published(id).is_some_and(|e| Self::readable_event(&e.event) && self.visible(actor,strv(&e.event,"conversation_id"))) {
+            if !self.published(id).is_some_and(|e| Self::readable_indexed(&e.event) && self.visible(actor,&e.event.conversation)) {
                 return Err(err("not_found", "Receipt message not found"));
             }
         }
@@ -2350,16 +2380,16 @@ impl Store {
         let pin_states = self.pin_states(high);
         let limit = p["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
         let newest = p["newest_first"] == true && p.get("after").is_none();
-        let anchor = last_id.map(|id|self.published(id).map(|e|ReadCursor::of(&e.event))
+        let anchor = last_id.map(|id|self.published(id).map(|e|ReadCursor::of_indexed(&e.event))
             .ok_or_else(||err("invalid_cursor","Missing page anchor"))).transpose()?;
         let search_scope = if search.active() { self.search_scope(actor, conv.as_deref(), public, p["dms"] == true, cursor)? }
             else { search::SearchScope::default() };
         let matches = |e: &&Published| {
                 let v = &e.event;
-                let cid = strv(v, "conversation_id");
-                if v["type"] == "conversation.pin" || v["type"] == "channel.membership"
-                    || (p["pinned_only"] == true && !pin_states.contains_key(strv(v, "id")))
-                    || v["conversation_id"].is_null()
+                let cid = &*v.conversation;
+                if &*v.kind == "conversation.pin" || &*v.kind == "channel.membership"
+                    || (p["pinned_only"] == true && !pin_states.contains_key(&*v.id))
+                    || v.conversation_is_null
                     || e.position > high
                     || e.position <= after
                     || !self.visible(actor, cid)
@@ -2374,11 +2404,11 @@ impl Store {
                 if public && !self.channels.values().any(|id| id == cid) {
                     return false;
                 }
-                if p["mentions_only"] == true && !mention_recipients(v).contains(&actor) { return false; }
+                if p["mentions_only"] == true && !v.recipients.iter().any(|id| &**id == actor) { return false; }
                 if broad {
-                    let incoming = v["actor"]["id"] != actor;
+                    let incoming = v.actor.as_deref() != Some(actor);
                     let eligible = if p["mentions_only"] == true {
-                        mention_recipients(v).contains(&actor)
+                        v.recipients.iter().any(|id| &**id == actor)
                     } else if p["inbox"] == true {
                         self.preference_for_event(actor, e).0 || self.monitor_inbox(actor,e)
                     } else {
@@ -2389,26 +2419,24 @@ impl Store {
                     }
                 }
                 if p["unread_only"] == true
-                    && (self.is_read(actor,v) || v["actor"]["id"] == actor)
+                    && self.is_read_indexed(actor,v)
                 {
                     return false;
                 }
                 if let Some(thread) = p["thread"].as_str() {
-                    if v["id"] != thread && v["data"]["thread_root"] != thread {
+                    if !(v.id_is_string && &*v.id == thread) && v.thread_root.as_deref() != Some(thread) {
                         return false;
                     }
                 }
-                if !tags.iter().all(|t| {
-                    v["data"]["tags"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v == t))
-                }) {
+                if !tags.is_empty() && !v.with_value(|payload| tags.iter().all(|t| {
+                    payload["data"]["tags"].as_array().is_some_and(|a| a.iter().any(|v| v == t))
+                })) {
                     return false;
                 }
                 let time = if basis == "received" {
-                    &e.received_at
+                    e.received_at.as_str()
                 } else {
-                    strv(v, "created_at")
+                    &*v.created_at
                 };
                 let Ok(t) = parse_time(time) else {
                     return false;
@@ -2426,7 +2454,7 @@ impl Store {
             search_truncated = page.truncated;
             page.items
         } else if p.get("after").is_some() {
-            self.events_between(last_id.and_then(|id|self.published(id)).map_or(after,|e|after.max(e.position)),high).iter().filter(|e|Self::readable_event(&e.event))
+            self.events_between(last_id.and_then(|id|self.published(id)).map_or(after,|e|after.max(e.position)),high).iter().filter(|e|Self::readable_indexed(&e.event))
                 .filter(matches).take(limit+1).collect()
         } else {
             self.read_model.conversations.keys()
@@ -2440,11 +2468,8 @@ impl Store {
         } else {
             items.sort_by_key(|e| {
                 (
-                    e.event["logical_time"]
-                        .as_str()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0),
-                    strv(&e.event, "id"),
+                    e.event.logical_time,
+                    &*e.event.id,
                 )
             });
         }
@@ -2458,16 +2483,17 @@ impl Store {
         let mut index = 0;
         while index < items.len() && out.len() < limit {
             let e = items[index];
-            let n = strv(&e.event, "body").chars().count();
-            let mut v = e.event.clone();
+            let mut v = e.event.with_value(Clone::clone);
+            let n = strv(&v, "body").chars().count();
             v["pinned"] = json!(pin_states.contains_key(strv(&v, "id")));
             v["pin"] = pin_states.get(strv(&v, "id")).cloned().unwrap_or(Value::Null);
-            v["reactions"] = self.reaction_summary(actor,strv(&e.event,"id"));
+            v["reactions"] = self.reaction_summary(actor,&e.event.id);
             v["received_at"] = json!(e.received_at);
-            v["read"] = json!(self.is_read(actor,&e.event) || e.event["actor"]["id"] == actor);
-            v["conversation_kind"] = json!(if self.conversations.contains_key(strv(&e.event, "conversation_id")) { "dm" } else { "channel" });
-            if e.event["actor"]["id"] == actor {
-                v["notification"] = self.notification_status(&e.event);
+            v["read"] = json!(self.is_read_indexed(actor,&e.event));
+            v["conversation_kind"] = json!(if self.conversations.contains_key(&*e.event.conversation) { "dm" } else { "channel" });
+            if e.event.actor.as_deref() == Some(actor) {
+                let notification = self.notification_status(&v);
+                v["notification"] = notification;
             }
             let size = serde_json::to_vec(&v)?.len();
             if chars + n > 16000 || bytes + size > 450000 {
@@ -2499,13 +2525,16 @@ impl Store {
                 {
                     if let Some(e) = self.published(parent) {
                         if e.position <= high
-                            && self.visible(actor, strv(&e.event, "conversation_id"))
-                            && chars + strv(&e.event, "body").chars().count() <= 16000
-                            && bytes + serde_json::to_vec(&e.event)?.len() <= 450000
+                            && self.visible(actor, &e.event.conversation)
                         {
-                            bytes += serde_json::to_vec(&e.event)?.len();
-                            chars += strv(&e.event, "body").chars().count();
-                            context.push(e.event.clone());
+                            let (value, size, count) = e.event.with_value(|v| -> Result<_> {
+                                Ok((v.clone(), serde_json::to_vec(v)?.len(), strv(v, "body").chars().count()))
+                            })?;
+                            if chars + count <= 16000 && bytes + size <= 450000 {
+                                bytes += size;
+                                chars += count;
+                                context.push(value);
+                            }
                         }
                     }
                 }
@@ -2521,7 +2550,7 @@ impl Store {
             });
         let pins_revision = conv.as_deref().map(|id| self.pins_revision(id, high));
         let pins: Option<BTreeMap<_, _>> = conv.as_deref().map(|cid| pin_states.iter()
-            .filter(|(id,_)|self.published(id).is_some_and(|e|e.event["conversation_id"]==cid))
+            .filter(|(id,_)|self.published(id).is_some_and(|e|e.event.has_conversation && &*e.event.conversation==cid))
             .map(|(id,pin)|(id.clone(),pin.clone())).collect());
         // Filters/previews never mark unrelated history. A newest page marks
         // through its newest supplied message; reaching the chronological end
@@ -2563,7 +2592,7 @@ impl Store {
             if p["unread_only"] == true && count == 0 {
                 continue;
             }
-            let last=last_event.map(|e|json!({"id":e.event["id"],"actor":e.event["actor"],"created_at":e.event["created_at"],"preview":strv(&e.event,"body").chars().take(180).collect::<String>()}));
+            let last=last_event.map(|e|e.event.with_value(|v|json!({"id":v["id"],"actor":v["actor"],"created_at":v["created_at"],"preview":strv(v,"body").chars().take(180).collect::<String>()})));
             // Display names for every member, departed agents included (the
             // people directory lists only present ones), so clients can
             // label a DM without it. Additive: ids without a name are omitted.
@@ -2634,10 +2663,8 @@ impl Store {
     /// The body of a message, for readers outside messaging (the items board
     /// resolves `#N` in a thread's root). Read-only.
     pub fn message_body(&self, id: &str) -> Option<String> {
-        self.events
-            .iter()
-            .rev()
-            .find(|p| p.event["id"] == id && p.event["type"] == "message.create")
+        self.published(id)
+            .filter(|p| &*p.event.kind == "message.create")
             .and_then(|p| p.event["body"].as_str().map(str::to_owned))
     }
     /// A message's sender participant id and body by message id, through the

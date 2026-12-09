@@ -76,7 +76,7 @@ mod tests {
         assert_eq!(projected["id"], rec["id"]);
         assert_eq!(projected["active"], false);
         // A forged author is refused.
-        let mut forged = s.events.iter().find(|e| e.event["type"] == maintenance::EVENT_TYPE).unwrap().event.clone();
+        let mut forged = s.events.iter().find(|e| e.event["type"] == maintenance::EVENT_TYPE).unwrap().event.value().clone();
         forged["actor"]["id"] = json!("owner");
         assert!(Store::validate_maintenance(&forged).is_err());
     }

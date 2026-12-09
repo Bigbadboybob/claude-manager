@@ -86,8 +86,8 @@ impl Store {
             hits.sort_by_key(|e| e.position);
             let mut through = m.acknowledged;
             for e in hits {
-                let id = strv(&e.event, "id");
-                if self.monitor_matches(actor, m, e) && !self.is_read(actor,&e.event) && !marked.contains(id) {
+                let id = &*e.event.id;
+                if self.monitor_matches(actor, m, e) && !self.is_read_indexed(actor,&e.event) && !marked.contains(id) {
                     break;
                 }
                 through = e.position;

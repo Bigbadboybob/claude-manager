@@ -297,7 +297,7 @@ fn seal_decision(digest: &mut Sha256, kind: u8, id: &str, event_digest: &str, va
 fn seal_store(store: &Store) -> io::Result<LedgerSeal> {
     let mut events = Sha256::new();
     for event in &store.events {
-        seal_event(&mut events, event.position, strv(&event.event, "id"), &event.event_sha256);
+        seal_event(&mut events, event.position, &event.event.id, &event.event_sha256);
     }
     let mut decisions = Sha256::new();
     for (id, value) in store.replication.receipts.values_with_ids() {
@@ -331,7 +331,7 @@ fn seal_fold(dir: &Path, manifest: &Manifest, receipts: &Receipts, authority: &R
                     return Err(invalid("invalid or duplicate archived publication"));
                 }
                 let prepared = rebuild::prepare_journal(&authority.root, record.clone()).map_err(io::Error::other)?;
-                let (_, event) = prepared.event.ok_or_else(|| invalid("archived publication has no event"))?
+                let (_, event, _) = prepared.event.ok_or_else(|| invalid("archived publication has no event"))?
                     .map_err(io::Error::other)?;
                 if event["id"] != id || event["space_id"] != authority.space {
                     return Err(invalid("archived event identity mismatch"));
