@@ -101,6 +101,15 @@ def test_free_space_floor_checks_the_lease_filesystem_not_home(context, monkeypa
         node.grant(other, cfg)
 
 
+def test_free_space_floor_uses_nearest_existing_parent(tmp_path, monkeypatch):
+    """Swarm-Coord 68d72c45: owners/ may not exist yet on a fresh box; never crash."""
+    seen = []
+    monkeypatch.setattr(node.shutil, 'disk_usage',
+                        lambda path: seen.append(str(path)) or SimpleNamespace(free=100 * 1024 ** 3))
+    node.require_free_space({}, tmp_path / 'owners' / 'missing')
+    assert seen == [str(tmp_path)]
+
+
 def test_grant_is_idempotent_and_loose_limits_memory_only(context):
     cfg, args, calls = context
     first = node.grant(args, cfg)

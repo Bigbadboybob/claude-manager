@@ -130,6 +130,9 @@ def require_free_space(cfg, path):
     # /home/cmlease is a bind mount on /data; checking /home refused grants with 81 G free
     # where leases write (12-09 18:12Z).
     floor = disk_policy(cfg)['min_free_gb'] * 1024 ** 3
+    path = Path(path)
+    while not path.exists() and path != path.parent:   # e.g. owners/ not yet created
+        path = path.parent
     free = shutil.disk_usage(path).free
     if free < floor:
         raise Refused(f'insufficient free space on {path}: {free} bytes available; minimum {floor}')
