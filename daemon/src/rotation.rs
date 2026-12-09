@@ -1474,27 +1474,15 @@ fn succeed(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to_p
     );
 }
 
-/// Why a fork that was not confirmed in time must still be kept (#114:
-/// never discard history): Owner typed in it, its file exists, or it is
-/// mid-turn. `None`: nothing would be lost by resuming the original.
-fn keep_reason(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, spawned: Instant, owner_typed: bool, candidates: &[PathBuf]) -> Option<String> {
-    let (typed, working) = {
-        let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        match st.sessions.get(uid) {
-            Some(s) => (
-                s.input_handle().operator_quiet_for().is_some_and(|q| q < spawned.elapsed()),
-                crate::agent_state::current(s).state == crate::agent_state::State::Working,
-            ),
-            None => (false, false),
-        }
-    };
-    if owner_typed || typed {
+/// A fork can be called kept only when it has a nonempty file or when a
+/// real operator key reached this PTY after the fork started. Viewer focus,
+/// activity classifications, and unconfirmed delivery are not evidence.
+fn keep_reason(uid: &str, spawned: Instant, candidates: &[PathBuf]) -> Option<String> {
+    if operator_input_since(uid, spawned) {
         return Some("Owner typed in the fork".into());
     }
-    if let Some((p, len)) = candidates.iter().find_map(|p| std::fs::metadata(p).ok().filter(|m| m.len() > 0).map(|m| (p, m.len()))) {
-        return Some(format!("its file {} exists ({}) but CM found no turn in it", p.display(), mb(len)));
-    }
-    working.then(|| "it is mid-turn".to_string())
+    candidates.iter().find_map(|p| std::fs::metadata(p).ok().filter(|m| m.len() > 0)
+        .map(|m| format!("its file {} exists ({}) but CM found no turn in it", p.display(), mb(m.len()))))
 }
 
 /// Keep an unconfirmed (or already exited) fork rather than discard what it
@@ -1669,7 +1657,7 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     }
     let why = "the fork wrote no transcript in time (API error or a menu?)";
     if claude {
-        if let (Some(fork), Some(reason)) = (&pinned, keep_reason(state_arc, uid, spawned, delivered == Delivered::OwnerTyped, &candidates)) {
+        if let (Some(fork), Some(reason)) = (&pinned, keep_reason(uid, spawned, &candidates)) {
             keep_fork(state_arc, uid, &snap, fork, &format!("{why}, but {reason}"));
             return;
         }
@@ -2883,28 +2871,24 @@ mod tests {
         }
     }
 
-    /// At the deadline, a fork with no turns is still kept when Owner typed
-    /// in it or its file exists; only an empty, untouched fork is rolled back.
+    /// A focus/legacy activity stamp alone cannot claim an empty fork was
+    /// kept. Only actual input delivered to its PTY or a nonempty file can.
     #[test]
-    fn an_unconfirmed_fork_is_kept_when_rolling_back_could_lose_anything() {
+    fn an_unconfirmed_fork_requires_file_or_confirmed_pty_input() {
+        let _serial = test_registry_lock();
+        let uid = "ts-unsure-0";
         let dir = tempfile::tempdir().unwrap();
         let fork = dir.path().join("new-id.jsonl");
-        let mut state = DaemonState::new();
-        state.sessions.insert("ts-unsure-0".into(), idle_session("ts-unsure-0", 0));
-        let state = Arc::new(Mutex::new(state));
-        let spawned = Instant::now() - Duration::from_secs(60);
-        let none: Vec<PathBuf> = vec![fork.clone()];
-        assert_eq!(keep_reason(&state, "ts-unsure-0", spawned, false, &none), None, "no file, no input: roll back");
-        assert!(keep_reason(&state, "ts-unsure-0", spawned, true, &none).unwrap().contains("Owner typed"));
-        *state.lock().unwrap().sessions["ts-unsure-0"].last_operator_input_at.lock().unwrap() =
-            Some(Instant::now() - Duration::from_secs(5));
-        assert!(keep_reason(&state, "ts-unsure-0", spawned, false, &none).unwrap().contains("Owner typed"));
-        *state.lock().unwrap().sessions["ts-unsure-0"].last_operator_input_at.lock().unwrap() = None;
+        let candidates = vec![fork.clone()];
+        let spawned = Instant::now();
+        test_set_running(uid, true);
+        assert_eq!(keep_reason(uid, spawned, &candidates), None, "empty and untouched");
+        note_confirmed_operator_input(uid);
+        assert!(keep_reason(uid, spawned, &candidates).unwrap().contains("Owner typed"));
+        confirmed_input().lock().unwrap().remove(uid);
         std::fs::write(&fork, "{\"type\":\"mode\"}\n").unwrap();
-        assert!(keep_reason(&state, "ts-unsure-0", spawned, false, &none).unwrap().contains("exists"));
-        for s in state.lock().unwrap().sessions.values_mut() {
-            let _ = s.kill();
-        }
+        assert!(keep_reason(uid, spawned, &candidates).unwrap().contains("exists"));
+        test_set_running(uid, false);
     }
 
     /// A fallback re-sends the restored binding, so a viewer told about the
