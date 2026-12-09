@@ -82,6 +82,25 @@ def test_grant_refuses_low_free_disk(context, monkeypatch):
     assert node.load(LEASE) is None
 
 
+def test_free_space_floor_checks_the_lease_filesystem_not_home(context, monkeypatch):
+    """regen2b 12-09: /home (boot disk) at 15 G free, /home/cmlease on /data with 81 G free."""
+    cfg, args, _ = context
+    work = cfg['workdir_root']
+    sizes = {'/home': 14 * 1024 ** 3}
+    seen = []
+    def usage(path):
+        seen.append(str(path))
+        return SimpleNamespace(free=sizes.get(str(path), 100 * 1024 ** 3))
+    monkeypatch.setattr(node.shutil, 'disk_usage', usage)
+    assert node.grant(args, cfg)
+    assert '/home' not in seen and seen and all(p.startswith(work) for p in seen)
+    other = SimpleNamespace(**vars(args))
+    other.lease_id = '00000000-0000-4000-8000-000000000002'
+    sizes[str(node.workdir_root(cfg))] = 14 * 1024 ** 3
+    with pytest.raises(node.Refused, match=f'insufficient free space on {node.workdir_root(cfg)}'):
+        node.grant(other, cfg)
+
+
 def test_grant_is_idempotent_and_loose_limits_memory_only(context):
     cfg, args, calls = context
     first = node.grant(args, cfg)

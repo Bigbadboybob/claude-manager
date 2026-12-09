@@ -203,7 +203,8 @@ last 24 hours in `affinity_fallbacks_24h`. `pin_strict=true` (iteration
 requests without `fresh`) keeps waiting for the warm box.
 The node checks `owner_dir_cap_gb` (default
 20 GiB) before grant and run, and `min_free_gb` (default 15 GiB) before new
-grants. These are checks at those boundaries, not filesystem quotas.
+grants, on the filesystem the lease writes to (`workdir_root`, or `/home/cmlease/owners`
+for an iteration lease), not on `/home`. These are checks at those boundaries, not filesystem quotas.
 
 Runs retain combined output, command, exit status, and network mode under `runs/`; pass
 `--junit relative/path.xml` before `--` to copy an existing JUnit file. The

@@ -125,11 +125,14 @@ def disk_policy(cfg):
             (('owner_dir_cap_gb', 20), ('min_free_gb', 15))}
 
 
-def require_free_space(cfg):
+def require_free_space(cfg, path):
+    # Check the filesystem the lease writes to. On regen2b /home is the boot disk while
+    # /home/cmlease is a bind mount on /data; checking /home refused grants with 81 G free
+    # where leases write (12-09 18:12Z).
     floor = disk_policy(cfg)['min_free_gb'] * 1024 ** 3
-    free = shutil.disk_usage('/home').free
+    free = shutil.disk_usage(path).free
     if free < floor:
-        raise Refused(f'insufficient free space on /home: {free} bytes available; minimum {floor}')
+        raise Refused(f'insufficient free space on {path}: {free} bytes available; minimum {floor}')
 
 
 def workdir_root(cfg):
@@ -1552,7 +1555,7 @@ def grant(args, cfg):
             return {**result, 'expired': True}
         return {'lease_id': args.lease_id, 'expired': True, 'released': True}
     if not old:
-        require_free_space(cfg)
+        require_free_space(cfg, OWNERS_ROOT if iteration else workdir_root(cfg))
     root = workdir_root(cfg) if not iteration else None
     if iteration:
         path = iteration_workdir(cfg, slug)
