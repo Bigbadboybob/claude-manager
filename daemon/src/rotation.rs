@@ -69,6 +69,8 @@ pub(crate) struct Rotation {
     from_bytes: u64,
     to_id: Option<String>,
     to_bytes: Option<u64>,
+    /// Reject stale re-stamps to an unwritten fork after restoring the source.
+    protect_unwritten: bool,
     path: &'static str,
     outcome: Option<String>,
     finished_at: Option<f64>,
@@ -81,6 +83,7 @@ impl Rotation {
     fn to_json(&self) -> Value {
         json!({
             "phase": self.phase,
+            "progress": if self.phase == "loading" { Some(format!("loading history ({})", mb(self.from_bytes))) } else { None },
             "origin": self.origin.as_str(),
             "reason": self.reason,
             "started_at": self.started_at,
@@ -113,6 +116,23 @@ pub fn status(uid: &str) -> Option<Value> {
     registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid).map(Rotation::to_json)
 }
 
+/// Confirmed human input delivered to the currently attached PTY during a
+/// rotation. Terminal replies and failed writes are deliberately excluded.
+fn confirmed_input() -> &'static Mutex<HashMap<String, Instant>> {
+    static INPUT: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    INPUT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn note_confirmed_operator_input(uid: &str) {
+    if in_progress(uid) {
+        confirmed_input().lock().unwrap_or_else(|p| p.into_inner()).insert(uid.into(), Instant::now());
+    }
+}
+
+pub(crate) fn operator_input_since(uid: &str, since: Instant) -> bool {
+    confirmed_input().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_some_and(|&t| t >= since)
+}
+
 /// Tests that touch the host-wide rotation registry take this, so a running
 /// record one test plants never trips another's one-at-a-time claim.
 #[cfg(test)]
@@ -133,7 +153,7 @@ pub(crate) fn test_drop_arm(uid: &str) {
 pub(crate) fn test_rotation_record(uid: &str) -> Rotation {
     Rotation {
         phase: "stopping", origin: Origin::Operator, reason: String::new(), started_at: now(),
-        from_id: uid.into(), from_bytes: 0, to_id: None, to_bytes: None, path: "fork",
+        from_id: uid.into(), from_bytes: 0, to_id: None, to_bytes: None, protect_unwritten: false, path: "fork",
         outcome: None, finished_at: None, requested_by: None,
     }
 }
@@ -151,7 +171,7 @@ pub(crate) fn test_set_running(uid: &str, running: bool) {
     if running {
         reg.insert(uid.into(), Rotation {
             phase: "forking", origin: Origin::Operator, reason: String::new(), started_at: now(),
-            from_id: String::new(), from_bytes: 0, to_id: None, to_bytes: None, path: "fork",
+            from_id: String::new(), from_bytes: 0, to_id: None, to_bytes: None, protect_unwritten: false, path: "fork",
             outcome: None, finished_at: None, requested_by: None,
         });
     } else {
@@ -164,7 +184,7 @@ pub(crate) fn test_set_running(uid: &str, running: bool) {
 pub(crate) fn test_set_rotating(uid: &str, from_id: &str, phase: &'static str) {
     registry().lock().unwrap_or_else(|p| p.into_inner()).insert(uid.into(), Rotation {
         phase, origin: Origin::Operator, reason: String::new(), started_at: now(),
-        from_id: from_id.into(), from_bytes: 0, to_id: None, to_bytes: None, path: "fork",
+        from_id: from_id.into(), from_bytes: 0, to_id: None, to_bytes: None, protect_unwritten: false, path: "fork",
         outcome: None, finished_at: None, requested_by: None,
     });
 }
@@ -204,11 +224,15 @@ fn set_phase(uid: &str, phase: &'static str, within: Option<Duration>) {
 /// ignored: `uid` is being moved off that very transcript, and its fork is
 /// starting or being verified. Only the rotation itself rebinds the row
 /// until it finishes (its fallback resumes the original through the
-/// restore path, not through a report).
+/// restore path, not through a report). If the live fork was left
+/// unconfirmed, also reject its pinned path until it has a file; the Stop
+/// hook can then bind that file on the fork's first recorded turn.
 pub fn refuses_restamp(uid: &str, path: &str) -> bool {
     let Some(id) = crate::session::transcript_id_from_path(path) else { return false };
     registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_some_and(|r| {
-        r.finished_at.is_none() && matches!(r.phase, "forking" | "notifying" | "verifying") && r.from_id == id
+        (r.finished_at.is_none() && matches!(r.phase, "forking" | "loading" | "notifying" | "verifying") && r.from_id == id)
+            || (r.protect_unwritten && r.to_id.as_deref() == Some(id.as_str())
+                && std::fs::metadata(path).ok().is_none_or(|m| m.len() == 0))
     })
 }
 
@@ -219,6 +243,7 @@ fn phase_label(phase: &str) -> &'static str {
     match phase {
         "stopping" => "stopping the old process",
         "forking" => "starting the fork",
+        "loading" => "loading history",
         "notifying" => "delivering the fork's first message",
         "verifying" => "confirming the fork's new transcript",
         "falling back" => "resuming the original transcript",
@@ -534,6 +559,7 @@ pub(crate) fn start_with(
             from_bytes: snap.from_bytes,
             to_id: None,
             to_bytes: None,
+            protect_unwritten: false,
             path: "fork",
             outcome: None,
             finished_at: None,
@@ -841,6 +867,8 @@ enum Delivered {
     /// Owner typed in it while CM waited: nothing was typed (it would have
     /// mixed with their draft); the notice went to the native queue.
     OwnerTyped,
+    /// Still alive without a composer at the absolute loading cap.
+    LoadingCap,
 }
 
 /// Once the composer is drawn, how long CM waits for the screen to settle
@@ -848,6 +876,22 @@ enum Delivered {
 /// a spinner) never settles. Both of EP's 2026-11-07 waits ran the full
 /// 239 s and the notice was then recorded within 5 s.
 const COMPOSER_GRACE: Duration = Duration::from_secs(10);
+/// Bound the worker even if a live client never draws a composer. The fork is
+/// left running at this cap, rather than reloading the same large source.
+const LOADING_CAP: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, PartialEq, Eq)]
+enum LoadingDecision { Wait, Vanished, Cap }
+
+fn may_resume_after_wait(claude: bool, live: bool) -> bool {
+    !claude || !live
+}
+
+fn loading_decision(live: bool, elapsed: Duration) -> LoadingDecision {
+    if !live { LoadingDecision::Vanished }
+    else if elapsed >= LOADING_CAP { LoadingDecision::Cap }
+    else { LoadingDecision::Wait }
+}
 
 /// Queue `text` for `uid` on the durable native notification queue (it
 /// never types into the composer; rotation notices are exempt from the
@@ -863,14 +907,13 @@ fn publish_notice(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, tex
 /// composer is really up, and make sure it was submitted. A large transcript
 /// keeps loading after the process is up, and text typed meanwhile can sit
 /// unsent (#24, 1 GB fork, 2026-10-26). So: wait for the composer footer and
-/// a still screen (up to the size-scaled deadline); type it; then until the
+/// a still screen (up to the absolute loading cap); type it; then until the
 /// transcript records `needle`, press Enter if it is visibly sitting in the
 /// composer (up to 3 times), or type it once more if it vanished while the
 /// agent sits idle. Human input stops the re-drive.
 ///
-/// The wait for a still composer ends early (#114): when Owner types in it
-/// (nothing is typed then: the notice goes to the native queue, keyed
-/// `key`), when `turns` (a transcript and the offset to look past) records
+/// Owner input queues the notice without typing into their draft, but does not
+/// end the loading wait. The wait ends early when `turns` (a transcript and the offset to look past) records
 /// a new message (the process is up and taking turns, so text typed now is
 /// queued by Claude), or [`COMPOSER_GRACE`] after the composer is first
 /// drawn.
@@ -880,25 +923,29 @@ fn deliver_ready(
     text: String,
     needle: &str,
     source_bytes: u64,
+    input_since: Instant,
+    ready_at: &mut Option<Instant>,
     turns: Option<(&Path, u64)>,
     key: &str,
 ) -> Delivered {
-    let Some(watch) = ScreenWatch::start(state_arc, uid) else { return Delivered::Vanished };
-    let started = Instant::now();
-    let budget = verify_deadline(source_bytes);
-    let mut composer_at: Option<Instant> = None;
-    while !watch.ready(Duration::from_millis(1500)) {
-        let handle = {
-            let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-            match st.sessions.get(uid) {
-                Some(s) => s.input_handle(),
-                None => return Delivered::Vanished,
-            }
+    let Some(watch) = ScreenWatch::start(state_arc, uid) else {
+        return if state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid) {
+            Delivered::LoadingCap
+        } else {
+            Delivered::Vanished
         };
-        if handle.operator_quiet_for().is_some_and(|q| q < started.elapsed()) {
-            eprintln!("cm-daemon: rotation of {uid}: Owner is typing in it; the notice goes to the native queue");
+    };
+    let started = Instant::now();
+    let _ = source_bytes;
+    let mut composer_at: Option<Instant> = None;
+    let mut owner_typed = false;
+    while !watch.ready(Duration::from_millis(1500)) {
+        let live = state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid);
+        if !live { return Delivered::Vanished; }
+        if !owner_typed && operator_input_since(uid, input_since) {
+            eprintln!("cm-daemon: rotation of {uid}: Owner typed; queueing the notice and continuing to wait for the composer");
             publish_notice(state_arc, uid, key, &text, needle);
-            return Delivered::OwnerTyped;
+            owner_typed = true;
         }
         if let Some((path, since)) = turns {
             if first_message_after(path, since).is_some() {
@@ -918,13 +965,24 @@ fn deliver_ready(
                 break;
             }
         }
-        if started.elapsed() >= budget {
-            eprintln!("cm-daemon: rotation of {uid}: no composer after {}s; typing anyway", budget.as_secs());
-            break;
+        match loading_decision(true, started.elapsed()) {
+            LoadingDecision::Wait => {},
+            LoadingDecision::Cap => {
+                eprintln!("cm-daemon: rotation of {uid}: still loading after {}s; leaving the fork running", LOADING_CAP.as_secs());
+                publish_notice(state_arc, uid, key, &text, needle);
+                return Delivered::LoadingCap;
+            }
+            LoadingDecision::Vanished => return Delivered::Vanished,
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+    *ready_at = Some(composer_at.unwrap_or_else(Instant::now));
+    if owner_typed || operator_input_since(uid, input_since) {
+        if !owner_typed { publish_notice(state_arc, uid, key, &text, needle); }
+        return Delivered::OwnerTyped;
+    }
     let waited = started.elapsed();
+    set_phase(uid, "notifying", Some(Duration::from_secs(120)));
     if !deliver_live(state_arc, uid, text.clone()) {
         return Delivered::Vanished;
     }
@@ -954,7 +1012,7 @@ fn deliver_ready(
             return Delivered::Confirmed;
         }
         let Some(handle) = handle else { continue };
-        if handle.operator_quiet_for().is_some_and(|q| q < typed.elapsed()) {
+        if operator_input_since(uid, typed) {
             eprintln!("cm-daemon: rotation of {uid}: Owner typed in it; leaving the notice to them");
             return Delivered::Unconfirmed;
         }
@@ -1006,6 +1064,7 @@ fn finish(uid: &str, phase: &'static str, outcome: String) {
     eprintln!("cm-daemon: rotation of {uid}: {outcome}");
     unhold(uid, HoldOwner::Rotation);
     etas().lock().unwrap_or_else(|p| p.into_inner()).remove(uid);
+    confirmed_input().lock().unwrap_or_else(|p| p.into_inner()).remove(uid);
     update(uid, |r| {
         r.phase = phase;
         r.outcome = Some(outcome);
@@ -1075,6 +1134,79 @@ fn fail(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, outcome: String) {
     if let Err(e) = crate::owner_attention::raise_system(&state, uid, &message) {
         eprintln!("cm-daemon: rotation alert for {uid}: {e}");
     }
+}
+
+/// Keep the live PTY, but make its restart key safe until its fork has
+/// recorded a message. The hook for the next turn will bind the written fork.
+fn leave_unconfirmed_live(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, candidates: &[PathBuf], why: &str) {
+    // Scan outside the global state lock: a first message can be far into a
+    // large file. A Stop hook racing this scan is handled under the lock below.
+    let written = candidates.iter().find_map(|p| fork_written(p).map(|bytes| (p.clone(), bytes)));
+    let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(session) = state.sessions.get(uid) else {
+        drop(state);
+        resume_old(state_arc, uid, snap, why, candidates.first().map(PathBuf::as_path));
+        return;
+    };
+    if session.last_exit.kernel_set() {
+        drop(state);
+        resume_old(state_arc, uid, snap, why, candidates.first().map(PathBuf::as_path));
+        return;
+    }
+    let current = session.transcript_path.as_deref().map(PathBuf::from);
+    let hook_completed = session.last_turn_end_at.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+    let fork_id = candidates.first().and_then(|p| crate::session::transcript_id_from_path(&p.to_string_lossy()))
+        .or_else(|| current.as_ref().filter(|p| *p != &snap.from_path)
+            .and_then(|p| crate::session::transcript_id_from_path(&p.to_string_lossy())));
+    let hook_written = current.filter(|p| p != &snap.from_path && hook_completed)
+        .and_then(|p| std::fs::metadata(&p).ok().filter(|m| m.len() > 0).map(|m| (p, m.len())));
+    let written = hook_written.or(written);
+    if let Some((path, bytes)) = written {
+        let session = state.sessions.get_mut(uid).expect("session held under state lock");
+        let path_str = path.to_string_lossy().into_owned();
+        if session.transcript_path.as_deref() != Some(path_str.as_str()) {
+            session.generation = session.generation.saturating_add(1);
+            session.transcript_path = Some(path_str);
+            let entry = crate::control::methods::transcript_updated_entry(session);
+            state.persist_sessions_best_effort();
+            crate::control::methods::broadcast_transcript_updated(&state, uid, entry);
+        }
+        drop(state);
+        succeed(state_arc, uid, snap, &path, bytes, "fork recorded a turn while confirmation ended");
+        return;
+    }
+    update(uid, |r| {
+        r.protect_unwritten = true;
+        if fork_id.is_some() { r.to_id = fork_id; }
+    });
+    let session = state.sessions.get_mut(uid).expect("session held under state lock");
+    let original = snap.from_path.to_string_lossy().into_owned();
+    if session.transcript_path.as_deref() != Some(original.as_str()) {
+        session.generation = session.generation.saturating_add(1);
+        session.transcript_path = Some(original);
+    }
+    let label = session.title.clone();
+    let entry = crate::control::methods::transcript_updated_entry(session);
+    state.persist_sessions_best_effort();
+    crate::control::methods::broadcast_transcript_updated(&state, uid, entry);
+    let message = format!("rotation of {label} is still unconfirmed: the session keeps running; if it's restarted before its next turn it resumes the original transcript.");
+    let alert = match crate::owner_attention::raise_system(&state, uid, &message) {
+        Ok(Some(_)) => Ok(()),
+        // Do not replace an unrelated alert on the session. A separate key
+        // still delivers this first-outcome warning to Owner's alert list.
+        Ok(None) => crate::owner_attention::escalate(&state, crate::owner_attention::Escalation {
+            source: format!("rotation-unconfirmed:{uid}"),
+            dedupe_key: format!("rotation-unconfirmed:{uid}"),
+            urgency: crate::owner_availability::Urgency::Blocking,
+            summary: message,
+            session_uid: Some(uid.to_string()),
+            task_id: None,
+        }).map(|_| ()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = alert { eprintln!("cm-daemon: rotation alert for {uid}: {e}"); }
+    drop(state);
+    finish(uid, "failed", format!("{why}; left the live fork running on the original restart binding"));
 }
 
 /// `killed_by` on the `Exited` a viewer gets when a rotation leaves the
@@ -1334,6 +1466,7 @@ fn complete_after_restart(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: 
         from_bytes: snap.from_bytes,
         to_id: crate::session::transcript_id_from_path(&to_path.to_string_lossy()),
         to_bytes: None,
+        protect_unwritten: false,
         path: "fork",
         outcome: None,
         finished_at: None,
@@ -1356,14 +1489,30 @@ fn complete_after_restart(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: 
 fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to_path: &Path, fork_path: Option<&Path>) {
     // The fork the previous brain pinned, if it said, else the live path.
     let pinned = fork_path.unwrap_or(to_path);
+    let mut ready_at = None;
     if fork_written(pinned).is_some() || fork_written(to_path).is_some() {
         // It already took (its file holds messages): no notice needed to tell.
+    } else if snap.entry.session_type == "claude-code" {
+        set_phase(uid, "loading", Some(LOADING_CAP));
+        let marker = format!("[cm-rotation {}]", nonce());
+        let notice = format!("{} {marker}", after_notice(snap.from_bytes));
+        match deliver_ready(state, uid, notice, &marker, snap.from_bytes, Instant::now(), &mut ready_at, Some((pinned, 0)), &format!("rotation-recover:{uid}:{marker}")) {
+            Delivered::Vanished => {
+                resume_old(state, uid, snap, "the forked session vanished after a daemon restart", Some(pinned));
+                return;
+            }
+            Delivered::LoadingCap => {
+                leave_unconfirmed_live(state, uid, snap, &[pinned.to_path_buf(), to_path.to_path_buf()], "fork is still loading history after daemon restart");
+                return;
+            }
+            _ => {}
+        }
     } else if !deliver(state, uid, after_notice(snap.from_bytes)) {
         resume_old(state, uid, snap, "the forked session vanished after a daemon restart", Some(pinned));
         return;
     }
-    set_phase(uid, "verifying", Some(verify_deadline(std::fs::metadata(&snap.from_path).map(|m| m.len()).unwrap_or(0))));
-    let deadline = Instant::now() + verify_deadline(std::fs::metadata(&snap.from_path).map(|m| m.len()).unwrap_or(0));
+    let deadline = ready_at.unwrap_or_else(Instant::now) + verify_deadline(std::fs::metadata(&snap.from_path).map(|m| m.len()).unwrap_or(0));
+    set_phase(uid, "verifying", Some(deadline.saturating_duration_since(Instant::now())));
     while Instant::now() < deadline {
         let live = state.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid);
         if let Some((path, bytes)) = [pinned, to_path].into_iter().find_map(|p| fork_written(p).map(|b| (p, b))) {
@@ -1378,6 +1527,10 @@ fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to
             break;
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+    if !may_resume_after_wait(snap.entry.session_type == "claude-code", state.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid)) {
+        leave_unconfirmed_live(state, uid, snap, &[pinned.to_path_buf(), to_path.to_path_buf()], "fork unconfirmed after daemon restart");
+        return;
     }
     resume_old(state, uid, snap, "the fork a daemon restart interrupted wrote no transcript", Some(pinned));
 }
@@ -1409,27 +1562,15 @@ fn succeed(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to_p
     );
 }
 
-/// Why a fork that was not confirmed in time must still be kept (#114:
-/// never discard history): Owner typed in it, its file exists, or it is
-/// mid-turn. `None`: nothing would be lost by resuming the original.
-fn keep_reason(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, spawned: Instant, owner_typed: bool, candidates: &[PathBuf]) -> Option<String> {
-    let (typed, working) = {
-        let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        match st.sessions.get(uid) {
-            Some(s) => (
-                s.input_handle().operator_quiet_for().is_some_and(|q| q < spawned.elapsed()),
-                crate::agent_state::current(s).state == crate::agent_state::State::Working,
-            ),
-            None => (false, false),
-        }
-    };
-    if owner_typed || typed {
+/// A fork can be called kept only when it has a nonempty file or when a
+/// real operator key reached this PTY after the fork started. Viewer focus,
+/// activity classifications, and unconfirmed delivery are not evidence.
+fn keep_reason(uid: &str, spawned: Instant, candidates: &[PathBuf]) -> Option<String> {
+    if operator_input_since(uid, spawned) {
         return Some("Owner typed in the fork".into());
     }
-    if let Some((p, len)) = candidates.iter().find_map(|p| std::fs::metadata(p).ok().filter(|m| m.len() > 0).map(|m| (p, m.len()))) {
-        return Some(format!("its file {} exists ({}) but CM found no turn in it", p.display(), mb(len)));
-    }
-    working.then(|| "it is mid-turn".to_string())
+    candidates.iter().find_map(|p| std::fs::metadata(p).ok().filter(|m| m.len() > 0)
+        .map(|m| format!("its file {} exists ({}) but CM found no turn in it", p.display(), mb(m.len()))))
 }
 
 /// Keep an unconfirmed (or already exited) fork rather than discard what it
@@ -1437,6 +1578,10 @@ fn keep_reason(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, spawned: Instant,
 fn keep_fork(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, fork: &Path, why: &str) {
     let live = state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid);
     let fork_id = crate::session::transcript_id_from_path(&fork.to_string_lossy()).unwrap_or_default();
+    if live && snap.entry.session_type == "claude-code" && fork_written(fork).is_none() {
+        leave_unconfirmed_live(state_arc, uid, snap, &[fork.to_path_buf()], why);
+        return;
+    }
     if !live {
         // The fork exited after recording turns: bring it back on the fork,
         // not on the original (which lacks them).
@@ -1509,6 +1654,7 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     let cron_note = crate::session_crons::notice(&carried, cron_file.as_deref());
     // 2. Fork at the same uid.
     set_phase(uid, "forking", Some(Duration::from_secs(60)));
+    let spawned = Instant::now();
     if let Err((_, e)) = crate::control::methods::restore_one_session_launch(
         state_arc,
         &snap.workspace_id,
@@ -1520,7 +1666,6 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
         resume_old(state_arc, uid, &snap, &format!("the fork did not start: {e}"), None);
         return;
     }
-    let spawned = Instant::now();
     let claude = snap.entry.session_type == "claude-code";
     // The file a Claude fork writes is the one the daemon pinned with
     // `--session-id` and stamped at spawn: verification watches IT, whatever
@@ -1547,24 +1692,30 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     let needle = format!("[cm-rotation{marker}]");
     let requester = registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid).and_then(|r| r.requested_by.clone());
     let notice = format!("{}{cron_note}", after_notice_for(snap.from_bytes, &marker, requester.as_deref()));
-    set_phase(uid, "notifying", Some(verify_deadline(snap.from_bytes) + Duration::from_secs(120)));
+    set_phase(uid, if claude { "loading" } else { "notifying" }, if claude { Some(LOADING_CAP) } else { Some(verify_deadline(snap.from_bytes) + Duration::from_secs(120)) });
+    if claude { eprintln!("cm-daemon: rotation of {uid}: loading history ({})", mb(snap.from_bytes)); }
+    let mut ready_at = None;
     let delivered = if claude {
         // A large fork loads its history after the process is up: wait for
         // its composer, then make sure the notice was submitted (#24: a 1 GB
         // fork took the notice while still loading and never sent it).
-        deliver_ready(state_arc, uid, notice, &needle, snap.from_bytes,
+        deliver_ready(state_arc, uid, notice, &needle, snap.from_bytes, spawned, &mut ready_at,
                       pinned.as_deref().map(|p| (p, 0)), &format!("rotation-after:{uid}{marker}"))
     } else if deliver(state_arc, uid, notice) {
         Delivered::Unconfirmed
     } else {
         Delivered::Vanished
     };
+    if delivered == Delivered::LoadingCap {
+        leave_unconfirmed_live(state_arc, uid, &snap, &pinned.iter().cloned().collect::<Vec<_>>(), "fork is still loading history at the loading cap");
+        return;
+    }
     if delivered == Delivered::Vanished {
         resume_old(state_arc, uid, &snap, "the forked session vanished before its first message", pinned.as_deref());
         return;
     }
-    set_phase(uid, "verifying", Some(verify_deadline(snap.from_bytes)));
-    let deadline = Instant::now() + verify_deadline(snap.from_bytes);
+    let deadline = ready_at.unwrap_or_else(Instant::now) + verify_deadline(snap.from_bytes);
+    set_phase(uid, "verifying", Some(deadline.saturating_duration_since(Instant::now())));
     let mut first_len: Option<(PathBuf, u64)> = None;
     let mut candidates: Vec<PathBuf> = pinned.iter().cloned().collect();
     while Instant::now() < deadline {
@@ -1599,10 +1750,14 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     }
     let why = "the fork wrote no transcript in time (API error or a menu?)";
     if claude {
-        if let (Some(fork), Some(reason)) = (&pinned, keep_reason(state_arc, uid, spawned, delivered == Delivered::OwnerTyped, &candidates)) {
+        if let (Some(fork), Some(reason)) = (&pinned, keep_reason(uid, spawned, &candidates)) {
             keep_fork(state_arc, uid, &snap, fork, &format!("{why}, but {reason}"));
             return;
         }
+    }
+    if !may_resume_after_wait(claude, state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid)) {
+        leave_unconfirmed_live(state_arc, uid, &snap, &candidates, why);
+        return;
     }
     resume_old(state_arc, uid, &snap, why, pinned.as_deref());
 }
@@ -1624,6 +1779,7 @@ fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, w
             return;
         }
     }
+    let fallback_started = Instant::now();
     match crate::control::methods::restore_one_session_launch(
         state_arc,
         &snap.workspace_id,
@@ -1640,7 +1796,7 @@ fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, w
                 // but a turn it records proves it is up (#114: this wait
                 // used to run its full 239 s a second time).
                 let key = format!("rotation-fallback:{uid}:{}", nonce());
-                deliver_ready(state_arc, uid, fallback_notice(why), FALLBACK_NEEDLE, snap.from_bytes,
+                deliver_ready(state_arc, uid, fallback_notice(why), FALLBACK_NEEDLE, snap.from_bytes, fallback_started, &mut None,
                               Some((&snap.from_path, source_bytes)), &key);
             } else {
                 deliver(state_arc, uid, fallback_notice(why));
@@ -2328,7 +2484,7 @@ mod tests {
         let _serial = test_registry_lock();
         let r = |uid: &str| Rotation {
             phase: "stopping", origin: Origin::Operator, reason: String::new(), started_at: now(),
-            from_id: uid.into(), from_bytes: 0, to_id: None, to_bytes: None, path: "fork",
+            from_id: uid.into(), from_bytes: 0, to_id: None, to_bytes: None, protect_unwritten: false, path: "fork",
             outcome: None, finished_at: None, requested_by: None,
         };
         claim("ts-claim-a", r("a")).unwrap();
@@ -2337,6 +2493,47 @@ mod tests {
         finish("ts-claim-a", "done", "ok".into());
         claim("ts-claim-b", r("b")).unwrap();
         finish("ts-claim-b", "done", "ok".into());
+    }
+
+    #[test]
+    fn loading_fork_is_not_abandoned_at_the_old_deadline() {
+        let old = verify_deadline(802_000_000);
+        assert_eq!(loading_decision(true, old + Duration::from_secs(1)), LoadingDecision::Wait);
+        assert_eq!(loading_decision(true, LOADING_CAP), LoadingDecision::Cap);
+        assert_eq!(loading_decision(false, old), LoadingDecision::Vanished);
+        assert!(!may_resume_after_wait(true, true), "never reload the large source while Claude lives");
+        assert!(may_resume_after_wait(true, false), "a dead fork still falls back");
+        assert!(may_resume_after_wait(false, true), "Codex behavior is unchanged");
+        let _serial = test_registry_lock();
+        test_set_rotating("ts-loading-status", "old", "loading");
+        update("ts-loading-status", |r| r.from_bytes = 802_000_000);
+        assert_eq!(status("ts-loading-status").unwrap()["progress"], "loading history (802 MB)");
+        test_set_running("ts-loading-status", false);
+    }
+
+    #[test]
+    fn rotation_owner_input_does_not_end_loading_wait() {
+        let _serial = test_registry_lock();
+        let uid = "ts-loading-typed";
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DaemonState::new();
+        state.messaging_root = dir.path().into();
+        state.sessions.insert(uid.into(), idle_session(uid, 0));
+        let state = Arc::new(Mutex::new(state));
+        test_set_running(uid, true);
+        let since = Instant::now();
+        note_confirmed_operator_input(uid);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || {
+            let result = deliver_ready(&worker_state, uid, "[marker] notice".into(), "[marker]", 802_000_000, since, &mut None, None, "test-loading");
+            tx.send(result).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "owner input must not start the verify deadline while the composer is absent");
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Delivered::Vanished);
+        worker.join().unwrap();
+        test_set_running(uid, false);
     }
 
     #[test]
@@ -2737,7 +2934,7 @@ mod tests {
         let _serial = test_registry_lock();
         let old = "/p/650fb958-1e42-4428-b4aa-33e4f7061ba5.jsonl";
         let fork = "/p/9f6089a3-30f8-40ab-8194-05333e583b84.jsonl";
-        for phase in ["forking", "notifying", "verifying"] {
+        for phase in ["forking", "loading", "notifying", "verifying"] {
             test_set_rotating("ts-restamp-0", "650fb958-1e42-4428-b4aa-33e4f7061ba5", phase);
             assert!(refuses_restamp("ts-restamp-0", old), "{phase}");
             assert!(!refuses_restamp("ts-restamp-0", fork), "{phase}: the fork itself is fine");
@@ -2797,28 +2994,168 @@ mod tests {
         }
     }
 
-    /// At the deadline, a fork with no turns is still kept when Owner typed
-    /// in it or its file exists; only an empty, untouched fork is rolled back.
     #[test]
-    fn an_unconfirmed_fork_is_kept_when_rolling_back_could_lose_anything() {
+    fn unconfirmed_live_fork_restores_binding_then_stop_hook_rebinds_written_fork() {
+        let _env = crate::test_support::env_lock();
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        // The real stop hook validates the transcript against HOME's project
+        // directory. The crate-wide env lock protects this test fixture.
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                if let Some(old) = &self.0 { std::env::set_var("HOME", old); }
+                else { std::env::remove_var("HOME"); }
+            }
+        }
+        let _home = RestoreHome(std::env::var_os("HOME"));
+        std::env::set_var("HOME", dir.path());
+        let worktree = dir.path().join("workspace");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let transcript_dir = crate::transcript_detect::claude_transcript_dir_for(&worktree).unwrap();
+        std::fs::create_dir_all(&transcript_dir).unwrap();
+        let old = transcript_dir.join("old-id.jsonl");
+        let fork = transcript_dir.join("new-id.jsonl");
+        std::fs::write(&old, "{\"type\":\"user\",\"parentUuid\":null}\n").unwrap();
+        let uid = "ts-unconfirmed-binding";
+        let mut state = DaemonState::new();
+        state.messaging_root = dir.path().join("messaging");
+        state.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        let mut ws = crate::manifest::ManifestWorkspace::default();
+        ws.id = "ws-unconfirmed".into();
+        ws.worktree_path = Some(worktree.clone());
+        state.workspaces.insert(ws.id.clone(), ws);
+        let mut session = idle_session(uid, 0);
+        session.workspace_id = "ws-unconfirmed".into();
+        session.transcript_path = Some(fork.to_string_lossy().into_owned());
+        let pid = session.pid;
+        state.sessions.insert(uid.into(), session);
+        let entry: crate::manifest::ManifestEntry = serde_json::from_value(json!({
+            "uid": uid, "label": "r", "session_type": "claude-code",
+            "transcript_id": "old-id", "transcript_path": old })).unwrap();
+        let snap = Snapshot { entry, workspace_id: "ws-unconfirmed".into(), worktree,
+            from_path: old.clone(), from_id: "old-id".into(), from_bytes: 100 };
+        let state = Arc::new(Mutex::new(state));
+        let (rx, _guard) = state.lock().unwrap().manifest_watcher.subscribe();
+        test_set_rotating(uid, "old-id", "verifying");
+        leave_unconfirmed_live(&state, uid, &snap, &[fork.clone()], "verification deadline");
+        {
+            let st = state.lock().unwrap();
+            let sess = st.sessions.get(uid).unwrap();
+            assert_eq!(sess.pid, pid, "the live fork was not stopped");
+            assert_eq!(sess.transcript_path.as_deref(), old.to_str());
+            assert_eq!(crate::control::methods::transcript_updated_entry(sess)["transcript_id"], "old-id");
+            let alerts = crate::owner_attention::snapshot(&st).unwrap();
+            assert!(alerts.values().any(|alert| alert.message ==
+                "rotation of r is still unconfirmed: the session keeps running; if it's restarted before its next turn it resumes the original transcript."), "first outcome must alert Owner: {alerts:?}");
+        }
+        let persisted: crate::manifest::Manifest = serde_json::from_slice(&std::fs::read(dir.path().join("daemon-sessions.json")).unwrap()).unwrap();
+        let row = persisted.workspaces["ws-unconfirmed"].sessions.iter().find(|s| s.uid == uid).unwrap();
+        assert_eq!(row.transcript_id.as_deref(), Some("old-id"));
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            crate::manifest::ManifestDiff::Updated { entry, .. } => assert_eq!(entry["transcript_id"], "old-id"),
+            other => panic!("expected original binding broadcast, got {other:?}"),
+        }
+        let stale = crate::control::methods::set_transcript_path(&state,
+            &json!({"session_uid": uid, "transcript_path": fork.to_string_lossy()})).unwrap();
+        assert!(stale["ignored"].is_string(), "unwritten fork cannot be re-stamped");
+        assert_eq!(state.lock().unwrap().sessions[uid].transcript_path.as_deref(), old.to_str());
+        std::fs::write(&fork, "{\"type\":\"user\",\"parentUuid\":null}\n").unwrap();
+        crate::control::methods::session_turn_ended(&state,
+            &json!({"session_uid": uid, "transcript_path": fork.to_string_lossy()}), None).unwrap();
+        let st = state.lock().unwrap();
+        let sess = st.sessions.get(uid).unwrap();
+        assert_eq!(sess.transcript_path.as_deref(), fork.to_str());
+        assert_eq!(crate::control::methods::transcript_updated_entry(sess)["transcript_id"], "new-id");
+        drop(st);
+        let persisted: crate::manifest::Manifest = serde_json::from_slice(&std::fs::read(dir.path().join("daemon-sessions.json")).unwrap()).unwrap();
+        let row = persisted.workspaces["ws-unconfirmed"].sessions.iter().find(|s| s.uid == uid).unwrap();
+        assert_eq!(row.transcript_id.as_deref(), Some("new-id"));
+        assert!(rx.try_iter().any(|diff| matches!(diff, crate::manifest::ManifestDiff::Updated { entry, .. } if entry["transcript_id"] == "new-id")), "fork binding broadcast after the Stop hook");
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
+        test_set_running(uid, false);
+        failures().lock().unwrap().remove(uid);
+    }
+
+    #[test]
+    fn typed_unconfirmed_fork_without_a_file_retains_original_binding() {
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old-id.jsonl");
+        let fork = dir.path().join("new-id.jsonl");
+        let uid = "ts-unconfirmed-kept";
+        let mut state = DaemonState::new();
+        state.messaging_root = dir.path().join("messaging");
+        state.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        let mut session = idle_session(uid, 0);
+        session.transcript_path = Some(fork.to_string_lossy().into_owned());
+        state.sessions.insert(uid.into(), session);
+        let entry: crate::manifest::ManifestEntry = serde_json::from_value(json!({
+            "uid": uid, "label": "r", "session_type": "claude-code",
+            "transcript_id": "old-id", "transcript_path": old })).unwrap();
+        let snap = Snapshot { entry, workspace_id: "ws".into(), worktree: dir.path().into(),
+            from_path: old.clone(), from_id: "old-id".into(), from_bytes: 100 };
+        let state = Arc::new(Mutex::new(state));
+        crate::owner_attention::raise_system(&state.lock().unwrap(), uid, "an unrelated pending alert").unwrap();
+        test_set_rotating(uid, "old-id", "verifying");
+        keep_fork(&state, uid, &snap, &fork, "Owner typed");
+        let st = state.lock().unwrap();
+        assert_eq!(st.sessions[uid].transcript_path.as_deref(), old.to_str());
+        assert_eq!(status(uid).unwrap()["phase"], "failed", "an unwritten fork cannot be reported as kept");
+        let alerts = crate::owner_attention::snapshot(&st).unwrap();
+        assert!(alerts.values().any(|a| a.message == "an unrelated pending alert"));
+        assert!(alerts.values().any(|a| a.message.contains("rotation of r is still unconfirmed")), "alert on the first unconfirmed outcome despite an existing alert: {alerts:?}");
+        drop(st);
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
+        test_set_running(uid, false);
+        failures().lock().unwrap().remove(uid);
+    }
+
+    #[test]
+    fn a_written_fork_wins_a_race_with_unconfirmed_cleanup() {
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old-id.jsonl");
+        let fork = dir.path().join("new-id.jsonl");
+        std::fs::write(&fork, "{\"type\":\"user\",\"parentUuid\":null}\n").unwrap();
+        let uid = "ts-unconfirmed-race";
+        let mut state = DaemonState::new();
+        state.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        let mut session = idle_session(uid, 0);
+        session.transcript_path = Some(old.to_string_lossy().into_owned());
+        state.sessions.insert(uid.into(), session);
+        let entry: crate::manifest::ManifestEntry = serde_json::from_value(json!({
+            "uid": uid, "label": "r", "session_type": "claude-code",
+            "transcript_id": "old-id", "transcript_path": old })).unwrap();
+        let snap = Snapshot { entry, workspace_id: "ws".into(), worktree: dir.path().into(),
+            from_path: old, from_id: "old-id".into(), from_bytes: 100 };
+        let state = Arc::new(Mutex::new(state));
+        test_set_rotating(uid, "old-id", "verifying");
+        leave_unconfirmed_live(&state, uid, &snap, &[fork.clone()], "verification deadline");
+        assert_eq!(state.lock().unwrap().sessions[uid].transcript_path.as_deref(), fork.to_str());
+        assert_eq!(status(uid).unwrap()["phase"], "done");
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
+        test_set_running(uid, false);
+    }
+
+    /// A focus/legacy activity stamp alone cannot claim an empty fork was
+    /// kept. Only actual input delivered to its PTY or a nonempty file can.
+    #[test]
+    fn an_unconfirmed_fork_requires_file_or_confirmed_pty_input() {
+        let _serial = test_registry_lock();
+        let uid = "ts-unsure-0";
         let dir = tempfile::tempdir().unwrap();
         let fork = dir.path().join("new-id.jsonl");
-        let mut state = DaemonState::new();
-        state.sessions.insert("ts-unsure-0".into(), idle_session("ts-unsure-0", 0));
-        let state = Arc::new(Mutex::new(state));
-        let spawned = Instant::now() - Duration::from_secs(60);
-        let none: Vec<PathBuf> = vec![fork.clone()];
-        assert_eq!(keep_reason(&state, "ts-unsure-0", spawned, false, &none), None, "no file, no input: roll back");
-        assert!(keep_reason(&state, "ts-unsure-0", spawned, true, &none).unwrap().contains("Owner typed"));
-        *state.lock().unwrap().sessions["ts-unsure-0"].last_operator_input_at.lock().unwrap() =
-            Some(Instant::now() - Duration::from_secs(5));
-        assert!(keep_reason(&state, "ts-unsure-0", spawned, false, &none).unwrap().contains("Owner typed"));
-        *state.lock().unwrap().sessions["ts-unsure-0"].last_operator_input_at.lock().unwrap() = None;
+        let candidates = vec![fork.clone()];
+        let spawned = Instant::now();
+        test_set_running(uid, true);
+        assert_eq!(keep_reason(uid, spawned, &candidates), None, "empty and untouched");
+        note_confirmed_operator_input(uid);
+        assert!(keep_reason(uid, spawned, &candidates).unwrap().contains("Owner typed"));
+        confirmed_input().lock().unwrap().remove(uid);
         std::fs::write(&fork, "{\"type\":\"mode\"}\n").unwrap();
-        assert!(keep_reason(&state, "ts-unsure-0", spawned, false, &none).unwrap().contains("exists"));
-        for s in state.lock().unwrap().sessions.values_mut() {
-            let _ = s.kill();
-        }
+        assert!(keep_reason(uid, spawned, &candidates).unwrap().contains("exists"));
+        test_set_running(uid, false);
     }
 
     /// A fallback re-sends the restored binding, so a viewer told about the

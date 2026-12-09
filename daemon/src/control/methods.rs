@@ -4532,9 +4532,14 @@ pub fn set_transcript_path(
     }
     // #114: a fork being verified is never bound back to its source.
     if crate::rotation::refuses_restamp(&p.session_uid, &p.transcript_path) {
-        return Ok(json!({ "ok": true, "ignored": "the session is being rotated off that transcript" }));
+        return Ok(json!({ "ok": true, "ignored": "the transcript is not ready for this rotation" }));
     }
     let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+    // Rotation may have restored its source while this request waited for
+    // the state lock; re-check before applying an obsolete fork path.
+    if crate::rotation::refuses_restamp(&p.session_uid, &p.transcript_path) {
+        return Ok(json!({ "ok": true, "ignored": "the transcript is not ready for this rotation" }));
+    }
     let session = state.sessions.get_mut(&p.session_uid).ok_or_else(|| {
         (
             ErrorCode::NotFound,
