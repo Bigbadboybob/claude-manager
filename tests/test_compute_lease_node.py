@@ -37,6 +37,8 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(node, 'inspect_checkout', lambda *args: {'workdir': [1,2], 'checkout': None,
                           'logical_bytes': 0, 'retained_entries': ['OWNER.md']})
     monkeypatch.setattr(node, 'LOG', tmp_path / 'audit.log')
+    # Never read the host's real unit state (EACCES for a lease user; Phase 2 #12).
+    monkeypatch.setattr(node, 'UNIT_STATE', tmp_path / 'unit-state')
     monkeypatch.setattr(node.time, 'time', lambda: 1000)
     monkeypatch.setattr(node.os, 'chown', lambda *args: None)
     monkeypatch.setattr(node.shutil, 'disk_usage', lambda path: SimpleNamespace(free=100 * 1024 ** 3))
