@@ -614,6 +614,58 @@ fn build_end_payload(last_exit: &SharedLastExit) -> serde_json::Value {
     })
 }
 
+/// Classify attach input across frame boundaries. Terminal-generated focus,
+/// mouse, and query replies are not proof that a person typed. A partial
+/// escape sequence stays pending until its final byte arrives.
+#[derive(Default)]
+struct OperatorKeyDecoder {
+    state: u8,
+    csi: Vec<u8>,
+    string_escape: bool,
+}
+
+impl OperatorKeyDecoder {
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut typed = false;
+        for &b in bytes {
+            match self.state {
+                0 => if b == 0x1b { self.state = 1; } else { typed = true; },
+                1 => match b {
+                    b'[' => { self.state = 2; self.csi.clear(); },
+                    b']' | b'P' | b'_' => { self.state = 3; self.string_escape = false; },
+                    _ => { self.state = 0; },
+                },
+                2 => {
+                    if (0x40..=0x7e).contains(&b) {
+                        // Kitty keyboard protocol uses CSI codepoint ... u;
+                        // CSI ? ... u is a terminal capability reply.
+                        if b == b'u' && !self.csi.starts_with(b"?") { typed = true; }
+                        // Delete/insert and navigation keys are human input.
+                        if (b == b'~' && matches!(self.csi.as_slice(), b"2" | b"3"))
+                            || (matches!(b, b'A' | b'B' | b'C' | b'D' | b'H' | b'F') && !self.csi.starts_with(b"?")) {
+                            typed = true;
+                        }
+                        // X10 mouse reports carry three raw bytes after CSI M.
+                        self.state = if b == b'M' && self.csi.is_empty() { 4 } else { 0 };
+                        if self.state == 4 { self.csi.clear(); }
+                    } else if self.csi.len() < 128 { self.csi.push(b); }
+                    else { self.state = 0; self.csi.clear(); }
+                }
+                4 => {
+                    self.csi.push(b);
+                    if self.csi.len() == 3 { self.state = 0; self.csi.clear(); }
+                }
+                _ => {
+                    if b == 7 || (self.string_escape && b == b'\\') {
+                        self.state = 0; self.string_escape = false;
+                    } else { self.string_escape = b == 0x1b; }
+                }
+            }
+        }
+        typed
+    }
+}
+
 /// Inbound loop body: read frames from the socket, dispatch by
 /// kind. Runs on the calling thread (no thread spawn for the
 /// inbound side). Returns on EOF or unrecoverable read error.
@@ -623,6 +675,7 @@ fn run_inbound(
     session_uid: &str,
     output_flow: &crate::attach_output::OutputSender,
 ) {
+    let mut operator_keys = OperatorKeyDecoder::default();
     loop {
         let frame = match wire::read_stream_frame(stream) {
             Ok(Some(f)) => f,
@@ -727,6 +780,13 @@ fn run_inbound(
                 // typing-quiet gate keys off it.
                 let write_started = std::time::Instant::now();
                 let written = handle.write_and_stamp_operator(&decoded);
+                let typed = operator_keys.feed(&decoded);
+                if written.is_ok() && typed {
+                    let s = state.lock().unwrap_or_else(|p| p.into_inner());
+                    if s.sessions.get(session_uid).is_some_and(|session| handle.belongs_to(session)) {
+                        crate::rotation::note_confirmed_operator_input(session_uid);
+                    }
+                }
                 crate::health::note_input(session_uid, decoded.len(), lock_wait, write_started.elapsed());
                 if let Err(e) = written {
                     eprintln!(
@@ -790,6 +850,22 @@ fn run_inbound(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rotation_operator_keys_exclude_split_focus_and_terminal_replies() {
+        let mut d = super::OperatorKeyDecoder::default();
+        for part in [b"\x1b".as_slice(), b"[", b"I", b"\x1b[", b"O", b"\x1b[13;", b"20R", b"\x1b]11;rgb:", b"abcd\x07"] {
+            assert!(!d.feed(part), "terminal traffic: {part:?}");
+        }
+        assert!(!d.feed(b"\x1b[M"));
+        assert!(!d.feed(b" !!"), "X10 mouse bytes are not keys");
+        assert!(d.feed(b"a"), "text is a real key");
+        assert!(d.feed(b"\x1b[A"), "an arrow is an actual key");
+        assert!(!d.feed(b"\x1b[?"));
+        assert!(!d.feed(b"1u"), "kitty capability reply");
+        assert!(!d.feed(b"\x1b[13;"));
+        assert!(d.feed(b"1u"), "kitty Enter is a key");
+    }
+
     use super::*;
     use crate::session::{DaemonSession, SpawnParams};
     use std::io::Read as _;
@@ -827,6 +903,48 @@ mod tests {
             binary: false,
             heartbeat: false,
         }
+    }
+
+    #[test]
+    fn rotation_input_is_recorded_only_after_a_real_pty_write() {
+        use std::time::Instant;
+        let _serial = crate::rotation::test_registry_lock();
+        let uid = "ts-rotation-input";
+        crate::rotation::test_set_running(uid, true);
+        let state = Arc::new(Mutex::new(DaemonState::new()));
+        let session = DaemonSession::spawn(SpawnParams::new(uid, "cat", "/bin/cat")).unwrap();
+        let activity = session.last_activity_at.clone();
+        state.lock().unwrap().sessions.insert(uid.into(), session);
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let thread_state = state.clone();
+        let thread = std::thread::spawn(move || {
+            let handle = build_handle(&thread_state, uid, "input");
+            handle_attach_stream(&mut server, thread_state, handle);
+        });
+        let start = Instant::now();
+        let send = |client: &mut UnixStream, bytes: &[u8]| {
+            let frame = StreamFrame { id: "input".into(), kind: StreamKind::Input,
+                payload: serde_json::json!({"bytes": BASE64.encode(bytes)}) };
+            client.write_all(&encode_frame(&frame)).unwrap();
+        };
+        for part in [b"\x1b".as_slice(), b"[", b"I"] { send(&mut client, part); }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while activity.lock().unwrap().is_none_or(|t| t < start) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Ensure all three frames have been processed before checking.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!crate::rotation::operator_input_since(uid, start), "focus is not typing");
+        send(&mut client, b"real input");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !crate::rotation::operator_input_since(uid, start) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(crate::rotation::operator_input_since(uid, start), "typed bytes reached the PTY");
+        drop(client);
+        thread.join().unwrap();
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
+        crate::rotation::test_set_running(uid, false);
     }
 
     #[test]

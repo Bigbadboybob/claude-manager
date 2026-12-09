@@ -114,6 +114,23 @@ pub fn status(uid: &str) -> Option<Value> {
     registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid).map(Rotation::to_json)
 }
 
+/// Confirmed human input delivered to the currently attached PTY during a
+/// rotation. Terminal replies and failed writes are deliberately excluded.
+fn confirmed_input() -> &'static Mutex<HashMap<String, Instant>> {
+    static INPUT: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    INPUT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn note_confirmed_operator_input(uid: &str) {
+    if in_progress(uid) {
+        confirmed_input().lock().unwrap_or_else(|p| p.into_inner()).insert(uid.into(), Instant::now());
+    }
+}
+
+pub(crate) fn operator_input_since(uid: &str, since: Instant) -> bool {
+    confirmed_input().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_some_and(|&t| t >= since)
+}
+
 /// Tests that touch the host-wide rotation registry take this, so a running
 /// record one test plants never trips another's one-at-a-time claim.
 #[cfg(test)]
@@ -900,6 +917,7 @@ fn deliver_ready(
     text: String,
     needle: &str,
     source_bytes: u64,
+    input_since: Instant,
     turns: Option<(&Path, u64)>,
     key: &str,
 ) -> Delivered {
@@ -914,17 +932,9 @@ fn deliver_ready(
     let _ = source_bytes;
     let mut composer_at: Option<Instant> = None;
     while !watch.ready(Duration::from_millis(1500)) {
-        let handle = {
-            let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-            match st.sessions.get(uid) {
-                Some(s) => s.input_handle(),
-                None => {
-                    debug_assert_eq!(loading_decision(false, started.elapsed()), LoadingDecision::Vanished);
-                    return Delivered::Vanished;
-                }
-            }
-        };
-        if handle.operator_quiet_for().is_some_and(|q| q < started.elapsed()) {
+        let live = state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid);
+        if !live { return Delivered::Vanished; }
+        if operator_input_since(uid, input_since) {
             eprintln!("cm-daemon: rotation of {uid}: Owner is typing in it; the notice goes to the native queue");
             publish_notice(state_arc, uid, key, &text, needle);
             return Delivered::OwnerTyped;
@@ -989,7 +999,7 @@ fn deliver_ready(
             return Delivered::Confirmed;
         }
         let Some(handle) = handle else { continue };
-        if handle.operator_quiet_for().is_some_and(|q| q < typed.elapsed()) {
+        if operator_input_since(uid, typed) {
             eprintln!("cm-daemon: rotation of {uid}: Owner typed in it; leaving the notice to them");
             return Delivered::Unconfirmed;
         }
@@ -1041,6 +1051,7 @@ fn finish(uid: &str, phase: &'static str, outcome: String) {
     eprintln!("cm-daemon: rotation of {uid}: {outcome}");
     unhold(uid, HoldOwner::Rotation);
     etas().lock().unwrap_or_else(|p| p.into_inner()).remove(uid);
+    confirmed_input().lock().unwrap_or_else(|p| p.into_inner()).remove(uid);
     update(uid, |r| {
         r.phase = phase;
         r.outcome = Some(outcome);
@@ -1397,7 +1408,7 @@ fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to
         set_phase(uid, "loading", Some(LOADING_CAP));
         let marker = format!("[cm-rotation {}]", nonce());
         let notice = format!("{} {marker}", after_notice(snap.from_bytes));
-        match deliver_ready(state, uid, notice, &marker, snap.from_bytes, Some((pinned, 0)), &format!("rotation-recover:{uid}:{marker}")) {
+        match deliver_ready(state, uid, notice, &marker, snap.from_bytes, Instant::now(), Some((pinned, 0)), &format!("rotation-recover:{uid}:{marker}")) {
             Delivered::Vanished => {
                 resume_old(state, uid, snap, "the forked session vanished after a daemon restart", Some(pinned));
                 return;
@@ -1563,6 +1574,7 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     let cron_note = crate::session_crons::notice(&carried, cron_file.as_deref());
     // 2. Fork at the same uid.
     set_phase(uid, "forking", Some(Duration::from_secs(60)));
+    let spawned = Instant::now();
     if let Err((_, e)) = crate::control::methods::restore_one_session_launch(
         state_arc,
         &snap.workspace_id,
@@ -1574,7 +1586,6 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
         resume_old(state_arc, uid, &snap, &format!("the fork did not start: {e}"), None);
         return;
     }
-    let spawned = Instant::now();
     let claude = snap.entry.session_type == "claude-code";
     // The file a Claude fork writes is the one the daemon pinned with
     // `--session-id` and stamped at spawn: verification watches IT, whatever
@@ -1607,7 +1618,7 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
         // A large fork loads its history after the process is up: wait for
         // its composer, then make sure the notice was submitted (#24: a 1 GB
         // fork took the notice while still loading and never sent it).
-        deliver_ready(state_arc, uid, notice, &needle, snap.from_bytes,
+        deliver_ready(state_arc, uid, notice, &needle, snap.from_bytes, spawned,
                       pinned.as_deref().map(|p| (p, 0)), &format!("rotation-after:{uid}{marker}"))
     } else if deliver(state_arc, uid, notice) {
         Delivered::Unconfirmed
@@ -1687,6 +1698,7 @@ fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, w
             return;
         }
     }
+    let fallback_started = Instant::now();
     match crate::control::methods::restore_one_session_launch(
         state_arc,
         &snap.workspace_id,
@@ -1703,7 +1715,7 @@ fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, w
                 // but a turn it records proves it is up (#114: this wait
                 // used to run its full 239 s a second time).
                 let key = format!("rotation-fallback:{uid}:{}", nonce());
-                deliver_ready(state_arc, uid, fallback_notice(why), FALLBACK_NEEDLE, snap.from_bytes,
+                deliver_ready(state_arc, uid, fallback_notice(why), FALLBACK_NEEDLE, snap.from_bytes, fallback_started,
                               Some((&snap.from_path, source_bytes)), &key);
             } else {
                 deliver(state_arc, uid, fallback_notice(why));
