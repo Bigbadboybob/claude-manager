@@ -54,7 +54,10 @@ MIRROR = '/var/lib/cm-mirror/predictionTrading.git'
 GIT = '/usr/bin/git'
 GIT_SAFE = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.alternateRefsCommand=/bin/true',
             '-c', 'core.alternateRefsPrefixes=', '-c', 'receive.autogc=false', '-c', 'gc.auto=0',
-            '-c', 'receive.procReceiveRefs=', '-c', 'core.fsmonitor=false']
+            '-c', 'receive.procReceiveRefs=', '-c', 'core.fsmonitor=false',
+            # a planted receive.certNonceSeed + a signed push would run the gpg program (Swarm-Coord 068b680e)
+            '-c', 'gpg.program=/bin/false', '-c', 'gpg.openpgp.program=/bin/false',
+            '-c', 'gpg.x509.program=/bin/false', '-c', 'gpg.ssh.program=/bin/false']
 MIRROR_FORMS = {
     ('git-receive-pack', MIRROR): ('mirror-push', [GIT, *GIT_SAFE, 'receive-pack', MIRROR]),
     ('git', '--git-dir=' + MIRROR, 'cat-file', '--batch-check'):
@@ -226,6 +229,9 @@ def main():
               file=sys.stderr)
         return 3
     record(current_mode, 'allow', info, note)
+    # client-sent GIT_CONFIG_PARAMETERS / GIT_CONFIG_COUNT / GIT_EXEC_PATH would beat the -c set
+    for key in [k for k in os.environ if k.startswith('GIT_')]:
+        del os.environ[key]
     os.execv(argv[0], argv)
     return 127
 

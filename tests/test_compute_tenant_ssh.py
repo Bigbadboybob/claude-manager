@@ -1,6 +1,7 @@
 """Forced command for the agent lease key (Phase 2 #2, EP-LEASE-SSH-SCOPE-1208)."""
 import importlib.machinery
 import importlib.util
+import os
 import shlex
 import stat
 from types import SimpleNamespace
@@ -236,6 +237,7 @@ def test_enforce_allows_the_two_mirror_forms_with_hooks_and_config_commands_off(
     pairs = dict(argv[i + 1].split('=', 1) for i in range(len(argv) - 1) if argv[i] == '-c')
     assert pairs['core.hooksPath'] == '/dev/null' and pairs['receive.autogc'] == 'false'
     assert pairs['core.alternateRefsCommand'] == '/bin/true' and pairs['gc.auto'] == '0'
+    assert all(pairs[f'gpg.{k}program'] == '/bin/false' for k in ('', 'openpgp.', 'x509.', 'ssh.'))
     assert argv.index('-c') < argv.index(tail[0])  # overrides precede the subcommand
     assert f'action={action}' in harness.logged[-1] and 'verdict=allow' in harness.logged[-1]
 
@@ -256,3 +258,19 @@ def test_enforce_refuses_anything_near_the_mirror_forms(harness, original):
     harness.set_mode('enforce')
     assert harness.invoke(original) == ('exit', 3)
     assert 'verdict=refuse' in harness.logged[-1]
+
+
+def test_enforce_drops_client_git_environment_before_exec(harness, monkeypatch):
+    harness.set_mode('enforce')
+    seen = {}
+
+    def execv(path, argv):
+        seen.update(os.environ)
+        raise Exec(argv)
+    monkeypatch.setattr(tenant.os, 'execv', execv)
+    monkeypatch.setenv('GIT_CONFIG_PARAMETERS', "'core.hooksPath'='/tmp/h'")
+    monkeypatch.setenv('GIT_CONFIG_COUNT', '1')
+    monkeypatch.setenv('GIT_EXEC_PATH', '/tmp/x')
+    monkeypatch.setenv('LANG', 'C.UTF-8')
+    kind, _ = harness.invoke(MIRROR_PUSH)
+    assert kind == 'exec' and not [k for k in seen if k.startswith('GIT_')] and seen['LANG'] == 'C.UTF-8'
