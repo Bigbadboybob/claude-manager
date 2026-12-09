@@ -407,8 +407,14 @@ and jd since 2026-12-07; regen2b at its next start). Operator setup is in
     "credential": "replica_ro"}
    ```
 
-   `credential` is optional. With `replica_ro`, the unit's environment
-   contains `REPLICA_RL_RO_DSN` (a non-superuser, read-only replica login).
+   `credential` is optional. Two names exist (EP-LANE-RO-UNIT-1209, on all five
+   boxes since 12-09 18:01Z):
+   - `replica_ro` puts `REPLICA_RL_RO_DSN` in the unit's environment: the `rl_ro`
+     login, which is RL's;
+   - `lane_ro` puts `REPLICA_LANE_RO_DSN` there: the `lane_ro` login, for every
+     other lane, so non-RL lanes stop borrowing RL's connections.
+   Both are non-superuser, read-only replica logins. Use `lane_ro` unless RL owns
+   the work.
    The credential file itself is root-only; neither `cmlease` nor `cmunit`
    can read it. Use the DSN only through the environment: never put it on a
    command line (`psql "$REPLICA_RL_RO_DSN"`), because process arguments are
@@ -481,7 +487,7 @@ each lease gets its own npm cache and release removes it. Leases share the
 another. An explicit `npm_config_cache` wins. The portal frontend gate is
 `cd portal/frontend && npm ci && npx tsc -b && npm run build` on a normal lease.
 
-Each lease may record up to `max_units_per_lease` units (4), including failed
+Each lease may record up to `max_units_per_lease` units (8 on every box since 12-09), including failed
 starts; use a fresh name for every start. `unit-read --path` returns at most
 4 MiB and cuts a larger file there without saying so; use `--tar` (up to
 64 MiB, refused above that) for anything bigger. At most 2 readers per lease
@@ -497,7 +503,7 @@ with the box's service account: `lane-archive-reader` (read-only storage) on
 d6 and d8, `rental-noroles` plus its conditioned bucket grants on regen2b, and
 none on d7. Any IAM grant to a box's service account is therefore a grant to
 every lease on that box; ask the lease owner before adding one. A unit holding
-`replica_ro` holds that account as well as the replica login.
+`replica_ro` or `lane_ro` holds that account as well as the replica login.
 
 One standing exception (Owner rule OWNER-PGARCHIVE-READ-ALL-SA-1207): any
 project service account, including lease boxes and rentals, may hold read-only
@@ -753,7 +759,8 @@ Before setting `enabled: true`, run these checks as the lease user. A box that l
 - `go version` reports the wrapper's Go;
 - `/usr/bin/python3.12` exists;
 - the full `/opt/cm-toolchains` set is present: `py312-canonical` (its `bin/python` is 3.12), `uv-python`, `rust`, `cargo-vendor`, `protoc-25.3`, `gomodcache`, `go1.26.10`, `node-v22.22.1` and `typesense-27.1`. A system `python3.12` is not enough: on 12-07, jd was re-enabled with Go and Node only, and a `py312-canonical` lease landed there;
-- `/etc/cm-lease.json` maps the `replica_ro` credential;
+- `/etc/cm-lease.json` maps the `replica_ro` and `lane_ro` credentials (`unit-preflight` lists both under `credential_names`);
+- the bare mirror `/var/lib/cm-mirror/predictionTrading.git` exists (without it the sheet runner falls back to cm-side packs and refuses uncached pins);
 - the mirror resolves `main`;
 - `/home` has room for the first grants.
 
