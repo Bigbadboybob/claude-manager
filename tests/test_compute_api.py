@@ -509,8 +509,9 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_box_constraint_validation(self):
         one = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
-        with self.override_config([one]):
-            await self.enable_test_boxes([one])
+        two = {'name': 'two', 'ssh_target': 'two', 'enabled': True, 'slots': ['1,9', '2,10']}
+        with self.override_config([one, two]):          # 'two' admits cpus=4; the named 'one' never can
+            await self.enable_test_boxes([one, two])
             cases = [({'boxes': ['nope']}, 422, 'unknown box(es): nope'),
                      ({'boxes': ['one'], 'iteration': True}, 422,
                       'boxes cannot be combined with iteration (an iteration lease follows its workspace)'),
