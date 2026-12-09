@@ -119,6 +119,21 @@ dependencies before graded legs; host-network exceptions require the recorded
 reason above. For an explicit isolated run:
 `cm-lease run --lease-id ID --network none -- CMD...`.
 
+`--delegate-memory` (EP-LEASE-DELEGATE-MEM-1209, opt-in per run) lets a job
+create its own memory-capped sub-cgroups, for example to boot a service inside
+a signed `memory.max` as production does. The run's scope gets
+`Delegate=memory`; a root helper moves the run into a `supervisor` leaf,
+enables `+memory` for the scope's children and hands the scope's
+`cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control` to the lease
+user. The job finds the scope in `CM_LEASE_CGROUP` and works by direct
+cgroupfs writes: `mkdir "$CM_LEASE_CGROUP/main"`, write its `memory.max`,
+then write a pid into its `cgroup.procs`. Every child stays inside the lease
+slice's `MemoryMax`, which the job cannot change; a child `memory.max` above it
+is accepted but never reached. Without the flag the scope is not delegated and
+`mkdir` under it fails. `systemd-run --user` does not work inside a lease
+(there is no user manager); use the cgroupfs writes. The flag is recorded in
+the run audit entry.
+
 An iteration request (`iteration=true`) retains its owner directory and waits
 for its previously assigned box. A `fresh=true` iteration request starts a new
 directory and reports the old one. The pool policy `affinity_wait_max_seconds`

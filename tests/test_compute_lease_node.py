@@ -401,6 +401,8 @@ def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatc
     assert '--slice=' + row['slice'] in argv
     assert '--property=TimeoutStopSec=30s' in argv
     assert '--property=CollectMode=inactive-or-failed' in argv[:argv.index('--')]
+    assert not any('Delegate' in a for a in argv) and node.DELEGATE_INIT not in argv
+    assert node.DELEGATE_MARKER not in argv
     assert argv[-1] == '/bin/true'
     assert '--chdir=' + row['workdir'] in argv
     assert argv.index('/usr/bin/unshare') < argv.index('/usr/bin/setpriv') < argv.index('--chdir=' + row['workdir'])
@@ -418,6 +420,112 @@ def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatc
     assert entry['action'] == 'run'
     assert entry['detail'] == {'network': effective, 'network_reason': reason}
 
+
+
+def test_run_delegate_memory_delegates_only_the_job_scope(context, monkeypatch):
+    cfg, args, _ = context
+    row = node.grant(args, cfg)
+    state = node.STATE
+    launched = []
+
+    class RootOwnedState:
+        def mkdir(self, **kwargs): return state.mkdir(**kwargs)
+        def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
+        def is_symlink(self): return False
+        def __truediv__(self, name): return state / name
+
+    process = object()
+    monkeypatch.setattr(node, 'STATE', RootOwnedState())
+    monkeypatch.setattr(node, 'config', lambda: cfg)
+    monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--delegate-memory', '--', '/bin/true'])
+    monkeypatch.setattr(node.subprocess, 'Popen', lambda argv: launched.append(argv) or process)
+    monkeypatch.setattr(node, 'wait_for_scope', lambda p, scope, lock: 0)
+    with pytest.raises(SystemExit) as exc:
+        node.main()
+    assert exc.value.code == 0
+    argv = launched[0]
+    sep = argv.index('--')
+    assert '--property=Delegate=memory' in argv[:sep]
+    # The delegation helper is the scope's first process, before PID isolation and the privilege drop.
+    assert argv[sep + 1:sep + 5] == ['/usr/bin/python3', '-I', '-c', node.DELEGATE_INIT]
+    assert argv[sep + 7:sep + 10] == ['/sys/fs/cgroup', '/proc/self/cgroup', row['slice']]
+    assert argv.index(node.DELEGATE_INIT) < argv.index('/usr/bin/unshare') < argv.index('/usr/bin/setpriv')
+    # The marker is an env assignment after --reset-env, so the job sees CM_LEASE_CGROUP.
+    assert argv.index('--reset-env') < argv.index(node.DELEGATE_MARKER) < argv.index(node.PID_INIT)
+    entry = json.loads(node.LOG.read_text().splitlines()[-1])
+    assert entry['detail'] == {'network': 'host', 'network_reason': '', 'delegate_memory': True}
+
+
+def test_isolated_run_command_refuses_a_bad_delegate_slice(context, monkeypatch):
+    cfg, _, _ = context
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    monkeypatch.setattr(node.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_uid=1, pw_gid=1, pw_dir='/h'))
+    for bad in ('a/b.slice', 'cmlease.scope', ''):
+        if bad == '':
+            assert node.DELEGATE_INIT not in node.isolated_run_command(cfg, 'u', '/w', ['/bin/true'], delegate_slice=bad)
+            continue
+        with pytest.raises(node.Refused, match='invalid lease slice'):
+            node.isolated_run_command(cfg, 'u', '/w', ['/bin/true'], delegate_slice=bad)
+
+
+def _fake_cgroup(tmp_path, rel):
+    root = tmp_path / 'cg'
+    base = root / rel.strip('/')
+    base.mkdir(parents=True)
+    for name in ('cgroup.procs', 'cgroup.threads', 'cgroup.subtree_control'):
+        (base / name).write_text('')
+    proc = tmp_path / 'proc-self-cgroup'
+    proc.write_text('0::' + rel + '\n')
+    return root, base, proc
+
+
+def _run_delegate_init(root, proc, lease_slice, *command):
+    import os
+    import sys
+    return subprocess.run([sys.executable, '-I', '-c', node.DELEGATE_INIT, str(os.getuid()), str(os.getgid()),
+                           str(root), str(proc), lease_slice, *command],
+                          capture_output=True, text=True, timeout=30, check=False)
+
+
+def test_delegate_init_moves_itself_hands_the_scope_over_and_fills_the_marker(tmp_path):
+    rel = '/cmlease.slice/cmlease-abc.slice/cmlease-job-0123.scope'
+    root, base, proc = _fake_cgroup(tmp_path, rel)
+    result = _run_delegate_init(root, proc, 'cmlease-abc.slice', '/usr/bin/env', node.DELEGATE_MARKER,
+                                '/usr/bin/printenv', 'CM_LEASE_CGROUP')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(base)
+    assert (base / 'supervisor').is_dir()
+    assert (base / 'supervisor' / 'cgroup.procs').read_text().isdigit()
+    assert (base / 'cgroup.subtree_control').read_text() == '+memory'
+
+
+@pytest.mark.parametrize('rel,lease_slice', [
+    ('/cmlease.slice/cmlease-abc.slice/cmlease-job-0123.scope', 'cmlease-other.slice'),
+    ('/cmlease.slice/cmlease-abc.slice/session-1.scope', 'cmlease-abc.slice'),
+    ('/cmlease.slice/cmlease-abc.slice/../cmlease-job-0123.scope', 'cmlease-abc.slice'),
+    ('/cmlease-job-0123.scope', 'cmlease-abc.slice'),
+])
+def test_delegate_init_refuses_any_other_cgroup(tmp_path, rel, lease_slice):
+    root = tmp_path / 'cg'
+    root.mkdir()
+    proc = tmp_path / 'proc-self-cgroup'
+    proc.write_text('0::' + rel + '\n')
+    result = _run_delegate_init(root, proc, lease_slice, '/usr/bin/touch', str(tmp_path / 'ran'))
+    assert result.returncode != 0 and 'refusing to delegate' in result.stderr
+    assert not (tmp_path / 'ran').exists()
+    assert list(root.iterdir()) == []
+
+
+def test_delegate_init_refuses_without_the_unified_hierarchy(tmp_path):
+    root = tmp_path / 'cg'
+    root.mkdir()
+    proc = tmp_path / 'proc-self-cgroup'
+    proc.write_text('12:memory:/x\n1:name=systemd:/x\n')
+    result = _run_delegate_init(root, proc, 'cmlease-abc.slice', '/usr/bin/touch', str(tmp_path / 'ran'))
+    assert result.returncode != 0 and 'unified cgroup' in result.stderr
+    assert not (tmp_path / 'ran').exists()
 
 @pytest.mark.parametrize('bad', ['invalid', '', None, True, [], {}])
 def test_run_network_policy_refuses_invalid_defaults(bad):

@@ -2337,7 +2337,39 @@ os.execv(sys.argv[2], sys.argv[2:])
 """
 
 
-def isolated_run_command(cfg, user, workdir, command, pin=None, network='host'):
+# Run as root as the first process of the job scope (before unshare). It moves
+# itself into a root-owned "supervisor" leaf, enables the memory controller for
+# children of the scope and hands the scope's cgroup.procs / cgroup.threads /
+# cgroup.subtree_control to the lease user (cgroup v2 delegation), so the job can
+# create capped sub-cgroups that stay inside the lease slice's MemoryMax. The
+# scope's own memory.max and the slice stay root-owned. Refuses any cgroup that
+# is not a cmlease-job scope directly under the lease slice.
+DELEGATE_MARKER = 'CM_LEASE_CGROUP=@CGROUP@'
+DELEGATE_INIT = r"""import os, sys
+uid, gid, root, proc, lease_slice = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+with open(proc) as handle:
+    lines = [line for line in handle.read().splitlines() if line.startswith('0::/')]
+if len(lines) != 1:
+    raise SystemExit('cm-lease: delegate-memory needs the unified cgroup hierarchy')
+parts = lines[0][3:].strip('/').split('/')
+if (len(parts) < 2 or '..' in parts or '' in parts or parts[-2] != lease_slice
+        or not parts[-1].startswith('cmlease-job-') or not parts[-1].endswith('.scope')):
+    raise SystemExit('cm-lease: refusing to delegate unexpected cgroup /' + '/'.join(parts))
+base = os.path.join(root, *parts)
+supervisor = os.path.join(base, 'supervisor')
+os.mkdir(supervisor, 0o755)
+with open(os.path.join(supervisor, 'cgroup.procs'), 'w') as handle:
+    handle.write(str(os.getpid()))
+with open(os.path.join(base, 'cgroup.subtree_control'), 'w') as handle:
+    handle.write('+memory')
+for name in ('', 'cgroup.procs', 'cgroup.threads', 'cgroup.subtree_control'):
+    os.chown(os.path.join(base, name) if name else base, uid, gid)
+argv = [('CM_LEASE_CGROUP=' + base) if arg == '""" + DELEGATE_MARKER + r"""' else arg for arg in sys.argv[6:]]
+os.execv(argv[0], argv)
+"""
+
+
+def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', delegate_slice=None):
     # Do not let a bad isolation setting prevent operator release/status.
     if cfg.get('process_isolation', 'pid') != 'pid':
         raise Refused('process_isolation must be pid; host process execution is disabled')
@@ -2350,6 +2382,7 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host'):
     job = ['/usr/bin/env', '--chdir=' + str(workdir),
            'XDG_CACHE_HOME=' + str(Path(workdir) / '.cache'),
            'UV_CACHE_DIR=' + str(Path(account.pw_dir) / '.cache' / 'uv'),
+           *([DELEGATE_MARKER] if delegate_slice else []),
            '/usr/bin/python3', '-I', '-c',
            PID_INIT, *command]
     if pin:
@@ -2366,8 +2399,14 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host'):
         job = ['/usr/bin/python3', '-I', '-c', NETWORK_INIT, ip, *job]
     elif network != 'host':
         raise Refused('network must be "none" or "host"')
-    return ['/usr/bin/unshare', '--pid', '--fork', '--mount', '--mount-proc',
-            '--propagation', 'private', '--kill-child=KILL', *network_flags, '--', *job]
+    isolated = ['/usr/bin/unshare', '--pid', '--fork', '--mount', '--mount-proc',
+                '--propagation', 'private', '--kill-child=KILL', *network_flags, '--', *job]
+    if delegate_slice:
+        if not isinstance(delegate_slice, str) or '/' in delegate_slice or not delegate_slice.endswith('.slice'):
+            raise Refused('invalid lease slice for delegate-memory')
+        isolated = ['/usr/bin/python3', '-I', '-c', DELEGATE_INIT, str(account.pw_uid), str(account.pw_gid),
+                    '/sys/fs/cgroup', '/proc/self/cgroup', delegate_slice, *isolated]
+    return isolated
 
 
 CAPTURE_RUN = r"""
@@ -2465,6 +2504,7 @@ def parser():
             q.add_argument('--junit', default='')
             q.add_argument('--network', choices=('none', 'host'))
             q.add_argument('--network-reason', default='')
+            q.add_argument('--delegate-memory', action='store_true')
             q.add_argument('command', nargs=argparse.REMAINDER)
     for action in ('unit-start', 'unit-status', 'unit-stop', 'unit-read'):
         q = sub.add_parser(action)
@@ -2704,16 +2744,19 @@ def main():
                 command = isolated_run_command(cfg, row['user'], workdir,
                            ['/usr/bin/python3', '-I', '-c', CAPTURE_RUN, str(workdir),
                             args.junit, run_name, args.lease_id, network, network_reason, *command],
-                           row['pin'], network=network)
+                           row['pin'], network=network,
+                           delegate_slice=row['slice'] if args.delegate_memory else None)
                 # Serialize starting the scope with release. Unlock only once
                 # systemd has made the scope active (or the process exited).
                 # Otherwise release could tear down the slice between checking
                 # the lease and starting a job, letting a late job recreate it.
                 scope = 'cmlease-job-' + uuid.uuid4().hex + '.scope'
-                audit('run', args.lease_id, {'network': network, 'network_reason': network_reason})
+                audit('run', args.lease_id, {'network': network, 'network_reason': network_reason,
+                                             **({'delegate_memory': True} if args.delegate_memory else {})})
                 process = subprocess.Popen(['/usr/bin/systemd-run', '--quiet', '--scope',
                           '--unit=' + scope, '--slice=' + row['slice'],
                           '--property=TimeoutStopSec=30s', '--property=CollectMode=inactive-or-failed',
+                          *(['--property=Delegate=memory'] if args.delegate_memory else []),
                           '--', *command])
                 memory_before = slice_memory(row['slice'])
                 exit_code = wait_for_scope(process, scope, lock)
