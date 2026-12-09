@@ -373,7 +373,10 @@ fallback a host uses only when told to.
   a normal `poll` at once. A poll that switched accounts is followed by one
   more, so the hub hears the new account immediately. The listener also
   wakes when a login it holds back may return to the pool, at the end of
-  the 5-minute hold. It reads only files and never takes the hub lock while
+  the 5-minute hold. A login the hub lists in the reply's `wanted` (another
+  host with a fresh report is pinned to that account and not on it yet) is
+  held only 1 minute after the switch, so a host that has already switched
+  away hands it over sooner (Owner, 2026-12-09). It reads only files and never takes the hub lock while
   waiting. The 2-minute timer stays as the fallback, and an old hub answers
   "unsupported export", so the listener backs off and the timer carries on.
 - **Applying.** A host's desired entry is `{account, mode}`:
@@ -392,7 +395,8 @@ fallback a host uses only when told to.
 | Command | Effect |
 |---|---|
 | `hub status` | per host: active vs desired account, mode, last check-in age, apply result, live Claude sessions; per account: freshest reading and its age, reset times, hosts using it, hosts with a saved login, reserved/draining |
-| `hub move <host> <account> [--donor-to <account>] [--wait S]` | switch a host now: a one-shot pin the hub turns back to `auto` once the host reports the account, widening the account's reservation to that host. If another host is on the account and no lend copy is free, `--donor-to` moves that host to another account first (also one-shot). Waits up to `--wait` seconds (default 600) for the hosts to report, outside the hub lock |
+| `hub move <host> <account> [--donor-to <account>] [--wait S]` | switch a host now: a one-shot pin the hub turns back to `auto` once the host reports the account, widening the account's reservation to that host. If another host is on the account and no lend copy is free, `--donor-to` moves that host to another account first (also one-shot). A host whose report is stale (over 15 min) is never moved: if only such a host has the primary, the target takes the lend copy, and `--donor-to` moves the copy's borrower instead; with no copy the move is refused. Waits up to `--wait` seconds (default 600) for the hosts to report, outside the hub lock |
+| `hub retire-host <host> [--force]` | forget a host whose machine is gone: its last report moves to `hub/retired-hosts/`, and it leaves the desired hosts, every reservation and `leftover_hosts`. Logins it still holds (lent primaries, borrowed copies, its own saved logins) are listed, not moved. Refused for a host that checked in within 15 min unless `--force` |
 | `hub assign <host> <account> [--pin\|--auto\|--manual]` | set a host's desired entry (`none` clears it); refused for an account reserved for another host or not saved on that host, unless `--force` |
 | `hub reserve <account> --for <host>[,..] [--note …]` / `hub release <account>` | keep an account for named hosts (or `nobody`); auto and drains never pick it for others |
 | `hub drain <account> [--dry-run]` | stop placing work on it and pin each host using it to the best other account (most room, saved on that host, not reserved or draining, fewest hosts already on it); prints the plan |
@@ -562,6 +566,14 @@ weekly cap, regardless of `auto_allow_unread`. If the account has a `session`
 limit, it too must be below its cap; accounts without one can still be lent.
 Both cap values must be configured. Recent readings from every host, including
 the primary holder, count against the caps.
+
+A reserved account's copy goes to a host outside the reservation only while
+the primary is in the pool or saved on a reserved host with a fresh report:
+otherwise the copy is the reserved hosts' only way in. A last-resort
+reservation does not limit its copy. A copy that a host with a fresh report is
+pinned to (and not yet on) is not offered to any other host in auto mode
+(2026-12-09: outlook's copy, freed for cm-sessions, went to the laptop and
+then cm-manager).
 
 On cm-manager, after the updated hub has been reviewed and installed, Owner
 can create the separate login and set the example caps as follows:

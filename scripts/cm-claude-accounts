@@ -2429,6 +2429,10 @@ def hub_exchange(paths: Paths, state: dict, out) -> dict | None:
 
 
 POOL_RETURN_AFTER_SECONDS = 5 * 60  # Owner 11-30: 30 min blocked swaps; 5 min covers in-flight requests
+# A login another host is pinned to and waiting for goes back sooner: the 5
+# minutes held outlook's copy from a stalled cm-sessions after the laptop had
+# already switched away from it (Owner 12-09).
+POOL_WANTED_RETURN_AFTER_SECONDS = 60
 
 
 def pool_on(state: dict) -> bool:
@@ -2442,15 +2446,32 @@ def valid_login_record(record) -> bool:
             and isinstance(record["oauthAccount"].get("accountUuid"), str))
 
 
+def held_back(state: dict, now: float) -> dict[str, float]:
+    """Logins this host keeps a while after switching to or away from them,
+    with when each may go back: POOL_RETURN_AFTER_SECONDS, or
+    POOL_WANTED_RETURN_AFTER_SECONDS for one the hub says another host is
+    waiting for."""
+    wanted = set((last_hub_reply(state) or {}).get("wanted") or [])
+    until: dict[str, float] = {}
+    for h in state.get("history") or []:
+        at = h.get("at")
+        if not isinstance(at, (int, float)):
+            continue
+        uuids = ([h.get("previous"), h.get("account")] if h.get("event") == "switch"
+                 else [h.get("account")] if h.get("event") == "borrowed" else [])
+        for uuid in uuids:
+            if isinstance(uuid, str):
+                hold = POOL_WANTED_RETURN_AFTER_SECONDS if uuid in wanted else POOL_RETURN_AFTER_SECONDS
+                until[uuid] = max(until.get(uuid, 0), at + hold)
+    return {uuid: t for uuid, t in until.items() if t > now}
+
+
 def spares_to_return(paths: Paths, state: dict, now: float) -> dict[str, dict]:
     """Saved logins this host is not using, for the hub's pool. An account
-    switched away from in the last half hour stays a while, so a session
-    still finishing on it never shares a login with another host."""
-    recent = {h.get("previous") for h in state.get("history", [])
-              if h.get("event") == "switch" and now - h.get("at", 0) < POOL_RETURN_AFTER_SECONDS}
-    recent |= {h.get("account") for h in state.get("history", [])
-               if h.get("event") in ("borrowed", "switch")
-               and now - h.get("at", 0) < POOL_RETURN_AFTER_SECONDS}
+    switched to or away from in the last few minutes stays a while
+    (held_back), so a session still finishing on it never shares a login
+    with another host."""
+    recent = set(held_back(state, now))
     entry = (last_hub_reply(state) or {}).get("entry") or {}
     if entry.get("mode") == "pin":
         recent.add(entry.get("account"))  # about to switch to it
@@ -2519,9 +2540,7 @@ def listen_wait(paths: Paths, state: dict, since: str | None, timeout: float) ->
 def return_due_in(state: dict, now: float) -> float | None:
     """Seconds until a login this host holds back (POOL_RETURN_AFTER_SECONDS)
     may go back to the pool, so the listener checks in right then."""
-    due = [h["at"] + POOL_RETURN_AFTER_SECONDS for h in state.get("history") or []
-           if h.get("event") in ("switch", "borrowed") and isinstance(h.get("at"), (int, float))
-           and h["at"] + POOL_RETURN_AFTER_SECONDS > now]
+    due = held_back(state, now).values()
     return min(due) - now if due else None
 
 
@@ -2863,6 +2882,9 @@ def hub_checkin(hub: Hub, export: dict) -> dict:
                        for h, r in reports.items() if h != POOL}}
     if usage_watermarks is not None:
         reply["usage_watermarks"] = usage_watermarks
+    wanted = waiting_for(hub, reports, now, exclude=host)
+    if wanted:
+        reply["wanted"] = sorted(wanted)  # held back for a shorter time (spares_to_return)
     if d["policy"].get("pool") and pool_capable(export):
         copy_over = borrowed_copy_over_cap(hub, host, export, reports, now)
         copies = hub.copies()
@@ -3337,6 +3359,7 @@ def pool_candidates(hub: Hub, host: str, reports: dict[str, dict], now: float) -
         out.append(((*tier, order[0], not mine, *order[1:], ratio,
                      email or uuid), uuid, why))
     # Lend copies are a separate last tier, even after last-resort reservations.
+    waiting = waiting_for(hub, reports, now, exclude=host)
     for uuid, meta in hub.copies().items():
         if (billing_cache.get(uuid) or {}).get('status') == 'blocked':
             continue
@@ -3352,6 +3375,15 @@ def pool_candidates(hub: Hub, host: str, reports: dict[str, dict], now: float) -
             # another host holds the primary, the copy is its way in
             # (12-03 12:23Z: cm-manager held sam's primary as a fallback and
             # cm-sessions, reserved for sam, stalled beside sam's free copy).
+            continue
+        if waiting.get(uuid):
+            # 12-09 20:26Z and 20:35Z: outlook's copy, freed for cm-sessions
+            # (pinned to it), went to the laptop and then to cm-manager.
+            continue
+        if res.get("for") and host not in res["for"] and not res.get("last_resort") \
+                and uuid not in hub.pool() and not primary_with_reserved_host(uuid, res, reports, now):
+            # The reserved hosts' way in: the primary is neither in the pool
+            # nor with one of them (lent elsewhere, or on a dead host's disk).
             continue
         rec = load_json(path)
         if not valid_login_record(rec) or login_state(rec, now) in ("needs /login", "login expired"):
@@ -3710,6 +3742,30 @@ def billing_host_suspect(export, now):
         return False, ''
     age = int((now - latest) // 60)
     return True, f'usage poll 429 for {age} min'
+
+
+def waiting_for(hub: Hub, reports: dict[str, dict], now: float,
+                exclude: str | None = None) -> dict[str, list[str]]:
+    """Accounts that a host with a fresh report is pinned to but not on yet,
+    with the hosts waiting for each. A freed login of one is theirs."""
+    out: dict[str, list[str]] = {}
+    for h, entry in sorted((hub.desired.get("hosts") or {}).items()):
+        report = reports.get(h) or {}
+        if h in (exclude, POOL) or not isinstance(entry, dict) or entry.get("mode") != "pin" \
+                or not isinstance(entry.get("account"), str) \
+                or now - report.get("at", 0) > HUB_REPORT_FRESH_SECONDS:
+            continue
+        if (report.get("export") or {}).get("active") != entry["account"]:
+            out.setdefault(entry["account"], []).append(h)
+    return out
+
+
+def primary_with_reserved_host(uuid: str, res: dict, reports: dict[str, dict], now: float) -> bool:
+    """Whether a reserved host with a fresh report holds the account's primary
+    login, so its lend copy is spare for the other hosts (the dregs design)."""
+    return any(now - (reports.get(h) or {}).get("at", 0) <= HUB_REPORT_FRESH_SECONDS
+               and uuid in (((reports.get(h) or {}).get("export") or {}).get("accounts") or {})
+               for h in res.get("for", []))
 
 
 def available_lend_copy(hub: Hub, host: str, uuid: str,
@@ -4247,7 +4303,10 @@ def hub_move(hub: Hub, host: str, account: str, donor_to: str | None = None,
     pin the hub turns back to auto once the host reports it), widening the
     account's reservation to HOST. If another host is on the account and no
     lend copy is free, --donor-to moves that host to another account first,
-    the same way. Returns what changed."""
+    the same way. A host whose report is stale is never a donor: when only
+    such a host has the primary, the copy is the way in, and --donor-to
+    moves the host borrowing it instead (12-09 20:26Z: the dead F was pinned
+    while the laptop kept outlook's copy). Returns what changed."""
     reports = hub.reports()
     if not PEER_NAME.match(host):
         raise AccountError(f"{host!r} is not a plain host name")
@@ -4269,24 +4328,51 @@ def hub_move(hub: Hub, host: str, account: str, donor_to: str | None = None,
     if uuid in d["draining"] and not force:
         raise AccountError(f"{email} is draining; undrain it first or --force")
     copies = hub.copies()
-    on = sorted(h for h, r in reports.items()
-                if h not in (host, POOL) and (r.get("export") or {}).get("active") == uuid
-                and (copies.get(uuid) or {}).get("borrower") != h)
-    if on and not available_lend_copy(hub, host, uuid, reports, now):
+    borrower = (copies.get(uuid) or {}).get("borrower")
+
+    def fresh(h: str) -> bool:
+        return now - (reports.get(h) or {}).get("at", 0) <= HUB_REPORT_FRESH_SECONDS
+
+    holders = sorted(h for h, r in reports.items()
+                     if h not in (host, POOL) and (r.get("export") or {}).get("active") == uuid
+                     and borrower != h)
+    on = [h for h in holders if fresh(h)]
+    stale = [] if uuid in hub.pool() else [h for h in holders if not fresh(h)]
+    for other in stale:
+        age = (now - (reports.get(other) or {}).get("at", 0)) / 60
+        lines.append(f"{other}: report {age:.0f} min old; not moved (a stale host is never a donor)")
+    takes_copy = False
+    donors = []
+    if borrower == host:
+        takes_copy = True
+        lines.append(f"{host} already borrows {email}'s lend copy")
+    elif (on or stale) and available_lend_copy(hub, host, uuid, reports, now):
+        takes_copy = True
+        lines.append(f"{email} stays on {', '.join(on or stale)}; {host} gets its lend copy")
+    elif on:
+        donors = on
+        why = f"{email} is active on {', '.join(on)} and has no free lend copy"
+    elif stale and borrower and borrower != host and fresh(borrower):
+        donors, takes_copy = [borrower], True
+        why = (f"{email}'s primary is on {', '.join(stale)} (stale) and its lend copy "
+               f"is borrowed by {borrower}")
+    elif stale:
+        raise AccountError(f"{email}'s primary is on {', '.join(stale)}, whose report is stale, "
+                           "and it has no lend copy free or with a live borrower")
+    if donors:
         if not donor_to:
-            raise AccountError(f"{email} is active on {', '.join(on)} and has no free lend copy; "
-                               "pass --donor-to ACCOUNT for that host")
+            raise AccountError(f"{why}; pass --donor-to ACCOUNT for {', '.join(donors)}")
         donor = hub_resolve(reports, donor_to)
         if donor == uuid:
             raise AccountError("--donor-to must name a different account")
-        for other in on:
+        for other in donors:
             widen(donor, other)
             d["hosts"][other] = {"account": donor, "email": emails.get(donor, donor[:8]),
                                  "mode": "pin", "once": True, "at": int(now)}
             lines.append(f"{other}: to {emails.get(donor, donor[:8])} (gives up {email})")
-    elif on:
-        lines.append(f"{email} stays on {', '.join(on)}; {host} gets its lend copy")
-    if not (on and not donor_to):
+        if takes_copy:
+            lines.append(f"{host} gets {email}'s lend copy once {', '.join(donors)} returns it")
+    if not takes_copy:
         # Only a host taking the primary joins its reservation: one that
         # borrows the copy must not later grab the primary (12-03 08:20Z:
         # cm-manager, added to sam's reservation by a copy move, took sam's
@@ -4294,11 +4380,61 @@ def hub_move(hub: Hub, host: str, account: str, donor_to: str | None = None,
         widen(uuid, host)
     d["hosts"][host] = {"account": uuid, "email": email, "mode": "pin", "once": True, "at": int(now)}
     lines.append(f"{host}: to {email}")
-    hub.save(f"move {host} -> {email}" + (f" (donor {', '.join(on)})" if on and donor_to else ""))
+    hub.save(f"move {host} -> {email}" + (f" (donor {', '.join(donors)})" if donors else ""))
     targets = {host: uuid}
-    if on and donor_to:
-        targets.update({other: d["hosts"][other]["account"] for other in on})
+    targets.update({other: d["hosts"][other]["account"] for other in donors})
     return lines, targets
+
+
+def hub_retire_host(hub: Hub, host: str, force: bool = False) -> list[str]:
+    """Forget a host whose machine is gone: keep its last report aside in
+    retired-hosts/, drop its assignment, and take it out of every
+    reservation and leftover_hosts. Logins it still holds stay where they are
+    and are listed (12-09: F's VM was deleted, but its stale report kept it
+    in reservations and made it a --donor-to target)."""
+    if not PEER_NAME.match(host) or host == POOL:
+        raise AccountError(f"{host!r} is not a plain host name")
+    reports = hub.reports()
+    d = hub.desired
+    if host not in reports and host not in d["hosts"]:
+        raise AccountError(f"{host} is not a known host")
+    now = time.time()
+    report = reports.get(host)
+    age = now - (report or {}).get("at", 0)
+    if report and age <= HUB_REPORT_FRESH_SECONDS and not force:
+        raise AccountError(f"{host} checked in {age / 60:.0f} min ago; --force to retire a live host")
+    emails = hub_emails(reports)
+    lines = []
+    path = hub.dir / "reports" / f"{host}.json"
+    if path.exists():
+        retired = hub.dir / "retired-hosts"
+        retired.mkdir(mode=0o700, exist_ok=True)
+        os.replace(path, retired / f"{host}.json")
+        lines.append(f"{host}: report kept in retired-hosts/{host}.json")
+    d["hosts"].pop(host, None)
+    for uuid, res in sorted(d["reservations"].items()):
+        if host in (res.get("for") or []):
+            res["for"] = [h for h in res["for"] if h != host]
+            lines.append(f"{emails.get(uuid, uuid[:8])}: reservation no longer for {host}"
+                         + ("" if res["for"] else " (now for nobody)"))
+    leftover = d["policy"].get("leftover_hosts")
+    if isinstance(leftover, list) and host in leftover:
+        d["policy"]["leftover_hosts"] = [h for h in leftover if h != host]
+        lines.append(f"leftover_hosts: {host} removed")
+    for uuid, meta in sorted(hub.copies().items()):
+        if meta.get("borrower") == host:
+            lines.append(f"{emails.get(uuid, uuid[:8])}: lend copy still marked borrowed by {host}")
+    for lent in sorted((hub.pool_dir / "lent").glob(f"*.{host}.json")):
+        uuid = lent.name.split(".", 1)[0]
+        lines.append(f"{emails.get(uuid, uuid[:8])}: primary still lent to {host}")
+    held = sorted(set(((report or {}).get("export") or {}).get("accounts") or {}))
+    if held:
+        lines.append(f"{host} held logins of: "
+                     + ", ".join(emails.get(u, u[:8]) for u in held)
+                     + " (those copies exist only on its disk)")
+    hub.save(f"{host} retired" + (f" (report {age / 60:.0f} min old)" if report else ""))
+    lines.append(f"{host}: retired")
+    return lines
 
 
 def move_wait_sleep(seconds: float) -> None:
@@ -4681,6 +4817,10 @@ def cmd_hub(paths: Paths, args, out) -> int:
                 out.write("\n")
             else:
                 print_hub_status(view, now, out)
+            return 0
+        if args.hub_command == "retire-host":
+            for line in hub_retire_host(hub, args.host, args.force):
+                print(line, file=out)
             return 0
         if args.hub_command == "assign":
             mode = "auto" if args.auto else "manual" if args.manual else "pin"
@@ -5639,6 +5779,9 @@ def main(argv: list[str] | None = None, paths: Paths | None = None, out=None) ->
     p.add_argument("--wait", type=float, default=600,
                    help="seconds to wait for the hosts to report the switch (0: return at once)")
     p.add_argument("--force", action="store_true")
+    p = hsub.add_parser("retire-host", help="forget a host whose machine is gone")
+    p.add_argument("host")
+    p.add_argument("--force", action="store_true", help="retire a host that checked in recently")
     p = hsub.add_parser("assign", help="choose a host's account; ACCOUNT 'none' clears it")
     p.add_argument("host")
     p.add_argument("account")

@@ -2290,6 +2290,190 @@ class PoolTests(HubHarness):
         self.assertIn("switched no login -> carol@example.com", text)
 
 
+    # --- 12-09 fixes: copies honour reservations and pins, no stale donors,
+    # a wanted login goes back sooner, and a gone host can be retired.
+
+    def make_stale(self, host, minutes=60):
+        with accounts.Hub(self.hub_paths) as h:
+            path = h.dir / "reports" / f"{host}.json"
+            report = json.loads(path.read_text())
+            report["at"] -= minutes * 60
+            path.write_text(json.dumps(report))
+
+    def add_copy(self, name, borrower=None):
+        uuid = f"{name}-uuid-0000"
+        with accounts.Hub(self.hub_paths) as h:
+            h.copy_path(uuid).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            accounts.atomic_write(h.copy_path(uuid), h.pool()[uuid])
+            copies = h.copies()
+            copies[uuid] = {"borrower": borrower, "fingerprint": "x"}
+            h.save_copies(copies)
+        self.hub("policy", f"lend_caps.{name}@example.com", "week=98,five_hour=98")
+
+    def lend_primary(self, name, host):
+        with accounts.Hub(self.hub_paths) as h:
+            os.rename(h.pool_dir / f"{name}-uuid-0000.json",
+                      h.pool_dir / "lent" / f"{name}-uuid-0000.{host}.json")
+
+    def copy_candidates(self, host):
+        with mock.patch.object(accounts, "copy_conflict_hosts", return_value=[]):
+            with accounts.Hub(self.hub_paths) as h:
+                return [c[1] for c in accounts.pool_candidates(h, host, h.reports(), time.time())
+                        if c[1].endswith("~copy")]
+
+    def test_a_reserved_accounts_copy_is_its_hosts_way_in_once_the_primary_is_gone(self):
+        self.set_reading("bob", ("weekly_all", None, 10, 5 * 86400, True), age=60)
+        self.poll()
+        self.poll()
+        self.hub("reserve", "bob", "--for", "cm-sessions")
+        self.add_copy("bob")
+        self.other_host(host_export("cm-sessions", active="dave", saved=["dave"]))
+        # Primary in the pool: the copy is spare for the light hosts' dregs.
+        self.assertEqual(self.copy_candidates("laptop"), ["bob-uuid-0000~copy"])
+        # 12-09 20:26Z: the primary is out (on F's disk); the copy is
+        # cm-sessions' only way in and must not go to the laptop.
+        self.lend_primary("bob", "f-sessions")
+        self.assertEqual(self.copy_candidates("laptop"), [])
+        self.assertEqual(self.copy_candidates("cm-sessions"), ["bob-uuid-0000~copy"])
+        # The reserved host holding the primary frees the copy again.
+        self.other_host(host_export("cm-sessions", active="dave", saved=["dave", "bob"]))
+        self.assertEqual(self.copy_candidates("laptop"), ["bob-uuid-0000~copy"])
+        # ...but not while its report is stale.
+        self.make_stale("cm-sessions")
+        self.assertEqual(self.copy_candidates("laptop"), [])
+        # A last-resort reservation never kept copies from others.
+        self.hub("reserve", "bob", "--for", "cm-sessions", "--last-resort")
+        self.assertEqual(self.copy_candidates("laptop"), ["bob-uuid-0000~copy"])
+
+    def test_a_copy_a_host_is_pinned_to_waits_for_that_host(self):
+        self.set_reading("bob", ("weekly_all", None, 10, 5 * 86400, True), age=60)
+        self.poll()
+        self.poll()
+        self.add_copy("bob")
+        self.lend_primary("bob", "cm-manager")
+        self.other_host(host_export("cm-sessions", active="dave", saved=["dave"]))
+        self.assertEqual(self.copy_candidates("laptop"), ["bob-uuid-0000~copy"])
+        with accounts.Hub(self.hub_paths) as h:
+            h.desired["hosts"]["cm-sessions"] = {"account": "bob-uuid-0000", "mode": "pin",
+                                                 "once": True, "at": int(time.time())}
+            h.save("pin cm-sessions to bob")
+        # 12-09 20:35Z: cm-manager (auto) took the copy cm-sessions was waiting for.
+        self.assertEqual(self.copy_candidates("laptop"), [])
+        self.assertEqual(self.copy_candidates("cm-sessions"), ["bob-uuid-0000~copy"])
+        self.make_stale("cm-sessions")  # a dead host waits for nothing
+        self.assertEqual(self.copy_candidates("laptop"), ["bob-uuid-0000~copy"])
+
+    def test_move_never_pins_a_stale_host_and_asks_the_copy_borrower_instead(self):
+        self.set_reading("bob", ("weekly_all", None, 10, 5 * 86400, True), age=60)
+        self.poll()
+        self.poll()
+        self.hub("reserve", "bob", "--for", "cm-sessions")
+        self.add_copy("bob", borrower="cm-manager")
+        self.lend_primary("bob", "f-sessions")
+        self.other_host(host_export("f-sessions", active="bob", saved=["bob"]))
+        self.make_stale("f-sessions")
+        self.other_host(host_export("cm-manager", active="bob", saved=["bob", "dave"]))
+        self.other_host(host_export("cm-sessions", active="dave", saved=["dave"]))
+        code, text = self.hub("move", "cm-sessions", "bob", "--wait", "0")
+        self.assertEqual(code, 1)
+        self.assertIn("primary is on f-sessions (stale) and its lend copy is borrowed by cm-manager", text)
+        self.assertIn("--donor-to ACCOUNT for cm-manager", text)
+        code, text = self.hub("move", "cm-sessions", "bob", "--donor-to", "carol", "--wait", "0")
+        self.assertEqual(code, 0, text)
+        self.assertIn("f-sessions: report 60 min old; not moved", text)
+        self.assertIn("cm-manager: to carol@example.com (gives up bob@example.com)", text)
+        self.assertIn("cm-sessions gets bob@example.com's lend copy once cm-manager returns it", text)
+        with accounts.Hub(self.hub_paths) as h:
+            hosts = h.desired["hosts"]
+            self.assertNotIn("f-sessions", hosts)
+            self.assertEqual((hosts["cm-manager"]["account"], hosts["cm-manager"]["once"]),
+                             ("carol-uuid-0000", True))
+            self.assertEqual(hosts["cm-sessions"]["account"], "bob-uuid-0000")
+            # It takes the copy, so it does not join the primary's reservation twice.
+            self.assertEqual(h.desired["reservations"]["bob-uuid-0000"]["for"], ["cm-sessions"])
+            # The waiting host is announced to the borrower (bug 3, hub half).
+            reply = accounts.hub_checkin(h, host_export("cm-manager", active="carol", saved=["bob", "carol"]))
+        self.assertEqual(reply.get("wanted"), ["bob-uuid-0000"])
+
+    def test_move_refuses_when_only_a_stale_host_has_the_account(self):
+        self.poll()
+        self.poll()
+        with accounts.Hub(self.hub_paths) as h:
+            primary = h.pool()["bob-uuid-0000"]
+        self.lend_primary("bob", "f-sessions")
+        self.other_host(host_export("f-sessions", active="bob", saved=["bob"]))
+        self.make_stale("f-sessions")
+        code, text = self.hub("move", "laptop", "bob", "--donor-to", "carol", "--wait", "0")
+        self.assertEqual(code, 1)
+        self.assertIn("primary is on f-sessions, whose report is stale", text)
+        with accounts.Hub(self.hub_paths) as h:
+            self.assertNotIn("f-sessions", h.desired["hosts"])
+        # With the primary back in the pool the stale report does not matter.
+        with accounts.Hub(self.hub_paths) as h:
+            accounts.atomic_write(h.pool_dir / "bob-uuid-0000.json", primary)
+        code, text = self.hub("move", "laptop", "bob", "--wait", "0")
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("f-sessions", text)
+
+    def test_a_login_another_host_waits_for_goes_back_after_a_minute(self):
+        state = self.state()
+        now = time.time()
+        state["active"] = "alice-uuid-0000"
+        state.setdefault("history", []).append({"event": "switch", "at": int(now) - 90,
+                                                "account": "alice-uuid-0000",
+                                                "previous": "bob-uuid-0000"})
+        self.assertNotIn("bob-uuid-0000", accounts.spares_to_return(self.paths, state, now))
+        self.assertAlmostEqual(accounts.return_due_in(state, now), 210, delta=2)
+        state.setdefault("hub", {})["reply"] = {"wanted": ["bob-uuid-0000"]}
+        self.assertIn("bob-uuid-0000", accounts.spares_to_return(self.paths, state, now))
+        self.assertNotIn("alice-uuid-0000", accounts.spares_to_return(self.paths, state, now))
+        state["history"][-1]["at"] = int(now) - 30
+        self.assertNotIn("bob-uuid-0000", accounts.spares_to_return(self.paths, state, now))
+        self.assertAlmostEqual(accounts.return_due_in(state, now), 30, delta=2)
+
+    def test_checkin_reply_lists_only_accounts_other_live_hosts_wait_for(self):
+        self.poll()
+        self.other_host(host_export("cm-sessions", active="dave", saved=["dave"]))
+        with accounts.Hub(self.hub_paths) as h:
+            h.desired["hosts"]["cm-sessions"] = {"account": "bob-uuid-0000", "mode": "pin", "at": 0}
+            h.desired["hosts"]["f-sessions"] = {"account": "carol-uuid-0000", "mode": "pin", "at": 0}
+            h.save("pins")
+            self.assertEqual(accounts.hub_checkin(h, host_export("laptop", active="alice"))
+                             .get("wanted"), ["bob-uuid-0000"])
+            self.assertNotIn("wanted", accounts.hub_checkin(
+                h, host_export("cm-sessions", active="dave", saved=["dave"])))
+
+    def test_retire_host_forgets_a_gone_machine(self):
+        self.poll()
+        self.poll()
+        self.other_host(host_export("f-sessions", active="bob", saved=["bob", "dave"]))
+        self.lend_primary("bob", "f-sessions")
+        self.hub("reserve", "carol", "--for", "cm-sessions,f-sessions")
+        self.hub("reserve", "dave", "--for", "f-sessions")
+        self.hub("policy", "leftover_hosts", "laptop,f-sessions")
+        code, text = self.hub("retire-host", "f-sessions")
+        self.assertEqual(code, 1)
+        self.assertIn("--force to retire a live host", text)
+        self.make_stale("f-sessions", minutes=120)
+        code, text = self.hub("retire-host", "f-sessions")
+        self.assertEqual(code, 0, text)
+        self.assertIn("carol@example.com: reservation no longer for f-sessions", text)
+        self.assertIn("dave@example.com: reservation no longer for f-sessions (now for nobody)", text)
+        self.assertIn("bob@example.com: primary still lent to f-sessions", text)
+        self.assertIn("leftover_hosts: f-sessions removed", text)
+        with accounts.Hub(self.hub_paths) as h:
+            self.assertNotIn("f-sessions", h.reports())
+            self.assertNotIn("f-sessions", h.desired["hosts"])
+            self.assertEqual(h.desired["reservations"]["carol-uuid-0000"]["for"], ["cm-sessions"])
+            self.assertEqual(h.desired["policy"]["leftover_hosts"], ["laptop"])
+            retired = h.dir / "retired-hosts"
+            self.assertTrue((retired / "f-sessions.json").exists())
+            self.assertEqual(stat.S_IMODE(retired.stat().st_mode), 0o700)
+        self.assertNotIn("\n  f-sessions ", self.hub("status")[1])  # no host row
+        self.assertEqual(self.hub("retire-host", "f-sessions")[0], 1)  # unknown now
+        self.files_outside_pool_have_no_tokens()
+
+
 class LendCopyTests(HubHarness):
     def setUp(self):
         super().setUp()
