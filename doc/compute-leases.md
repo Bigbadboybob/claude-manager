@@ -75,6 +75,29 @@ IAP access. Without `run_argv`, the prefix uses the configured SSH alias.
 This does not install keys or authorize a new route from cm-manager.
 `cm-lease run` starts in the lease workdir; use `-- bash -lc 'commands'`
 when a shell is needed.
+
+`cm-lease run --lease-id ID [--junit relative/path.xml] [--network {none,host}]
+[--network-reason TEXT] -- CMD...` accepts a network mode before `--`.
+The node config key `run_network_default` accepts only `"host"` or `"none"`;
+when missing it defaults to `"host"`. An invalid value refuses run admission.
+`none` adds a private network namespace to the existing PID/mount isolation,
+with only loopback, brought UP as root before dropping privileges. Local
+127.0.0.1 services started within that run work; internet dependency fetches
+and host/external databases are unavailable. Nodes need an executable
+`/usr/sbin/ip` or `/usr/bin/ip`; setup failure stops the job.
+`host` uses the host network. When the configured default is `none`, an
+explicit `--network host` requires a non-empty `--network-reason TEXT`:
+one line of printable text, at most 500 characters. The effective mode and
+any reason are recorded in the run audit entry.
+
+EP-LEASE-NO-NET-FETCH-1209 rolls out in two phases. Phase A ships with
+`run_network_default: "host"` (also the missing-key behavior), preserving
+existing execution. After notice, Lease-Ops sets `run_network_default: "none"`
+per box in phase B so graded lease legs default to networking off. Prepare
+dependencies before graded legs; host-network exceptions require the recorded
+reason above. For an explicit isolated run:
+`cm-lease run --lease-id ID --network none -- CMD...`.
+
 An iteration request (`iteration=true`) retains its owner directory and waits
 for its previously assigned box. A `fresh=true` iteration request starts a new
 directory and reports the old one. The pool policy `affinity_wait_max_seconds`
@@ -89,11 +112,15 @@ The node checks `owner_dir_cap_gb` (default
 20 GiB) before grant and run, and `min_free_gb` (default 15 GiB) before new
 grants. These are checks at those boundaries, not filesystem quotas.
 
-Runs retain combined output, command, and exit status under `runs/`; pass
+Runs retain combined output, command, exit status, and network mode under `runs/`; pass
 `--junit relative/path.xml` before `--` to copy an existing JUnit file. The
 latest 20 completed run directories are retained. Status and release report the
 last result for that lease and its final 40 output lines; active API status
-updates on the executor sampling interval.
+updates on the executor sampling interval. `runs/<name>/network` is created
+with exclusive, no-follow flags and mode 0600: the first line is `none` or
+`host`, followed by the reason on a second line when supplied. Status/API
+`last_run.network` reports the mode and `last_run.network_reason` the optional
+reason. Older runs without this file keep their existing result fields.
 Reservations remain occupied until release is confirmed.
 An explicit node grant refusal is reported to the owner; its lease becomes
 failed after the node confirms release, so a transport error never frees capacity.

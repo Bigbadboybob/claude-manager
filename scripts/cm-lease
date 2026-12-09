@@ -2182,7 +2182,31 @@ while True:
 """
 
 
-def isolated_run_command(cfg, user, workdir, command, pin=None):
+def run_network_policy(cfg, network=None, reason=''):
+    # Validate only at run admission so a bad setting cannot block release/status.
+    default = cfg.get('run_network_default', 'host')
+    if default not in ('none', 'host'):
+        raise Refused('run_network_default must be "none" or "host"')
+    network = default if network is None else network
+    if network not in ('none', 'host'):
+        raise Refused('network must be "none" or "host"')
+    if not isinstance(reason, str) or len(reason) > 500 or (reason and not reason.isprintable()):
+        raise Refused('network-reason must be one line of printable text, at most 500 characters')
+    reason = reason.strip()
+    if default == 'none' and network == 'host' and not reason:
+        raise Refused('--network host requires a non-empty --network-reason when run_network_default is "none"')
+    return network, reason
+
+
+# Run as root inside unshare, then replace this process with the privilege drop.
+# A failed loopback setup must never execute the job.
+NETWORK_INIT = r"""import os, subprocess, sys
+subprocess.run([sys.argv[1], 'link', 'set', 'lo', 'up'], check=True)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
+def isolated_run_command(cfg, user, workdir, command, pin=None, network='host'):
     # Do not let a bad isolation setting prevent operator release/status.
     if cfg.get('process_isolation', 'pid') != 'pid':
         raise Refused('process_isolation must be pid; host process execution is disabled')
@@ -2196,21 +2220,33 @@ def isolated_run_command(cfg, user, workdir, command, pin=None):
            PID_INIT, *command]
     if pin:
         job = ['/usr/bin/taskset', '-c', pin, *job]
-    return ['/usr/bin/unshare', '--pid', '--fork', '--mount', '--mount-proc',
-            '--propagation', 'private', '--kill-child=KILL', '--',
-            '/usr/bin/setpriv', '--reuid=' + str(account.pw_uid), '--regid=' + str(account.pw_gid),
+    job = ['/usr/bin/setpriv', '--reuid=' + str(account.pw_uid), '--regid=' + str(account.pw_gid),
             '--init-groups', '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all',
             '--no-new-privs', '--pdeathsig=KILL', '--reset-env', '--', *job]
+    network_flags = []
+    if network == 'none':
+        ip = next((path for path in ('/usr/sbin/ip', '/usr/bin/ip') if os.access(path, os.X_OK)), None)
+        if ip is None:
+            raise Refused('network "none" requires executable /usr/sbin/ip or /usr/bin/ip')
+        network_flags = ['--net']
+        job = ['/usr/bin/python3', '-I', '-c', NETWORK_INIT, ip, *job]
+    elif network != 'host':
+        raise Refused('network must be "none" or "host"')
+    return ['/usr/bin/unshare', '--pid', '--fork', '--mount', '--mount-proc',
+            '--propagation', 'private', '--kill-child=KILL', *network_flags, '--', *job]
 
 
 CAPTURE_RUN = r"""
 import os, pathlib, re, shlex, shutil, subprocess, sys
-work = pathlib.Path(sys.argv[1]); junit = sys.argv[2]; name = sys.argv[3]; lease_id = sys.argv[4]; command = sys.argv[5:]
+work = pathlib.Path(sys.argv[1]); junit = sys.argv[2]; name = sys.argv[3]; lease_id = sys.argv[4]
+network = sys.argv[5]; reason = sys.argv[6]; command = sys.argv[7:]
 runs = work / 'runs'
 if runs.is_symlink(): raise RuntimeError('runs must not be a symlink')
 runs.mkdir(mode=0o700, exist_ok=True)
 out = runs / name
 out.mkdir(mode=0o700)
+fd = os.open(out / 'network', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, 'w') as f: f.write(network + '\n' + (reason + '\n' if reason else ''))
 (out / 'lease_id').write_text(lease_id + '\n')
 (out / 'cmd').write_text(shlex.join(command) + '\n')
 try:
@@ -2258,7 +2294,14 @@ last = runs[-1]
 try:
     rc = int((last / 'rc').read_text().strip())
     with (last / 'stdout.log').open(errors='replace') as f: tail = ''.join(collections.deque(f, maxlen=40))
-    print(json.dumps({'last_run': {'rc': rc, 'tail': tail, 'path': str(last)}}))
+    detail = {'rc': rc, 'tail': tail, 'path': str(last)}
+    try:
+        network = (last / 'network').read_text().splitlines()
+        if network:
+            detail['network'] = network[0]
+            if len(network) > 1: detail['network_reason'] = network[1]
+    except FileNotFoundError: pass  # runs from before network metadata was added
+    print(json.dumps({'last_run': detail}))
 except (OSError, ValueError): print('{}')
 """
     return json.loads(run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-c', code, str(path), ident))
@@ -2281,6 +2324,8 @@ def parser():
         q.add_argument('--lease-id', type=lease_id, required=True)
         if action == 'run':
             q.add_argument('--junit', default='')
+            q.add_argument('--network', choices=('none', 'host'))
+            q.add_argument('--network-reason', default='')
             q.add_argument('command', nargs=argparse.REMAINDER)
     for action in ('unit-start', 'unit-status', 'unit-stop', 'unit-read'):
         q = sub.add_parser(action)
@@ -2475,6 +2520,8 @@ def main():
                     command = command[1:]
                 if not command:
                     raise Refused('missing command')
+                network, network_reason = run_network_policy(cfg, args.network, args.network_reason)
+                network_record = network + '\n' + (network_reason + '\n' if network_reason else '')
                 workdir = Path(row['workdir'])
                 expected = iteration_workdir(cfg, row.get('iteration_slug')) if row.get('iteration') else workdir_root(cfg) / args.lease_id
                 if workdir.resolve(strict=True) != expected:
@@ -2487,13 +2534,14 @@ def main():
                 run_name = time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + ('.%06dZ-' % ((time.time_ns() // 1000) % 1000000)) + uuid.uuid4().hex[:8]
                 command = isolated_run_command(cfg, row['user'], workdir,
                            ['/usr/bin/python3', '-I', '-c', CAPTURE_RUN, str(workdir),
-                            args.junit, run_name, args.lease_id, *command], row['pin'])
+                            args.junit, run_name, args.lease_id, network, network_reason, *command],
+                           row['pin'], network=network)
                 # Serialize starting the scope with release. Unlock only once
                 # systemd has made the scope active (or the process exited).
                 # Otherwise release could tear down the slice between checking
                 # the lease and starting a job, letting a late job recreate it.
                 scope = 'cmlease-job-' + uuid.uuid4().hex + '.scope'
-                audit('run', args.lease_id)
+                audit('run', args.lease_id, {'network': network, 'network_reason': network_reason})
                 process = subprocess.Popen(['/usr/bin/systemd-run', '--quiet', '--scope',
                           '--unit=' + scope, '--slice=' + row['slice'],
                           '--property=TimeoutStopSec=30s', '--property=CollectMode=inactive-or-failed',
@@ -2507,7 +2555,7 @@ p = runs / sys.argv[2]
 if p.is_symlink(): raise RuntimeError('run directory must not be a symlink')
 p.mkdir(mode=0o700, exist_ok=True)
 for name, content in [('lease_id', sys.argv[5] + '\n'), ('cmd', shlex.join(json.loads(sys.argv[4])) + '\n'),
-                      ('stdout.log', ''), ('rc', sys.argv[3] + '\n')]:
+                      ('network', sys.argv[6]), ('stdout.log', ''), ('rc', sys.argv[3] + '\n')]:
     try:
         fd = os.open(p / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'w') as f: f.write(content)
@@ -2515,7 +2563,8 @@ for name, content in [('lease_id', sys.argv[5] + '\n'), ('cmd', shlex.join(json.
 """
                 try:
                     run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/python3', '-c',
-                        code, str(workdir), run_name, str(exit_code), json.dumps(job_command), args.lease_id)
+                        code, str(workdir), run_name, str(exit_code), json.dumps(job_command), args.lease_id,
+                        network_record)
                 except (OSError, subprocess.SubprocessError):
                     pass
                 sys.exit(exit_code)

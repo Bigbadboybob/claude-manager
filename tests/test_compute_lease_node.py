@@ -14,6 +14,7 @@ REAL_CREATE_WORKDIR = node.create_workdir
 REAL_REFRESH_OWNER = node.refresh_retained_owner
 REAL_INSPECT_CHECKOUT = node.inspect_checkout
 REAL_BUSY_PROCESSES = node.checkout_busy_processes
+REAL_LAST_RUN_DETAIL = node.last_run_detail
 
 LEASE = '21da6f57-0d54-4e75-a19d-4a9faab79aaa'
 
@@ -289,8 +290,19 @@ def test_scope_timeout_stops_and_resets_failed_unit(monkeypatch):
 
 
 @pytest.mark.parametrize('pin', [None, '0,8'])
-def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatch, pin):
+@pytest.mark.parametrize('default,network,reason,effective', [
+    (None, None, '', 'host'),
+    ('host', None, '', 'host'),
+    ('host', 'none', '', 'none'),
+    ('none', None, '', 'none'),
+    ('none', 'none', '', 'none'),
+    ('none', 'host', 'approved dependency preparation', 'host'),
+])
+def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatch, pin,
+                                                            default, network, reason, effective):
     cfg, args, _ = context
+    if default is not None:
+        cfg['run_network_default'] = default
     args.pin = pin
     row = node.grant(args, cfg)
     state = node.STATE
@@ -306,7 +318,11 @@ def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatc
     monkeypatch.setattr(node, 'STATE', RootOwnedState())
     monkeypatch.setattr(node, 'config', lambda: cfg)
     monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
-    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    flags = ['--network', network] if network else []
+    if reason:
+        flags += ['--network-reason', reason]
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, *flags, '--', '/bin/true'])
     monkeypatch.setattr(node.subprocess, 'Popen', lambda argv: launched.append(argv) or process)
     monkeypatch.setattr(node, 'wait_for_scope', lambda p, scope, lock: 247 if p is process else -1)
     with pytest.raises(SystemExit) as exc:
@@ -325,6 +341,95 @@ def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatc
     assert '--pdeathsig=KILL' in argv
     assert argv.index(node.PID_INIT) < argv.index(node.CAPTURE_RUN)
     assert ('/usr/bin/taskset' in argv) is bool(pin)
+    assert ('--net' in argv) is (effective == 'none')
+    if effective == 'none':
+        assert argv.index('/usr/bin/unshare') < argv.index(node.NETWORK_INIT) < argv.index('/usr/bin/setpriv')
+    capture = argv.index(node.CAPTURE_RUN)
+    assert argv[capture + 5:capture + 7] == [effective, reason]
+    entry = json.loads(node.LOG.read_text().splitlines()[-1])
+    assert entry['action'] == 'run'
+    assert entry['detail'] == {'network': effective, 'network_reason': reason}
+
+
+@pytest.mark.parametrize('bad', ['invalid', '', None, True, [], {}])
+def test_run_network_policy_refuses_invalid_defaults(bad):
+    with pytest.raises(node.Refused, match='run_network_default must be'):
+        node.run_network_policy({'run_network_default': bad}, 'none')
+
+
+@pytest.mark.parametrize('reason', ['', '   '])
+def test_run_network_host_override_requires_reason(reason):
+    with pytest.raises(node.Refused, match='requires a non-empty --network-reason'):
+        node.run_network_policy({'run_network_default': 'none'}, 'host', reason)
+    assert node.run_network_policy({'run_network_default': 'none'}, 'host', ' approved ') == ('host', 'approved')
+
+
+@pytest.mark.parametrize('default', ['none', 'invalid'])
+def test_run_network_refuses_before_launch(context, monkeypatch, default):
+    cfg, args, _ = context
+    node.grant(args, cfg)
+    cfg['run_network_default'] = default
+    state = node.STATE
+    class RootOwnedState:
+        def mkdir(self, **kwargs): return state.mkdir(**kwargs)
+        def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
+        def is_symlink(self): return False
+        def __truediv__(self, name): return state / name
+    monkeypatch.setattr(node, 'STATE', RootOwnedState())
+    monkeypatch.setattr(node, 'config', lambda: cfg)
+    monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE,
+                                        '--network', 'host', '--', '/bin/true'])
+    monkeypatch.setattr(node.subprocess, 'Popen', lambda *args: pytest.fail('must refuse before launch'))
+    message = 'requires a non-empty --network-reason' if default == 'none' else 'run_network_default must be'
+    with pytest.raises(node.Refused, match=message):
+        node.main()
+
+
+@pytest.mark.parametrize('network', ['none', 'host'])
+@pytest.mark.parametrize('reason', ['first\nsecond', 'first\rsecond', 'first\u2028second', '\0', 'x' * 501])
+def test_run_network_reason_is_validated_in_all_modes(network, reason):
+    with pytest.raises(node.Refused, match='one line.*at most 500 characters'):
+        node.run_network_policy({}, network, reason)
+    assert node.run_network_policy({}, network, 'x' * 500) == (network, 'x' * 500)
+
+
+@pytest.mark.parametrize('ip', ['/usr/sbin/ip', '/usr/bin/ip', None])
+def test_network_none_requires_ip_and_uses_executable_fallback(context, monkeypatch, ip):
+    cfg, _, _ = context
+    checked = []
+    def executable(path, mode):
+        checked.append((path, mode))
+        return path in ('/usr/bin/unshare', '/usr/bin/setpriv', ip)
+    monkeypatch.setattr(node.os, 'access', executable)
+    if ip is None:
+        with pytest.raises(node.Refused, match='network "none" requires executable'):
+            node.isolated_run_command(cfg, 'lucas', '/work', ['/bin/true'], network='none')
+    else:
+        argv = node.isolated_run_command(cfg, 'lucas', '/work', ['/bin/true'], network='none')
+        assert '--net' in argv
+        assert argv[argv.index(node.NETWORK_INIT) + 1] == ip
+    assert all(mode == node.os.X_OK for _, mode in checked)
+
+
+@pytest.mark.parametrize('setup_rc', [0, 1])
+def test_network_none_sets_loopback_up_before_privilege_drop(monkeypatch, setup_rc):
+    events = []
+    def run(argv, *, check):
+        events.append(('setup', argv, check))
+        if setup_rc:
+            raise subprocess.CalledProcessError(setup_rc, argv)
+    monkeypatch.setattr(node.subprocess, 'run', run)
+    monkeypatch.setattr(node.os, 'execv', lambda path, argv: events.append(('exec', path, argv)))
+    monkeypatch.setattr(node.sys, 'argv', ['-c', '/usr/sbin/ip', '/usr/bin/setpriv', '--reuid=1'])
+    if setup_rc:
+        with pytest.raises(subprocess.CalledProcessError):
+            exec(node.NETWORK_INIT)  # noqa: S102 - fixed helper; subprocess and execv are mocked
+        assert len(events) == 1
+    else:
+        exec(node.NETWORK_INIT)  # noqa: S102 - fixed helper; subprocess and execv are mocked
+        assert events[1] == ('exec', '/usr/bin/setpriv', ['/usr/bin/setpriv', '--reuid=1'])
+    assert events[0] == ('setup', ['/usr/sbin/ip', 'link', 'set', 'lo', 'up'], True)
 
 
 def test_pid_isolation_refuses_unsafe_config_root_user_and_missing_utilities(context, monkeypatch):
@@ -907,6 +1012,7 @@ def test_captured_run_records_command_output_rc_and_junit(tmp_path):
     import sys
     (tmp_path / 'result.xml').write_text('<testsuite/>')
     result = subprocess.run([sys.executable, '-c', node.CAPTURE_RUN, str(tmp_path), 'result.xml', '20261127T040000.000000Z-01234567', LEASE,
+                             'host', '',
                              sys.executable, '-c', 'import sys; print("out"); print("err", file=sys.stderr); sys.exit(7)'],
                             capture_output=True, text=True)
     assert result.returncode == 7
@@ -916,6 +1022,29 @@ def test_captured_run_records_command_output_rc_and_junit(tmp_path):
     assert (run_dir / 'rc').read_text().strip() == '7'
     assert (run_dir / 'junit').read_text() == '<testsuite/>'
     assert 'sys.exit(7)' in (run_dir / 'cmd').read_text()
+
+
+@pytest.mark.parametrize('network,reason', [('host', ''), ('none', ''), ('host', 'approved exception')])
+def test_captured_run_records_network_and_last_run_detail(tmp_path, monkeypatch, network, reason):
+    import sys
+    name = '20261209T040000.000000Z-01234567'
+    result = subprocess.run([sys.executable, '-c', node.CAPTURE_RUN, str(tmp_path), '', name, LEASE,
+                             network, reason, sys.executable, '-c', 'print("done")'],
+                            check=False, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    network_file = tmp_path / 'runs' / name / 'network'
+    assert network_file.read_text() == network + '\n' + (reason + '\n' if reason else '')
+    assert network_file.stat().st_mode & 0o777 == 0o600
+    monkeypatch.setattr(node, 'run', lambda *args: subprocess.run(args[4:], check=True, text=True,
+                                                               capture_output=True).stdout.strip())
+    detail = node.last_run_detail(tmp_path, 'anyone', LEASE)['last_run']
+    assert detail['rc'] == 0 and detail['tail'] == 'done\n'
+    assert detail['network'] == network
+    assert detail.get('network_reason', '') == reason
+    network_file.unlink()
+    legacy = node.last_run_detail(tmp_path, 'anyone', LEASE)['last_run']
+    assert legacy['rc'] == 0 and legacy['tail'] == 'done\n'
+    assert 'network' not in legacy
 
 
 def test_iteration_directory_reused_and_single_active_lease(context, tmp_path, monkeypatch):
@@ -1108,7 +1237,7 @@ def test_capture_prunes_only_completed_runs_and_reports_last_40_lines(tmp_path, 
     foreign = runs / '20261127-this-is-not-a-run-dir-xxxx'
     foreign.mkdir()
     result = subprocess.run([sys.executable, '-c', node.CAPTURE_RUN, str(tmp_path), '',
-        '20261127T050000.000000Z-12345678', LEASE, sys.executable, '-c',
+        '20261127T050000.000000Z-12345678', LEASE, 'host', '', sys.executable, '-c',
         'for i in range(60): print(i)'], capture_output=True, text=True)
     assert result.returncode == 0
     assert active.exists() and foreign.exists()
@@ -1151,8 +1280,10 @@ def test_iteration_cap_is_checked_before_run(context, tmp_path, monkeypatch):
     assert node.load(LEASE)['workdir'] == row['workdir']
 
 
-def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch):
+@pytest.mark.parametrize('network,reason', [('none', ''), ('host', 'approved exception')])
+def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch, network, reason):
     cfg, args, _ = context
+    cfg['run_network_default'] = 'none'
     row = node.grant(args, cfg)
     state = node.STATE
     class RootOwnedState:
@@ -1165,7 +1296,9 @@ def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch)
     monkeypatch.setattr(node, 'STATE', RootOwnedState())
     monkeypatch.setattr(node, 'config', lambda: cfg)
     monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
-    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--network', network,
+                                        '--network-reason', reason, '--', '/bin/true'])
     monkeypatch.setattr(node.subprocess, 'Popen', lambda argv: launched.append(argv) or object())
     def killed(process, scope, lock):
         argv = launched[0]
@@ -1190,6 +1323,10 @@ def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch)
     assert (run_dir / 'cmd').read_text().strip() == '/bin/true'
     assert (run_dir / 'lease_id').read_text().strip() == LEASE
     assert (run_dir / 'stdout.log').read_text() == 'oom\n'
+    assert (run_dir / 'network').read_text() == network + '\n' + (reason + '\n' if reason else '')
+    assert (run_dir / 'network').stat().st_mode & 0o777 == 0o600
+    detail = REAL_LAST_RUN_DETAIL(node.Path(row['workdir']), row['user'], LEASE)['last_run']
+    assert detail['network'] == network and detail.get('network_reason', '') == reason
 
 
 def test_run_parser_accepts_junit_before_command_separator():
@@ -1197,6 +1334,13 @@ def test_run_parser_accepts_junit_before_command_separator():
                                      '--', 'bash', '-lc', 'echo ok'])
     assert args.junit == 'results/junit.xml'
     assert args.command == ['--', 'bash', '-lc', 'echo ok']
+
+
+def test_run_parser_accepts_network_and_reason_before_command_separator():
+    args = node.parser().parse_args(['run', '--lease-id', LEASE, '--network', 'host',
+                                    '--network-reason', 'approved exception', '--', '/bin/true'])
+    assert args.network == 'host' and args.network_reason == 'approved exception'
+    assert args.command == ['--', '/bin/true']
 
 
 def test_invalid_free_floor_does_not_block_existing_owner_directory_check(context, tmp_path, monkeypatch):

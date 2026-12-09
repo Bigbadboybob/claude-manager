@@ -8,6 +8,7 @@
   "min_free_gb": 15,
   "checkout_cleanup_grace_hours": 0,
   "process_isolation": "pid",
+  "run_network_default": "host",
   "workdir_root": "/home/cmlease/work",
   "user": "cmlease",
   "_unit_example_note": "Box-specific example only: rename _unit_example to unit after dedicated-user and security approval.",
