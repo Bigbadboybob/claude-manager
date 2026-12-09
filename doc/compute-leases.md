@@ -113,6 +113,14 @@ shipping it into the workdir through stdin (`run_prefix bash runs/job.sh`).
 Keep `TMPDIR` and pytest `--basetemp` inside the workdir. The enforce-mode SSH
 guard refuses the unquoted form (see "Lease SSH scope").
 
+**Run tests with the checkout's own `.venv`**, built offline in the lease by
+`UV_OFFLINE=1 uv sync --frozen --offline --extra dev` (the lease sheet runner
+does this per S line); it carries the lock's pytest, pytest-xdist and mypy.
+Never use a venv found under the shared `cmlease` home or another lease: those
+are other tenants' scratch with the wrong versions (EP 12-09, after
+`/home/cmlease/venv` on d6 sent a run to pytest without xdist). A missing wheel
+offline means stop and post ENV (EP-LEASE-NO-NET-FETCH-1209), not a fetch.
+
 `cm-lease run --lease-id ID [--junit relative/path.xml] [--network {none,host}]
 [--network-reason TEXT] -- CMD...` accepts a network mode before `--`.
 The node config key `run_network_default` accepts only `"host"` or `"none"`;
