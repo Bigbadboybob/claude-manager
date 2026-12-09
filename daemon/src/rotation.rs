@@ -905,9 +905,8 @@ fn publish_notice(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, tex
 /// composer (up to 3 times), or type it once more if it vanished while the
 /// agent sits idle. Human input stops the re-drive.
 ///
-/// The wait for a still composer ends early (#114): when Owner types in it
-/// (nothing is typed then: the notice goes to the native queue, keyed
-/// `key`), when `turns` (a transcript and the offset to look past) records
+/// Owner input queues the notice without typing into their draft, but does not
+/// end the loading wait. The wait ends early when `turns` (a transcript and the offset to look past) records
 /// a new message (the process is up and taking turns, so text typed now is
 /// queued by Claude), or [`COMPOSER_GRACE`] after the composer is first
 /// drawn.
@@ -918,6 +917,7 @@ fn deliver_ready(
     needle: &str,
     source_bytes: u64,
     input_since: Instant,
+    ready_at: &mut Option<Instant>,
     turns: Option<(&Path, u64)>,
     key: &str,
 ) -> Delivered {
@@ -931,13 +931,14 @@ fn deliver_ready(
     let started = Instant::now();
     let _ = source_bytes;
     let mut composer_at: Option<Instant> = None;
+    let mut owner_typed = false;
     while !watch.ready(Duration::from_millis(1500)) {
         let live = state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid);
         if !live { return Delivered::Vanished; }
-        if operator_input_since(uid, input_since) {
-            eprintln!("cm-daemon: rotation of {uid}: Owner is typing in it; the notice goes to the native queue");
+        if !owner_typed && operator_input_since(uid, input_since) {
+            eprintln!("cm-daemon: rotation of {uid}: Owner typed; queueing the notice and continuing to wait for the composer");
             publish_notice(state_arc, uid, key, &text, needle);
-            return Delivered::OwnerTyped;
+            owner_typed = true;
         }
         if let Some((path, since)) = turns {
             if first_message_after(path, since).is_some() {
@@ -967,6 +968,11 @@ fn deliver_ready(
             LoadingDecision::Vanished => return Delivered::Vanished,
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+    *ready_at = Some(composer_at.unwrap_or_else(Instant::now));
+    if owner_typed || operator_input_since(uid, input_since) {
+        if !owner_typed { publish_notice(state_arc, uid, key, &text, needle); }
+        return Delivered::OwnerTyped;
     }
     let waited = started.elapsed();
     set_phase(uid, "notifying", Some(Duration::from_secs(120)));
@@ -1402,13 +1408,14 @@ fn complete_after_restart(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: 
 fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to_path: &Path, fork_path: Option<&Path>) {
     // The fork the previous brain pinned, if it said, else the live path.
     let pinned = fork_path.unwrap_or(to_path);
+    let mut ready_at = None;
     if fork_written(pinned).is_some() || fork_written(to_path).is_some() {
         // It already took (its file holds messages): no notice needed to tell.
     } else if snap.entry.session_type == "claude-code" {
         set_phase(uid, "loading", Some(LOADING_CAP));
         let marker = format!("[cm-rotation {}]", nonce());
         let notice = format!("{} {marker}", after_notice(snap.from_bytes));
-        match deliver_ready(state, uid, notice, &marker, snap.from_bytes, Instant::now(), Some((pinned, 0)), &format!("rotation-recover:{uid}:{marker}")) {
+        match deliver_ready(state, uid, notice, &marker, snap.from_bytes, Instant::now(), &mut ready_at, Some((pinned, 0)), &format!("rotation-recover:{uid}:{marker}")) {
             Delivered::Vanished => {
                 resume_old(state, uid, snap, "the forked session vanished after a daemon restart", Some(pinned));
                 return;
@@ -1423,8 +1430,8 @@ fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to
         resume_old(state, uid, snap, "the forked session vanished after a daemon restart", Some(pinned));
         return;
     }
-    set_phase(uid, "verifying", Some(verify_deadline(std::fs::metadata(&snap.from_path).map(|m| m.len()).unwrap_or(0))));
-    let deadline = Instant::now() + verify_deadline(std::fs::metadata(&snap.from_path).map(|m| m.len()).unwrap_or(0));
+    let deadline = ready_at.unwrap_or_else(Instant::now) + verify_deadline(std::fs::metadata(&snap.from_path).map(|m| m.len()).unwrap_or(0));
+    set_phase(uid, "verifying", Some(deadline.saturating_duration_since(Instant::now())));
     while Instant::now() < deadline {
         let live = state.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid);
         if let Some((path, bytes)) = [pinned, to_path].into_iter().find_map(|p| fork_written(p).map(|b| (p, b))) {
@@ -1602,11 +1609,12 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     let notice = format!("{}{cron_note}", after_notice_for(snap.from_bytes, &marker, requester.as_deref()));
     set_phase(uid, if claude { "loading" } else { "notifying" }, if claude { Some(LOADING_CAP) } else { Some(verify_deadline(snap.from_bytes) + Duration::from_secs(120)) });
     if claude { eprintln!("cm-daemon: rotation of {uid}: loading history ({})", mb(snap.from_bytes)); }
+    let mut ready_at = None;
     let delivered = if claude {
         // A large fork loads its history after the process is up: wait for
         // its composer, then make sure the notice was submitted (#24: a 1 GB
         // fork took the notice while still loading and never sent it).
-        deliver_ready(state_arc, uid, notice, &needle, snap.from_bytes, spawned,
+        deliver_ready(state_arc, uid, notice, &needle, snap.from_bytes, spawned, &mut ready_at,
                       pinned.as_deref().map(|p| (p, 0)), &format!("rotation-after:{uid}{marker}"))
     } else if deliver(state_arc, uid, notice) {
         Delivered::Unconfirmed
@@ -1621,8 +1629,8 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
         resume_old(state_arc, uid, &snap, "the forked session vanished before its first message", pinned.as_deref());
         return;
     }
-    set_phase(uid, "verifying", Some(verify_deadline(snap.from_bytes)));
-    let deadline = Instant::now() + verify_deadline(snap.from_bytes);
+    let deadline = ready_at.unwrap_or_else(Instant::now) + verify_deadline(snap.from_bytes);
+    set_phase(uid, "verifying", Some(deadline.saturating_duration_since(Instant::now())));
     let mut first_len: Option<(PathBuf, u64)> = None;
     let mut candidates: Vec<PathBuf> = pinned.iter().cloned().collect();
     while Instant::now() < deadline {
@@ -1703,7 +1711,7 @@ fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, w
                 // but a turn it records proves it is up (#114: this wait
                 // used to run its full 239 s a second time).
                 let key = format!("rotation-fallback:{uid}:{}", nonce());
-                deliver_ready(state_arc, uid, fallback_notice(why), FALLBACK_NEEDLE, snap.from_bytes, fallback_started,
+                deliver_ready(state_arc, uid, fallback_notice(why), FALLBACK_NEEDLE, snap.from_bytes, fallback_started, &mut None,
                               Some((&snap.from_path, source_bytes)), &key);
             } else {
                 deliver(state_arc, uid, fallback_notice(why));
@@ -2411,6 +2419,36 @@ mod tests {
         assert!(!may_resume_after_wait(true, true), "never reload the large source while Claude lives");
         assert!(may_resume_after_wait(true, false), "a dead fork still falls back");
         assert!(may_resume_after_wait(false, true), "Codex behavior is unchanged");
+        let _serial = test_registry_lock();
+        test_set_rotating("ts-loading-status", "old", "loading");
+        update("ts-loading-status", |r| r.from_bytes = 802_000_000);
+        assert_eq!(status("ts-loading-status").unwrap()["progress"], "loading history (802 MB)");
+        test_set_running("ts-loading-status", false);
+    }
+
+    #[test]
+    fn rotation_owner_input_does_not_end_loading_wait() {
+        let _serial = test_registry_lock();
+        let uid = "ts-loading-typed";
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DaemonState::new();
+        state.messaging_root = dir.path().into();
+        state.sessions.insert(uid.into(), idle_session(uid, 0));
+        let state = Arc::new(Mutex::new(state));
+        test_set_running(uid, true);
+        let since = Instant::now();
+        note_confirmed_operator_input(uid);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || {
+            let result = deliver_ready(&worker_state, uid, "[marker] notice".into(), "[marker]", 802_000_000, since, &mut None, None, "test-loading");
+            tx.send(result).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "owner input must not start the verify deadline while the composer is absent");
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Delivered::Vanished);
+        worker.join().unwrap();
+        test_set_running(uid, false);
     }
 
     #[test]

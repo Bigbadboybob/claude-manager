@@ -3508,6 +3508,13 @@ impl InputHandle {
     /// a submit key stamps `last_input_at`: drafts and navigation must
     /// preserve semantic idle and the agent's done report.
     pub fn write_and_stamp_operator(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.write_operator_counted(bytes, &mut 0)
+    }
+
+    /// As above, but report bytes actually accepted even when a later write or
+    /// flush fails. Rotation must preserve evidence of a partial human draft.
+    pub(crate) fn write_operator_counted(&self, bytes: &[u8], written: &mut usize) -> std::io::Result<()> {
+        *written = 0;
         let _permit = crate::writer_gate::write_permit_for(self.session_uid.as_deref(), "write_and_stamp_operator");
         // Terminal protocol replies/navigation must still flow while recovery
         // is fenced. Bytes that can alter the composer take the same UID gate
@@ -3537,7 +3544,14 @@ impl InputHandle {
         // Stamp while holding the same writer lock as explicit prompt delivery.
         // Even a partial/failed human write means the composer may contain text.
         if !passive_viewer_input(bytes) { stamp_now(&self.last_operator_input_at); }
-        writer.write_all(bytes)?;
+        while *written < bytes.len() {
+            match writer.write(&bytes[*written..]) {
+                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write operator input")),
+                Ok(n) => *written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
         writer.flush()?;
         stamp_now(&self.last_activity_at);
         if contains_operator_submit(bytes) {
@@ -4333,6 +4347,23 @@ impl Drop for DaemonSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rotation_operator_receipt_reports_partial_pty_write() {
+        struct Partial(bool);
+        impl std::io::Write for Partial {
+            fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0 { Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed")) }
+                else { self.0 = true; Ok(1) }
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut handle = super::InputHandle::test_handle();
+        handle.writer = std::sync::Arc::new(std::sync::Mutex::new(Box::new(Partial(false))));
+        let mut accepted = 0;
+        assert!(handle.write_operator_counted(b"draft", &mut accepted).is_err());
+        assert_eq!(accepted, 1, "the first byte reached the PTY before the error");
+    }
+
     use super::*;
     use std::sync::Arc;
     use std::thread;

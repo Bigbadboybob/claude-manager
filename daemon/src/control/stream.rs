@@ -779,9 +779,10 @@ fn run_inbound(
                 // operator-stamping variant — the delivery threads'
                 // typing-quiet gate keys off it.
                 let write_started = std::time::Instant::now();
-                let written = handle.write_and_stamp_operator(&decoded);
-                let typed = operator_keys.feed(&decoded);
-                if written.is_ok() && typed {
+                let mut accepted = 0;
+                let written = handle.write_operator_counted(&decoded, &mut accepted);
+                let typed = operator_keys.feed(&decoded[..accepted]);
+                if typed {
                     let s = state.lock().unwrap_or_else(|p| p.into_inner());
                     if s.sessions.get(session_uid).is_some_and(|session| handle.belongs_to(session)) {
                         crate::rotation::note_confirmed_operator_input(session_uid);
