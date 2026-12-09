@@ -6032,9 +6032,18 @@ def compute_extend(lease_id: str, duration: int) -> dict:
 
 
 @mcp.tool()
-def compute_release(lease_id: str) -> dict:
-    """Release or cancel your compute lease."""
-    return control_client.call("compute.release", {"lease_id": lease_id})
+def compute_release(lease_id: str, reason: str = "") -> dict:
+    """Release or cancel your compute lease.
+
+    Operators listed in the pool policy (queue_cancel_pids / the quarantine operator) may also
+    cancel another holder's queued request, or release another holder's granted lease when its
+    holder cannot act; the latter needs a reason (10+ characters), is refused while an extension
+    is in flight, and is logged and pushed to the holder.
+    """
+    params = {"lease_id": lease_id}
+    if reason:
+        params["reason"] = reason
+    return control_client.call("compute.release", params)
 
 
 @mcp.tool()

@@ -226,6 +226,18 @@ verified node limit. The reason and the caller are kept in the box evidence
 never clears a quarantine on its own, including on restart. Its enable endpoint
 still accepts `clear_quarantine=true`, but that path needs the executor's
 credential and is no longer the operator route (EP-REGEN1B-CLEAR-1208).
+
+**Operator release.** The same operators (`queue_cancel_pids` and the quarantine
+operator) may end another holder's lease with `compute_release(lease_id, reason)`
+(`cm-lease-client release --lease-id … --reason …`). A queued request is
+cancelled as before. A granted lease (granting or active) needs a reason of at
+least 10 characters, is refused while an extension is in flight, and is then
+released exactly as the holder's own release would be (a granting one is marked
+`release_requested`). The reason goes into the lease's `error`, the API log and
+a notice to the holder; `runs/` and `owners/` workspaces are kept as on any
+release. Use it when the holder cannot act (its session is wedged or gone) and
+the slots are idle; check the lease's job scopes first, since a session that
+stopped answering may still own a running job (12-09, SL-C27 on 5a9837ea).
 `compute_status` reports `quarantined` and
 `quarantine_reason` and `quarantine_reasons` for recorded node failures and
 reservations that no longer match the configured slots.

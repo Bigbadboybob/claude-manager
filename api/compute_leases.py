@@ -67,6 +67,8 @@ class LeaseChange(BaseModel):
     actor: Actor
     lease_id: uuid.UUID
     duration: int | None = Field(default=None, gt=0, strict=True)
+    # An operator releasing another holder's granted lease must say why (Phase 2 #17).
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class StatusRequest(BaseModel):
@@ -930,13 +932,24 @@ def _queue_cancellers(p):
     return operators
 
 
-async def _operator_cancel_queued(conn, lease_id, operator, p, boxes):
-    """Cancel a queued request for its owner; nothing that was granted is touched."""
+async def _operator_cancel_queued(conn, lease_id, operator, p, boxes, reason=None):
+    """Cancel a queued request for its owner, or release a granted one with a stated reason.
+
+    Phase 2 #17 (12-09: NewsAdmit's MCP transport closed on a granted d6 lease; SL-C27's
+    Codex session was wedged on a granted 5-pair d7 lease): a holder that cannot act left
+    the capacity held until expiry. A granted lease is released only by a listed operator,
+    only with a reason (min 10 chars), never while an extension is in flight; the reason is
+    logged, stored in the lease's error field and pushed to the holder.
+    """
     row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', lease_id)
     if not row:
         raise HTTPException(404, 'lease not found')
+    if row['status'] in ('granting', 'active'):
+        return await _operator_release_granted(conn, row, operator, reason)
+    if row['status'] in ('released', 'releasing'):
+        return {'lease_id': lease_id, 'status': row['status']}
     if row['status'] != 'queued':
-        raise HTTPException(403, 'an operator may cancel only a queued request; the holder releases anything granted')
+        raise HTTPException(409, 'lease transition in progress; retry')
     note = f'cancelled while queued by operator {operator}'
     await conn.execute("""UPDATE compute_leases SET status='released', released_at=now(), error=$2
         WHERE id=$1 AND status='queued'""", lease_id, note)
@@ -945,6 +958,32 @@ async def _operator_cancel_queued(conn, lease_id, operator, p, boxes):
                       f'compute-lease-operator-cancel:{lease_id}')
     await _schedule(conn, p, boxes)
     return {'lease_id': lease_id, 'status': 'released', 'cancelled_by_operator': operator}
+
+
+async def _operator_release_granted(conn, row, operator, reason):
+    lease_id = row['id']
+    text = (reason or '').strip()
+    if len(text) < 10:
+        raise HTTPException(403, 'an operator releases a granted lease only with a reason (10+ characters); '
+                                 'the holder releases it otherwise')
+    pending = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM compute_lease_actions WHERE lease_id=$1 "
+                                  "AND kind='extend' AND status <> 'done')", lease_id)
+    if pending:
+        raise HTTPException(409, 'an extension is in flight for this lease; retry after it completes')
+    note = f'released by operator {operator}: {text}'
+    if row['status'] == 'granting':
+        await conn.execute('UPDATE compute_leases SET release_requested=true, error=$2 WHERE id=$1', lease_id, note)
+        status = 'release_requested'
+    else:
+        await conn.execute("UPDATE compute_leases SET status='releasing', error=$2 WHERE id=$1 AND status='active'",
+                           lease_id, note)
+        await _action(conn, lease_id, 'release', {'box': row['box']})
+        status = 'releasing'
+    logger.warning('compute lease %s of %s on %s %s', lease_id, row['owner'], row['box'], note)
+    await _owner_push(conn, row, f'[cm-lease] your granted lease {lease_id} on {row["box"]} was {note}. '
+                                 'runs/ and owners/ workspaces are kept; request again if still needed',
+                      f'compute-lease-operator-release:{lease_id}')
+    return {'lease_id': lease_id, 'status': status, 'released_by_operator': operator, 'reason': text}
 
 
 @router.post('/release')
@@ -959,7 +998,7 @@ async def release(body: LeaseChange, request: Request):
         await _lock(conn)
         row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1 AND owner=$2', body.lease_id, owner)
         if not row and owner in _queue_cancellers(p):
-            return await _operator_cancel_queued(conn, body.lease_id, owner, p, boxes)
+            return await _operator_cancel_queued(conn, body.lease_id, owner, p, boxes, body.reason)
         if not row:
             raise HTTPException(404, 'lease not found')
         if row['status'] == 'queued':

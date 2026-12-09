@@ -134,6 +134,8 @@ def parser():
         sub.add_argument('--lease-id', type=lease_id, required=True)
         if name == 'extend':
             sub.add_argument('--duration', type=int, required=True, help='additional seconds')
+        else:
+            sub.add_argument('--reason', help="operators only: why another holder's granted lease is released")
     return p
 
 

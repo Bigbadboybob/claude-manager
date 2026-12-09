@@ -417,6 +417,69 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', granted['lease_id']),
                                  'granting')
 
+    async def _activate(self, lease):
+        action = (await api.executor_poll(self.request))['action']
+        await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+            'lease_id': str(lease['lease_id']), 'configured': True, 'workdir': '/work/x'}), self.request)
+
+    async def test_an_operator_releases_a_granted_lease_only_with_a_reason(self):
+        """Phase 2 #17: a holder whose session cannot act (12-09 NewsAdmit, SL-C27) no longer
+        pins its granted slots until expiry; a listed operator releases it with a logged reason."""
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box], queue_cancel_pids=['agent:d:op']):
+            await self.enable_test_boxes([box])
+            held = await api.request_lease(self.body('stuck'), self.request)
+            await self._activate(held)
+            change = lambda who, reason=None: api.LeaseChange(actor=self.body(who).actor, lease_id=held['lease_id'],
+                                                              reason=reason)
+            with self.assertRaises(api.HTTPException) as exc:          # a stranger still cannot see it
+                await api.release(change('stranger', 'holder wedged for an hour'), self.request)
+            self.assertEqual(exc.exception.status_code, 404)
+            for reason in (None, '', '   ', 'short'):                 # no or trivial reason: refused
+                with self.subTest(reason=reason), self.assertRaises(api.HTTPException) as exc:
+                    await api.release(change('op', reason), self.request)
+                self.assertEqual(exc.exception.status_code, 403)
+            result = await api.release(change('op', 'holder session wedged (serverOverloaded) since 16:06Z'),
+                                       self.request)
+            self.assertEqual((result['status'], result['released_by_operator']), ('releasing', 'agent:d:op'))
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow('SELECT status,error FROM compute_leases WHERE id=$1', held['lease_id'])
+                self.assertEqual(row['status'], 'releasing')
+                self.assertIn('released by operator agent:d:op: holder session wedged', row['error'])
+                kinds = [r['kind'] for r in await conn.fetch(
+                    "SELECT kind FROM compute_lease_actions WHERE lease_id=$1 AND status <> 'done'", held['lease_id'])]
+                self.assertEqual(kinds, ['release'])
+                push = await conn.fetchrow('SELECT pid,text FROM item_pushes WHERE dedupe=$1',
+                                           f"compute-lease-operator-release:{held['lease_id']}")
+                self.assertEqual(push['pid'], 'agent:d:stuck')
+                self.assertIn('holder session wedged', push['text'])
+
+    async def test_an_operator_release_waits_for_an_extension_in_flight(self):
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box], queue_cancel_pids=['agent:d:op']):
+            await self.enable_test_boxes([box])
+            holder = self.body('stuck')
+            held = await api.request_lease(holder, self.request)
+            await self._activate(held)
+            await api.extend(api.LeaseChange(actor=holder.actor, lease_id=held['lease_id'], duration=60), self.request)
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.release(api.LeaseChange(actor=self.body('op').actor, lease_id=held['lease_id'],
+                                                  reason='holder wedged, extension racing'), self.request)
+            self.assertEqual(exc.exception.status_code, 409)
+
+    async def test_an_operator_release_of_a_granting_lease_is_requested_not_forced(self):
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box], queue_cancel_pids=['agent:d:op']):
+            await self.enable_test_boxes([box])
+            held = await api.request_lease(self.body('stuck'), self.request)
+            self.assertEqual(held['status'], 'granting')
+            result = await api.release(api.LeaseChange(actor=self.body('op').actor, lease_id=held['lease_id'],
+                                                       reason='holder gone before the grant landed'), self.request)
+            self.assertEqual(result['status'], 'release_requested')
+            async with self.pool.acquire() as conn:
+                self.assertTrue(await conn.fetchval('SELECT release_requested FROM compute_leases WHERE id=$1',
+                                                    held['lease_id']))
+
     async def test_queue_cancel_pids_must_be_agent_ids(self):
         box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
         for bad in ('agent:d:op', ['owner'], ['agent:d:x'] * 11):
