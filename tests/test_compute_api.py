@@ -159,7 +159,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             schedule_sql = (ROOT / 'sql/046_compute_schedule_outbox.sql').read_text()
             await conn.execute(schedule_sql)
             await conn.execute(schedule_sql)
-            for extra in ('sql/056_compute_affinity_fallback.sql',):
+            for extra in ('sql/056_compute_affinity_fallback.sql', 'sql/057_compute_start_after.sql'):
                 await conn.execute((ROOT / extra).read_text())
             cleanup_sql = (ROOT / 'sql/047_compute_checkout_cleanup.sql').read_text()
             await conn.execute(cleanup_sql)
