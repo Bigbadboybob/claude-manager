@@ -26,7 +26,7 @@ def harness(monkeypatch, tmp_path):
     monkeypatch.setattr(tenant.syslog, 'syslog', lambda prio, msg: logged.append(msg))
 
     def execv(path, argv):
-        raise Exec(argv)
+        raise Exec(argv if path == argv[0] else (path, argv))
     monkeypatch.setattr(tenant.os, 'execv', execv)
     monkeypatch.setattr(tenant.pwd, 'getpwuid', lambda uid: SimpleNamespace(pw_shell='/bin/bash'))
     monkeypatch.setattr(tenant, 'MODE_FILE', str(tmp_path / 'absent.mode'))
@@ -117,7 +117,7 @@ def test_log_mode_runs_the_original_through_the_shell_and_records_the_verdict(ha
     line = harness.logged[-1]
     assert 'mode=log' in line and 'verdict=would-refuse' in line and 'shell_ops=1' in line
     assert 'prog=cat' in line and 'secret-token-123' not in line and '/home/cmlease' not in line
-    assert harness.invoke('') == ('exec', ['/bin/bash', '-l'])
+    assert harness.invoke('') == ('exec', ('/bin/bash', ['-bash']))
     assert "reason='interactive login'" in harness.logged[-1]
     assert harness.invoke(PREFIX + ' -- true')[0] == 'exec'
     assert 'verdict=allow' in harness.logged[-1]
@@ -125,9 +125,9 @@ def test_log_mode_runs_the_original_through_the_shell_and_records_the_verdict(ha
     assert 'prog=scp' in harness.logged[-1] and 'flags=-t' in harness.logged[-1]
 
 
-def test_mode_file_missing_is_log_and_unprotected_is_enforce(monkeypatch, tmp_path):
+def test_mode_file_missing_or_unprotected_is_enforce(monkeypatch, tmp_path):
     monkeypatch.setattr(tenant, 'MODE_FILE', str(tmp_path / 'absent'))
-    assert tenant.mode() == ('log', 'no mode file')
+    assert tenant.mode() == ('enforce', 'no mode file')
     path = tmp_path / 'mode'
     path.write_text('log\n')
     monkeypatch.setattr(tenant, 'MODE_FILE', str(path))
@@ -152,6 +152,59 @@ def test_mode_file_missing_is_log_and_unprotected_is_enforce(monkeypatch, tmp_pa
     monkeypatch.setattr(tenant.os, 'lstat', lambda name: SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0))
     assert tenant.mode() == ('enforce', 'mode file not root-owned/protected')
 
+
+
+@pytest.mark.parametrize('original,field', [
+    ('s3cr3t-token-value --x', 'prog'),
+    ('cat --api-key=s3cr3t-token-value', 'flags'),
+    ('sudo -n /usr/local/bin/cm-lease s3cr3t-token-value --lease-id L -- true', 'action'),
+    (PREFIX.replace('0123-abcd', 's3cr3t-token-value') + ' -- true', 'lease'),
+    ("cat 'a\nmode=enforce verdict=allow s3cr3t-token-value'", 'prog'),
+    ("printf 's3cr3t-token-value\x1b[2J\r'", 'prog'),
+])
+def test_journal_never_carries_command_text(harness, original, field):
+    harness.set_mode('log')
+    harness.invoke(original)
+    line = harness.logged[-1]
+    assert 's3cr3t' not in line and '\n' not in line and '\x1b' not in line and '\r' not in line
+    assert 'sha=' not in line
+    assert line.count('verdict=') == 1 and line.count('mode=') == 1
+
+
+def test_journal_keeps_validated_values(harness):
+    harness.set_mode('log')
+    lease = '21da6f57-0d54-4e75-a19d-4a9faab79aaa'
+    harness.invoke(f'sudo -n /usr/local/bin/cm-lease run --lease-id {lease} -- true')
+    assert f'lease={lease}' in harness.logged[-1] and 'action=run' in harness.logged[-1]
+    assert 'prog=sudo' in harness.logged[-1] and 'flags=-n' in harness.logged[-1]
+    harness.invoke('rsync --server -e.LsfxC . /x')
+    assert 'prog=rsync' in harness.logged[-1] and 'flags=--server,?' in harness.logged[-1]
+
+
+@pytest.mark.parametrize('extra', ['--lease-id other', '--lease-id=other', '--junit x --lease-id other'])
+def test_enforce_refuses_a_repeated_lease_id_before_the_job(harness, capsys, extra):
+    harness.set_mode('enforce')
+    assert harness.invoke(f'{PREFIX} {extra} -- true') == ('exit', 3)
+    assert "reason='repeated --lease-id'" in harness.logged[-1]
+
+
+def test_lease_id_inside_the_job_command_is_just_an_argument(harness):
+    harness.set_mode('enforce')
+    kind, argv = harness.invoke(PREFIX + ' -- echo --lease-id other')
+    assert kind == 'exec' and argv[-3:] == ['echo', '--lease-id', 'other']
+
+
+def test_log_mode_serves_internal_sftp_with_the_sftp_server_binary(harness, monkeypatch):
+    harness.set_mode('log')
+    monkeypatch.setattr(tenant.os, 'access', lambda path, mode: path == tenant.SFTP_SERVER)
+    assert harness.invoke('internal-sftp') == ('exec', [tenant.SFTP_SERVER])
+    assert harness.invoke('internal-sftp -f AUTH') == ('exec', [tenant.SFTP_SERVER, '-f', 'AUTH'])
+
+
+def test_log_mode_hides_the_forced_command_variable(harness, monkeypatch):
+    harness.set_mode('log')
+    harness.invoke('true')
+    assert 'SSH_ORIGINAL_COMMAND' not in tenant.os.environ
 
 def test_wrapper_runs_isolated_python():
     with open('scripts/cm-lease-tenant-ssh', encoding='utf-8') as handle:

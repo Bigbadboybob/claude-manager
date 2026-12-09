@@ -451,10 +451,14 @@ tenant commands only (EP-LEASE-SSH-SCOPE-1208). On the box, an sshd
 for every `cmlease` login, and the root-owned file
 `/etc/cm-lease-tenant-ssh.mode` selects the mode:
 
-- **log** (also when the file is missing): every login writes one line to
-  the journal (`journalctl -t cm-lease-tenant-ssh`) with the verdict it would
-  get under enforce: action, lease id, program name, first flags, a hash and
-  the length of the command, never its text. Then the command runs unchanged.
+- **log**: every login writes one line to the journal
+  (`journalctl -t cm-lease-tenant-ssh`) with the verdict it would get under
+  enforce and only validated values: a known action, a canonical lease UUID
+  (else `invalid`), a known program name (else `other`), simple first flags
+  (else `?`) and the command length, never command text. Then the command runs
+  as before, through the account's shell; `internal-sftp` is served by
+  `/usr/lib/openssh/sftp-server`. Log mode is not perfectly transparent: the
+  drop-in also turns off forwarding and `~/.ssh/rc`.
 - **enforce**: only `sudo -n /usr/local/bin/cm-lease <run|unit-start|
   unit-status|unit-read|unit-stop> --lease-id <id> ...` runs, as an argument
   vector with no shell on the box. Refused with exit 3 and a message:
@@ -462,9 +466,12 @@ for every `cmlease` login, and the root-owned file
   actions, an unquoted `; & | < > ( )`, newline or comment, and anything the
   box's shell would expand (`$`, backticks, globs, a leading `~`). A released
   lease has no node record, so `cm-lease run` itself refuses it; there is no
-  way left to reach a released workdir with the agent key.
-- A mode file that is not a root-owned regular file without group/other write
-  access counts as enforce.
+  way left to reach a released workdir with the agent key. A second
+  `--lease-id` before the job's `--` is refused, so the logged lease is the
+  one cm-lease acts on.
+- A **missing** mode file, or one that is not a root-owned regular file
+  without group/other write access, counts as enforce: losing the file after
+  cutover must not reopen direct SSH. The install writes `log` explicitly.
 
 What this means for jobs: quote the whole job command once for the box, as
 the API's `run_prefix` examples do (`run_prefix bash -c "'cd x && pytest -q'"`).
@@ -502,7 +509,20 @@ sudo sshd -t && sudo systemctl reload ssh
 ```
 
 Check that the box's main `sshd_config` includes `sshd_config.d/*.conf`
-before any other `Match` block, or the drop-in is ignored.
+before any other `Match` block, or the drop-in is ignored. Then check the
+**effective** settings for this user, since an earlier matching block wins and
+`sshd -t` does not show it:
+`sudo sshd -T -C user=cmlease,host=cm-sessions,addr=35.245.98.146 | grep -Ei
+'^(forcecommand|allowtcpforwarding|allowstreamlocalforwarding|allowagentforwarding|x11forwarding|permittunnel|permituserrc|permittty) '`
+must show `forcecommand /usr/local/libexec/cm-lease-tenant-ssh` and every
+forwarding control `no`.
+
+sshd runs a `ForceCommand` through the account's login shell with `-c`. bash
+started that way by sshd reads `~/.bashrc`, which jobs can write, before the
+wrapper starts. So `cmlease` must have a root-controlled shell that reads no
+startup file for `-c`: `sudo usermod -s /bin/sh cmlease` (dash), and check
+`getent passwd cmlease` ends in `/bin/sh`. cm-lease itself never uses that
+shell (`setpriv` and `runuser -u` run commands directly).
 
 The wrapper runs `/usr/bin/python3 -I`: the `cmlease` home is writable by
 jobs, so no user site directory or `PYTHON*` variable may load into it.
