@@ -201,6 +201,12 @@ continues to see all processes. Namespace setup failure never falls back to
 host execution. See [process isolation](compute-lease-process-isolation.md)
 for the boundary, tests and future d7 activation requirements.
 
+After the privilege drop and environment reset, every run sets
+`XDG_CACHE_HOME=<workdir>/.cache`; tools create that directory as the lease
+user. `UV_CACHE_DIR` is explicitly set to `<lease user's home>/.cache/uv`,
+so uv keeps using the box's shared, prefilled cache even when networking is
+off. Other XDG caches, including `select_tests`, stay within the lease workdir.
+
 The `OWNER.md` at the root of a one-off lease workdir is the node's ownership
 marker. Do not overwrite or replace it; write your own receipts and notes under
 a subdirectory such as `runs/`. If it was changed anyway, release keeps your
@@ -478,11 +484,26 @@ their retention owner releases them.
 
 Node slices use `cmlease-<32 hex digits>.slice` under `cmlease.slice`. Job
 scopes use `CollectMode=inactive-or-failed`, and after a job exits the node
-also resets any failed job scope. One-off release deletes exactly the lease's
-`repo` checkout after `checkout_cleanup_grace_hours` (default zero), retaining
-the workdir, marker, logs, evidence and other siblings. Iteration checkouts
-remain for reuse. Logical size, allocated last-link blocks unlinked and cleanup
-state are retained on the lease row and action history. See
+also resets any failed job scope. After `checkout_cleanup_grace_hours`
+(default zero), one-off release removes the real directories `<workdir>/repo`,
+`<workdir>/.cache`, and `<workdir>/<child>/repo` at exactly depth two. It does
+not search deeper (`a/b/repo` stays). The workdir, child directories and their
+other files, `OWNER.md`, `runs/`, logs and evidence remain. Iteration workspaces
+remain for reuse. No cleanup directory may cross a filesystem boundary;
+symlinked candidates are skipped and listed, never followed.
+
+Release records each candidate's device/inode and its parent's identity.
+Cleanup stages it at the workdir root as `.cm-checkout-<lease-id>-<index>`
+with a no-replace rename and verifies its identity before deletion. Each
+candidate gets its own cwd busy check and durable retry progress; completed
+candidates are not deleted or counted again when a sibling is busy or fails.
+Existing single-checkout receipts keep their original staging names and scope.
+`checkout_candidates` lists each relative `path`, `bytes_freed`, and `state`
+(plus an `error` when applicable). `checkout_bytes_freed` and
+`checkout_logical_bytes` remain totals across candidates; allocated bytes count
+only last-link blocks unlinked, so hardlinks into the shared uv cache preserve
+that cache. Cleanup state and accounting remain on the lease row and action
+history. See
 [checkout cleanup](compute-lease-checkout-cleanup.md) for the durable receipt,
 cwd, inode and symlink guards, delayed retry and accounting semantics.
 

@@ -40,7 +40,7 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(node.time, 'time', lambda: 1000)
     monkeypatch.setattr(node.os, 'chown', lambda *args: None)
     monkeypatch.setattr(node.shutil, 'disk_usage', lambda path: SimpleNamespace(free=100 * 1024 ** 3))
-    monkeypatch.setattr(node.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_uid=1, pw_gid=1))
+    monkeypatch.setattr(node.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_uid=1, pw_gid=1, pw_dir='/home/cmlease'))
     def make_workdir(path, owner, ident, expires, user):
         path.mkdir()
         (path / 'OWNER.md').write_text(owner)
@@ -498,6 +498,25 @@ def test_network_none_sets_loopback_up_before_privilege_drop(monkeypatch, setup_
     assert events[0] == ('setup', ['/usr/sbin/ip', 'link', 'set', 'lo', 'up'], True)
 
 
+@pytest.mark.parametrize('network', ['host', 'none'])
+@pytest.mark.parametrize('pin', [None, '0,8'])
+def test_run_cache_environment_is_set_after_reset(context, monkeypatch, tmp_path, network, pin):
+    cfg, _, _ = context
+    account_home = tmp_path / 'account-home'
+    workdir = tmp_path / 'leg'
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    monkeypatch.setattr(node.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_uid=1, pw_gid=1,
+                                                                      pw_dir=str(account_home)))
+    argv = node.isolated_run_command(cfg, 'lucas', workdir, ['/bin/true'], pin, network)
+    env = argv.index('/usr/bin/env')
+    assert argv.index('--reset-env') < env
+    assert argv[env + 1:env + 4] == ['--chdir=' + str(workdir),
+                                    'XDG_CACHE_HOME=' + str(workdir / '.cache'),
+                                    'UV_CACHE_DIR=' + str(account_home / '.cache' / 'uv')]
+    assert 'UV_CACHE_DIR=' + str(workdir / '.cache' / 'uv') not in argv
+    assert not workdir.exists() and not account_home.exists()
+
+
 def test_pid_isolation_refuses_unsafe_config_root_user_and_missing_utilities(context, monkeypatch):
     cfg, _, _ = context
     for mode in ('host', None, False):
@@ -887,7 +906,7 @@ def test_partial_cleanup_retries_only_staged_inode_and_keeps_new_checkout(contex
     (repo / 'readonly' / 'payload').write_bytes(b'x' * 16384)
     (repo / 'readonly').chmod(0o500)
     result = node.release(LEASE, cfg)
-    staged = path / ('.cm-checkout-' + LEASE)
+    staged = path / ('.cm-checkout-' + LEASE + '-0')
     assert result['checkout_cleanup_state'] == 'pending' and staged.is_dir()
     (staged / 'readonly').chmod(0o700)
     repo.mkdir()
@@ -917,13 +936,220 @@ def test_existing_unrelated_staged_directory_is_never_overwritten(context, monke
     path = node.Path(node.grant(args, cfg)['workdir'])
     (path / 'repo').mkdir()
     (path / 'repo' / 'source').write_text('original')
-    staged = path / ('.cm-checkout-' + LEASE)
+    staged = path / ('.cm-checkout-' + LEASE + '-0')
     staged.mkdir()
     (staged / 'foreign').write_text('keep')
     result = node.release(LEASE, cfg)
     assert result['checkout_cleanup_state'] == 'skipped'
     assert (staged / 'foreign').read_text() == 'keep'
     assert (path / 'repo' / 'source').read_text() == 'original'
+
+
+def test_release_cleans_nested_exports_and_cache_keeps_evidence_and_shared_uv_cache(context, monkeypatch, tmp_path):
+    import os
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    roots = [path / 'repo', path / '.cache', path / 'tv5390' / 'repo', path / 'budget-work' / 'repo']
+    for root in roots:
+        root.mkdir(parents=True)
+    venv = roots[2] / '3799e5976e64' / '.venv'
+    venv.mkdir(parents=True)
+    uv_cache = tmp_path / 'shared-uv-wheel'
+    uv_cache.write_bytes(b'u' * 32768)
+    os.link(uv_cache, venv / 'wheel')
+    unique = roots[0] / 'unique'
+    unique.write_bytes(b'd' * 16384)
+    os.link(unique, roots[3] / 'same-inode')
+    cache_file = roots[1] / 'selector'
+    cache_file.write_bytes(b'c' * 8192)
+    expected = unique.stat().st_blocks * 512 + cache_file.stat().st_blocks * 512
+    for root in roots:
+        for directory, _, _ in os.walk(root):
+            expected += node.Path(directory).stat().st_blocks * 512
+    (path / 'tv5390' / 'sync.log').write_text('keep child log')
+    (path / 'runs').mkdir()
+    (path / 'runs' / 'result.json').write_text('keep run')
+    for name in ('sync.log', 'results.xml', 'evidence.json', 'export.tar'):
+        (path / name).write_text('keep evidence')
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'done'
+    assert result['checkout_bytes_freed'] == expected
+    receipts = result['checkout_candidates']
+    assert {receipt['path'] for receipt in receipts} == {'repo', '.cache', 'tv5390/repo', 'budget-work/repo'}
+    assert all(receipt['state'] == 'done' for receipt in receipts)
+    assert sum(receipt['bytes_freed'] for receipt in receipts) == expected
+    assert result['checkout_logical_bytes'] == sum(c['logical_bytes'] for c in node.load_cleanup(LEASE)['identity']['candidates'])
+    assert all(not root.exists() for root in roots)
+    assert (path / 'tv5390' / 'sync.log').read_text() == 'keep child log'
+    assert (path / 'runs' / 'result.json').read_text() == 'keep run'
+    assert (path / 'budget-work').is_dir() and (path / 'OWNER.md').is_file()
+    for name in ('sync.log', 'results.xml', 'evidence.json', 'export.tar'):
+        assert (path / name).read_text() == 'keep evidence'
+    assert uv_cache.read_bytes() == b'u' * 32768 and uv_cache.stat().st_nlink == 1
+    assert node.release(LEASE, cfg)['checkout_candidates'] == receipts
+
+
+@pytest.mark.parametrize('relative', ['tv5390/repo', '.cache'])
+def test_cleanup_lists_symlinked_candidates_and_never_touches_their_targets(context, monkeypatch, tmp_path, relative):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'evidence').write_text('untouched')
+    candidate = path / relative
+    candidate.parent.mkdir(exist_ok=True)
+    candidate.symlink_to(outside, target_is_directory=True)
+    (path / 'repo').mkdir()
+    (path / 'repo' / 'payload').write_text('remove')
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'skipped'
+    skipped = next(c for c in result['checkout_candidates'] if c['path'] == relative)
+    assert skipped['state'] == 'skipped' and skipped['bytes_freed'] == 0
+    assert 'real directory' in skipped['error']
+    assert candidate.is_symlink() and (outside / 'evidence').read_text() == 'untouched'
+    assert not (path / 'repo').exists()
+
+
+def test_cleanup_ignores_depth_three_repos_and_symlinked_parents(context, monkeypatch, tmp_path):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    deep = path / 'a' / 'b' / 'repo'
+    deep.mkdir(parents=True)
+    (deep / 'payload').write_text('keep deep export')
+    outside = tmp_path / 'outside'
+    (outside / 'repo').mkdir(parents=True)
+    (outside / 'repo' / 'payload').write_text('keep outside')
+    (path / 'linked-child').symlink_to(outside, target_is_directory=True)
+    (path / '.cache').mkdir()
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'done'
+    assert [c['path'] for c in result['checkout_candidates']] == ['.cache']
+    assert (deep / 'payload').read_text() == 'keep deep export'
+    assert (outside / 'repo' / 'payload').read_text() == 'keep outside'
+
+
+@pytest.mark.parametrize('relative', ['tv5390/repo', '.cache'])
+def test_cleanup_refuses_replaced_nested_checkout_or_cache(context, monkeypatch, relative):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    candidate = path / relative
+    candidate.mkdir(parents=True)
+    (candidate / 'payload').write_text('original')
+    cfg['checkout_cleanup_grace_hours'] = 1
+    node.release(LEASE, cfg)
+    saved = candidate.with_name('saved-original')
+    candidate.rename(saved)
+    candidate.mkdir()
+    (candidate / 'replacement').write_text('keep replacement')
+    monkeypatch.setattr(node.time, 'time', lambda: 4601)
+    result = node.cleanup_checkout(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'skipped'
+    assert 'identity changed' in result['checkout_candidates'][0]['error']
+    assert (candidate / 'replacement').read_text() == 'keep replacement'
+    assert (saved / 'payload').read_text() == 'original'
+
+
+@pytest.mark.parametrize('symlink_parent', [False, True])
+def test_cleanup_refuses_replaced_candidate_parent_even_with_the_same_repo_inode(context, monkeypatch, symlink_parent):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    child = path / 'export'
+    (child / 'repo').mkdir(parents=True)
+    (child / 'repo' / 'payload').write_text('keep original')
+    cfg['checkout_cleanup_grace_hours'] = 1
+    node.release(LEASE, cfg)
+    saved = path / 'saved-child'
+    child.rename(saved)
+    if symlink_parent:
+        child.symlink_to(saved, target_is_directory=True)
+    else:
+        child.mkdir()
+        (saved / 'repo').rename(child / 'repo')
+    monkeypatch.setattr(node.time, 'time', lambda: 4601)
+    result = node.cleanup_checkout(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'skipped'
+    assert (child / 'repo' / 'payload').read_text() == 'keep original'
+    assert not list(path.glob('.cm-checkout-*'))
+
+
+def test_partial_multi_candidate_cleanup_preserves_completed_receipts_and_retries_only_staged_inode(context, monkeypatch):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / '.cache').mkdir()
+    (path / '.cache' / 'payload').write_bytes(b'c' * 8192)
+    repo = path / 'export' / 'repo'
+    (repo / 'readonly').mkdir(parents=True)
+    (repo / 'readonly' / 'payload').write_bytes(b'x' * 16384)
+    (repo / 'readonly').chmod(0o500)
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'pending'
+    cache_receipt = dict(next(c for c in result['checkout_candidates'] if c['path'] == '.cache'))
+    assert cache_receipt['state'] == 'done' and cache_receipt['bytes_freed'] > 0
+    staged = path / ('.cm-checkout-' + LEASE + '-1')
+    assert staged.is_dir()
+    (staged / 'readonly').chmod(0o700)
+    repo.mkdir()
+    (repo / 'fresh').write_text('keep replacement')
+    monkeypatch.setattr(node.time, 'time', lambda: 1061)
+    result = node.reap(cfg)['cleanups'][0]
+    assert result['checkout_cleanup_state'] == 'done' and result['checkout_accounting_complete']
+    assert result['checkout_candidates'][0] == cache_receipt
+    assert sum(c['bytes_freed'] for c in result['checkout_candidates']) == result['checkout_bytes_freed']
+    assert not staged.exists() and (repo / 'fresh').read_text() == 'keep replacement'
+
+
+@pytest.mark.parametrize('busy_stage', [False, True])
+def test_cleanup_defers_only_busy_candidate_and_checks_its_staging_path(context, monkeypatch, busy_stage):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / '.cache').mkdir()
+    (path / 'export' / 'repo').mkdir(parents=True)
+    staged = path / ('.cm-checkout-' + LEASE + '-0')
+    checked = []
+    def busy(candidate):
+        checked.append(candidate)
+        return [42] if candidate == (staged if busy_stage else path / '.cache') else []
+    monkeypatch.setattr(node, 'checkout_busy_processes', busy)
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'pending' and result['checkout_busy_pids'] == [42]
+    assert (path / '.cache').is_dir() and not (path / 'export' / 'repo').exists()
+    assert path / '.cache' in checked and staged in checked
+    monkeypatch.setattr(node, 'checkout_busy_processes', lambda _: [])
+    monkeypatch.setattr(node.time, 'time', lambda: 1061)
+    result = node.cleanup_checkout(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'done' and not (path / '.cache').exists()
+
+
+def test_cleanup_resumes_legacy_top_level_receipt_without_discovering_new_candidates(context, monkeypatch):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / 'repo').mkdir()
+    (path / 'repo' / 'payload').write_text('old')
+    cfg['checkout_cleanup_grace_hours'] = 1
+    node.release(LEASE, cfg)
+    job = node.load_cleanup(LEASE)
+    identity = job['identity']
+    job['identity'] = {key: identity[key] for key in ('workdir', 'logical_bytes', 'retained_entries')}
+    job['identity']['checkout'] = identity['candidates'][0]['checkout']
+    job['result'].pop('checkout_candidates')
+    node.save_cleanup(LEASE, job)
+    staged = path / ('.cm-checkout-' + LEASE)
+    (path / 'repo').rename(staged)
+    (path / 'repo').mkdir()
+    (path / 'repo' / 'fresh').write_text('keep fresh')
+    (path / '.cache').mkdir()
+    monkeypatch.setattr(node.time, 'time', lambda: 4601)
+    result = node.cleanup_checkout(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'done' and not staged.exists()
+    assert (path / 'repo' / 'fresh').read_text() == 'keep fresh' and (path / '.cache').exists()
 
 
 def test_status_works_with_bad_workdir_root(context, tmp_path, monkeypatch, capsys):
