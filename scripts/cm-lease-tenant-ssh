@@ -143,7 +143,9 @@ def classify(original):
         return None, info
     info['lease'] = args[5] if UUID_RE.fullmatch(args[5]) else 'invalid'
     options = args[6:args.index('--')] if '--' in args[6:] else args[6:]
-    if any(a == '--lease-id' or a.startswith('--lease-id=') for a in options):
+    # argparse accepts unique prefixes (allow_abbrev), so '--lease B', '--lease=B' or '--l B'
+    # would also reach --lease-id and act on B while the journal names args[5].
+    if any(len(a.split('=', 1)[0]) > 2 and '--lease-id'.startswith(a.split('=', 1)[0]) for a in options):
         info['reason'] = 'repeated --lease-id'
         return None, info
     if operators:

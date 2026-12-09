@@ -473,7 +473,8 @@ for every `cmlease` login, and the root-owned file
   box's shell would expand (`$`, backticks, globs, a leading `~`). A released
   lease has no node record, so `cm-lease run` itself refuses it; there is no
   way left to reach a released workdir with the agent key. A second
-  `--lease-id` before the job's `--` is refused, so the logged lease is the
+  `--lease-id` before the job's `--`, including an argparse abbreviation
+  (`--lease`, `--lease=B`, `--l`), is refused, so the logged lease is the
   one cm-lease acts on.
 - A **missing** mode file, or one that is not a root-owned regular file
   without group/other write access, counts as enforce: losing the file after

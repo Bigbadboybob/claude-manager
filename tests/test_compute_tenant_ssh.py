@@ -181,11 +181,19 @@ def test_journal_keeps_validated_values(harness):
     assert 'prog=rsync' in harness.logged[-1] and "flags='--server,?'" in harness.logged[-1]
 
 
-@pytest.mark.parametrize('extra', ['--lease-id other', '--lease-id=other', '--junit x --lease-id other'])
+@pytest.mark.parametrize('extra', ['--lease-id other', '--lease-id=other', '--junit x --lease-id other',
+                                   '--lease other', '--lease=other', '--lease-i other', '--l other', '--le=other'])
 def test_enforce_refuses_a_repeated_lease_id_before_the_job(harness, capsys, extra):
     harness.set_mode('enforce')
     assert harness.invoke(f'{PREFIX} {extra} -- true') == ('exit', 3)
     assert "reason='repeated --lease-id'" in harness.logged[-1]
+
+
+@pytest.mark.parametrize('extra', ['--limit 3', '--lx', '--', '--json'])
+def test_other_options_starting_with_dash_dash_l_are_not_mistaken_for_lease_id(harness, extra):
+    harness.set_mode('enforce')
+    verdict = harness.invoke(f'{PREFIX} {extra} -- true')
+    assert "repeated --lease-id" not in harness.logged[-1], verdict
 
 
 def test_lease_id_inside_the_job_command_is_just_an_argument(harness):
