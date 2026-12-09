@@ -218,6 +218,16 @@ pub(super) struct OrgPlacement {
 }
 
 impl App {
+    /// Search temporarily opens folded paths. When it ends, keep the row
+    /// being viewed reachable by opening only its ancestors.
+    pub(super) fn clear_sidebar_filter(&mut self) {
+        let active = self.sidebar_filter.take().is_some();
+        self.sidebar_filter_dim = false;
+        self.sidebar_filter_tick();
+        if active {
+            self.reveal_cursor();
+        }
+    }
     /// Attribution for F6 and leadership badges, not sidebar placement.
     pub(super) fn org_placement(&self, snap: &super::org_model::OrgSnapshot) -> OrgPlacement {
         let mut result = OrgPlacement::default();
@@ -608,7 +618,7 @@ impl App {
         let boxed = VisualItem::ContinuousTeamSession(wi, si);
         let row = if tree.rows.contains_key(&boxed) { boxed } else { VisualItem::Session(wi, si) };
         let node = tree.rows.get(&row).and_then(|r| r.node.clone()).unwrap_or(Node::Workspace(wi));
-        self.reveal_row(row, wi, &node)
+        self.reveal_row(row, Some(wi), Some(&node))
     }
 
     /// Reveal the cursor's row when a fold, a folded section or the filter
@@ -618,35 +628,102 @@ impl App {
     /// cursor on no row; an unmoved cursor never undoes Owner's filter or
     /// folds. Returns true when anything changed.
     pub(crate) fn reveal_cursor(&mut self) -> bool {
+        if matches!(self.cursor, Cursor::Backtest(_)) {
+            return self.reveal_backtest_cursor();
+        }
+        if self.team_view_shown() && !self.tree_view() {
+            return self.reveal_team_cursor();
+        }
         let Some((row, wi, node)) = self.cursor_target() else {
             return false;
         };
-        self.reveal_row(row, wi, &node)
+        self.reveal_row(row, wi, node.as_ref())
+    }
+
+    /// Team-view folds hide deeper team headers and member sessions. Open
+    /// only the containers whose displayed ranges include the selected row.
+    fn reveal_team_cursor(&mut self) -> bool {
+        let rows = self.visual_items_team_unfolded();
+        let Some(at) = self.sidebar_cursor_index(&rows) else { return false; };
+        let row = &rows[at];
+        let mut changed = false;
+        if self.sidebar_filter.is_some() && !self.sidebar_filter_dim
+            && !self.filter_visual_items(vec![row.clone()]).contains(row)
+        {
+            self.sidebar_filter = None;
+            self.sidebar_filter_tick();
+            changed = true;
+        }
+        for (i, item) in rows[..at].iter().enumerate() {
+            let VisualItem::OrgHeader { key, depth } = item else { continue };
+            if !self.folded_org.contains(key) { continue; }
+            let team = key.starts_with("team:");
+            let hides = rows[i + 1..=at].iter().all(|item| match item {
+                VisualItem::Separator => false,
+                VisualItem::OrgHeader { depth: child, .. } => team && child > depth,
+                _ => true,
+            });
+            if hides { changed |= self.folded_org.remove(key); }
+        }
+        if changed { self.needs_redraw = true; }
+        changed
+    }
+
+    fn reveal_backtest_cursor(&mut self) -> bool {
+        let Cursor::Backtest(cursor) = &self.cursor else { return false; };
+        let groups = group_backtest_rows(&self.backtest_rows);
+        let (row, fleet) = match cursor {
+            BacktestCursor::Group if !self.backtest_rows.is_empty() => (VisualItem::BacktestHeader, None),
+            BacktestCursor::Fleet(stem) if groups.iter().any(|g| matches!(g, BacktestGroupItem::Fleet { stem: s, .. } if s == stem)) =>
+                (VisualItem::BacktestFleet(stem.clone()), None),
+            BacktestCursor::Run(id) => {
+                let Some(index) = self.backtest_rows.iter().position(|r| &r.task_id == id) else { return false; };
+                let fleet = groups.iter().find_map(|g| match g {
+                    BacktestGroupItem::Fleet { stem, members } if members.contains(&index) => Some(stem.clone()),
+                    _ => None,
+                });
+                (VisualItem::BacktestRun { task_id: id.clone(), depth: u8::from(fleet.is_some()) }, fleet)
+            }
+            _ => return false,
+        };
+        let mut changed = false;
+        if self.sidebar_filter.is_some() && !self.sidebar_filter_dim
+            && !self.filter_visual_items(vec![row.clone()]).contains(&row)
+        {
+            self.sidebar_filter = None;
+            self.sidebar_filter_tick();
+            changed = true;
+        }
+        if !matches!(row, VisualItem::BacktestHeader) && self.backtests_folded {
+            self.backtests_folded = false;
+            changed = true;
+        }
+        if let Some(stem) = fleet { changed |= self.backtest_unfolded_fleets.insert(stem); }
+        if changed { self.needs_redraw = true; }
+        changed
     }
 
     /// The main-column Task sub-view row the cursor stands for:
-    /// `(row, workspace, node)`. Only the folds above the node can hide it:
-    /// a workspace's own fold hides its nested blocks, never its header or
-    /// sessions.
-    fn cursor_target(&self) -> Option<(VisualItem, usize, Node)> {
+    /// `(row, optional workspace, optional node)`. Section, org, division,
+    /// and section headers are selectable even without a workspace.
+    fn cursor_target(&self) -> Option<(VisualItem, Option<usize>, Option<Node>)> {
         if !self.tree_view() || self.cursor_column != SidebarColumn::Main {
             return None;
         }
-        let target = match &self.cursor {
-            Cursor::Session(wi, si) => {
-                self.workspaces.get(*wi).and_then(|w| w.sessions.get(*si))?;
-                let tree = self.task_tree_unfolded();
-                let normal = VisualItem::Session(*wi, *si);
-                let boxed = VisualItem::ContinuousTeamSession(*wi, *si);
-                let row = if tree.rows.contains_key(&boxed) { boxed } else { normal };
-                let node = tree.rows.get(&row).and_then(|r| r.node.clone()).unwrap_or(Node::Workspace(*wi));
-                (row, *wi, node)
-            }
-            Cursor::Workspace(wi) => (VisualItem::WorkspaceHeader(*wi), *wi, Node::Workspace(*wi)),
-            _ => return None,
+        let tree = self.task_tree_unfolded();
+        let row = tree.items.get(self.sidebar_cursor_index(&tree.items)?)?.clone();
+        let wi = match row {
+            VisualItem::WorkspaceHeader(wi) | VisualItem::Session(wi, _)
+            | VisualItem::ContinuousTeamSession(wi, _) => Some(wi),
+            _ => None,
         };
-        self.workspaces.get(target.1)?;
-        Some(target)
+        let node = tree.rows.get(&row).and_then(|r| r.node.clone()).or_else(|| match &row {
+            VisualItem::WorkspaceHeader(wi) | VisualItem::Session(wi, _)
+            | VisualItem::ContinuousTeamSession(wi, _) => Some(Node::Workspace(*wi)),
+            VisualItem::DivisionHeader(key) => Some(Node::Division(key.clone())),
+            _ => None,
+        });
+        Some((row, wi, node))
     }
 
     /// Whether the cursor's row is missing from `visible` (a frame's rows).
@@ -655,7 +732,7 @@ impl App {
             .is_some_and(|(row, ..)| !visible.contains(&row))
     }
 
-    fn reveal_row(&mut self, row: VisualItem, wi: usize, node: &Node) -> bool {
+    fn reveal_row(&mut self, row: VisualItem, wi: Option<usize>, node: Option<&Node>) -> bool {
         let shown = |app: &App| app.visual_items().contains(&row);
         if shown(self) {
             return false;
@@ -675,14 +752,14 @@ impl App {
                 return true;
             }
         }
-        changed |= self.reveal_node(node);
+        if let Some(node) = node {
+            changed |= self.reveal_node(node);
+        }
         let tree = self.task_tree_unfolded();
-        let root = tree
-            .block_root
-            .get(&wi)
-            .copied()
-            .unwrap_or(wi);
-        let section = tree.row_sections.get(&row).cloned().or_else(|| self.section_of_workspace(root));
+        let section = tree.row_sections.get(&row).cloned().or_else(|| match &row {
+            VisualItem::DivisionHeader(key) => key.section.clone(),
+            _ => wi.and_then(|wi| self.section_of_workspace(tree.block_root.get(&wi).copied().unwrap_or(wi))),
+        });
         if let Some(sid) = section {
             if let Some(sec) = self.sections.iter_mut().find(|s| s.id == sid && s.folded) {
                 sec.folded = false;

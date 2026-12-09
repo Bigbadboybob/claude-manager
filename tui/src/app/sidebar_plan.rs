@@ -829,6 +829,114 @@ mod tests {
     }
 
     #[test]
+    fn folded_parent_hides_nested_workspace_and_search_opens_the_path() {
+        let mut a = fill();
+        let child = VisualItem::Session(2, 0);
+        assert!(a.visual_items().contains(&child));
+        a.folded_workspaces.insert("RL-Lead".into());
+        assert!(!a.visual_items().contains(&child));
+        a.sidebar_filter = Some("Fill-Model".into());
+        assert!(a.visual_items().contains(&child), "search bypasses the parent fold");
+    }
+
+    #[test]
+    fn clearing_filter_keeps_nested_session_visible_and_focused() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        for key in [KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)] {
+            let mut a = fill();
+            a.workspaces.push(bare_ws("unrelated"));
+            a.folded_workspaces.insert("unrelated".into());
+            a.folded_workspaces.insert("RL-Lead".into());
+            a.sections[0].folded = true;
+            a.sidebar_filter = Some("Fill-Model".into());
+            a.cursor = Cursor::Session(2, 0);
+            let _ = sidebar_buffer(&mut a, 20); // record the same cursor as the last draw
+            let uid = a.cursor_session_uid();
+            assert!(a.handle_event(&Event::Key(key)));
+            assert_eq!(a.cursor_session_uid(), uid);
+            assert!(a.visual_items().contains(&VisualItem::Session(2, 0)));
+            assert!(!a.folded_workspaces.contains("RL-Lead"));
+            assert!(!a.sections[0].folded);
+            assert!(a.folded_workspaces.contains("unrelated"));
+            let _ = sidebar_buffer(&mut a, 20);
+            assert_eq!(a.cursor_session_uid(), uid, "drawing keeps the terminal's session");
+        }
+    }
+
+    #[test]
+    fn clearing_filter_reveals_selected_team_header_inside_folded_section() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        for key in [KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT), KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)] {
+            let mut a = fill();
+            a.sections[0].folded = true;
+            a.sidebar_filter = Some("Execution Pipeline".into());
+            let header = a.visual_items().into_iter().find(|r| matches!(r, VisualItem::OrgHeader { key, .. } if key.starts_with("sidebar:team:"))).unwrap();
+            let VisualItem::OrgHeader { key: id, .. } = &header else { unreachable!() };
+            a.cursor = Cursor::Org(id.clone());
+            let _ = sidebar_buffer(&mut a, 20);
+            assert!(a.handle_event(&Event::Key(key)));
+            assert_eq!(a.cursor, Cursor::Org(id.clone()));
+            assert!(a.visual_items().contains(&header));
+            assert!(!a.sections[0].folded);
+            a.clamp_cursor();
+            let _ = sidebar_buffer(&mut a, 20);
+            assert_eq!(a.cursor, Cursor::Org(id.clone()));
+        }
+    }
+
+    #[test]
+    fn clearing_filter_keeps_selected_section_and_its_fold() {
+        let mut a = fill();
+        a.sections[0].folded = true;
+        a.sidebar_filter = Some("SEJD".into());
+        a.cursor = Cursor::Section("SEJD".into());
+        a.clear_sidebar_filter();
+        assert_eq!(a.cursor, Cursor::Section("SEJD".into()));
+        assert!(a.visual_items().contains(&VisualItem::SectionHeader("SEJD".into())));
+        assert!(a.sections[0].folded);
+    }
+
+    #[test]
+    fn filter_results_follow_query_edits_and_manifest_session_renames() {
+        use super::super::input::SubmitAction;
+        let mut a = shared();
+        a.workspaces[0].sessions[0].label = "alpha-parser".into();
+        a.workspaces[0].sessions[1].label = "alpha-writer".into();
+        let edit = |a: &mut App, query: &str| a.apply_submit_action(SubmitAction::SetSidebarFilter { query: query.into() });
+        edit(&mut a, "alpha");
+        assert!(a.visual_items().contains(&VisualItem::Session(0, 0)));
+        assert!(a.visual_items().contains(&VisualItem::Session(0, 1)));
+        edit(&mut a, "alpha-parser");
+        assert!(a.visual_items().contains(&VisualItem::Session(0, 0)));
+        assert!(!a.visual_items().contains(&VisualItem::Session(0, 1)));
+        edit(&mut a, "alpha");
+        assert!(a.visual_items().contains(&VisualItem::Session(0, 1)), "widening restores matches");
+        edit(&mut a, "needle");
+        assert!(!a.visual_items().contains(&VisualItem::Session(0, 0)));
+        for (revision, label, expected) in [(1, "needle-worker", true), (2, "renamed-worker", false), (3, "needle-again", true)] {
+            a.apply_manifest_diff_from_host(HostId::new("h1"), cm_daemon::manifest::ManifestDiff::Updated {
+                uid: "a".into(), entry: json!({"name_revision": revision, "label": label}),
+            });
+            assert_eq!(a.visual_items().contains(&VisualItem::Session(0, 0)), expected, "revision {revision}");
+        }
+    }
+
+    #[test]
+    fn active_filter_refreshes_shell_attribution_after_display_anchor_changes() {
+        let mut a = shared();
+        let choice_a = session_key(&a.workspaces[0].sessions[0]);
+        a.set_display_anchor_choice("shared", Some(&choice_a));
+        a.org.filter_items.insert("board".into(), vec![json!({"title":"unique-ticket", "holders":[{"member_id":"a"}]})]);
+        a.sidebar_filter = Some("unique-ticket".into());
+        assert!(a.visual_items().contains(&VisualItem::Session(0, 2)), "shell follows member a");
+        let choice_b = session_key(&a.workspaces[0].sessions[1]);
+        a.set_display_anchor_choice("shared", Some(&choice_b));
+        assert!(!a.visual_items().contains(&VisualItem::Session(0, 2)), "shell no longer matches a's item");
+        a.set_display_anchor_choice("shared", Some(&choice_a));
+        assert!(a.visual_items().contains(&VisualItem::Session(0, 2)), "switching back refreshes attribution again");
+    }
+
+    #[test]
     fn indexed_org_attribution_preserves_reports_and_ambiguity() {
         let mut a = app(&["a", "b", "c"]);
         for (wi, uid) in ["a", "b", "c"].iter().enumerate() {

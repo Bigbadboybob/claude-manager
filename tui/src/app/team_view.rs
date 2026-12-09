@@ -411,6 +411,25 @@ mod tests {
     }
 
     #[test]
+    fn clearing_filter_reveals_team_view_headers_and_sessions() {
+        for cursor in [Cursor::Org("team:t1".into()), Cursor::Org("member:m2".into()), Cursor::Session(0, 2)] {
+            let mut app = app_with_team();
+            app.sidebar_view = SidebarView::Team;
+            app.cursor = cursor.clone();
+            app.sidebar_filter = Some("beta".into());
+            app.folded_org.insert("team:t1".into());
+            app.folded_org.insert("team:unrelated".into());
+            if matches!(cursor, Cursor::Session(..)) { app.folded_org.insert("member:m2".into()); }
+            app.clear_sidebar_filter();
+            assert_eq!(app.cursor, cursor);
+            assert!(app.sidebar_cursor_index(&app.visual_items()).is_some());
+            assert_eq!(app.folded_org.contains("team:t1"), cursor == Cursor::Org("team:t1".into()), "a selected header keeps its own fold");
+            assert!(!app.folded_org.contains("member:m2"));
+            assert!(app.folded_org.contains("team:unrelated"));
+        }
+    }
+
+    #[test]
     fn folded_unrelated_team_header_is_dimmed() {
         let mut app = app_with_team();
         app.sidebar_view = SidebarView::Team;

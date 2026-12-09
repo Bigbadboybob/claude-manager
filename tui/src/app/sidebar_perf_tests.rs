@@ -232,9 +232,21 @@ fn sidebar_navigation_key_to_frame_budget() {
         terminal.draw(|f| app.draw(f)).unwrap();
     });
     eprintln!("PERF folded subtree + remote diff + key + full frame: {folded_churn:.3} ms");
+    app.sidebar_filter = Some("assistant".into());
+    app.org.filter_items.insert("board".into(), (0..300).map(|n| serde_json::json!({
+        "n": n, "title": format!("unrelated item {n}"), "holders": []
+    })).collect());
+    app.handle_event(&key);
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let filtered = mean_ms(100, || {
+        app.handle_event(&key);
+        terminal.draw(|f| app.draw(f)).unwrap();
+    });
+    eprintln!("PERF filtered navigation + full frame: {filtered:.3} ms");
     assert!(elapsed < 5.0, "navigation key + frame took {elapsed:.3} ms");
     assert!(churn < 5.0, "remote diff + navigation + frame took {churn:.3} ms");
     assert!(folded_churn < 5.0, "folded remote diff + navigation + frame took {folded_churn:.3} ms");
+    assert!(filtered < 10.0, "filtered navigation + frame took {filtered:.3} ms");
 }
 
 fn mean_ms(n: usize, mut f: impl FnMut()) -> f64 {

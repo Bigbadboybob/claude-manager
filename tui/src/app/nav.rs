@@ -484,6 +484,59 @@ pub(super) fn cursor_selected_session_uid<'a>(
     }
 }
 
+/// Per-filter-pass indexes. The board text and attachment cache key used to
+/// be rebuilt for every row (and again for every team header's sessions).
+struct SidebarFilterMatcher<'a> {
+    app: &'a App,
+    query: &'a str,
+    matching_items: Vec<&'a serde_json::Value>,
+    tasks: HashMap<&'a str, &'a TaskEntry>,
+    matches: std::cell::RefCell<HashMap<VisualItem, bool>>,
+    members: std::cell::RefCell<HashMap<(usize, usize), Option<String>>>,
+    attachments: std::cell::OnceCell<std::rc::Rc<super::orgchart_teams::Attachments>>,
+    tree: std::cell::OnceCell<std::rc::Rc<super::tree::TaskTree>>,
+}
+
+impl<'a> SidebarFilterMatcher<'a> {
+    fn new(app: &'a App, query: &'a str) -> Self {
+        let matching_items = app.org.filter_items.iter().flat_map(|(board, items)| {
+            items.iter().filter(move |item| filter_item_matches(board, item, query))
+        }).collect();
+        let mut tasks = HashMap::new();
+        for task in &app.tasks {
+            if let Some(id) = task.task_id.as_deref() { tasks.entry(id).or_insert(task); }
+        }
+        Self { app, query, matching_items, tasks, matches: Default::default(), members: Default::default(), attachments: Default::default(), tree: Default::default() }
+    }
+
+    fn matches(&self, item: &VisualItem) -> bool {
+        if let Some(&result) = self.matches.borrow().get(item) { return result; }
+        let result = self.app.visual_item_matches_with(item, self.query, self);
+        self.matches.borrow_mut().insert(item.clone(), result);
+        result
+    }
+
+    fn unfolded_tree(&self) -> std::rc::Rc<super::tree::TaskTree> {
+        self.tree.get_or_init(|| self.app.task_tree_unfolded()).clone()
+    }
+
+    fn session_member_id(&self, wi: usize, si: usize) -> Option<String> {
+        if let Some(result) = self.members.borrow().get(&(wi, si)) { return result.clone(); }
+        let result = (|| {
+            let ts = self.app.workspaces.get(wi)?.sessions.get(si)?;
+            let snap = self.app.org_live()?;
+            let daemon = snap.host_daemons.get(ts.host_id.as_str())?;
+            self.attachments.get_or_init(|| self.app.session_attachments(snap))
+                .for_session(snap, ts).and_then(|(attach, _)| match attach {
+                    super::orgchart_teams::Attach::Member(id) => Some(id.clone()),
+                    super::orgchart_teams::Attach::Team(_) => None,
+                }).or_else(|| snap.member_by_session(daemon, &ts.uid).map(|m| m.id.clone()))
+        })();
+        self.members.borrow_mut().insert((wi, si), result.clone());
+        result
+    }
+}
+
 impl App {
     /// True iff the session with this uid has a pending `notify_user` alert.
     pub(crate) fn session_has_alert(&self, uid: &str, host: &crate::hosts::HostId) -> bool {
@@ -770,7 +823,8 @@ impl App {
             if self.sidebar_filter_dim && matches!(self.sidebar_view, SidebarView::Task | SidebarView::Team) {
                 return items;
             }
-            items.retain(|item| self.visual_item_matches(item, &query));
+            let matcher = SidebarFilterMatcher::new(self, &query);
+            items.retain(|item| matcher.matches(item));
             while matches!(items.first(), Some(VisualItem::Separator)) {
                 items.remove(0);
             }
@@ -799,28 +853,35 @@ impl App {
     }
 
     pub(super) fn visual_item_matches(&self, item: &VisualItem, query: &str) -> bool {
+        SidebarFilterMatcher::new(self, query).matches(item)
+    }
+
+    fn visual_item_matches_with(&self, item: &VisualItem, query: &str, matcher: &SidebarFilterMatcher<'_>) -> bool {
         let contains = |s: &str| s.to_lowercase().contains(query);
         let task_matches = |id: &str| contains(id)
-            || self.find_task_entry(id).is_some_and(|t| contains(&t.name))
+            || matcher.tasks.get(id).is_some_and(|t| contains(&t.name))
             || self.planning.placements.get(id).is_some_and(|placement| self.placement_matches(placement, query, &contains));
         let session_holds_query = |wi: usize, si: usize| {
             let Some(ts) = self.workspaces.get(wi).and_then(|w| w.sessions.get(si)) else { return false; };
-            self.org.filter_items.iter().any(|(board, items)| items.iter().any(|item| {
+            matcher.matching_items.iter().any(|item| {
                 // Include board item links/job metadata as well as the
                 // display fields: task placement links are the bridge from
                 // a planning task to its board item.
-                if !filter_item_matches(board, item, query) { return false; }
                 item["holders"].as_array().into_iter().flatten().any(|h| {
                     let daemon = self.org_live().and_then(|s| s.host_daemons.get(ts.host_id.as_str())).map(String::as_str);
                     holder_session_matches(h, daemon, &ts.uid)
-                        || h["member_id"].as_str().is_some_and(|member_id| self.session_member_id(ts).as_deref() == Some(member_id))
+                        || h["member_id"].as_str().is_some_and(|member_id| matcher.session_member_id(wi, si).as_deref() == Some(member_id))
                 })
-            }))
+            })
         };
         match item {
             // A workspace row stands for its tasks: their names match too.
             VisualItem::WorkspaceHeader(wi) => self.workspaces.get(*wi).is_some_and(|w| contains(&w.name))
-                || self.workspace_tasks(*wi).iter().any(|id| task_matches(id))
+                || (if self.tree_view() {
+                    matcher.unfolded_tree().roots.get(wi).is_some_and(|ids| ids.iter().any(|id| task_matches(id)))
+                } else {
+                    self.workspace_tasks(*wi).iter().any(|id| task_matches(id))
+                })
                 || self.workspaces.get(*wi).is_some_and(|w| w.sessions.iter().enumerate().any(|(si, _)| session_holds_query(*wi, si))),
             VisualItem::Session(wi, si) | VisualItem::ContinuousTeamSession(wi, si) => self.workspaces.get(*wi).and_then(|w| w.sessions.get(*si)).is_some_and(|s| {
                 contains(&s.label)
@@ -833,10 +894,10 @@ impl App {
             VisualItem::BacktestHeader => contains("backtest") || self.backtest_rows.iter().any(|r| contains(&r.label)),
             VisualItem::BacktestFleet(stem) => contains(stem),
             VisualItem::BacktestRun { task_id, .. } => self.backtest_rows.iter().find(|r| r.task_id == *task_id).is_some_and(|r| contains(&r.label) || contains(task_id)),
-            VisualItem::OrgHeader { key, .. } => self.tree_view().then(|| self.task_tree_unfolded())
+            VisualItem::OrgHeader { key, .. } => self.tree_view().then(|| matcher.unfolded_tree())
                 .and_then(|tree| tree.org_labels.get(key).cloned())
                 .is_some_and(|label| contains(&label)) || contains(&self.org_header_text(key))
-                || self.org_header_holds_query(key, query, &contains, &session_holds_query),
+                || self.org_header_holds_query(key, &contains, matcher),
             VisualItem::ContinuousHeader | VisualItem::ContinuousTeamHeader(_) | VisualItem::Separator | VisualItem::SectionEnd => false,
         }
     }
@@ -851,21 +912,11 @@ impl App {
         values.iter().any(|value| contains(value)) || placement.to_string().to_lowercase().contains(query)
     }
 
-    fn session_member_id(&self, ts: &TerminalSession) -> Option<String> {
-        let snap = self.org_live()?;
-        let daemon = snap.host_daemons.get(ts.host_id.as_str())?;
-        self.session_attachments(snap).for_session(snap, ts).and_then(|(attach, _)| match attach {
-            super::orgchart_teams::Attach::Member(id) => Some(id.clone()),
-            super::orgchart_teams::Attach::Team(_) => None,
-        }).or_else(|| snap.member_by_session(daemon, &ts.uid).map(|m| m.id.clone()))
-    }
-
     fn org_header_holds_query<F: Fn(&str) -> bool>(
         &self,
         key: &str,
-        query: &str,
         contains: &F,
-        session_holds_query: &impl Fn(usize, usize) -> bool,
+        matcher: &SidebarFilterMatcher<'_>,
     ) -> bool {
         let Some(snap) = self.org_live() else { return false; };
         let workspace_team = key.strip_prefix("sidebar:team:")
@@ -877,18 +928,18 @@ impl App {
         if kind == "member" {
             let Some(member) = snap.member(id) else { return false; };
             if contains(&member.id) || contains(&member.handle) || member.aliases.iter().any(|a| contains(a)) { return true; }
-            return self.workspaces.iter().enumerate().any(|(wi, ws)| ws.sessions.iter().enumerate().any(|(si, ts)| {
-                self.session_member_id(ts).as_deref() == Some(member.id.as_str())
-                    && (session_holds_query(wi, si) || self.visual_item_matches(&VisualItem::Session(wi, si), query))
+            return self.workspaces.iter().enumerate().any(|(wi, ws)| ws.sessions.iter().enumerate().any(|(si, _)| {
+                matcher.matches(&VisualItem::Session(wi, si))
+                    && matcher.session_member_id(wi, si).as_deref() == Some(member.id.as_str())
             }));
         }
         if kind == "team" {
             let Some(team) = snap.team(id) else { return false; };
             if contains(&team.id) || contains(&team.slug) || contains(&team.name) { return true; }
-            return self.workspaces.iter().enumerate().any(|(wi, ws)| ws.sessions.iter().enumerate().any(|(si, ts)| {
-                self.session_member_id(ts).is_some_and(|member| (team.lead_member_id.as_deref() == Some(member.as_str())
-                    || team.members.iter().any(|membership| membership.member_id == member))
-                    && (session_holds_query(wi, si) || self.visual_item_matches(&VisualItem::Session(wi, si), query)))
+            return self.workspaces.iter().enumerate().any(|(wi, ws)| ws.sessions.iter().enumerate().any(|(si, _)| {
+                matcher.matches(&VisualItem::Session(wi, si))
+                    && matcher.session_member_id(wi, si).is_some_and(|member| team.lead_member_id.as_deref() == Some(member.as_str())
+                        || team.members.iter().any(|membership| membership.member_id == member))
             }));
         }
         false
@@ -2209,6 +2260,24 @@ pub(super) fn filter_item_matches(board: &str, item: &serde_json::Value, query: 
 #[cfg(test)]
 mod filter_identity_tests {
     use super::*;
+    #[test]
+    fn filter_matcher_indexes_board_items_once_per_pass_and_refreshes() {
+        let mut app = crate::app::sections::layout_tests::test_app();
+        app.org.filter_items.insert("board".into(), vec![
+            serde_json::json!({"title":"Parser"}),
+            serde_json::json!({"title":"Other"}),
+        ]);
+        let matcher = SidebarFilterMatcher::new(&app, "parser");
+        assert_eq!(matcher.matching_items.len(), 1);
+        let row = VisualItem::SectionEnd;
+        assert!(!matcher.matches(&row));
+        assert!(!matcher.matches(&row));
+        assert_eq!(matcher.matches.borrow().len(), 1);
+        drop(matcher);
+        app.org.filter_items.get_mut("board").unwrap().push(serde_json::json!({"title":"Parser two"}));
+        assert_eq!(SidebarFilterMatcher::new(&app, "parser").matching_items.len(), 2);
+    }
+
     #[test]
     fn holder_requires_full_host_and_session_identity() {
         let holder = serde_json::json!({"pid":"agent:d1:same", "daemon_id":"d1", "session_uid":"same"});

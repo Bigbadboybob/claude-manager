@@ -581,6 +581,10 @@ impl App {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
+            // Shell attribution uses the workspace's display anchor via
+            // org_placement, so every placement input must invalidate this
+            // cache as well (including an explicit anchor change).
+            self.sidebar_plan_cache_key().hash(&mut h);
             snap.version.hash(&mut h);
             snap.members.len().hash(&mut h);
             let mut hosts: Vec<_> = snap.host_daemons.iter().collect();

@@ -3354,9 +3354,7 @@ impl App {
 
         if let CrosstermEvent::Key(key) = event {
             if key.code == KeyCode::Esc && self.sidebar_filter.is_some() {
-                self.sidebar_filter = None;
-                self.sidebar_filter_dim = false;
-                self.sidebar_filter_tick();
+                self.clear_sidebar_filter();
                 self.set_status_msg("Sidebar filter cleared");
                 return true;
             }
@@ -3421,9 +3419,7 @@ impl App {
                     // normal view clears the current filter.
                     KeyCode::Char('/') => {
                         if self.sidebar_filter.is_some() {
-                            self.sidebar_filter = None;
-                            self.sidebar_filter_dim = false;
-                            self.sidebar_filter_tick();
+                            self.clear_sidebar_filter();
                             self.set_status_msg("Sidebar filter cleared");
                         } else {
                             self.input_mode = InputMode::SidebarSearch { query: String::new() };
@@ -4913,11 +4909,15 @@ impl App {
                 self.apply_palette_jump(target);
             }
             SubmitAction::SetSidebarFilter { query } => {
-                self.sidebar_filter = (!query.trim().is_empty()).then(|| query.trim().to_string());
+                if query.trim().is_empty() {
+                    self.clear_sidebar_filter();
+                } else {
+                    self.sidebar_filter = Some(query.trim().to_string());
+                    self.sidebar_filter_dim = false;
+                    self.sidebar_filter_tick();
+                }
                 // Owner 12-07: A-/ hides non-matching rows in every sub-view (the dim
                 // variant from efca1d14 left the cursor cycling through dimmed rows).
-                self.sidebar_filter_dim = false;
-                self.sidebar_filter_tick();
                 self.clamp_cursor();
                 self.set_status_msg(match self.sidebar_filter.as_deref() {
                     Some(q) => format!("Sidebar filter: {q}  (A-/ clears)"),
@@ -5129,6 +5129,27 @@ mod sidebar_fold_tests {
             assert_cursor_visible(&app);
             assert!(space(&mut app, KeyModifiers::ALT));
             assert!(app.visual_items().iter().any(|r| matches!(r, VisualItem::BacktestRun { .. })));
+        }
+    }
+
+    #[test]
+    fn clearing_filter_keeps_each_backtest_cursor_visible() {
+        use crate::app::backtests::{BacktestRow, BacktestState};
+        for cursor in [Cursor::Backtest(BacktestCursor::Group), Cursor::Backtest(BacktestCursor::Fleet("fleet".into())), Cursor::Backtest(BacktestCursor::Run("run-0".into()))] {
+            let mut app = shared_checkout();
+            for i in 0..2 {
+                app.backtest_rows.push(BacktestRow {
+                    task_id: format!("run-{i}"), label: format!("fleet-{i}"), branch: String::new(),
+                    state: BacktestState::Queued, run_key: None, filer: None, launched_ms: None,
+                    blocked_ms: None, first_seen_terminal: None, running_since: None,
+                });
+            }
+            app.cursor = cursor.clone();
+            app.backtests_folded = true;
+            app.sidebar_filter = Some("fleet".into());
+            app.clear_sidebar_filter();
+            assert_eq!(app.cursor, cursor);
+            assert_cursor_visible(&app);
         }
     }
 
