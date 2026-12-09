@@ -768,6 +768,18 @@ On 12-07, regen1b was enabled without its private-PG step, and PRIVATE_PG legs f
 
 Record anything the box does differently from the d boxes, such as its OS release and its git and system-python versions. Lease owners need those facts to steer legs that depend on them.
 
+### Draining a box before a scheduled stop
+
+For a box whose VM stops at a fixed time (regen2b, 12-09: stop 23:30Z), set three
+things in its pool entry (EP 12-09):
+- `"policy_overrides": {"long_max_seconds": 3600}` from the start, so no lease longer
+  than an hour is placed there;
+- `"stop_at": "2026-12-09T23:30:00Z"`, so no extension runs past the stop (409
+  "box … stops at …"); a malformed value disables only that box;
+- `"enabled": false` one `long_max_seconds` before the stop (22:30Z). It must be the
+  pool entry, not only `compute_boxes.enabled`: new grants stop, and `extend` on a
+  disabled box is refused ("draining"), so live leases run to their expiry.
+
 ### Reserving a CPU pair for out-of-pool work
 
 Some work runs outside a lease on specific CPUs of a pool box, such as a release row pinned to `6,14`. (A big agent window is not such work: request it as a justified lease, see above.) To hold the pair, add it to the box's `reserved_slots` in `compute-pool.json`, with a short `reserved_note` naming the row and its marker:

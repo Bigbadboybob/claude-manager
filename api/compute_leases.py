@@ -196,6 +196,11 @@ def _box(item, policy, p):
         note = item.get('reserved_note', '')
         if not isinstance(note, str) or len(note) > 200:
             raise ValueError('reserved_note must be a string of at most 200 characters')
+        stop_at = item.get('stop_at')
+        if stop_at is not None:
+            if not isinstance(stop_at, str) or not re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', stop_at):
+                raise ValueError('stop_at must be a UTC time like 2026-12-09T23:30:00Z')
+            stop_at = datetime.fromisoformat(stop_at[:-1]).replace(tzinfo=timezone.utc)
     except (KeyError, ValueError, TypeError, AttributeError) as exc:
         error = f'{type(exc).__name__}: {exc}'[:300]
         if _logged_box_errors.get(name) != error:
@@ -206,7 +211,7 @@ def _box(item, policy, p):
     _logged_box_errors.pop(name, None)
     return Box(name, item['ssh_target'], slots, item.get('enabled') is True,
                tuple(run_argv) if run_argv is not None else None, overrides,
-               reserved_slots=frozenset(reserved), reserved_note=note)
+               reserved_slots=frozenset(reserved), reserved_note=note, stop_at=stop_at)
 
 
 def settings():
@@ -1159,6 +1164,9 @@ async def extend(body: LeaseChange, request: Request):
         expires = row['expires_at'] + timedelta(seconds=body.duration)
         if not row['granted_at'] or expires > row['granted_at'] + timedelta(seconds=p['absolute_max_seconds']):
             raise HTTPException(422, 'extension exceeds configured total duration')
+        if target.stop_at and expires > target.stop_at:
+            raise HTTPException(409, f'box {target.name} stops at {target.stop_at:%Y-%m-%dT%H:%M:%SZ}; '
+                                     'this extension would run past it')
         pending = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM compute_lease_actions WHERE lease_id=$1 AND kind='extend' AND status <> 'done')", body.lease_id)
         if pending:
             raise HTTPException(409, 'extension already pending')

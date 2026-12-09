@@ -32,6 +32,9 @@ class Box:
     # Set when this box's own pool entry is invalid: the box is kept (so leases
     # on it still resolve and drain) but never placed on. See api settings().
     config_error: str = ''
+    # Optional hard stop of the box's VM (pool entry "stop_at", UTC). No extension may
+    # carry a lease on this box past it (EP 12-09, regen2b 23:30Z).
+    stop_at: datetime | None = None
 
     @property
     def grantable_slots(self) -> tuple[str, ...]:

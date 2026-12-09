@@ -1,6 +1,7 @@
 """Transactional lease reservations on a disposable PostgreSQL instance."""
 import asyncio
 from contextlib import contextmanager
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
@@ -243,6 +244,30 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             extended = await api.extend(api.LeaseChange(actor=holder.actor, lease_id=granted['lease_id'], duration=300),
                                         self.request)
             self.assertNotIn('error', extended)
+
+    async def test_no_extension_runs_past_a_box_stop_at(self):
+        """Swarm-Coord 6e346f8d: before the drain, extensions were capped only by the global
+        total; a box's stop_at now caps them. A malformed stop_at disables only that box."""
+        box = {'name': 'st', 'ssh_target': 'st', 'enabled': True, 'slots': ['0,8', '1,9']}
+        with self.override_config([box]):
+            await self.enable_test_boxes([box])
+            holder = self.body('near-stop')
+            granted = await api.request_lease(holder, self.request)
+            await self._activate(granted)
+            async with self.pool.acquire() as conn:
+                expires = await conn.fetchval('SELECT expires_at FROM compute_leases WHERE id=$1', granted['lease_id'])
+            stop = (expires + timedelta(seconds=600)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            with self.override_config([dict(box, stop_at=stop)]):
+                with self.assertRaises(api.HTTPException) as exc:
+                    await api.extend(api.LeaseChange(actor=holder.actor, lease_id=granted['lease_id'], duration=900),
+                                     self.request)
+                self.assertEqual(exc.exception.status_code, 409)
+                self.assertIn(f'box st stops at {stop}', exc.exception.detail)
+                ok = await api.extend(api.LeaseChange(actor=holder.actor, lease_id=granted['lease_id'], duration=300),
+                                      self.request)
+                self.assertNotIn('error', ok)
+            with self.override_config([dict(box, stop_at='23:30')]):
+                self.assertIn('stop_at must be a UTC time', api.settings()[1][0].config_error)
 
     async def test_status_summarises_the_whole_queue_with_each_waiting_rule(self):
         """CM 78df0efa: the caller's own queue hid every other holder's waiters."""
