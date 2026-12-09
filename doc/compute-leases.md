@@ -53,6 +53,12 @@ absolute limit. Placement and extensions use the target box's limits;
 `mem_gb_per_slot` must be a positive integer (for example, 7 on jd-cpu),
 and slot sizing uses the target box's memory value with the global CPUs per
 slot. Session and team usage still counts reserved slots on every box.
+A request needs `max(ceil(cpus / 2), ceil(mem_gb / mem_gb_per_slot))` slots on
+each box, and a box where that exceeds its slot count (or its per-lease cap) is
+left out of `waiting_for`. So jd (2 slots of 7 GB) takes only requests with
+`mem_gb <= 14` and `cpus <= 4` (one slot: `<= 7` GB, `<= 2` CPUs); a 4c / 16 GB
+burst waits for d6/d7/d8 only (CM 12-09). Ask for the memory you need, not a
+round number: 14 GB fits jd, 16 GB does not.
 
 **Big windows are leases** (EP-LANE-GRANT-IDENTITY-1209.x1). A window of
 more than 4 slots (for example 10 CPUs / 64 GiB for 2 h) is an ordinary
