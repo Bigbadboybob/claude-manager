@@ -448,8 +448,15 @@ jobs run as `cmlease` and could rewrite a `command=` option in their own home.
 Before installing, confirm (from the log-mode journal or `last`) that nothing
 but agents logs in as `cmlease`; operators and the executor use other accounts.
 
+`ForceCommand` overrides any `command=` option in `authorized_keys`. A key on
+`cmlease` that was restricted that way (an rrsync staging key, say) gets the
+wrapper instead: in log mode that is a plain shell. Before installing, list
+`cmlease`'s keys and remove or move every restricted one; under enforce such a
+key can only run cm-lease tenant commands. Mirror or staging pushes (for example
+`git-receive-pack`) need their own account, not `cmlease`.
+
 ```sh
-sudo install -o root -g root -m 0755 scripts/cm-lease-tenant-ssh /usr/local/libexec/cm-lease-tenant-ssh
+sudo install -D -o root -g root -m 0755 scripts/cm-lease-tenant-ssh /usr/local/libexec/cm-lease-tenant-ssh
 echo log | sudo install -o root -g root -m 0644 /dev/stdin /etc/cm-lease-tenant-ssh.mode
 sudo install -o root -g root -m 0644 deploy/cm-lease-tenant-ssh.sshd.conf /etc/ssh/sshd_config.d/50-cm-lease-tenant.conf
 sudo sshd -t && sudo systemctl reload ssh
