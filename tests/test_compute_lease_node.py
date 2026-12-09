@@ -1,7 +1,9 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -1651,10 +1653,12 @@ def test_capture_prunes_only_completed_runs_and_reports_last_40_lines(tmp_path, 
     import sys
     runs = tmp_path / 'runs'
     runs.mkdir()
+    two_hours_ago = time.time() - 7200
     for i in range(21):
         path = runs / f'20261127T0400{i:02d}.000000Z-00000000'
         path.mkdir()
         (path / 'rc').write_text('0')
+        os.utime(path / 'rc', (two_hours_ago + i, two_hours_ago + i))
         (path / 'stdout.log').write_text('old')
     active = runs / '20261127T035959.000000Z-00000000'
     active.mkdir()
@@ -1676,6 +1680,40 @@ def test_capture_prunes_only_completed_runs_and_reports_last_40_lines(tmp_path, 
     assert detail['rc'] == 0
     lines = detail['tail'].splitlines()
     assert len(lines) == 40 and lines[0] == '20' and lines[-1] == '59'
+
+
+def test_capture_keeps_a_long_run_that_ended_last_and_anything_ended_within_the_hour(tmp_path):
+    """12-09: a 55-min cache build started first and ended last; 20+ shorter runs started after it.
+    Ordering by start pruned it ~3 min after its END. Retention is by END time, plus a 1-hour floor."""
+    import sys
+    runs = tmp_path / 'runs'
+    runs.mkdir()
+    now = time.time()
+    long_run = runs / '20261209T151336.000000Z-4ecc7994'   # started first ...
+    long_run.mkdir()
+    (long_run / 'rc').write_text('0')
+    os.utime(long_run / 'rc', (now - 60, now - 60))         # ... ended a minute ago
+    recent = []
+    for i in range(25):                                     # started later, ended 10-35 min ago
+        path = runs / f'20261209T1520{i:02d}.000000Z-0000000{i % 10}'
+        path.mkdir()
+        (path / 'rc').write_text('0')
+        os.utime(path / 'rc', (now - 600 - 60 * i, now - 600 - 60 * i))
+        recent.append(path)
+    stale = []
+    for i in range(3):                                      # ended hours ago, newest starts of all
+        path = runs / f'20261209T1600{i:02d}.000000Z-aaaaaaa{i}'
+        path.mkdir()
+        (path / 'rc').write_text('0')
+        os.utime(path / 'rc', (now - 7200 - i, now - 7200 - i))
+        stale.append(path)
+    result = subprocess.run([sys.executable, '-c', node.CAPTURE_RUN, str(tmp_path), '',
+        '20261209T161051.000000Z-fa2a3520', LEASE, 'host', '', sys.executable, '-c', 'print(1)'],
+        capture_output=True, text=True)
+    assert result.returncode == 0
+    assert long_run.exists()                                # ended last: kept
+    assert all(p.exists() for p in recent)                  # ended within the hour: kept
+    assert not any(p.exists() for p in stale)               # beyond 20 by END and over an hour old
 
 
 def test_iteration_cap_is_checked_before_run(context, tmp_path, monkeypatch):

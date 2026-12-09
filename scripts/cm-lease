@@ -2410,7 +2410,7 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', 
 
 
 CAPTURE_RUN = r"""
-import os, pathlib, re, shlex, shutil, subprocess, sys
+import os, pathlib, re, shlex, shutil, subprocess, sys, time
 work = pathlib.Path(sys.argv[1]); junit = sys.argv[2]; name = sys.argv[3]; lease_id = sys.argv[4]
 network = sys.argv[5]; reason = sys.argv[6]; command = sys.argv[7:]
 runs = work / 'runs'
@@ -2450,10 +2450,18 @@ if junit:
             shutil.copyfile(resolved, out / 'junit')
     except (OSError, shutil.Error):
         pass
+# Keep the 20 most recently ENDED runs, and any run that ended within the last hour:
+# ordering by start let a long run (started early, ended last) be pruned minutes after its
+# END by shorter runs started later (SL-C27 cache build, 12-09 16:11Z).
+def ended(p):
+    try: return (p / 'rc').stat().st_mtime
+    except OSError: return 0.0
 entries = sorted((p for p in runs.iterdir() if p.is_dir() and not p.is_symlink()
                   and re.fullmatch(r'[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{8}', p.name)
-                  and (p / 'rc').is_file()))
-for old in entries[:-20]: shutil.rmtree(old)
+                  and (p / 'rc').is_file()), key=ended)
+now = time.time()
+for old in entries[:-20]:
+    if now - ended(old) >= 3600: shutil.rmtree(old)
 sys.exit(rc if rc >= 0 else 128 - rc)
 """
 

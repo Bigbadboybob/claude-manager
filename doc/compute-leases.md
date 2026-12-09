@@ -190,7 +190,9 @@ grants. These are checks at those boundaries, not filesystem quotas.
 
 Runs retain combined output, command, exit status, and network mode under `runs/`; pass
 `--junit relative/path.xml` before `--` to copy an existing JUnit file. The
-latest 20 completed run directories are retained. Status and release report the
+20 most recently *ended* run directories are retained, and no run is pruned
+within an hour of its end (since 12-09: ordering by start pruned a long run minutes
+after it finished, before its owner read it). Status and release report the
 last result for that lease and its final 40 output lines; active API status
 updates on the executor sampling interval. `runs/<name>/network` is created
 with exclusive, no-follow flags and mode 0600: the first line is `none` or
