@@ -686,6 +686,9 @@
    "params": {
     "lease_id": {
      "type": "string"
+    },
+    "reason": {
+     "type": "string"
     }
    },
    "required": [
@@ -694,6 +697,12 @@
   },
   "compute_request": {
    "params": {
+    "boxes": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
     "class": {
      "type": "string"
     },
