@@ -128,6 +128,12 @@ with exclusive, no-follow flags and mode 0600: the first line is `none` or
 `host`, followed by the reason on a second line when supplied. Status/API
 `last_run.network` reports the mode and `last_run.network_reason` the optional
 reason. Older runs without this file keep their existing result fields.
+Each run also records `runs/<run>/memory` from the lease slice:
+`last_run.oom_kill` (OOM kills in the lease during this run), `memory_peak` and
+`memory_max` (bytes). A leg that hits the lease's own memory limit is killed by
+the kernel and the rest of its scope is stopped, so it exits 137 or 143; with
+`oom_kill > 0` the run also prints a `cm-lease: this run hit the lease memory
+limit` line on stderr. Request more `mem_gb` or run fewer workers.
 Reservations remain occupied until release is confirmed.
 An explicit node grant refusal is reported to the owner; its lease becomes
 failed after the node confirms release, so a transport error never frees capacity.

@@ -2435,6 +2435,11 @@ try:
             detail['network'] = network[0]
             if len(network) > 1: detail['network_reason'] = network[1]
     except FileNotFoundError: pass  # runs from before network metadata was added
+    try:
+        memory = json.loads((last / 'memory').read_text() or '{}')
+        for key in ('oom_kill', 'memory_peak', 'memory_max'):
+            if key in memory: detail[key] = memory[key]
+    except (FileNotFoundError, ValueError): pass  # runs from before memory receipts
     print(json.dumps({'last_run': detail}))
 except (OSError, ValueError): print('{}')
 """
@@ -2481,6 +2486,36 @@ def parser():
     sub.add_parser('drain-check')
     sub.add_parser('unit-preflight')
     return p
+
+
+def slice_memory(slice_name):
+    """Best-effort lease-slice memory counters: oom_kill (memory.events) and
+    memory.peak. A run receipt uses them to say when a leg hit the lease's own
+    memory limit, which otherwise shows only as rc 137/143 (Phase 2 #3)."""
+    try:
+        group = run('/usr/bin/systemctl', 'show', '--property=ControlGroup', '--value', slice_name)
+        if not group.startswith('/') or '..' in Path(group).parts:
+            return {}
+        cgroup = Path('/sys/fs/cgroup') / group.lstrip('/')
+        events = dict(line.split() for line in (cgroup / 'memory.events').read_text().splitlines())
+        result = {'oom_kill': int(events.get('oom_kill', 0))}
+        for name, key in (('memory.peak', 'memory_peak'), ('memory.max', 'memory_max')):
+            try:
+                value = (cgroup / name).read_text().strip()
+                result[key] = None if value == 'max' else int(value)
+            except (OSError, ValueError):
+                pass
+        return result
+    except Exception:  # never let receipt metadata fail a run
+        return {}
+
+
+def run_memory_record(before, after):
+    if 'oom_kill' not in after:
+        return {}
+    record = {k: after[k] for k in ('memory_peak', 'memory_max') if k in after}
+    record['oom_kill'] = after['oom_kill'] - before.get('oom_kill', after['oom_kill'])
+    return record
 
 
 def wait_for_scope(process, scope, lock):
@@ -2680,7 +2715,13 @@ def main():
                           '--unit=' + scope, '--slice=' + row['slice'],
                           '--property=TimeoutStopSec=30s', '--property=CollectMode=inactive-or-failed',
                           '--', *command])
+                memory_before = slice_memory(row['slice'])
                 exit_code = wait_for_scope(process, scope, lock)
+                memory = run_memory_record(memory_before, slice_memory(row['slice']))
+                if memory.get('oom_kill'):
+                    print('cm-lease: this run hit the lease memory limit (oom_kill=%d, memory.max=%s); '
+                          'request more mem_gb or run fewer workers' % (memory['oom_kill'], memory.get('memory_max')),
+                          file=sys.stderr)
                 code = r"""import json, os, pathlib, shlex, sys
 runs = pathlib.Path(sys.argv[1]) / 'runs'
 if runs.is_symlink(): raise RuntimeError('runs must not be a symlink')
@@ -2689,7 +2730,7 @@ p = runs / sys.argv[2]
 if p.is_symlink(): raise RuntimeError('run directory must not be a symlink')
 p.mkdir(mode=0o700, exist_ok=True)
 for name, content in [('lease_id', sys.argv[5] + '\n'), ('cmd', shlex.join(json.loads(sys.argv[4])) + '\n'),
-                      ('network', sys.argv[6]), ('stdout.log', ''), ('rc', sys.argv[3] + '\n')]:
+                      ('network', sys.argv[6]), ('memory', sys.argv[7]), ('stdout.log', ''), ('rc', sys.argv[3] + '\n')]:
     try:
         fd = os.open(p / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'w') as f: f.write(content)
@@ -2698,7 +2739,7 @@ for name, content in [('lease_id', sys.argv[5] + '\n'), ('cmd', shlex.join(json.
                 try:
                     run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/python3', '-c',
                         code, str(workdir), run_name, str(exit_code), json.dumps(job_command), args.lease_id,
-                        network_record)
+                        network_record, json.dumps(memory) + '\n')
                 except (OSError, subprocess.SubprocessError):
                     pass
                 sys.exit(exit_code)

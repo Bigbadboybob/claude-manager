@@ -1623,6 +1623,55 @@ def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch,
     assert detail['network'] == network and detail.get('network_reason', '') == reason
 
 
+def test_run_receipt_names_an_oom_in_the_lease_slice(context, monkeypatch, capsys):
+    # Phase 2 #3: 6e6d292e on jd hit its own 8 GiB MemoryMax and the leg only
+    # showed rc 143. The receipt and stderr now say so.
+    cfg, args, _ = context
+    row = node.grant(args, cfg)
+    state = node.STATE
+    class RootOwnedState:
+        def mkdir(self, **kwargs): return state.mkdir(**kwargs)
+        def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
+        def is_symlink(self): return False
+        def __truediv__(self, name): return state / name
+    launched = []
+    original_popen = subprocess.Popen
+    monkeypatch.setattr(node, 'STATE', RootOwnedState())
+    monkeypatch.setattr(node, 'config', lambda: cfg)
+    monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
+    monkeypatch.setattr(node.subprocess, 'Popen', lambda argv: launched.append(argv) or object())
+    readings = iter([{'oom_kill': 2, 'memory_peak': 10, 'memory_max': 8589934592},
+                     {'oom_kill': 3, 'memory_peak': 8589934592, 'memory_max': 8589934592}])
+    monkeypatch.setattr(node, 'slice_memory', lambda slice_name: next(readings))
+    def oom(process, scope, lock):
+        argv = launched[0]
+        i = argv.index(node.CAPTURE_RUN)
+        run_dir = node.Path(argv[i + 1]) / 'runs' / argv[i + 3]
+        run_dir.mkdir(parents=True)
+        (run_dir / 'stdout.log').write_text('...\n')
+        return 143
+    monkeypatch.setattr(node, 'wait_for_scope', oom)
+    def run(*argv):
+        if argv[0] == '/usr/sbin/runuser':
+            monkeypatch.setattr(node.subprocess, 'Popen', original_popen)
+            return subprocess.run(argv[4:], check=True, text=True, capture_output=True).stdout.strip()
+        return ''
+    monkeypatch.setattr(node, 'run', run)
+    with pytest.raises(SystemExit) as exc:
+        node.main()
+    assert exc.value.code == 143
+    assert 'hit the lease memory limit (oom_kill=1' in capsys.readouterr().err
+    detail = REAL_LAST_RUN_DETAIL(node.Path(row['workdir']), row['user'], LEASE)['last_run']
+    assert (detail['rc'], detail['oom_kill'], detail['memory_peak'], detail['memory_max']) == (143, 1, 8589934592, 8589934592)
+
+
+def test_run_memory_record_is_empty_without_counters_and_zero_without_an_oom():
+    assert node.run_memory_record({}, {}) == {}
+    assert node.run_memory_record({'oom_kill': 4}, {'oom_kill': 4, 'memory_peak': 5}) == {'oom_kill': 0, 'memory_peak': 5}
+
+
 def test_run_parser_accepts_junit_before_command_separator():
     args = node.parser().parse_args(['run', '--lease-id', LEASE, '--junit', 'results/junit.xml',
                                      '--', 'bash', '-lc', 'echo ok'])
