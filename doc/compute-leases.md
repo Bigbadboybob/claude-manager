@@ -61,7 +61,7 @@ request with a justification, not a lane grant:
 priority="v221-gate", purpose="<EP ruling word> …", justification="…")`.
 At gate priority it becomes the queue head and holds the earliest box that
 fits as it drains, while smaller work backfills only on other boxes. So a
-full-box window is booked ahead with `start_after=<epoch seconds>` (MCP) or
+full-box window must be booked ahead (EP-BIG-WINDOW-NO-HOL-1209.x2) with `start_after=<epoch seconds>` (MCP) or
 `cm-lease-client request --start-after 2026-12-09T14:45Z` (Phase 2 #20,
 EP-BIG-WINDOW-NO-HOL-1209): until then the request is listed (`waiting_for`
 "scheduled to start at …", `eta` = the start) but holds no box, does not block
@@ -100,8 +100,18 @@ The returned prefix uses local Python 3 and quotes each appended job argument
 for the remote command. Callers need Python 3, gcloud and the existing approved
 IAP access. Without `run_argv`, the prefix uses the configured SSH alias.
 This does not install keys or authorize a new route from cm-manager.
-`cm-lease run` starts in the lease workdir; use `-- bash -lc 'commands'`
-when a shell is needed.
+`cm-lease run` starts in the lease workdir.
+
+**Never pass a shell string over ssh; pass one script** (EP 12-09, after the
+PMUS-VenueLag escape). ssh joins its arguments with spaces and the box's login
+shell parses the result, so `ssh lease-dX sudo -n … cm-lease run … -- bash -lc
+'cd x; make'` runs only `bash -lc cd x` inside the lease and `make` in the
+tenant's own shell, outside the cpuset, cgroup and network namespace. Put the
+commands in a script and give the run either the script on stdin
+(`run_prefix bash -s < job.sh`) or one script path as its argument, after
+shipping it into the workdir through stdin (`run_prefix bash runs/job.sh`).
+Keep `TMPDIR` and pytest `--basetemp` inside the workdir. The enforce-mode SSH
+guard refuses the unquoted form (see "Lease SSH scope").
 
 `cm-lease run --lease-id ID [--junit relative/path.xml] [--network {none,host}]
 [--network-reason TEXT] -- CMD...` accepts a network mode before `--`.
@@ -480,8 +490,9 @@ for every `cmlease` login, and the root-owned file
   without group/other write access, counts as enforce: losing the file after
   cutover must not reopen direct SSH. The install writes `log` explicitly.
 
-What this means for jobs: quote the whole job command once for the box, as
-the API's `run_prefix` examples do (`run_prefix bash -c "'cd x && pytest -q'"`).
+What this means for jobs: pass a script, not a shell string (see the
+`cm-lease run` section); if you must inline a command, quote it once for the
+box, as the API's `run_prefix` examples do (`run_prefix bash -c "'cd x && pytest -q'"`).
 Under enforce, a quoting slip is refused instead of running half of it on
 the box outside the lease scope (the 12-09 ClockFix case). Bring files in
 through the run's stdin (`git archive HEAD | run_prefix tar -x`) and take
