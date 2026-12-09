@@ -2975,12 +2975,13 @@ impl Store {
             .iter()
             .rev()
             .find(|e| {
-                e.event["type"] == "host.update"
-                    && e.event["data"]["host_id"] == host
-                    && e.event["data"]["active"] == false
+                &*e.event.kind == "host.update"
+                    && e.event.with_value(|v| {
+                        v["data"]["host_id"] == host && v["data"]["active"] == false
+                    })
             })
             .ok_or_else(|| err("not_found", "Host revocation record is missing"))?;
-        self.wire_event(strv(&event.event, "id"))
+        self.wire_event(&event.event.id)
     }
 }
 

@@ -416,9 +416,47 @@ mod tests {
         let history = store.norms_document("owner", &json!({"action":"history","limit":50})).unwrap();
         assert_eq!(history["items"].as_array().unwrap().len(), 50);
         assert!(!history["next_cursor"].is_null());
-        assert!(materializations() >= 128, "the fixture must exercise a long history scan");
+        assert_eq!(materializations(), 51, "only one matching lookahead may be decoded");
         assert!(store.events[first..].iter().all(|event| event.event.parsed.get().is_none()),
             "a long history scan retained decoded event payloads");
+        assert!(!LazyEvent::cache_over_budget());
+    }
+
+    #[test]
+    fn review_revocation_does_not_decode_unrelated_history() {
+        use super::super::{Published, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let host = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        store.register_host(host, false, false, &[]).unwrap();
+        let expected = store.revocation_wire(host).unwrap();
+        // Re-registering the same revoked host does not publish a newer event.
+        let before = store.events.len();
+        store.register_host(host, false, false, &[]).unwrap();
+        assert_eq!(store.events.len(), before);
+        for i in 0..128u64 {
+            store.position += 1;
+            let e = json!({"id":format!("foreign-{i}"),"type":"message.create",
+                "origin_daemon_id":"foreign", "body":"x".repeat(128 * 1024),"data":{}});
+            store.events.push(Published { event:e.into(), position:store.position,
+                received_at:String::new(), event_sha256:String::new() });
+        }
+        for i in 0..4u64 {
+            store.position += 1;
+            let e = json!({"id":format!("other-host-{i}"),"type":"host.update",
+                "body":"y".repeat(128 * 1024),
+                "data":{"host_id":if i % 2 == 0 {host} else {"other"},"active":i % 2 == 0}});
+            store.events.push(Published { event:e.into(), position:store.position,
+                received_at:String::new(), event_sha256:String::new() });
+        }
+        for e in &mut store.events { e.event.discard(); }
+        reset_materializations();
+        let handle = std::sync::Mutex::new(Some(store));
+        let guard = crate::messaging::health::messaging_store_lock(&handle);
+        let store = guard.as_ref().unwrap();
+        assert_eq!(store.revocation_wire(host).unwrap(), expected);
+        assert_eq!(materializations(), 5, "only host updates may be decoded");
+        assert!(store.events.iter().all(|event| event.event.parsed.get().is_none()));
         assert!(!LazyEvent::cache_over_budget());
     }
 }
