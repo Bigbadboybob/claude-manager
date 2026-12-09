@@ -813,7 +813,8 @@ async def status(body: StatusRequest, request: Request):
         enabled_boxes = [b for b in boxes if b.configured_enabled and b.name in enabled]
         policy = scheduling_policy(Policy(**{k: p[k] for k in Policy.__dataclass_fields__}), boxes)
         no_fit = {r['id'] for r in rows if r['status'] == 'queued' and
-                  not _fits_any_box(r, policy, enabled_boxes, check_justification=False)}
+                  not _fits_any_box(r, policy, [b for b in enabled_boxes if not r.get('boxes') or b.name in r['boxes']],
+                                    check_justification=False)}
         unjustified = {r['id'] for r in rows if r['status'] == 'queued' and
                        _justification_missing(r, policy, enabled_boxes)}
         affinities = {r['owner']: r for r in await conn.fetch('SELECT owner,box FROM compute_iteration_affinity WHERE owner=$1', owner)}
@@ -965,10 +966,9 @@ async def _operator_cancel_queued(conn, lease_id, operator, p, boxes, reason=Non
         raise HTTPException(404, 'lease not found')
     if row['status'] in ('granting', 'active'):
         return await _operator_release_granted(conn, row, operator, reason)
-    if row['status'] in ('released', 'releasing'):
-        return {'lease_id': lease_id, 'status': row['status']}
     if row['status'] != 'queued':
-        raise HTTPException(409, 'lease transition in progress; retry')
+        # released / releasing / any terminal state: report it, never invite a retry loop
+        return {'lease_id': lease_id, 'status': row['status']}
     note = f'cancelled while queued by operator {operator}'
     await conn.execute("""UPDATE compute_leases SET status='released', released_at=now(), error=$2
         WHERE id=$1 AND status='queued'""", lease_id, note)
@@ -987,10 +987,9 @@ async def _operator_release_granted(conn, row, operator, reason):
                                  'the holder releases it otherwise')
     pending = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM compute_lease_actions WHERE lease_id=$1 "
                                   "AND kind='extend' AND status <> 'done')", lease_id)
-    if pending:
-        raise HTTPException(409, 'an extension is in flight for this lease; retry after it completes')
     note = f'released by operator {operator}: {text}'
-    if row['status'] == 'granting':
+    if row['status'] == 'granting' or pending:
+        # Like the holder's own release: let the grant / extension finish, then tear down.
         await conn.execute('UPDATE compute_leases SET release_requested=true, error=$2 WHERE id=$1', lease_id, note)
         status = 'release_requested'
     else:

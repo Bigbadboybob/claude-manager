@@ -455,7 +455,9 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(push['pid'], 'agent:d:stuck')
                 self.assertIn('holder session wedged', push['text'])
 
-    async def test_an_operator_release_waits_for_an_extension_in_flight(self):
+    async def test_an_operator_release_defers_behind_an_extension_in_flight(self):
+        """Swarm-Coord 3c903f1a note 1: like the holder's own release, the operator's is recorded
+        as release_requested and runs after the extension, so a wedged holder needs no retry loop."""
         box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
         with self.override_config([box], queue_cancel_pids=['agent:d:op']):
             await self.enable_test_boxes([box])
@@ -463,10 +465,40 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             held = await api.request_lease(holder, self.request)
             await self._activate(held)
             await api.extend(api.LeaseChange(actor=holder.actor, lease_id=held['lease_id'], duration=60), self.request)
-            with self.assertRaises(api.HTTPException) as exc:
-                await api.release(api.LeaseChange(actor=self.body('op').actor, lease_id=held['lease_id'],
-                                                  reason='holder wedged, extension racing'), self.request)
-            self.assertEqual(exc.exception.status_code, 409)
+            result = await api.release(api.LeaseChange(actor=self.body('op').actor, lease_id=held['lease_id'],
+                                                       reason='holder wedged, extension racing'), self.request)
+            self.assertEqual(result['status'], 'release_requested')
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow('SELECT status,release_requested,error FROM compute_leases WHERE id=$1',
+                                          held['lease_id'])
+                self.assertEqual((row['status'], row['release_requested']), ('active', True))
+                self.assertIn('released by operator agent:d:op', row['error'])
+
+    async def test_an_operator_release_of_a_finished_lease_reports_its_status(self):
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box], queue_cancel_pids=['agent:d:op']):
+            await self.enable_test_boxes([box])
+            held = await api.request_lease(self.body('gone'), self.request)
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET status='failed' WHERE id=$1", held['lease_id'])
+            result = await api.release(api.LeaseChange(actor=self.body('op').actor, lease_id=held['lease_id'],
+                                                       reason='cleanup of a finished lease'), self.request)
+            self.assertEqual(result['status'], 'failed')
+
+    async def test_status_flags_a_box_constrained_request_whose_boxes_are_disabled(self):
+        """Swarm-Coord note 3: no_fit honours the request's boxes."""
+        one = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        two = {'name': 'two', 'ssh_target': 'two', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([one, two]):
+            await self.enable_test_boxes([one, two])
+            body = self.body('waiter').model_copy(update={'boxes': ['two']})
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_boxes SET enabled=false WHERE name='two'")
+            waiting = await api.request_lease(body, self.request)
+            self.assertEqual(waiting['status'], 'queued')
+            mine = (await api.status(api.StatusRequest(actor=body.actor), self.request))['leases']
+            self.assertEqual([l.get('waiting') for l in mine if l['id'] == waiting['lease_id']],
+                             ['no enabled box fits'])
 
     async def test_an_operator_release_of_a_granting_lease_is_requested_not_forced(self):
         box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
