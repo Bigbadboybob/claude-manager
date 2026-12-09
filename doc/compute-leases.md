@@ -202,10 +202,14 @@ host execution. See [process isolation](compute-lease-process-isolation.md)
 for the boundary, tests and future d7 activation requirements.
 
 The `OWNER.md` at the root of a one-off lease workdir is the node's ownership
-marker. Do not overwrite or replace it: release then cannot verify the
-directory and skips its cleanup, leaving the checkout for an operator to
-remove by hand. Write your own receipts and notes under a subdirectory such as
-`runs/`.
+marker. Do not overwrite or replace it; write your own receipts and notes under
+a subdirectory such as `runs/`. If it was changed anyway, release keeps your
+file as it is (never overwritten) and reports `owner_marker_preserved` with the
+reason, but the `repo/` checkout cleanup still runs (EP-LEASE-PH2-ORDER-1209).
+Only an operator purge of the whole workdir needs the original marker, so a
+changed marker leaves that to the box operator. Every skipped cleanup is also
+written to `/var/log/cm-lease.log` (`checkout-cleanup-skipped`,
+`owner-marker-preserved`).
 
 An iteration workspace (`/home/cmlease/owners/<slug>`) keeps the node's marker
 in `.cm-lease-owner`; leave that file alone. `OWNER.md` there is yours to

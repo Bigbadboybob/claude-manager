@@ -225,11 +225,43 @@ def test_release_preserves_unrecognized_owner_file(context, monkeypatch, tmp_pat
         saved = node.load(LEASE)
         saved.pop('owner_marker')
         node.save(LEASE, saved)
+    repo = path / 'repo'
+    repo.mkdir()
+    (repo / 'source.py').write_text('checkout')
+    (path / 'results.xml').write_text('keep evidence')
     result = node.release(LEASE, cfg)
     assert result['released']
-    assert owner.exists()
+    assert owner.exists() or owner.is_symlink()
+    if change == 'edited':
+        assert owner.read_text() == 'my own notes'
+    if change == 'replaced':
+        assert owner.read_bytes() == original
     if change == 'symlink':
-        assert external.read_text() == 'external data'
+        assert owner.is_symlink() and external.read_text() == 'external data'
+    # EP-LEASE-PH2-ORDER-1209: a changed marker is preserved and reported,
+    # but it never blocks checkout cleanup; evidence stays.
+    assert result['owner_marker_preserved']
+    assert 'cleanup_skipped' not in result
+    assert result['checkout_cleanup_state'] == 'done' and not repo.exists()
+    assert (path / 'results.xml').read_text() == 'keep evidence'
+    log = [json.loads(line) for line in node.LOG.read_text().splitlines()]
+    assert any(e['action'] == 'owner-marker-preserved' and e['lease_id'] == LEASE for e in log)
+    if change in ('edited', 'replaced'):
+        assert 'OWNER.md changed' in result['owner_marker_preserved']
+    # Purge still needs the generated marker's identity from release.
+    assert 'retained_owner_marker' not in node.load_cleanup(LEASE)
+
+
+def test_release_skip_is_written_to_the_audit_log(context, monkeypatch):
+    cfg, args, _ = context
+    node.grant(args, cfg)
+    monkeypatch.setattr(node, 'inspect_checkout',
+                        lambda *args: (_ for _ in ()).throw(RuntimeError('inspect failed')))
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'skipped' and 'inspect failed' in result['cleanup_skipped']
+    log = [json.loads(line) for line in node.LOG.read_text().splitlines()]
+    skipped = [e for e in log if e['action'] == 'checkout-cleanup-skipped']
+    assert skipped and 'inspect failed' in skipped[0]['detail']['reason']
 
 
 @pytest.mark.parametrize('exit_code', [0, 137])

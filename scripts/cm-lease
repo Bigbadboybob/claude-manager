@@ -179,6 +179,15 @@ def audit(action, ident, detail=None):
         f.write(json.dumps(entry) + '\n')
 
 
+def helper_error(exc):
+    """Name a helper's own last stderr line instead of a bare exit status."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        stderr = exc.stderr.strip() if isinstance(exc.stderr, str) else ''
+        if stderr:
+            return stderr.splitlines()[-1][:500]
+    return str(exc)[:500]
+
+
 def absolute_path(value):
     if (not isinstance(value, str) or not value.startswith('/') or '\0' in value
             or any(p in ('', '.', '..') for p in value.split('/')[1:])):
@@ -1610,8 +1619,17 @@ def release(ident, cfg):
             result.update(checkout_cleanup_state='retained_iteration', checkout_bytes_freed=0)
         else:
             # Re-label every retained workdir, including when the job removed
-            # its marker. Preserve edited/replaced markers and skip cleanup.
-            job['retained_owner_marker'] = refresh_retained_owner(path, row, ident)
+            # its marker. A marker the tenant edited/replaced is preserved, never
+            # overwritten, but it no longer blocks checkout cleanup
+            # (EP-LEASE-PH2-ORDER-1209): the checkout identity below and the
+            # realpath checks in cleanup_checkout guard the deletion, not the
+            # marker. Purge still requires the generated marker and refuses.
+            try:
+                job['retained_owner_marker'] = refresh_retained_owner(path, row, ident)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                reason = helper_error(exc)
+                result['owner_marker_preserved'] = reason
+                audit('owner-marker-preserved', ident, {'reason': reason})
             job['identity'] = inspect_checkout(path, row['user'])
             result.update(checkout_cleanup_state='pending', checkout_bytes_freed=0,
                           checkout_accounting_complete=True,
@@ -1625,8 +1643,10 @@ def release(ident, cfg):
                 raise Refused('checkout_cleanup_grace_hours exceeds the supported timestamp range')
             result['checkout_cleanup_after_epoch'] = due
     except (Refused, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        result['cleanup_skipped'] = str(exc)
+        result['cleanup_skipped'] = helper_error(exc)
         result['checkout_cleanup_state'] = 'skipped'
+        # Every skip reaches the audit log, not only the receipt.
+        audit('checkout-cleanup-skipped', ident, {'reason': result['cleanup_skipped']})
     # Save before dropping the active record: a lost response must not lose a
     # cleanup job, its accounting, or the fact that this UUID was released.
     save_cleanup(ident, job)
