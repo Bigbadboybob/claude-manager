@@ -404,6 +404,63 @@ project service account, including lease boxes and rentals, may hold read-only
 without a per-box check. Never public, and never a write, delete or admin role.
 Every other bucket or role still needs the check above.
 
+## Lease SSH scope
+
+The agent lease key (`ssh lease-<box>`, user `cmlease`) is for `cm-lease`
+tenant commands only (EP-LEASE-SSH-SCOPE-1208). On the box, an sshd
+`Match User cmlease` block forces `/usr/local/libexec/cm-lease-tenant-ssh`
+for every `cmlease` login, and the root-owned file
+`/etc/cm-lease-tenant-ssh.mode` selects the mode:
+
+- **log** (also when the file is missing): every login writes one line to
+  the journal (`journalctl -t cm-lease-tenant-ssh`) with the verdict it would
+  get under enforce: action, lease id, program name, first flags, a hash and
+  the length of the command, never its text. Then the command runs unchanged.
+- **enforce**: only `sudo -n /usr/local/bin/cm-lease <run|unit-start|
+  unit-status|unit-read|unit-stop> --lease-id <id> ...` runs, as an argument
+  vector with no shell on the box. Refused with exit 3 and a message:
+  interactive logins, scp/rsync/sftp, any other program, other cm-lease
+  actions, an unquoted `; & | < > ( )`, newline or comment, and anything the
+  box's shell would expand (`$`, backticks, globs, a leading `~`). A released
+  lease has no node record, so `cm-lease run` itself refuses it; there is no
+  way left to reach a released workdir with the agent key.
+- A mode file that is not a root-owned regular file without group/other write
+  access counts as enforce.
+
+What this means for jobs: quote the whole job command once for the box, as
+the API's `run_prefix` examples do (`run_prefix bash -c "'cd x && pytest -q'"`).
+Under enforce, a quoting slip is refused instead of running half of it on
+the box outside the lease scope (the 12-09 ClockFix case). Bring files in
+through the run's stdin (`git archive HEAD | run_prefix tar -x`) and take
+results out through its stdout (`run_prefix tar -c runs/x > x.tar`), not
+scp/rsync.
+
+Rollout, one step at a time: install the wrapper in log mode on every box,
+collect at least 24 h of journal lines, publish the inventory of
+would-refuse uses and the runner equivalent for each, then switch boxes to
+enforce one at a time outside deploy windows, with a canary
+`run --lease-id <live lease> -- true` and one refused `true` after each switch.
+Rollback is writing `log` to the mode file; removing the drop-in and
+reloading sshd removes the wrapper.
+
+The force lives in sshd's configuration, not in `~cmlease/.ssh/authorized_keys`:
+jobs run as `cmlease` and could rewrite a `command=` option in their own home.
+Before installing, confirm (from the log-mode journal or `last`) that nothing
+but agents logs in as `cmlease`; operators and the executor use other accounts.
+
+```sh
+sudo install -o root -g root -m 0755 scripts/cm-lease-tenant-ssh /usr/local/libexec/cm-lease-tenant-ssh
+echo log | sudo install -o root -g root -m 0644 /dev/stdin /etc/cm-lease-tenant-ssh.mode
+sudo install -o root -g root -m 0644 deploy/cm-lease-tenant-ssh.sshd.conf /etc/ssh/sshd_config.d/50-cm-lease-tenant.conf
+sudo sshd -t && sudo systemctl reload ssh
+```
+
+Check that the box's main `sshd_config` includes `sshd_config.d/*.conf`
+before any other `Match` block, or the drop-in is ignored.
+
+The wrapper runs `/usr/bin/python3 -I`: the `cmlease` home is writable by
+jobs, so no user site directory or `PYTHON*` variable may load into it.
+
 ## Node installation
 
 The planned installation surface is SQL/API, daemon and MCP, the standalone

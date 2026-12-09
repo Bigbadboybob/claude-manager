@@ -1,0 +1,180 @@
+#!/usr/bin/python3 -I
+"""Forced SSH command for the agent lease key (cmlease@<box>), EP-LEASE-SSH-SCOPE-1208.
+
+Installed as the sshd `ForceCommand` for `Match User cmlease`
+(deploy/cm-lease-tenant-ssh.sshd.conf; not an authorized_keys option, which
+jobs running as cmlease could rewrite). The mode comes from the root-owned
+file MODE_FILE:
+
+- missing, or "log": record one syslog line per login (verdict, action, lease id,
+  program name, flags; never the raw command), then run the original command the
+  way sshd would have (the account's shell with -c, or a login shell).
+- "enforce": run only `sudo -n /usr/local/bin/cm-lease <tenant action>
+  --lease-id <id> ...` as an argv, with no shell. Everything else is refused,
+  including interactive logins, scp/rsync/sftp, unquoted shell operators and
+  anything the host shell would expand ($, backticks, globs, ~).
+  A released lease has no node record, so cm-lease itself refuses it.
+
+Runs with python3 -I: the cmlease home is tenant-writable, so no user site or
+PYTHON* environment may load.
+
+A MODE_FILE that is not a root-owned regular file without group/other write
+access is treated as "enforce" (fail closed).
+"""
+import hashlib
+import os
+import pwd
+import shlex
+import stat
+import sys
+import syslog
+
+MODE_FILE = '/etc/cm-lease-tenant-ssh.mode'
+CM_LEASE = '/usr/local/bin/cm-lease'
+TENANT_ACTIONS = frozenset({'run', 'unit-start', 'unit-status', 'unit-read', 'unit-stop'})
+SHELL_OPERATOR_CHARS = frozenset('();<>|&\n')
+HOST_EXPANSION_CHARS = frozenset('*?[')
+DOC = 'doc/compute-leases.md "Lease SSH scope"'
+
+
+def mode():
+    """Return ('log'|'enforce', note)."""
+    try:
+        st = os.lstat(MODE_FILE)
+    except FileNotFoundError:
+        return 'log', 'no mode file'
+    except OSError as exc:
+        return 'enforce', f'mode file unreadable: {exc.__class__.__name__}'
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        return 'enforce', 'mode file not root-owned/protected'
+    try:
+        with open(MODE_FILE, encoding='ascii') as handle:
+            value = handle.read(64).strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        return 'enforce', f'mode file unreadable: {exc.__class__.__name__}'
+    if value == 'log':
+        return 'log', ''
+    if value == 'enforce':
+        return 'enforce', ''
+    return 'enforce', 'unknown mode value'
+
+
+def shell_hazards(original):
+    """Return (operators, host_expansion) for characters the host shell would act on.
+
+    Quote-aware: an operator (or newline, or a word-initial #) inside quotes is a literal; `$` and backticks also
+    expand inside double quotes; globs and a word-initial `~` only unquoted.
+    """
+    operators = expansion = False
+    quote = None
+    word_start = True
+    index = 0
+    while index < len(original):
+        char = original[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+        elif quote == '"':
+            if char == '\\':
+                index += 1
+            elif char == '"':
+                quote = None
+            elif char in '$`':
+                expansion = True
+        elif char == '\\':
+            index += 1
+        elif char in '\'"':
+            quote = char
+        elif char in SHELL_OPERATOR_CHARS or (char == '#' and word_start):
+            operators = True
+        elif char in '$`' or char in HOST_EXPANSION_CHARS or (char == '~' and word_start):
+            expansion = True
+        word_start = quote is None and char in ' \t\n'
+        index += 1
+    return operators, expansion
+
+
+def classify(original):
+    """Return (argv or None, info dict). argv is the enforce-mode exec vector."""
+    info = {'len': len(original),
+            'sha': hashlib.sha256(original.encode('utf-8', 'surrogateescape')).hexdigest()[:12]}
+    if not original.strip():
+        info['reason'] = 'interactive login'
+        return None, info
+    operators, expansion = shell_hazards(original)
+    if expansion:
+        info['host_expand'] = 1
+    try:
+        args = shlex.split(original)
+    except ValueError:
+        info['reason'] = 'unparseable quoting'
+        return None, info
+    info['prog'] = os.path.basename(args[0])[:32] if args else ''
+    flags = [a for a in args[1:3] if a.startswith('-')]
+    if flags:
+        info['flags'] = ','.join(f[:16] for f in flags)
+    if operators:
+        info['shell_ops'] = 1
+    if len(args) < 6 or args[0] not in ('sudo', '/usr/bin/sudo') or args[1] != '-n' or args[2] != CM_LEASE:
+        info['reason'] = 'not a cm-lease command'
+        return None, info
+    info['action'] = args[3][:16]
+    if args[3] not in TENANT_ACTIONS or args[4] != '--lease-id':
+        info['reason'] = 'cm-lease action not allowed for tenants'
+        return None, info
+    info['lease'] = args[5][:40]
+    if operators:
+        info['reason'] = 'unquoted shell operator (quote the job command)'
+        return None, info
+    if expansion:
+        info['reason'] = 'host shell expansion ($, backtick, glob or ~; quote the job command)'
+        return None, info
+    return ['/usr/bin/sudo', '-n', CM_LEASE, *args[3:]], info
+
+
+def record(current_mode, verdict, info, note):
+    fields = ['mode=' + current_mode, 'verdict=' + verdict]
+    for key in ('reason', 'action', 'lease', 'prog', 'flags', 'shell_ops', 'host_expand', 'len', 'sha'):
+        if key in info:
+            fields.append(f'{key}={shlex.quote(str(info[key]))}')
+    client = os.environ.get('SSH_CLIENT', '').split(' ')[0]
+    if client:
+        fields.append('client=' + shlex.quote(client[:64]))
+    if note:
+        fields.append('note=' + shlex.quote(note))
+    try:
+        syslog.openlog('cm-lease-tenant-ssh', syslog.LOG_PID, syslog.LOG_AUTH)
+        syslog.syslog(syslog.LOG_NOTICE, ' '.join(fields))
+    except OSError:
+        pass
+
+
+def passthrough(original):
+    """Run the command as sshd would without a forced command."""
+    shell = pwd.getpwuid(os.getuid()).pw_shell or '/bin/sh'
+    if original:
+        return [shell, '-c', original]
+    return [shell, '-l']
+
+
+def main():
+    original = os.environ.get('SSH_ORIGINAL_COMMAND', '')
+    current_mode, note = mode()
+    argv, info = classify(original)
+    if current_mode == 'log':
+        record(current_mode, 'allow' if argv else 'would-refuse', info, note)
+        command = passthrough(original)
+        os.execv(command[0], command)
+    if argv is None:
+        record(current_mode, 'refuse', info, note)
+        print('cm-lease-tenant-ssh: refused ({}). The lease key runs only '
+              '`sudo -n {} {{{}}} --lease-id <id> ...`; quote the job command. See {}.'.format(info.get('reason', 'refused'), CM_LEASE, ','.join(sorted(TENANT_ACTIONS)), DOC),
+              file=sys.stderr)
+        return 3
+    record(current_mode, 'allow', info, note)
+    os.execv(argv[0], argv)
+    return 127
+
+
+if __name__ == '__main__':
+    sys.exit(main())
