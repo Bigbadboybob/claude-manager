@@ -492,6 +492,12 @@ other files, `OWNER.md`, `runs/`, logs and evidence remain. Iteration workspaces
 remain for reuse. No cleanup directory may cross a filesystem boundary;
 symlinked candidates are skipped and listed, never followed.
 
+**A directory named `repo` at the workdir root or one level down is a
+disposable checkout by contract (EP-LEASE-REPO-DISPOSABLE-1209): it is removed
+at release whatever it holds. Never keep evidence under `repo/` or
+`<child>/repo/`; put it in `<child>/` or `runs/`.** The generated `OWNER.md`
+repeats this rule.
+
 Release records each candidate's device/inode and its parent's identity.
 Cleanup stages it at the workdir root as `.cm-checkout-<lease-id>-<index>`
 with a no-replace rename and verifies its identity before deletion. Each

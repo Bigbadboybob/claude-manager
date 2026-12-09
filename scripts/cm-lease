@@ -1354,7 +1354,7 @@ def create_workdir(path, owner, ident, expires, user):
 p = pathlib.Path(sys.argv[1])
 p.mkdir(mode=0o700, exist_ok=False)
 fd = os.open(p / "OWNER.md", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-content = ("owner: %s\\nlease: %s\\ncreated: %s\\nexpires: %s\\ndelete-after: release, after owner review\\n" % (sys.argv[2], sys.argv[3], int(time.time()), sys.argv[4])).encode()
+content = ("owner: %s\\nlease: %s\\ncreated: %s\\nexpires: %s\\ndelete-after: release, after owner review\\nnote: repo/ and <dir>/repo/ are disposable checkouts removed at release; keep evidence in runs/ or <dir>/\\n" % (sys.argv[2], sys.argv[3], int(time.time()), sys.argv[4])).encode()
 with os.fdopen(fd, "wb") as f:
     f.write(content)
     f.flush()
@@ -1386,7 +1386,7 @@ else:
             hashlib.sha256(f.read()).hexdigest() != marker.get('sha256')):
             raise RuntimeError('OWNER.md changed; cannot refresh safely')
     target.unlink()
-content = ('owner: %s\\nlease: %s\\nreleased: %s\\nkeep: retained lease files\\ndelete-after: owner review\\n' % (sys.argv[3], sys.argv[4], int(time.time()))).encode()
+content = ('owner: %s\\nlease: %s\\nreleased: %s\\nkeep: retained lease files (repo/ and <dir>/repo/ are removed at release)\\ndelete-after: owner review\\n' % (sys.argv[3], sys.argv[4], int(time.time()))).encode()
 try:
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'wb') as f:
