@@ -81,6 +81,7 @@ impl Rotation {
     fn to_json(&self) -> Value {
         json!({
             "phase": self.phase,
+            "progress": if self.phase == "loading" { Some(format!("loading history ({})", mb(self.from_bytes))) } else { None },
             "origin": self.origin.as_str(),
             "reason": self.reason,
             "started_at": self.started_at,
@@ -208,7 +209,7 @@ fn set_phase(uid: &str, phase: &'static str, within: Option<Duration>) {
 pub fn refuses_restamp(uid: &str, path: &str) -> bool {
     let Some(id) = crate::session::transcript_id_from_path(path) else { return false };
     registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_some_and(|r| {
-        r.finished_at.is_none() && matches!(r.phase, "forking" | "notifying" | "verifying") && r.from_id == id
+        r.finished_at.is_none() && matches!(r.phase, "forking" | "loading" | "notifying" | "verifying") && r.from_id == id
     })
 }
 
@@ -219,6 +220,7 @@ fn phase_label(phase: &str) -> &'static str {
     match phase {
         "stopping" => "stopping the old process",
         "forking" => "starting the fork",
+        "loading" => "loading history",
         "notifying" => "delivering the fork's first message",
         "verifying" => "confirming the fork's new transcript",
         "falling back" => "resuming the original transcript",
@@ -841,6 +843,8 @@ enum Delivered {
     /// Owner typed in it while CM waited: nothing was typed (it would have
     /// mixed with their draft); the notice went to the native queue.
     OwnerTyped,
+    /// Still alive without a composer at the absolute loading cap.
+    LoadingCap,
 }
 
 /// Once the composer is drawn, how long CM waits for the screen to settle
@@ -848,6 +852,22 @@ enum Delivered {
 /// a spinner) never settles. Both of EP's 2026-11-07 waits ran the full
 /// 239 s and the notice was then recorded within 5 s.
 const COMPOSER_GRACE: Duration = Duration::from_secs(10);
+/// Bound the worker even if a live client never draws a composer. The fork is
+/// left running at this cap, rather than reloading the same large source.
+const LOADING_CAP: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, PartialEq, Eq)]
+enum LoadingDecision { Wait, Vanished, Cap }
+
+fn may_resume_after_wait(claude: bool, live: bool) -> bool {
+    !claude || !live
+}
+
+fn loading_decision(live: bool, elapsed: Duration) -> LoadingDecision {
+    if !live { LoadingDecision::Vanished }
+    else if elapsed >= LOADING_CAP { LoadingDecision::Cap }
+    else { LoadingDecision::Wait }
+}
 
 /// Queue `text` for `uid` on the durable native notification queue (it
 /// never types into the composer; rotation notices are exempt from the
@@ -863,7 +883,7 @@ fn publish_notice(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, tex
 /// composer is really up, and make sure it was submitted. A large transcript
 /// keeps loading after the process is up, and text typed meanwhile can sit
 /// unsent (#24, 1 GB fork, 2026-10-26). So: wait for the composer footer and
-/// a still screen (up to the size-scaled deadline); type it; then until the
+/// a still screen (up to the absolute loading cap); type it; then until the
 /// transcript records `needle`, press Enter if it is visibly sitting in the
 /// composer (up to 3 times), or type it once more if it vanished while the
 /// agent sits idle. Human input stops the re-drive.
@@ -883,16 +903,25 @@ fn deliver_ready(
     turns: Option<(&Path, u64)>,
     key: &str,
 ) -> Delivered {
-    let Some(watch) = ScreenWatch::start(state_arc, uid) else { return Delivered::Vanished };
+    let Some(watch) = ScreenWatch::start(state_arc, uid) else {
+        return if state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid) {
+            Delivered::LoadingCap
+        } else {
+            Delivered::Vanished
+        };
+    };
     let started = Instant::now();
-    let budget = verify_deadline(source_bytes);
+    let _ = source_bytes;
     let mut composer_at: Option<Instant> = None;
     while !watch.ready(Duration::from_millis(1500)) {
         let handle = {
             let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
             match st.sessions.get(uid) {
                 Some(s) => s.input_handle(),
-                None => return Delivered::Vanished,
+                None => {
+                    debug_assert_eq!(loading_decision(false, started.elapsed()), LoadingDecision::Vanished);
+                    return Delivered::Vanished;
+                }
             }
         };
         if handle.operator_quiet_for().is_some_and(|q| q < started.elapsed()) {
@@ -918,13 +947,19 @@ fn deliver_ready(
                 break;
             }
         }
-        if started.elapsed() >= budget {
-            eprintln!("cm-daemon: rotation of {uid}: no composer after {}s; typing anyway", budget.as_secs());
-            break;
+        match loading_decision(true, started.elapsed()) {
+            LoadingDecision::Wait => {},
+            LoadingDecision::Cap => {
+                eprintln!("cm-daemon: rotation of {uid}: still loading after {}s; leaving the fork running", LOADING_CAP.as_secs());
+                publish_notice(state_arc, uid, key, &text, needle);
+                return Delivered::LoadingCap;
+            }
+            LoadingDecision::Vanished => return Delivered::Vanished,
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     let waited = started.elapsed();
+    set_phase(uid, "notifying", Some(Duration::from_secs(120)));
     if !deliver_live(state_arc, uid, text.clone()) {
         return Delivered::Vanished;
     }
@@ -1358,6 +1393,21 @@ fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to
     let pinned = fork_path.unwrap_or(to_path);
     if fork_written(pinned).is_some() || fork_written(to_path).is_some() {
         // It already took (its file holds messages): no notice needed to tell.
+    } else if snap.entry.session_type == "claude-code" {
+        set_phase(uid, "loading", Some(LOADING_CAP));
+        let marker = format!("[cm-rotation {}]", nonce());
+        let notice = format!("{} {marker}", after_notice(snap.from_bytes));
+        match deliver_ready(state, uid, notice, &marker, snap.from_bytes, Some((pinned, 0)), &format!("rotation-recover:{uid}:{marker}")) {
+            Delivered::Vanished => {
+                resume_old(state, uid, snap, "the forked session vanished after a daemon restart", Some(pinned));
+                return;
+            }
+            Delivered::LoadingCap => {
+                fail(state, uid, "fork is still loading history after daemon restart; left it running".into());
+                return;
+            }
+            _ => {}
+        }
     } else if !deliver(state, uid, after_notice(snap.from_bytes)) {
         resume_old(state, uid, snap, "the forked session vanished after a daemon restart", Some(pinned));
         return;
@@ -1378,6 +1428,10 @@ fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to
             break;
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+    if !may_resume_after_wait(snap.entry.session_type == "claude-code", state.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid)) {
+        fail(state, uid, "fork unconfirmed after daemon restart; left the live fork running".into());
+        return;
     }
     resume_old(state, uid, snap, "the fork a daemon restart interrupted wrote no transcript", Some(pinned));
 }
@@ -1547,7 +1601,8 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     let needle = format!("[cm-rotation{marker}]");
     let requester = registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid).and_then(|r| r.requested_by.clone());
     let notice = format!("{}{cron_note}", after_notice_for(snap.from_bytes, &marker, requester.as_deref()));
-    set_phase(uid, "notifying", Some(verify_deadline(snap.from_bytes) + Duration::from_secs(120)));
+    set_phase(uid, if claude { "loading" } else { "notifying" }, if claude { Some(LOADING_CAP) } else { Some(verify_deadline(snap.from_bytes) + Duration::from_secs(120)) });
+    if claude { eprintln!("cm-daemon: rotation of {uid}: loading history ({})", mb(snap.from_bytes)); }
     let delivered = if claude {
         // A large fork loads its history after the process is up: wait for
         // its composer, then make sure the notice was submitted (#24: a 1 GB
@@ -1559,6 +1614,10 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     } else {
         Delivered::Vanished
     };
+    if delivered == Delivered::LoadingCap {
+        fail(state_arc, uid, "fork is still loading history; left it running at the loading cap".into());
+        return;
+    }
     if delivered == Delivered::Vanished {
         resume_old(state_arc, uid, &snap, "the forked session vanished before its first message", pinned.as_deref());
         return;
@@ -1603,6 +1662,10 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
             keep_fork(state_arc, uid, &snap, fork, &format!("{why}, but {reason}"));
             return;
         }
+    }
+    if !may_resume_after_wait(claude, state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid)) {
+        fail(state_arc, uid, format!("{why}; left the live fork running"));
+        return;
     }
     resume_old(state_arc, uid, &snap, why, pinned.as_deref());
 }
@@ -2340,6 +2403,17 @@ mod tests {
     }
 
     #[test]
+    fn loading_fork_is_not_abandoned_at_the_old_deadline() {
+        let old = verify_deadline(802_000_000);
+        assert_eq!(loading_decision(true, old + Duration::from_secs(1)), LoadingDecision::Wait);
+        assert_eq!(loading_decision(true, LOADING_CAP), LoadingDecision::Cap);
+        assert_eq!(loading_decision(false, old), LoadingDecision::Vanished);
+        assert!(!may_resume_after_wait(true, true), "never reload the large source while Claude lives");
+        assert!(may_resume_after_wait(true, false), "a dead fork still falls back");
+        assert!(may_resume_after_wait(false, true), "Codex behavior is unchanged");
+    }
+
+    #[test]
     fn a_live_unconfirmed_fork_is_completed_after_a_restart() {
         let _serial = test_registry_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2737,7 +2811,7 @@ mod tests {
         let _serial = test_registry_lock();
         let old = "/p/650fb958-1e42-4428-b4aa-33e4f7061ba5.jsonl";
         let fork = "/p/9f6089a3-30f8-40ab-8194-05333e583b84.jsonl";
-        for phase in ["forking", "notifying", "verifying"] {
+        for phase in ["forking", "loading", "notifying", "verifying"] {
             test_set_rotating("ts-restamp-0", "650fb958-1e42-4428-b4aa-33e4f7061ba5", phase);
             assert!(refuses_restamp("ts-restamp-0", old), "{phase}");
             assert!(!refuses_restamp("ts-restamp-0", fork), "{phase}: the fork itself is fine");
