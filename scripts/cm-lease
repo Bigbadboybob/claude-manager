@@ -1386,11 +1386,14 @@ else:
             hashlib.sha256(f.read()).hexdigest() != marker.get('sha256')):
             raise RuntimeError('OWNER.md changed; cannot refresh safely')
     target.unlink()
-fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
 content = ('owner: %s\\nlease: %s\\nreleased: %s\\nkeep: retained lease files\\ndelete-after: owner review\\n' % (sys.argv[3], sys.argv[4], int(time.time()))).encode()
-with os.fdopen(fd, 'wb') as f:
-    f.write(content); f.flush(); os.fsync(f.fileno())
-    info = os.fstat(f.fileno())
+try:
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(content); f.flush(); os.fsync(f.fileno())
+        info = os.fstat(f.fileno())
+except OSError as exc:
+    raise RuntimeError('OWNER.md not recreated: %s' % exc)
 work = p.stat()
 print(json.dumps(dict(device=info.st_dev, inode=info.st_ino, sha256=hashlib.sha256(content).hexdigest(), workdir=[work.st_dev, work.st_ino])))
 """
@@ -1628,8 +1631,12 @@ def release(ident, cfg):
                 job['retained_owner_marker'] = refresh_retained_owner(path, row, ident)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 reason = helper_error(exc)
-                result['owner_marker_preserved'] = reason
-                audit('owner-marker-preserved', ident, {'reason': reason})
+                # The generated marker was absent or removed but could not be
+                # written again: say so, rather than claim a preserved file.
+                key = ('owner_marker_refresh_failed' if 'OWNER.md not recreated' in reason
+                       else 'owner_marker_preserved')
+                result[key] = reason
+                audit(key.replace('_', '-'), ident, {'reason': reason})
             job['identity'] = inspect_checkout(path, row['user'])
             result.update(checkout_cleanup_state='pending', checkout_bytes_freed=0,
                           checkout_accounting_complete=True,

@@ -252,6 +252,40 @@ def test_release_preserves_unrecognized_owner_file(context, monkeypatch, tmp_pat
     assert 'retained_owner_marker' not in node.load_cleanup(LEASE)
 
 
+def test_changed_marker_never_lets_a_symlinked_repo_escape(context, monkeypatch, tmp_path):
+    # TR 18c2ece4: with the marker changed, the realpath/identity guards
+    # alone must still refuse a repo/ symlink that points outside the lease.
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / 'OWNER.md').write_text('my own notes')
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'evidence').write_text('untouched')
+    (path / 'repo').symlink_to(outside, target_is_directory=True)
+    result = node.release(LEASE, cfg)
+    assert result['owner_marker_preserved']
+    assert result['checkout_cleanup_state'] == 'skipped'
+    assert (outside / 'evidence').read_text() == 'untouched'
+    assert (path / 'repo').is_symlink() and (path / 'OWNER.md').read_text() == 'my own notes'
+    log = [json.loads(line) for line in node.LOG.read_text().splitlines()]
+    assert [e['action'] for e in log].count('checkout-cleanup-skipped') == 1
+
+
+def test_marker_removed_but_not_recreated_is_not_called_preserved(context, monkeypatch):
+    cfg, args, _ = context
+    node.grant(args, cfg)
+    def refresh(*args):
+        raise subprocess.CalledProcessError(
+            1, ['python3'], stderr='Traceback ...\nRuntimeError: OWNER.md not recreated: [Errno 28] No space left on device\n')
+    monkeypatch.setattr(node, 'refresh_retained_owner', refresh)
+    result = node.release(LEASE, cfg)
+    assert 'owner_marker_preserved' not in result
+    assert 'No space left' in result['owner_marker_refresh_failed']
+    log = [json.loads(line) for line in node.LOG.read_text().splitlines()]
+    assert any(e['action'] == 'owner-marker-refresh-failed' for e in log)
+
+
 def test_release_skip_is_written_to_the_audit_log(context, monkeypatch):
     cfg, args, _ = context
     node.grant(args, cfg)

@@ -206,6 +206,8 @@ marker. Do not overwrite or replace it; write your own receipts and notes under
 a subdirectory such as `runs/`. If it was changed anyway, release keeps your
 file as it is (never overwritten) and reports `owner_marker_preserved` with the
 reason, but the `repo/` checkout cleanup still runs (EP-LEASE-PH2-ORDER-1209).
+If the node removed its own marker but could not write it again, the receipt
+says `owner_marker_refresh_failed` instead.
 Only an operator purge of the whole workdir needs the original marker, so a
 changed marker leaves that to the box operator. Every skipped cleanup is also
 written to `/var/log/cm-lease.log` (`checkout-cleanup-skipped`,
