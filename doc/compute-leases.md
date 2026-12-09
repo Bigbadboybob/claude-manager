@@ -132,7 +132,10 @@ slice's `MemoryMax`, which the job cannot change; a child `memory.max` above it
 is accepted but never reached. Without the flag the scope is not delegated and
 `mkdir` under it fails. `systemd-run --user` does not work inside a lease
 (there is no user manager); use the cgroupfs writes. The flag is recorded in
-the run audit entry.
+the run audit entry. The job can also enable other controllers the slice offers (for example
+`+pids` or `+cpu`) for its own children; that only restricts its own subtree and
+cannot loosen the lease's limits. It cannot move a process out of its scope:
+that needs write access to the slice's `cgroup.procs`, which stays root-owned.
 
 An iteration request (`iteration=true`) retains its owner directory and waits
 for its previously assigned box. A `fresh=true` iteration request starts a new
