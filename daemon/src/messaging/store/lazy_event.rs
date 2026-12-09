@@ -42,6 +42,8 @@ pub(super) struct LazyEvent {
     pub(super) reply_to: Option<Box<str>>,
     pub(super) thread_root: Option<Box<str>>,
     pub(super) has_attestation: bool,
+    // Present only for a host.update whose active field is exactly false.
+    pub(super) revoked_host: Option<Box<str>>,
     pub(super) channel_targets: Box<[Box<str>]>,
     pub(super) recipients: Box<[Box<str>]>,
     parsed: OnceLock<Value>,
@@ -80,6 +82,9 @@ impl LazyEvent {
             reply_to: value["data"]["reply_to"].as_str().map(Box::from),
             thread_root: value["data"]["thread_root"].as_str().map(Box::from),
             has_attestation: value["data"]["identity_attestation"].as_str().is_some(),
+            revoked_host: if value["type"] == "host.update" && value["data"]["active"] == false {
+                value["data"]["host_id"].as_str().map(Box::from)
+            } else { None },
             channel_targets: channel_targets.into_boxed_slice(),
             recipients: mention_recipients(value).into_iter().map(Box::<str>::from).collect::<Vec<_>>().into_boxed_slice(),
             parsed: OnceLock::new(),
@@ -138,6 +143,7 @@ impl Clone for LazyEvent {
             id: self.id.clone(), id_is_string: self.id_is_string, space: self.space.clone(), kind: self.kind.clone(),
             origin: self.origin.clone(), actor: self.actor.clone(), created_at: self.created_at.clone(), logical_time: self.logical_time, reply_to: self.reply_to.clone(),
             thread_root: self.thread_root.clone(), has_attestation: self.has_attestation,
+            revoked_host: self.revoked_host.clone(),
             channel_targets: self.channel_targets.clone(),
             recipients: self.recipients.clone(), parsed: OnceLock::new() }
     }
@@ -441,7 +447,7 @@ mod tests {
             store.events.push(Published { event:e.into(), position:store.position,
                 received_at:String::new(), event_sha256:String::new() });
         }
-        for i in 0..4u64 {
+        for i in 0..128u64 {
             store.position += 1;
             let e = json!({"id":format!("other-host-{i}"),"type":"host.update",
                 "body":"y".repeat(128 * 1024),
@@ -455,8 +461,29 @@ mod tests {
         let guard = crate::messaging::health::messaging_store_lock(&handle);
         let store = guard.as_ref().unwrap();
         assert_eq!(store.revocation_wire(host).unwrap(), expected);
-        assert_eq!(materializations(), 5, "only host updates may be decoded");
+        assert_eq!(materializations(), 0, "revocation lookup must not decode host updates");
         assert!(store.events.iter().all(|event| event.event.parsed.get().is_none()));
         assert!(!LazyEvent::cache_over_budget());
+    }
+
+    #[test]
+    fn indexed_revocation_matches_exact_json_fields() {
+        for kind in [json!("host.update"), json!("future.event"), json!(null)] {
+            for id in [json!("host"), json!(""), json!(null), json!(17)] {
+                for active in [json!(false), json!(true), json!(null), json!(0), json!("false")] {
+                    let v = json!({"type":kind,"data":{"host_id":id,"active":active},
+                        "extensions":{"future":[true,null]}});
+                    let event = LazyEvent::from(v.clone());
+                    let restored: LazyEvent = rmp_serde::from_slice(&rmp_serde::to_vec(&event).unwrap()).unwrap();
+                    for host in ["host", "", "other"] {
+                        let expected = v["type"] == "host.update" && v["data"]["host_id"] == host
+                            && v["data"]["active"] == false;
+                        assert_eq!(event.revoked_host.as_deref() == Some(host), expected);
+                        assert_eq!(event.clone().revoked_host.as_deref() == Some(host), expected);
+                        assert_eq!(restored.revoked_host.as_deref() == Some(host), expected);
+                    }
+                }
+            }
+        }
     }
 }

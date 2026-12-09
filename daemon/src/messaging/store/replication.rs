@@ -2974,12 +2974,7 @@ impl Store {
             .events
             .iter()
             .rev()
-            .find(|e| {
-                &*e.event.kind == "host.update"
-                    && e.event.with_value(|v| {
-                        v["data"]["host_id"] == host && v["data"]["active"] == false
-                    })
-            })
+            .find(|e| e.event.revoked_host.as_deref() == Some(host))
             .ok_or_else(|| err("not_found", "Host revocation record is missing"))?;
         self.wire_event(&event.event.id)
     }
