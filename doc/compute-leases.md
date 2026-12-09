@@ -128,7 +128,8 @@ enables `+memory` for the scope's children and hands the scope's
 user. The job finds the scope in `CM_LEASE_CGROUP` and works by direct
 cgroupfs writes: `mkdir "$CM_LEASE_CGROUP/main"`, write its `memory.max`,
 then write a pid into its `cgroup.procs`. The run receipt `runs/<run>/delegate` holds the same
-path, and `compute_status` shows it as `last_run.delegate_cgroup`. Every child stays inside the lease
+path, and `compute_status` shows it as `last_run.delegate_cgroup`. The receipt is written
+from inside the job, so it is the job's own report, not a root-verified fact. Every child stays inside the lease
 slice's `MemoryMax`, which the job cannot change; a child `memory.max` above it
 is accepted but never reached. Without the flag the scope is not delegated and
 `mkdir` under it fails. `systemd-run --user` does not work inside a lease
@@ -137,6 +138,11 @@ the run audit entry. The job can also enable other controllers the slice offers 
 `+pids` or `+cpu`) for its own children; that only restricts its own subtree and
 cannot loosen the lease's limits. It cannot move a process out of its scope:
 that needs write access to the slice's `cgroup.procs`, which stays root-owned.
+
+Any run, with or without the flag, stays open until every process holding its
+stdout or stderr exits. Start background helpers with `</dev/null >/dev/null 2>&1`
+(or a log file) so the run ends with its main command; the run's PID namespace
+then kills them at exit.
 
 An iteration request (`iteration=true`) retains its owner directory and waits
 for its previously assigned box. A `fresh=true` iteration request starts a new
