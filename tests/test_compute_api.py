@@ -159,7 +159,8 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             schedule_sql = (ROOT / 'sql/046_compute_schedule_outbox.sql').read_text()
             await conn.execute(schedule_sql)
             await conn.execute(schedule_sql)
-            for extra in ('sql/056_compute_affinity_fallback.sql', 'sql/057_compute_start_after.sql'):
+            for extra in ('sql/056_compute_affinity_fallback.sql', 'sql/057_compute_start_after.sql',
+                          'sql/058_compute_request_boxes.sql'):
                 await conn.execute((ROOT / extra).read_text())
             cleanup_sql = (ROOT / 'sql/047_compute_checkout_cleanup.sql').read_text()
             await conn.execute(cleanup_sql)
@@ -479,6 +480,45 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             async with self.pool.acquire() as conn:
                 self.assertTrue(await conn.fetchval('SELECT release_requested FROM compute_leases WHERE id=$1',
                                                     held['lease_id']))
+
+    async def test_a_box_constrained_request_waits_for_its_box_and_skips_free_others(self):
+        """Phase 2 #16: the IBKR Gateway trusts only d7, so a smoke must never be placed elsewhere."""
+        one = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        two = {'name': 'two', 'ssh_target': 'two', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([one, two]):
+            await self.enable_test_boxes([one, two])
+            first = await api.request_lease(self.body('blocker').model_copy(update={'boxes': ['two']}), self.request)
+            self.assertEqual(first['status'], 'granting')
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT box FROM compute_leases WHERE id=$1', first['lease_id']),
+                                 'two')
+            smoke = await api.request_lease(self.body('smoke').model_copy(update={'boxes': ['two']}), self.request)
+            self.assertEqual(smoke['status'], 'queued')            # box one is free, but not named
+            summary = (await api.status(api.StatusRequest(actor=self.body('smoke').actor), self.request))['queue_summary']
+            waits = {str(h['lease_id']): h['waiting_for'] for h in summary['head']}
+            self.assertIn('(boxes: two)', waits[str(smoke['lease_id'])])
+            other = await api.request_lease(self.body('other'), self.request)
+            self.assertEqual(other['status'], 'granting')          # the free box still serves others
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET status='released', released_at=now() WHERE id=$1",
+                                   first['lease_id'])
+            await self._reschedule()
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow('SELECT status,box FROM compute_leases WHERE id=$1', smoke['lease_id'])
+                self.assertEqual((row['status'], row['box']), ('granting', 'two'))
+
+    async def test_box_constraint_validation(self):
+        one = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([one]):
+            await self.enable_test_boxes([one])
+            cases = [({'boxes': ['nope']}, 422, 'unknown box(es): nope'),
+                     ({'boxes': ['one'], 'iteration': True}, 422,
+                      'boxes cannot be combined with iteration (an iteration lease follows its workspace)'),
+                     ({'boxes': ['one'], 'cpus': 4}, 409, 'none of the named boxes can ever fit this request')]
+            for update, code, detail in cases:
+                with self.subTest(update=update), self.assertRaises(api.HTTPException) as exc:
+                    await api.request_lease(self.body('x').model_copy(update=update), self.request)
+                self.assertEqual((exc.exception.status_code, exc.exception.detail), (code, detail))
 
     async def test_queue_cancel_pids_must_be_agent_ids(self):
         box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}

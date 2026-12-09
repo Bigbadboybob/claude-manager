@@ -121,6 +121,8 @@ def parser():
     request.add_argument('--justification', default='')
     request.add_argument('--iteration', action='store_true')
     request.add_argument('--fresh', action='store_true')
+    request.add_argument('--box', dest='boxes', action='append', metavar='NAME',
+                         help='only this pool box may take it (repeat for several); not with --iteration')
     request.add_argument('--start-after', type=start_time,
                          help='earliest start: epoch seconds or ISO 8601 UTC (e.g. 2026-12-09T14:45Z); '
                               'until then the request holds no box (within 7 days)')

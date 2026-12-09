@@ -73,7 +73,16 @@ EP-BIG-WINDOW-NO-HOL-1209): until then the request is listed (`waiting_for`
 "scheduled to start at …", `eta` = the start) but holds no box, does not block
 extensions or idle reclaims, and is invisible to placement; from then on it
 queues normally. Up to 7 days ahead; a time already past is an ordinary
-request. The run gets the cgroup CPU and memory caps,
+request.
+
+**Box-constrained requests** (Phase 2 #16, EP 12-09). `compute_request(boxes=["d7"])`
+(`cm-lease-client request --box d7`) places the request only on the named pool
+boxes: it waits for them even while other boxes are free, and `waiting_for`
+names them (`(boxes: d7)`). Use it only when the work truly cannot run
+elsewhere (a service that trusts one box's address, a box-local stage), since
+it can wait much longer. Unknown names are refused, a request no named box
+could ever fit is refused, and it cannot be combined with `iteration=true` (an
+iteration lease follows its workspace). The run gets the cgroup CPU and memory caps,
 the `cmlease` identity, the SSH scope and release cleanup. Bring lane code in
 through the run's stdin (`tar -c … | <run_prefix> tar -x`) or a Lease-Ops
 stage; lucas-owned lane directories are not readable from a lease. Lane grants

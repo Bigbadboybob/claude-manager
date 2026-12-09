@@ -61,6 +61,8 @@ class LeaseRequest(BaseModel):
     pin_strict: bool = False
     # Epoch seconds: not placed (and holding no box) before this time (Phase 2 #20).
     start_after: int | None = Field(default=None, gt=0, strict=True)
+    # Only these pool boxes may take it (Phase 2 #16; 12-09 IBKR Gateway trusts only d7).
+    boxes: list[str] | None = Field(default=None, min_length=1, max_length=8)
 
 
 class LeaseChange(BaseModel):
@@ -475,6 +477,8 @@ async def _schedule(conn, policy_data, boxes):
             unpinned_from, pinned_box = pinned_box, None
             row['iteration_affinity_box'] = None
         candidates = sorted(boxes, key=lambda b: b.name != unpinned_from) if unpinned_from else boxes
+        if row.get('boxes'):
+            candidates = [b for b in candidates if b.name in row['boxes']]
         eligible_boxes = [b for b in candidates if (not pinned_box or b.name == pinned_box)
                           and box_admits(row, b, policy)
                           and not session_cap_blocked(row, rows, effective_policy(policy, b))]
@@ -591,8 +595,11 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
             unpinned_from, affinity = affinity, None
             row['iteration_affinity_box'] = None
         pinned = (f' (pinned to {affinity})' if affinity else
-                  f' (unpinned from {unpinned_from} after {wait_max}s)' if unpinned_from else '')
+                  f' (unpinned from {unpinned_from} after {wait_max}s)' if unpinned_from else
+                  f" (boxes: {', '.join(row['boxes'])})" if row.get('boxes') else '')
         candidates = sorted(boxes, key=lambda b: b.name != unpinned_from) if unpinned_from else boxes
+        if row.get('boxes'):
+            candidates = [b for b in candidates if b.name in row['boxes']]
         admitting = [b for b in candidates if (not affinity or b.name == affinity) and box_admits(row, b, policy)]
         eligible_boxes = [b for b in admitting if not session_cap_blocked(row, rows, effective_policy(policy, b))]
         if not eligible_boxes:
@@ -689,6 +696,15 @@ async def request_lease(body: LeaseRequest, request: Request):
         raise HTTPException(422, 'fresh requires iteration=true')
     if body.pin_strict and (not body.iteration or body.fresh):
         raise HTTPException(422, 'pin_strict requires iteration=true without fresh')
+    named_boxes = None
+    if body.boxes is not None:
+        if body.iteration:
+            raise HTTPException(422, 'boxes cannot be combined with iteration (an iteration lease follows its workspace)')
+        known = {b.name for b in boxes}
+        named_boxes = sorted(set(body.boxes))
+        unknown = [name for name in named_boxes if name not in known]
+        if unknown:
+            raise HTTPException(422, 'unknown box(es): ' + ', '.join(unknown))
     start_after = None
     if body.start_after is not None:
         start_after = datetime.fromtimestamp(body.start_after, tz=timezone.utc)
@@ -706,7 +722,10 @@ async def request_lease(body: LeaseRequest, request: Request):
         if preexisting and preexisting['box']:
             requested['iteration_affinity_box'] = preexisting['box']
             _check_admission(body, requested, policy, [b for b in boxes if b.name == preexisting['box']])
-        if not _fits_any_box(requested, policy, enabled_boxes) and not preexisting:
+        if named_boxes:
+            if not _fits_any_box(requested, policy, [b for b in boxes if b.name in named_boxes]):
+                raise HTTPException(409, 'none of the named boxes can ever fit this request')
+        elif not _fits_any_box(requested, policy, enabled_boxes) and not preexisting:
             raise HTTPException(409, 'no enabled box fits this request')
         iteration_slug = None
         previous = None
@@ -741,12 +760,12 @@ async def request_lease(body: LeaseRequest, request: Request):
         team = await conn.fetchval("""SELECT m.primary_team_id::text FROM incarnations i
             JOIN members m ON m.id=i.member_id WHERE i.pid=$1 AND i.ended_at IS NULL""", owner)
         await conn.execute("""INSERT INTO compute_leases
-            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name,pin_strict,start_after)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17,$18)""", ident, owner,
+            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name,pin_strict,start_after,boxes)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17,$18,$19)""", ident, owner,
             team, body.purpose, body.priority, body.lease_class, body.cpus,
             body.mem_gb, body.duration, body.pinned, body.justification.strip() or None, body.iteration, iteration_slug,
             previous['box'] if body.fresh and previous else None, (previous['workdir'] or '/home/cmlease/owners/' + previous['slug']) if body.fresh and previous else None,
-            body.actor.name or owner, body.pin_strict, start_after)
+            body.actor.name or owner, body.pin_strict, start_after, named_boxes)
         await _schedule(conn, p, boxes)
         rows = await _rows(conn)
         row = next(x for x in rows if x['id'] == ident)
