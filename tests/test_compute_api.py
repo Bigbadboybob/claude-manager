@@ -1716,6 +1716,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pushes[0]['dedupe'], f"compute-lease-granted:{lease['lease_id']}")
         self.assertIn(str(lease['lease_id']), pushes[0]['text'])
         self.assertIn('granted on d6', pushes[0]['text'])
+        self.assertIn('repo/ and <dir>/repo/ are disposable', pushes[0]['text'])
         self.assertIn('cm-lease run --lease-id', pushes[0]['text'])
 
     async def test_grant_completed_after_release_request_does_not_notify(self):

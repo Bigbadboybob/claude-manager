@@ -1327,7 +1327,9 @@ async def executor_complete(body: ActionReceipt, request: Request):
                     await _owner_push(conn, lease,
                                       f"[cm-lease] lease {lease['id']} granted on {lease['box']} (CPUs {lease['cpuset']}) "
                                       f"until {expires}; run_prefix: ssh {lease['ssh_target']} sudo -n "
-                                      f"/usr/local/bin/cm-lease run --lease-id {lease['id']}",
+                                      f"/usr/local/bin/cm-lease run --lease-id {lease['id']}. "
+                                      "Keep evidence in runs/ or <dir>/: repo/ and <dir>/repo/ are disposable "
+                                      "checkouts removed at release (EP-LEASE-REPO-DISPOSABLE-1209).",
                                       f"compute-lease-granted:{lease['id']}")
                 if lease['iteration']:
                     await conn.execute('UPDATE compute_iteration_affinity SET workdir=$2 WHERE owner=$1', lease['owner'], body.result['workdir'])
