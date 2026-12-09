@@ -54,6 +54,20 @@ absolute limit. Placement and extensions use the target box's limits;
 and slot sizing uses the target box's memory value with the global CPUs per
 slot. Session and team usage still counts reserved slots on every box.
 
+**Big windows are leases** (EP-LANE-GRANT-IDENTITY-1209.x1). A window of
+more than 4 slots (for example 10 CPUs / 64 GiB for 2 h) is an ordinary
+request with a justification, not a lane grant:
+`compute_request(cpus=10, mem_gb=64, duration=7200, class="long",
+priority="v221-gate", purpose="<EP ruling word> …", justification="…")`.
+At gate priority it becomes the queue head and holds the earliest box that
+fits as it drains, while smaller work backfills elsewhere, so no manual
+`reserved_slots` hold is needed. The run gets the cgroup CPU and memory caps,
+the `cmlease` identity, the SSH scope and release cleanup. Bring lane code in
+through the run's stdin (`tar -c … | <run_prefix> tar -x`) or a Lease-Ops
+stage; lucas-owned lane directories are not readable from a lease. Lane grants
+that run jobs as `lucas` are retired; a job that cannot run as a lease goes to
+EP.
+
 An invalid box entry (bad slots, ssh target, `run_argv`, `policy_overrides`,
 `reserved_slots` or `reserved_note`) disables only that box: it is never
 placed on, a lease already on it keeps its slots (when they parse) and
@@ -630,7 +644,7 @@ Record anything the box does differently from the d boxes, such as its OS releas
 
 ### Reserving a CPU pair for out-of-pool work
 
-Some work runs outside a lease on specific CPUs of a pool box, such as a release row pinned to `6,14`. To hold the pair, add it to the box's `reserved_slots` in `compute-pool.json`, with a short `reserved_note` naming the row and its marker:
+Some work runs outside a lease on specific CPUs of a pool box, such as a release row pinned to `6,14`. (A big agent window is not such work: request it as a justified lease, see above.) To hold the pair, add it to the box's `reserved_slots` in `compute-pool.json`, with a short `reserved_note` naming the row and its marker:
 
 ```json
 {"name": "d6", "slots": ["0,8", "2,10", "5,13", "6,14"], "reserved_slots": ["6,14"], "reserved_note": "x12 row 14 LEASE_14 eb1d…"}
