@@ -497,6 +497,89 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 await api.request_lease(self.body('strict').model_copy(update=update), self.request)
             self.assertEqual(exc.exception.status_code, 422)
 
+    async def _reschedule(self):
+        async with self.pool.acquire() as conn, conn.transaction():
+            await api._lock(conn)
+            p, boxes = api.settings()
+            await api._schedule(conn, p, boxes)
+
+    async def test_start_after_holds_no_box_until_due(self):
+        """Phase 2 #20 / EP-BIG-WINDOW-NO-HOL-1209: a full-box request with a future
+        start does not hold the box; smaller work is placed until it is due."""
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8', '1,9']}
+        with self.override_config([box]):
+            await self.enable_test_boxes([box])
+            holder = await api.request_lease(self.body('holder'), self.request)
+            self.assertEqual(holder['status'], 'granting')
+            start = int(api.datetime.now(api.timezone.utc).timestamp()) + 3600
+            big = await api.request_lease(self.body('big').model_copy(update={'cpus': 4, 'start_after': start}),
+                                          self.request)
+            self.assertEqual(big['status'], 'queued')
+            self.assertEqual((int(big['eta'].timestamp()), big['eta_basis']), (start, 'start_after'))
+            small = await api.request_lease(self.body('small'), self.request)
+            self.assertEqual(small['status'], 'granting')  # the future head holds nothing
+            summary = (await api.status(api.StatusRequest(actor=self.body('big').actor), self.request))['queue_summary']
+            waits = {str(h['lease_id']): h['waiting_for'] for h in summary['head']}
+            self.assertTrue(waits[str(big['lease_id'])].startswith('scheduled to start at '))
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET start_after=now()-interval '1 second' WHERE id=$1",
+                                   big['lease_id'])
+                await conn.execute("UPDATE compute_leases SET status='released', released_at=now() WHERE id = ANY($1)",
+                                   [holder['lease_id'], small['lease_id']])
+            await self._reschedule()
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', big['lease_id']),
+                                 'granting')
+
+    async def test_without_start_after_the_same_head_holds_the_box(self):
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8', '1,9']}
+        with self.override_config([box]):
+            await self.enable_test_boxes([box])
+            self.assertEqual((await api.request_lease(self.body('holder'), self.request))['status'], 'granting')
+            big = await api.request_lease(self.body('big').model_copy(update={'cpus': 4}), self.request)
+            small = await api.request_lease(self.body('small'), self.request)
+            self.assertEqual((big['status'], small['status']), ('queued', 'queued'))
+
+    async def test_a_future_request_does_not_block_extension_but_a_due_one_does(self):
+        box = {'name': 'box', 'ssh_target': 'box', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box]):
+            await self.enable_test_boxes([box])
+            busy_body = self.body('busy')
+            busy = await api.request_lease(busy_body, self.request)
+            action = (await api.executor_poll(self.request))['action']
+            await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+                'lease_id': str(busy['lease_id']), 'configured': True, 'workdir': '/work/box'}), self.request)
+            start = int(api.datetime.now(api.timezone.utc).timestamp()) + 3600
+            later = await api.request_lease(self.body('later').model_copy(update={'start_after': start}), self.request)
+            self.assertEqual(later['status'], 'queued')
+            result = await api.extend(api.LeaseChange(actor=busy_body.actor, lease_id=busy['lease_id'], duration=60),
+                                      self.request)
+            self.assertEqual(result['lease_id'], busy['lease_id'])
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET start_after=now()-interval '1 second' WHERE id=$1",
+                                   later['lease_id'])
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.extend(api.LeaseChange(actor=busy_body.actor, lease_id=busy['lease_id'], duration=60),
+                                 self.request)
+            self.assertEqual(exc.exception.detail, 'other sessions are waiting')
+
+    async def test_start_after_bounds(self):
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box]):
+            await self.enable_test_boxes([box])
+            now = int(api.datetime.now(api.timezone.utc).timestamp())
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(self.body('far').model_copy(update={'start_after': now + 8 * 86400}),
+                                        self.request)
+            self.assertEqual((exc.exception.status_code, exc.exception.detail),
+                             (422, 'start_after must be within 7 days'))
+            past = await api.request_lease(self.body('past').model_copy(update={'start_after': now - 60}),
+                                           self.request)
+            self.assertEqual(past['status'], 'granting')  # already due: an ordinary request
+            async with self.pool.acquire() as conn:
+                self.assertIsNone(await conn.fetchval('SELECT start_after FROM compute_leases WHERE id=$1',
+                                                      past['lease_id']))
+
     async def test_reserved_slots_must_be_the_box_own_slots(self):
         boxes = [{'name': 'bad', 'ssh_target': 'bad', 'enabled': True, 'slots': ['0,8'], 'reserved_slots': ['1,9']}]
         with self.override_config(boxes):

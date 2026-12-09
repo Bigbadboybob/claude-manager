@@ -60,8 +60,14 @@ request with a justification, not a lane grant:
 `compute_request(cpus=10, mem_gb=64, duration=7200, class="long",
 priority="v221-gate", purpose="<EP ruling word> …", justification="…")`.
 At gate priority it becomes the queue head and holds the earliest box that
-fits as it drains, while smaller work backfills elsewhere, so no manual
-`reserved_slots` hold is needed. The run gets the cgroup CPU and memory caps,
+fits as it drains, while smaller work backfills only on other boxes. So a
+full-box window is booked ahead with `start_after=<epoch seconds>` (MCP) or
+`cm-lease-client request --start-after 2026-12-09T14:45Z` (Phase 2 #20,
+EP-BIG-WINDOW-NO-HOL-1209): until then the request is listed (`waiting_for`
+"scheduled to start at …", `eta` = the start) but holds no box, does not block
+extensions or idle reclaims, and is invisible to placement; from then on it
+queues normally. Up to 7 days ahead; a time already past is an ordinary
+request. The run gets the cgroup CPU and memory caps,
 the `cmlease` identity, the SSH scope and release cleanup. Bring lane code in
 through the run's stdin (`tar -c … | <run_prefix> tar -x`) or a Lease-Ops
 stage; lucas-owned lane directories are not readable from a lease. Lane grants

@@ -59,6 +59,8 @@ class LeaseRequest(BaseModel):
     fresh: bool = False
     # Keep waiting for the warm box even past policy.affinity_wait_max_seconds.
     pin_strict: bool = False
+    # Epoch seconds: not placed (and holding no box) before this time (Phase 2 #20).
+    start_after: int | None = Field(default=None, gt=0, strict=True)
 
 
 class LeaseChange(BaseModel):
@@ -461,6 +463,8 @@ async def _schedule(conn, policy_data, boxes):
     now = datetime.now(timezone.utc)
     wait_max = policy_data.get('affinity_wait_max_seconds', 0)
     for row in queue_order(rows):
+        if _not_started(row, now):
+            continue
         affinity = await conn.fetchrow('SELECT box,slug,workdir FROM compute_iteration_affinity WHERE owner=$1', row['owner']) if row.get('iteration') else None
         pinned_box = affinity['box'] if affinity and affinity['box'] else None
         unpinned_from = None
@@ -501,7 +505,7 @@ async def _schedule(conn, policy_data, boxes):
         await conn.execute("UPDATE compute_leases SET status='granting', box=$2, cpuset=$3, slot_ids=$4, expires_at=$5, ssh_target=$6, pinned=true WHERE id=$1",
                            row['id'], box.name, cpuset, list(selected), expires, box.ssh_target)
         if unpinned_from and box.name != unpinned_from:
-            waited = int((now - row['created_at']).total_seconds())
+            waited = int((now - _queued_since(row)).total_seconds())
             fallback = {'from_box': unpinned_from, 'waited_s': waited, 'to_box': box.name, 'at': now.isoformat()}
             # Like fresh=true: a new workspace on the new box; the warm one stays where it was.
             await conn.execute("""UPDATE compute_leases SET affinity_fallback=$2::jsonb,
@@ -523,13 +527,29 @@ async def _schedule(conn, policy_data, boxes):
             row['iteration_affinity_box'] = box.name
 
 
+START_AFTER_MAX_SECONDS = 7 * 24 * 3600
+
+
+def _not_started(row, now):
+    """A request whose start_after is still ahead: listed, but invisible to
+    placement, box holds, extensions and idle checks (Phase 2 #20)."""
+    start = row.get('start_after')
+    return bool(start and start > now)
+
+
+def _queued_since(row):
+    """When a request started competing for capacity: its start_after if set."""
+    start = row.get('start_after')
+    return max(row['created_at'], start) if start else row['created_at']
+
+
 def _affinity_fallback(row, pinned_box, wait_max, now):
     """A queued iteration request pinned to a box may go anywhere once it has
     waited wait_max seconds (policy.affinity_wait_max_seconds; 0 = never),
     unless it asked for pin_strict. EP-LEASE-AFFINITY-WAIT-600-1208."""
     if not pinned_box or not wait_max or row.get('pin_strict'):
         return False
-    return (now - row['created_at']).total_seconds() >= wait_max
+    return (now - _queued_since(row)).total_seconds() >= wait_max
 
 
 def _capacity_hold(row, rows, eligible_boxes, held_boxes, policy):
@@ -560,6 +580,9 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
     now = now or datetime.now(timezone.utc)
     held_boxes, deferred_boxes, waits = set(), {}, {}
     for row in queue_order(rows):
+        if _not_started(row, now):
+            waits[row['id']] = 'scheduled to start at ' + row['start_after'].isoformat()
+            continue
         affinity = row.get('iteration_affinity_box') if row.get('iteration') else None
         unpinned_from = None
         if _affinity_fallback(row, affinity, wait_max, now):
@@ -664,6 +687,14 @@ async def request_lease(body: LeaseRequest, request: Request):
         raise HTTPException(422, 'fresh requires iteration=true')
     if body.pin_strict and (not body.iteration or body.fresh):
         raise HTTPException(422, 'pin_strict requires iteration=true without fresh')
+    start_after = None
+    if body.start_after is not None:
+        start_after = datetime.fromtimestamp(body.start_after, tz=timezone.utc)
+        now = datetime.now(timezone.utc)
+        if start_after > now + timedelta(seconds=START_AFTER_MAX_SECONDS):
+            raise HTTPException(422, 'start_after must be within 7 days')
+        if start_after <= now:
+            start_after = None  # already due: an ordinary request
     ident = uuid.uuid4()
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
@@ -708,12 +739,12 @@ async def request_lease(body: LeaseRequest, request: Request):
         team = await conn.fetchval("""SELECT m.primary_team_id::text FROM incarnations i
             JOIN members m ON m.id=i.member_id WHERE i.pid=$1 AND i.ended_at IS NULL""", owner)
         await conn.execute("""INSERT INTO compute_leases
-            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name,pin_strict)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17)""", ident, owner,
+            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name,pin_strict,start_after)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17,$18)""", ident, owner,
             team, body.purpose, body.priority, body.lease_class, body.cpus,
             body.mem_gb, body.duration, body.pinned, body.justification.strip() or None, body.iteration, iteration_slug,
             previous['box'] if body.fresh and previous else None, (previous['workdir'] or '/home/cmlease/owners/' + previous['slug']) if body.fresh and previous else None,
-            body.actor.name or owner, body.pin_strict)
+            body.actor.name or owner, body.pin_strict, start_after)
         await _schedule(conn, p, boxes)
         rows = await _rows(conn)
         row = next(x for x in rows if x['id'] == ident)
@@ -722,6 +753,8 @@ async def request_lease(body: LeaseRequest, request: Request):
             result = {'lease_id': ident, 'status': 'queued', 'queue_position': 1 + ordered.index(row),
                       'eta': queue_eta(rows, datetime.now(timezone.utc)),
                       'eta_basis': 'earliest_capacity_change_not_guaranteed_start'}
+            if start_after:
+                result.update(start_after=start_after, eta=start_after, eta_basis='start_after')
         else:
             result = {'lease_id': ident, 'status': row['status'], 'queue_position': 0,
                       'eta': None}
@@ -1043,8 +1076,9 @@ async def extend(body: LeaseChange, request: Request):
         target_policy = effective_policy(policy, target)
         queue_policy = scheduling_policy(policy, boxes)
         queue_exception = False
-        if any(r['status'] == 'queued' and r['owner'] != owner and box_admits(r, target, queue_policy) and
-               not session_cap_blocked(r, rows, target_policy) for r in rows):
+        now = datetime.now(timezone.utc)
+        if any(r['status'] == 'queued' and r['owner'] != owner and not _not_started(r, now) and
+               box_admits(r, target, queue_policy) and not session_cap_blocked(r, rows, target_policy) for r in rows):
             # EP-word exception (Phase 2 #1): a v221-gate lease whose purpose
             # names an EP ruling may take ONE short extension past a queue, so
             # an EP-gated run is not cut off minutes before its END. Logged.
@@ -1501,7 +1535,7 @@ async def _idle_decision(conn, row, p, boxes, now):
     enabled_boxes = [b for b in boxes if b.configured_enabled and b.name in enabled]
     target = next((b for b in enabled_boxes if b.name == row['box']), None)
     policy = scheduling_policy(Policy(**{k: p[k] for k in Policy.__dataclass_fields__}), boxes)
-    without = [r for r in rows if r['id'] != row['id']]
+    without = [r for r in rows if r['id'] != row['id'] and not _not_started(r, now)]
     fits = bool(target and any(select_box(q, without, [target], policy, enabled_boxes=enabled_boxes)
                                for q in queue_order(without)))
     return next_idle_action(now=now, average=average, threshold=p['idle_percent'],

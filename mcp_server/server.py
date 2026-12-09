@@ -6006,8 +6006,9 @@ def _compute_class_alias(fn):
 def compute_request(cpus: int, mem_gb: int, duration: int, priority: str, purpose: str,
                     lease_class: Annotated[str, Field(alias="class")] = "burst",
                     pinned: bool = False, justification: str = "",
-                    iteration: bool = False, fresh: bool = False, pin_strict: bool = False) -> dict:
-    """Request compute for duration seconds. Priority: v221-gate, normal, or low. Policy: use v221-gate only for work named by EP or the deploy lead, and put the authorizing ruling ID in purpose; the API validates the value but does not verify that authorization. Class: burst or long (default burst). Requests above the per-lease slot limit (four by default) require justification. Iteration reuses the owner workspace (pinned to its box); fresh starts a new one. A pinned request that waits past the pool's affinity limit (10 min) is placed on any box with a fresh workspace, unless pin_strict=true keeps it waiting for the warm box. Poll compute_status for a queued grant."""
+                    iteration: bool = False, fresh: bool = False, pin_strict: bool = False,
+                    start_after: int = 0) -> dict:
+    """Request compute for duration seconds. Priority: v221-gate, normal, or low. Policy: use v221-gate only for work named by EP or the deploy lead, and put the authorizing ruling ID in purpose; the API validates the value but does not verify that authorization. Class: burst or long (default burst). Requests above the per-lease slot limit (four by default) require justification. Iteration reuses the owner workspace (pinned to its box); fresh starts a new one. A pinned request that waits past the pool's affinity limit (10 min) is placed on any box with a fresh workspace, unless pin_strict=true keeps it waiting for the warm box. start_after (epoch seconds, within 7 days) delays placement: until then the request is listed but holds no box, so a full-box window can be booked without idling a box (EP-BIG-WINDOW-NO-HOL-1209). Poll compute_status for a queued grant."""
     params = {"cpus": cpus, "mem_gb": mem_gb,
         "duration": duration, "priority": priority, "purpose": purpose,
         "class": lease_class, "pinned": pinned}
@@ -6019,6 +6020,8 @@ def compute_request(cpus: int, mem_gb: int, duration: int, priority: str, purpos
         params['fresh'] = True
     if pin_strict:
         params['pin_strict'] = True
+    if start_after:
+        params['start_after'] = start_after
     return control_client.call("compute.request", params)
 
 
