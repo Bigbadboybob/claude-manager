@@ -127,7 +127,8 @@ enables `+memory` for the scope's children and hands the scope's
 `cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control` to the lease
 user. The job finds the scope in `CM_LEASE_CGROUP` and works by direct
 cgroupfs writes: `mkdir "$CM_LEASE_CGROUP/main"`, write its `memory.max`,
-then write a pid into its `cgroup.procs`. Every child stays inside the lease
+then write a pid into its `cgroup.procs`. The run receipt `runs/<run>/delegate` holds the same
+path, and `compute_status` shows it as `last_run.delegate_cgroup`. Every child stays inside the lease
 slice's `MemoryMax`, which the job cannot change; a child `memory.max` above it
 is accepted but never reached. Without the flag the scope is not delegated and
 `mkdir` under it fails. `systemd-run --user` does not work inside a lease

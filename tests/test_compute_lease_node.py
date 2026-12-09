@@ -1426,6 +1426,28 @@ def test_captured_run_records_command_output_rc_and_junit(tmp_path):
     assert 'sys.exit(7)' in (run_dir / 'cmd').read_text()
 
 
+@pytest.mark.parametrize('delegated', ['', f'/sys/fs/cgroup/cmlease.slice/cmlease-{"a" * 32}.slice/cmlease-job-{"b" * 32}.scope'])
+def test_captured_run_records_the_delegated_scope(tmp_path, monkeypatch, delegated):
+    import os
+    import sys
+    name = '20261209T131700.000000Z-01234567'
+    env = {k: v for k, v in os.environ.items() if k != 'CM_LEASE_CGROUP'}
+    if delegated:
+        env['CM_LEASE_CGROUP'] = delegated
+    result = subprocess.run([sys.executable, '-c', node.CAPTURE_RUN, str(tmp_path), '', name, LEASE,
+                             'host', '', sys.executable, '-c', 'print("done")'],
+                            check=False, capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stderr
+    receipt = tmp_path / 'runs' / name / 'delegate'
+    assert receipt.exists() is bool(delegated)
+    if delegated:
+        assert receipt.read_text() == delegated + '\n' and receipt.stat().st_mode & 0o777 == 0o600
+    monkeypatch.setattr(node, 'run', lambda *args: subprocess.run(args[4:], check=True, text=True,
+                                                               capture_output=True).stdout.strip())
+    detail = node.last_run_detail(tmp_path, 'anyone', LEASE)['last_run']
+    assert detail.get('delegate_cgroup', '') == delegated
+
+
 @pytest.mark.parametrize('network,reason', [('host', ''), ('none', ''), ('host', 'approved exception')])
 def test_captured_run_records_network_and_last_run_detail(tmp_path, monkeypatch, network, reason):
     import sys

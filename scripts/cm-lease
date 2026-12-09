@@ -2420,6 +2420,10 @@ out = runs / name
 out.mkdir(mode=0o700)
 fd = os.open(out / 'network', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
 with os.fdopen(fd, 'w') as f: f.write(network + '\n' + (reason + '\n' if reason else ''))
+delegated = os.environ.get('CM_LEASE_CGROUP', '')
+if delegated:
+    fd = os.open(out / 'delegate', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as f: f.write(delegated + '\n')
 (out / 'lease_id').write_text(lease_id + '\n')
 (out / 'cmd').write_text(shlex.join(command) + '\n')
 try:
@@ -2474,6 +2478,10 @@ try:
             detail['network'] = network[0]
             if len(network) > 1: detail['network_reason'] = network[1]
     except FileNotFoundError: pass  # runs from before network metadata was added
+    try:
+        delegated = (last / 'delegate').read_text().strip()
+        if delegated: detail['delegate_cgroup'] = delegated
+    except FileNotFoundError: pass  # run without --delegate-memory
     try:
         memory = json.loads((last / 'memory').read_text() or '{}')
         for key in ('oom_kill', 'memory_peak', 'memory_max'):
