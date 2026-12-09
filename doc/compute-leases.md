@@ -82,7 +82,15 @@ names them (`(boxes: d7)`). Use it only when the work truly cannot run
 elsewhere (a service that trusts one box's address, a box-local stage), since
 it can wait much longer. Unknown names are refused, a request no named box
 could ever fit is refused, and it cannot be combined with `iteration=true` (an
-iteration lease follows its workspace). The run gets the cgroup CPU and memory caps,
+iteration lease follows its workspace).
+Several boxes may be named (`--box d6 --box d7`); the request takes the first
+that fits. Toolchains differ by box (Lease-Ops inventory 12-09 17:26Z):
+`py312-full-*` is on d6 and d7 only; jd (16 vCPU, ≤14 GB per lease) and d8 have
+`py312-canonical` and `py312-x5-st1` but no `py312-full`, and no toolchain on jd
+carries `pytest-xdist`. A test leg that needs the full environment names
+`--box d6 --box d7` until requests can state their needs (Phase 2 #24).
+
+The run gets the cgroup CPU and memory caps,
 the `cmlease` identity, the SSH scope and release cleanup. Bring lane code in
 through the run's stdin (`tar -c … | <run_prefix> tar -x`) or a Lease-Ops
 stage; lucas-owned lane directories are not readable from a lease. Lane grants
