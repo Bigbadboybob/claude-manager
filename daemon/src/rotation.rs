@@ -2996,10 +2996,11 @@ mod tests {
 
     #[test]
     fn unconfirmed_live_fork_restores_binding_then_stop_hook_rebinds_written_fork() {
+        let _env = crate::test_support::env_lock();
         let _serial = test_registry_lock();
         let dir = tempfile::tempdir().unwrap();
         // The real stop hook validates the transcript against HOME's project
-        // directory. The isolated, single-threaded test run owns this HOME.
+        // directory. The crate-wide env lock protects this test fixture.
         struct RestoreHome(Option<std::ffi::OsString>);
         impl Drop for RestoreHome {
             fn drop(&mut self) {
