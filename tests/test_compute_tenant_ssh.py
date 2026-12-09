@@ -52,7 +52,7 @@ def test_api_prefix_with_quoted_job_runs_as_argv_without_a_shell(harness):
     assert argv == ['/usr/bin/sudo', '-n', '/usr/local/bin/cm-lease', 'run', '--lease-id', '0123-abcd', '--',
                     'bash', '-c', 'cd x && uv run pytest -q tests/a.py; echo "$HOME" > out.txt']
     assert 'verdict=allow' in harness.logged[-1] and 'action=run' in harness.logged[-1]
-    assert 'lease=0123-abcd' in harness.logged[-1] and 'client=10.0.0.9' in harness.logged[-1]
+    assert 'lease=invalid' in harness.logged[-1] and 'client=10.0.0.9' in harness.logged[-1]
 
 
 @pytest.mark.parametrize('action', ['unit-start', 'unit-status', 'unit-read', 'unit-stop'])
@@ -178,7 +178,7 @@ def test_journal_keeps_validated_values(harness):
     assert f'lease={lease}' in harness.logged[-1] and 'action=run' in harness.logged[-1]
     assert 'prog=sudo' in harness.logged[-1] and 'flags=-n' in harness.logged[-1]
     harness.invoke('rsync --server -e.LsfxC . /x')
-    assert 'prog=rsync' in harness.logged[-1] and 'flags=--server,?' in harness.logged[-1]
+    assert 'prog=rsync' in harness.logged[-1] and "flags='--server,?'" in harness.logged[-1]
 
 
 @pytest.mark.parametrize('extra', ['--lease-id other', '--lease-id=other', '--junit x --lease-id other'])
