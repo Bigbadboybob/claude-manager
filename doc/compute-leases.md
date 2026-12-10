@@ -488,9 +488,14 @@ another. An explicit `npm_config_cache` wins. The portal frontend gate is
 `cd portal/frontend && npm ci && npx tsc -b && npm run build` on a normal lease.
 
 Each lease may record up to `max_units_per_lease` units (8 on every box since 12-09), including failed
-starts; use a fresh name for every start. `unit-read --path` returns at most
-4 MiB and cuts a larger file there without saying so; use `--tar` (up to
-64 MiB, refused above that) for anything bigger. At most 2 readers per lease
+starts; use a fresh name for every start. `unit-read --path` returns the whole
+file, up to `--max-bytes` (default and maximum 4 MiB). A larger file is
+refused with its size; it is never cut short (before 12-10 it was cut at 4 MiB
+without a word). To read a big file, page it with `--offset N --max-bytes M`:
+each call returns up to M bytes from byte N and prints
+`cm-lease: unit-read offset=N bytes=K more=yes|no next_offset=N+K` on stderr,
+so loop until `more=no`. Or use `--tar` (up to 64 MiB, refused above that),
+which can't be combined with `--offset`. At most 2 readers per lease
 and 8 per box run at once. Releasing the lease stops its units; `unit-read` works only while the
 lease is held, so copy results out first. The box sweep deletes a released
 lease's output directory (`/var/lib/cm-lease-outputs/<lease id>/`) six hours

@@ -459,13 +459,40 @@ def test_read_limits_and_tar_limit(context):
     c.start()
     path = c.out / 'run' / 'file'
     path.write_bytes(b'x' * 4096)
-    assert node.unit_read(LEASE, c.cfg, str(path), 7) == b'x' * 7
+    # A file over max-bytes is refused with its size, never silently cut (Phase 2 #40).
+    with pytest.raises(node.Refused, match='file is 4096 bytes, over max-bytes 7'):
+        node.unit_read(LEASE, c.cfg, str(path), 7)
+    assert node.unit_read(LEASE, c.cfg, str(path), 4096) == b'x' * 4096
     for limit in (0, -1, True, 4 * 1024 ** 2 + 1):
         with pytest.raises(node.Refused, match='max-bytes'): node.unit_read(LEASE, c.cfg, str(path), limit)
     with pytest.raises(node.Refused, match='tar exceeds'):
         node.unit_read(LEASE, c.cfg, str(c.out / 'run'), 1024, tar=True)
     with pytest.raises(node.Refused, match='max-bytes'):
         node.unit_read(LEASE, c.cfg, str(c.out / 'run'), 64 * 1024 ** 2 + 1, tar=True)
+
+
+def test_read_range_pages_a_file(context):
+    c = context
+    c.definition['mkdirs'] = [str(c.out / 'run')]
+    c.start()
+    path = c.out / 'run' / 'file'
+    payload = bytes(range(256)) * 16  # 4096 bytes, position-dependent content
+    path.write_bytes(payload)
+    assert node.unit_read_range(LEASE, c.cfg, str(path), 1000, 0) == (payload[:1000], True)
+    assert node.unit_read_range(LEASE, c.cfg, str(path), 1000, 3000) == (payload[3000:4000], True)
+    assert node.unit_read_range(LEASE, c.cfg, str(path), 1000, 3096) == (payload[3096:], False)
+    assert node.unit_read_range(LEASE, c.cfg, str(path), 4096, 0) == (payload, False)
+    assert node.unit_read_range(LEASE, c.cfg, str(path), 1000, 9999) == (b'', False)
+    pages, offset, more = [], 0, True
+    while more:
+        data, more = node.unit_read_range(LEASE, c.cfg, str(path), 1500, offset)
+        pages.append(data); offset += len(data)
+    assert b''.join(pages) == payload
+    for offset in (-1, True, '0'):
+        with pytest.raises(node.Refused, match='offset'):
+            node.unit_read_range(LEASE, c.cfg, str(path), 1000, offset)
+    with pytest.raises(node.Refused, match='max-bytes'):
+        node.unit_read_range(LEASE, c.cfg, str(path), 4 * 1024 ** 2 + 1, 0)
 
 
 def test_unit_cap_names_and_uncertain_start_consume_capacity(context, monkeypatch):

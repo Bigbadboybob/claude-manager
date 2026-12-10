@@ -469,9 +469,16 @@ if op == 'read':
     fd = authorized(request['path'], request['anchor']) if 'anchor' in request else regular(request['path'])
     if not stat.S_ISREG(os.fstat(fd).st_mode) or ('anchor' in request and os.fstat(fd).st_nlink != 1):
         os.close(fd); raise RuntimeError('expected a regular file')
+    offset = request.get('offset')
     with os.fdopen(fd, 'rb') as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if offset is not None:
+            if type(offset) is not int or offset < 0: raise RuntimeError('offset must be a non-negative integer')
+            stream.seek(offset)
         data = stream.read(request['limit'] + (0 if request.get('truncate') else 1))
-    if len(data) > request['limit']: raise RuntimeError('file exceeds byte limit')
+    if offset is None and len(data) > request['limit']:
+        raise RuntimeError('file is %d bytes, over max-bytes %d; read it in pages with --offset or use --tar'
+                           % (size, request['limit']))
     sys.stdout.buffer.write(data)
 elif op == 'prepare':
     for path in request['mkdirs']:
@@ -1342,14 +1349,34 @@ def authorize_unit_read(ident, cfg, path, max_bytes=4 * 1024 ** 2, tar=False):
 
 
 def unit_read(ident, cfg, path, max_bytes=4 * 1024 ** 2, tar=False):
+    """Whole file (or tar) only: a file larger than max_bytes is refused with
+    its size, never silently cut (Phase 2 #40). Page with unit_read_range."""
     entry, _tree, path, physical_path, anchor, max_bytes, tar = authorize_unit_read(
         ident, cfg, path, max_bytes, tar)
     data = unit_io(entry['user'], {'op': 'tar' if tar else 'read', 'path': physical_path, 'anchor': anchor,
-                                  'limit': max_bytes, 'truncate': True,
+                                  'limit': max_bytes,
                                   'max_entries': UNIT_MAX_TAR_ENTRIES, 'max_depth': UNIT_MAX_TAR_DEPTH},
                    scope_slice=unit(ident))
     audit('unit-read', ident, {'path': str(path), 'bytes': len(data), 'tar': tar})
     return data
+
+
+def unit_read_range(ident, cfg, path, max_bytes=4 * 1024 ** 2, offset=0):
+    """Up to max_bytes of a regular file starting at offset. Returns
+    (data, more): more is True when bytes remain after this page."""
+    if type(offset) is not int or offset < 0:
+        raise Refused('offset must be a non-negative integer')
+    entry, _tree, path, physical_path, anchor, max_bytes, _tar = authorize_unit_read(
+        ident, cfg, path, max_bytes, False)
+    # One extra byte tells us whether the file continues past this page.
+    data = unit_io(entry['user'], {'op': 'read', 'path': physical_path, 'anchor': anchor,
+                                  'limit': max_bytes, 'offset': offset},
+                   scope_slice=unit(ident))
+    more = len(data) > max_bytes
+    data = data[:max_bytes]
+    audit('unit-read', ident, {'path': str(path), 'bytes': len(data), 'tar': False, 'offset': offset,
+                               'more': more})
+    return data, more
 
 
 def create_workdir(path, owner, ident, expires, user):
@@ -2541,6 +2568,8 @@ def parser():
             paths.add_argument('--path')
             paths.add_argument('--tar')
             q.add_argument('--max-bytes', type=int)
+            q.add_argument('--offset', type=int,
+                           help='page a regular file: read up to --max-bytes from this byte offset')
     e = sub.add_parser('extend')
     e.add_argument('--lease-id', type=lease_id, required=True)
     e.add_argument('--expires-epoch', type=int, required=True)
@@ -2633,10 +2662,18 @@ def main():
             cap = 64 * 1024 ** 2 if args.tar else 4 * 1024 ** 2
             authorize_unit_read(args.lease_id, cfg, args.tar or args.path,
                                 cap if args.max_bytes is None else args.max_bytes, bool(args.tar))
+            if args.offset is not None and args.tar:
+                raise Refused('--offset pages a regular file; it cannot be combined with --tar')
             slot = acquire_reader_slot(args.lease_id)
             try:
-                data = unit_read(args.lease_id, cfg, args.tar or args.path,
-                                 cap if args.max_bytes is None else args.max_bytes, bool(args.tar))
+                limit = cap if args.max_bytes is None else args.max_bytes
+                if args.offset is None:
+                    data = unit_read(args.lease_id, cfg, args.tar or args.path, limit, bool(args.tar))
+                else:
+                    data, more = unit_read_range(args.lease_id, cfg, args.path, limit, args.offset)
+                    print('cm-lease: unit-read offset=%d bytes=%d more=%s next_offset=%d'
+                          % (args.offset, len(data), 'yes' if more else 'no', args.offset + len(data)),
+                          file=sys.stderr)
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 write_bounded(data)
                 return
