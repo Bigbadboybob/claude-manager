@@ -283,11 +283,26 @@ def _fits_any_box(row, policy, boxes, *, check_justification=True):
     return any(box_admits(row, box, policy, check_justification=check_justification) for box in boxes)
 
 
+def _duration_refusal(requested, policies):
+    """Name the class limit a too-long request hit and the fix (Phase 2 #39)."""
+    lease_class = requested.get('lease_class', requested.get('class'))
+    duration = requested.get('duration', requested.get('duration_seconds'))
+    limits = {'burst': max(c.burst_max_seconds for c in policies),
+              'long': max(c.long_max_seconds for c in policies)}
+    detail = (f'duration {duration}s exceeds the {lease_class} class maximum '
+              f'({limits.get(lease_class)}s on any eligible box)')
+    if lease_class == 'burst' and duration <= limits['long']:
+        detail += f"; use class=long (max {limits['long']}s)"
+    return detail
+
+
 def _check_admission(body, requested, policy, boxes):
-    candidates = [effective_policy(policy, b) for b in boxes] or [policy]
-    candidates = [candidate for candidate in candidates if not duration_exceeded(requested, candidate)]
-    if not body.purpose.strip() or not candidates:
-        raise HTTPException(422, 'invalid purpose or duration')
+    policies = [effective_policy(policy, b) for b in boxes] or [policy]
+    if not body.purpose.strip():
+        raise HTTPException(422, 'purpose must not be blank')
+    candidates = [candidate for candidate in policies if not duration_exceeded(requested, candidate)]
+    if not candidates:
+        raise HTTPException(422, _duration_refusal(requested, policies))
     candidates = [candidate for candidate in candidates
                   if slots_needed(requested, candidate) <= candidate.max_slots_per_session]
     if not candidates:
@@ -1041,9 +1056,10 @@ async def release(body: LeaseChange, request: Request):
             await conn.execute("UPDATE compute_leases SET status='releasing', last_activity_at=now() WHERE id=$1", body.lease_id)
             await _action(conn, body.lease_id, 'release', {'box': row['box']})
             return {'lease_id': body.lease_id, 'status': 'releasing'}
-        if row['status'] in ('released', 'releasing'):
-            return {'lease_id': body.lease_id, 'status': row['status']}
-        raise HTTPException(409, 'lease transition in progress; retry')
+        # released / releasing / failed and any other settled state: report it,
+        # don't ask the holder to retry a release that has nothing left to do
+        # (Phase 2 #33; RL-Speed-Boot 5d8bfe16 got a 409 for a failed row).
+        return {'lease_id': body.lease_id, 'status': row['status']}
 
 
 class QuarantineClear(BaseModel):

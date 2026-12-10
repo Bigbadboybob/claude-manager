@@ -529,6 +529,38 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                                                        reason='cleanup of a finished lease'), self.request)
             self.assertEqual(result['status'], 'failed')
 
+    async def test_a_holder_release_of_a_failed_lease_reports_its_status(self):
+        """Phase 2 #33: a settled row answers with its status, not 409 'retry'."""
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box]):
+            await self.enable_test_boxes([box])
+            body = self.body('holder')
+            held = await api.request_lease(body, self.request)
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET status='failed' WHERE id=$1", held['lease_id'])
+            result = await api.release(api.LeaseChange(actor=body.actor, lease_id=held['lease_id']), self.request)
+            self.assertEqual(result, {'lease_id': held['lease_id'], 'status': 'failed'})
+
+    async def test_admission_names_the_class_limit_and_a_blank_purpose(self):
+        """Phase 2 #39: separate, self-serve refusals instead of 'invalid purpose or duration'."""
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box], burst_max_seconds=1800, long_max_seconds=14400):
+            await self.enable_test_boxes([box])
+            cases = [('burst', 7200, 'test', 'duration 7200s exceeds the burst class maximum (1800s on any '
+                      'eligible box); use class=long (max 14400s)'),
+                     ('burst', 20000, 'test', 'duration 20000s exceeds the burst class maximum (1800s on any '
+                      'eligible box)'),
+                     ('long', 20000, 'test', 'duration 20000s exceeds the long class maximum (14400s on any '
+                      'eligible box)'),
+                     ('burst', 300, '   ', 'purpose must not be blank')]
+            for lease_class, duration, purpose, detail in cases:
+                with self.subTest(lease_class=lease_class, duration=duration, purpose=purpose):
+                    body = self.body('admission')
+                    body.lease_class, body.duration, body.purpose = lease_class, duration, purpose
+                    with self.assertRaises(api.HTTPException) as exc:
+                        await api.request_lease(body, self.request)
+                    self.assertEqual((exc.exception.status_code, exc.exception.detail), (422, detail))
+
     async def test_status_flags_a_box_constrained_request_whose_boxes_are_disabled(self):
         """Swarm-Coord note 3: no_fit honours the request's boxes."""
         one = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
@@ -1022,7 +1054,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             async with self.pool.acquire() as conn:
                 await conn.execute("INSERT INTO compute_iteration_affinity(owner,slug,box) VALUES ($1,'saved','pinned')", body.actor.pid)
             for cpus, mem, duration, lease_class, justification, detail in [
-                    (2, 7, 18000, 'long', '', 'invalid purpose or duration'),
+                    (2, 7, 18000, 'long', '', 'exceeds the long class maximum'),
                     (16, 48, 300, 'burst', '', 'justification'),
                     (16, 64, 300, 'burst', 'whole-box test', 'per-session')]:
                 with self.subTest(detail=detail):
@@ -1071,7 +1103,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             fresh.duration, fresh.lease_class = 7200, 'long'
             with self.assertRaises(api.HTTPException) as exc:
                 await api.request_lease(fresh, self.request)
-            self.assertEqual(exc.exception.detail, 'invalid purpose or duration')
+            self.assertEqual(exc.exception.detail, 'duration 7200s exceeds the long class maximum (3600s on any eligible box)')
             await api.release(api.LeaseChange(actor=busy_body.actor, lease_id=busy['lease_id']), self.request)
             action = (await api.executor_poll(self.request))['action']
             await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
