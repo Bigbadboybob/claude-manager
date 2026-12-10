@@ -143,9 +143,10 @@ paths write to the workdir's filesystem, while short socket paths fit within
 Linux's 108-byte limit. The bind uses an open directory descriptor validated
 for ownership, private permissions and no symlink components. The mounts
 vanish with the run's namespace. Each run has a unique leaf, including runs
-within one lease. Temp leaves remain in the workdir until purged, like other
-run output. Iteration leaves persist across leases; automatic deferred
-cleanup is tracked as #36d. If the bind is unavailable, the run warns and continues
+within one lease. Ordinary-lease temp leaves go with the workdir when an
+operator purges it. Iteration leaves persist across leases until manually
+cleaned or until the deferred cleanup tracked as #36d; `cm-lease purge`
+refuses reusable iteration workdirs. If the bind is unavailable, the run warns and continues
 with the host's temporary directories. The enforce-mode SSH
 guard refuses the unquoted form (see "Lease SSH scope").
 
