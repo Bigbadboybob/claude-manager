@@ -73,6 +73,7 @@ RUN_SCOPE_RE = re.compile(r'cmlease-job-[0-9a-f]{32}\.scope')
 LEASE_SLICE_RE = re.compile(r'cmlease-([0-9a-f]{32})\.slice')
 ORPHAN_SCAN_SECONDS = 20
 ORPHAN_SWEEP_SECONDS = 30
+ORPHAN_ACTIVE_SECONDS = 20  # Inventory comes off this share; reserve the rest for settled IDs.
 ORPHAN_ENQUEUE_SECONDS = 5
 MAX_RUN_RECORDS = 256
 RUN_RECONCILE_SECONDS = 20
@@ -2408,7 +2409,7 @@ def load_orphan_sweep_state():
     try:
         fd = os.open(STATE / '.orphan-sweep', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
-        return {'last_id': None, 'requested': [], 'durable_fences': []}
+        return {'last_id': None, 'settled_last_id': None, 'requested': [], 'durable_fences': []}
     with os.fdopen(fd) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
@@ -2417,20 +2418,22 @@ def load_orphan_sweep_state():
     if (not isinstance(state, dict) or not isinstance(state.get('requested'), list)
             or not isinstance(state.get('durable_fences', []), list)
             or any(not isinstance(ident, str) for ident in [*state['requested'], *state.get('durable_fences', [])])
-            or (state.get('last_id') is not None and not isinstance(state['last_id'], str))):
+            or any(state.get(key) is not None and not isinstance(state[key], str)
+                   for key in ('last_id', 'settled_last_id'))):
         raise Refused('invalid orphan sweep state')
     try:
         for ident in [*state['requested'], *state.get('durable_fences', []),
-                      *([state['last_id']] if state.get('last_id') is not None else [])]:
+                      *(state[key] for key in ('last_id', 'settled_last_id') if state.get(key) is not None)]:
             lease_id(ident)
     except argparse.ArgumentTypeError as exc:
         raise Refused('invalid UUID in orphan sweep state') from exc
-    return {'last_id': state.get('last_id'), 'requested': sorted(set(state['requested'])),
+    return {'last_id': state.get('last_id'), 'settled_last_id': state.get('settled_last_id'),
+            'requested': sorted(set(state['requested'])),
             'durable_fences': sorted(set(state.get('durable_fences', [])))}
 
 
 def save_orphan_sweep_state(state):
-    """Atomic cursor, request intents and fence proofs; caller holds STATE/.lock."""
+    """Atomic cursors, request intents and fence proofs; caller holds STATE/.lock."""
     directory = open_directory((STATE / '.orphan-sweep').parent)
     temporary = '.orphan-sweep-' + uuid.uuid4().hex
     try:
@@ -2475,7 +2478,9 @@ def ensure_orphan_fence(ident, state):
 
 def reap_orphans():
     """One pass deadline, checked between IDs; individual storage stalls are #50."""
-    deadline = time.monotonic() + ORPHAN_SWEEP_SECONDS
+    started = time.monotonic()
+    deadline = started + ORPHAN_SWEEP_SECONDS
+    active_deadline = min(deadline, started + ORPHAN_ACTIVE_SECONDS)
     result = {'orphans_stop_requested': 0, 'orphans_still_present': 0, 'orphans_deferred': 0,
               'orphans_failed': 0, 'orphans_skipped': 0, 'orphans_settled': 0}
     try:
@@ -2505,77 +2510,81 @@ def reap_orphans():
         result['orphans_deferred'] = len(ordered)
         audit('orphan-state-failed', '*', {'error': str(exc)})
         return result
-    cursor = state['last_id']
-    if cursor is not None:
-        ordered = ([pair for pair in ordered if pair[1]['lease_id'] > cursor]
-                   + [pair for pair in ordered if pair[1]['lease_id'] <= cursor])
-    # Active/uncertain orphans get the budget first. Rotate both groups from
-    # the original cursor, so active work cannot reset settled backlog progress.
-    ordered = ([pair for pair in ordered if not pair[1]['settled']]
-               + [pair for pair in ordered if pair[1]['settled']])
+    groups = []
+    for settled, cursor_key, phase_deadline in ((False, 'last_id', active_deadline),
+                                                (True, 'settled_last_id', deadline)):
+        group = [pair for pair in ordered if pair[1]['settled'] == settled]
+        cursor = state[cursor_key]
+        if cursor is not None:
+            group = ([pair for pair in group if pair[1]['lease_id'] > cursor]
+                     + [pair for pair in group if pair[1]['lease_id'] <= cursor])
+        groups.append((settled, cursor_key, phase_deadline, group))
     previously_requested = set(requested)
-    for index, (name, row) in enumerate(ordered):
-        if time.monotonic() >= deadline:
-            result['orphans_deferred'] += len(ordered) - index
-            break
-        still_present = False
-        ident, settled = row['lease_id'], row['settled']
-        try:
-            with (STATE / '.lock').open('a+') as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    result['orphans_deferred'] += len(ordered) - index
-                    break
-                if time.monotonic() >= deadline:
-                    result['orphans_deferred'] += len(ordered) - index
-                    break
-                # Other reap invocations may have progressed while unlocked.
-                state = load_orphan_sweep_state()
-                requested = set(state['requested']) & loaded
-                state['last_id'] = ident
-                save_orphan_sweep_state(state)
-                if time.monotonic() >= deadline:
-                    result['orphans_deferred'] += len(ordered) - index
-                    break
-                # Re-check and fence before unlock/stop: a later grant cannot
-                # acquire this ID. Fences win over interrupted-release records.
-                if not ensure_orphan_fence(ident, state):
-                    requested.discard(ident)
-                    state['requested'] = sorted(requested)
-                    save_orphan_sweep_state(state)
-                    continue
-                if settled:
-                    # Fence only this ID, retire its intent and unlock before
-                    # considering another. Unreached settled IDs are deferred.
-                    requested.discard(ident)
-                    state['requested'] = sorted(requested)
-                    save_orphan_sweep_state(state)
-                    result['orphans_settled'] += 1
-                    continue
-                still_present = ident in previously_requested
-                if still_present:
-                    result['orphans_still_present'] += 1
-                requested.add(ident)  # An interrupted/timed-out enqueue may have reached systemd.
-                state['requested'] = sorted(requested)
-                save_orphan_sweep_state(state)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                result['orphans_deferred'] += len(ordered) - index
-                audit('orphan-slice-still-present' if still_present else 'orphan-slice-request-deferred',
-                      ident, {'unit': name, 'deferred': True})
+    # Ending the active share must not skip settled work, even after a late
+    # scan. Each phase gets its own cursor and checks only its own deadline.
+    for settled, cursor_key, phase_deadline, group in groups:
+        for index, (name, row) in enumerate(group):
+            if time.monotonic() >= phase_deadline:
+                result['orphans_deferred'] += len(group) - index
                 break
-            run('/usr/bin/systemctl', 'stop', '--no-block', name,
-                timeout=min(ORPHAN_ENQUEUE_SECONDS, remaining))
-        except (OSError, ValueError, Refused, subprocess.SubprocessError) as exc:
-            result['orphans_failed'] += 1
-            audit('orphan-settlement-failed' if settled else
-                  'orphan-slice-still-present' if still_present else 'orphan-slice-request-failed',
-                  ident, {'unit': name, 'error': str(exc)})
-        else:
-            result['orphans_stop_requested'] += 1
-            audit('orphan-slice-still-present' if still_present else 'orphan-slice-stop-requested',
-                  ident, {'unit': name})
+            still_present = False
+            ident = row['lease_id']
+            try:
+                with (STATE / '.lock').open('a+') as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        result['orphans_deferred'] += len(group) - index
+                        break
+                    if time.monotonic() >= phase_deadline:
+                        result['orphans_deferred'] += len(group) - index
+                        break
+                    # Other reap invocations may have progressed while unlocked.
+                    state = load_orphan_sweep_state()
+                    requested = set(state['requested']) & loaded
+                    state[cursor_key] = ident
+                    save_orphan_sweep_state(state)
+                    if time.monotonic() >= phase_deadline:
+                        result['orphans_deferred'] += len(group) - index
+                        break
+                    # Re-check and fence before unlock/stop: a later grant cannot
+                    # acquire this ID. Fences win over interrupted-release records.
+                    if not ensure_orphan_fence(ident, state):
+                        requested.discard(ident)
+                        state['requested'] = sorted(requested)
+                        save_orphan_sweep_state(state)
+                        continue
+                    if settled:
+                        # Fence only this ID, retire its intent and unlock before
+                        # considering another. Unreached settled IDs are deferred.
+                        requested.discard(ident)
+                        state['requested'] = sorted(requested)
+                        save_orphan_sweep_state(state)
+                        result['orphans_settled'] += 1
+                        continue
+                    still_present = ident in previously_requested
+                    if still_present:
+                        result['orphans_still_present'] += 1
+                    requested.add(ident)  # An interrupted/timed-out enqueue may have reached systemd.
+                    state['requested'] = sorted(requested)
+                    save_orphan_sweep_state(state)
+                remaining = phase_deadline - time.monotonic()
+                if remaining <= 0:
+                    result['orphans_deferred'] += len(group) - index
+                    audit('orphan-slice-still-present' if still_present else 'orphan-slice-request-deferred',
+                          ident, {'unit': name, 'deferred': True})
+                    break
+                run('/usr/bin/systemctl', 'stop', '--no-block', name,
+                    timeout=min(ORPHAN_ENQUEUE_SECONDS, remaining))
+            except (OSError, ValueError, Refused, subprocess.SubprocessError) as exc:
+                result['orphans_failed'] += 1
+                audit('orphan-settlement-failed' if settled else
+                      'orphan-slice-still-present' if still_present else 'orphan-slice-request-failed',
+                      ident, {'unit': name, 'error': str(exc)})
+            else:
+                result['orphans_stop_requested'] += 1
+                audit('orphan-slice-still-present' if still_present else 'orphan-slice-stop-requested',
+                      ident, {'unit': name})
     return result
 
 

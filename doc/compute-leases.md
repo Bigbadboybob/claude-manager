@@ -264,8 +264,12 @@ the lock; live unfenced leases are untouched. A fenced ID is an orphan even
 if an interrupted release left a record. Stops use `systemctl stop --no-block`,
 with at most five seconds to enqueue each request and a shared 30-second budget
 for the scan, active stop requests, then settled fencing. The deadline is checked
-between IDs, and the node takes the lock separately for each ID so grants,
-releases and expiry can run between them. State/fence durability still follows
+between IDs. Scan time comes off the active share, which ends 20 seconds into
+the pass; settled work receives the remaining budget, reserving at least 10
+seconds after a timely scan. Even if inventory arrives later, the settled phase
+still processes IDs while the overall deadline permits. The node takes the lock
+separately for each ID so grants, releases and expiry can run between them.
+State/fence durability still follows
 the node's existing fsync-under-lock design; an individual storage stall cannot
 be interrupted by the deadline and is tracked as #50.
 The sweep records its own successful fence syncs in `.orphan-sweep`, reusing that
@@ -278,8 +282,8 @@ request intent is dropped and its fence is kept once reached. Active orphans
 are processed first; unreached settled IDs count as deferred, and newly found
 unfenced IDs get no durability proof until a later pass fences them. If a settled
 slice becomes active again, the next pass requests a stop again. Both groups
-rotate through sorted lease IDs from the cursor captured at pass start; the
-locked cursor records the last ID reached. Reap JSON reports
+rotate through sorted lease IDs using independent cursors in `.orphan-sweep`
+(`last_id` for active IDs, `settled_last_id` for settled IDs). Reap JSON reports
 `orphans_stop_requested`, `orphans_still_present`,
 `orphans_settled`, `orphans_deferred`, `orphans_failed` and `orphans_skipped`;
 deferred targets are retried on later passes. A crashed grant that created a slice without a record is
