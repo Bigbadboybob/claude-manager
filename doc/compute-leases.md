@@ -400,6 +400,10 @@ The default is a normal systemd stop with TERM grace. Add `--signal KILL` to
 kill the selected scope immediately, then stop it. A finished run is a clean
 no-op. These commands use the same holder access as `run` and `unit-stop`;
 the recorded scope must belong to the specified lease's slice.
+On a shared box, a lease UUID is bearer-equivalent: anyone with tenant access
+who knows it can `run`, `runs` and `run-stop` in that lease; holder authentication
+is tracked as #46. Expired or partially configured leases refuse these commands;
+their cleanup belongs to reap and the operator.
 
 `runs` returns JSON with `run_name`, `scope`, `started`, `active` and any
 recorded exit code. The root-owned lease registry and systemd supply the
@@ -410,8 +414,10 @@ beside the capture's numeric `rc` file.
 
 Only runs started with scope recording can be stopped this way; pre-upgrade
 runs still need an operator. The registry retains at most 256 runs, pruning
-finished entries first. If all 256 are unfinished, stop one before starting
-another. Release removes the registry. MCP/client passthrough is a later item.
+finished entries first. Before enforcing the cap, admission reconciles unfinished
+records whose systemd scopes are gone or failed; their exit code is unknown.
+If all 256 remain unfinished, stop one before starting another. Release removes
+the registry. MCP/client passthrough is a later item.
 
 ## Private PostgreSQL in a lease run
 

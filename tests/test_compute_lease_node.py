@@ -341,7 +341,7 @@ def run_control(context, monkeypatch):
             state = states.get(argv[2])
             if state is None:
                 return SimpleNamespace(returncode=4, stdout='LoadState=not-found\n')
-            active = 'active' if state['active'] else 'inactive'
+            active = state.get('state', 'active' if state['active'] else 'inactive')
             return SimpleNamespace(returncode=0, stdout=f"LoadState=loaded\nSlice={state['slice']}\nActiveState={active}\n")
         assert argv[1:3] == ['is-active', '--quiet']
         return SimpleNamespace(returncode=0 if states[argv[-1]]['active'] else 3)
@@ -350,12 +350,124 @@ def run_control(context, monkeypatch):
     monkeypatch.setattr(node, 'record_run_scope', REAL_RECORD_RUN_SCOPE)
     def register(name='run-A', scope=None):
         scope = scope or 'cmlease-job-' + node.uuid.uuid4().hex + '.scope'
-        node.record_run_scope(LEASE, cfg, name, scope)
+        with (node.STATE / '.lock').open('a+') as lock:
+            node.fcntl.flock(lock, node.fcntl.LOCK_EX)
+            node.record_run_scope(LEASE, cfg, name, scope, lock)
         states[scope] = {'slice': node.unit(LEASE), 'active': True}
         return scope
     scope = register()
     return SimpleNamespace(cfg=cfg, row=row, calls=calls, states=states, scope=scope,
                            path=node.Path(row['workdir']), register=register)
+
+
+@pytest.fixture
+def run_control_cli(run_control, monkeypatch):
+    state = node.STATE
+    class RootOwnedState:
+        def mkdir(self, **kwargs): return state.mkdir(**kwargs)
+        def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
+        def is_symlink(self): return False
+        def __truediv__(self, name): return state / name
+    monkeypatch.setattr(node, 'STATE', RootOwnedState())
+    monkeypatch.setattr(node, 'config', lambda **kwargs: run_control.cfg)
+    return run_control
+
+
+def assert_run_state_lock_is_free():
+    with (node.STATE / '.lock').open('a+') as contender:
+        node.fcntl.flock(contender, node.fcntl.LOCK_EX | node.fcntl.LOCK_NB)
+        node.fcntl.flock(contender, node.fcntl.LOCK_UN)
+
+
+@pytest.mark.parametrize('action', ['runs', 'run-stop'])
+@pytest.mark.parametrize('change,message', [({'expires': 1000}, 'lease expired'),
+                                          ({'configured': False}, 'has not finished configuring')])
+def test_run_controls_require_a_configured_unexpired_lease(run_control_cli, monkeypatch, action, change, message):
+    c = run_control_cli
+    row = node.load(LEASE)
+    row.update(change)
+    node.save(LEASE, row)
+    c.calls.clear()
+    def unexpected_systemd(*args, **kwargs):
+        pytest.fail('inadmissible run control reached systemd')
+    monkeypatch.setattr(node.subprocess, 'run', unexpected_systemd)
+    command = ['cm-lease', action, '--lease-id', LEASE]
+    if action == 'run-stop':
+        command += ['--run', 'run-A']
+    monkeypatch.setattr(node.sys, 'argv', command)
+    with pytest.raises(node.Refused, match=message):
+        node.main()
+    assert not c.calls and 'stop_requested' not in node.load(LEASE)['run_scopes']['run-A']
+
+
+@pytest.mark.parametrize('requested_signal', ['TERM', 'KILL'])
+def test_run_stop_systemd_work_is_bounded_and_outside_the_global_lock(run_control_cli, monkeypatch, capsys,
+                                                                    requested_signal):
+    c = run_control_cli
+    query, backend = node.subprocess.run, node.run
+    def unlocked_query(argv, **kwargs):
+        assert_run_state_lock_is_free()
+        assert kwargs['timeout'] == node.UNIT_IO_TIMEOUT
+        intent = node.load(LEASE)['run_scopes']['run-A']['stop_requested']
+        assert intent['requested'] and intent['signal'] == requested_signal
+        assert intent['by'] == 'holder' and intent['at'] == 1000
+        return query(argv, **kwargs)
+    def unlocked_stop(*argv, **kwargs):
+        assert_run_state_lock_is_free()
+        assert kwargs['timeout'] == node.UNIT_STOP_TIMEOUT
+        return backend(*argv, **kwargs)
+    monkeypatch.setattr(node.subprocess, 'run', unlocked_query)
+    monkeypatch.setattr(node, 'run', unlocked_stop)
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run-stop', '--lease-id', LEASE,
+                                         '--run', 'run-A', '--signal', requested_signal])
+    node.main()
+    assert json.loads(capsys.readouterr().out)['stopped']
+    assert not c.states[c.scope]['active']
+
+
+def test_lease_released_during_stop_is_not_recreated_or_given_a_stop_receipt(run_control, monkeypatch):
+    c = run_control
+    backend = node.run
+    def release_during_stop(*argv, **kwargs):
+        if argv[:2] == ('/usr/bin/systemctl', 'stop') and argv[-1] == c.scope:
+            assert_run_state_lock_is_free()
+            with (node.STATE / '.lock').open('a+') as lock:
+                node.fcntl.flock(lock, node.fcntl.LOCK_EX)
+                node.release(LEASE, c.cfg)
+        return backend(*argv, **kwargs)
+    monkeypatch.setattr(node, 'run', release_during_stop)
+    result = node.stop_run(LEASE, c.cfg, 'run-A')
+    assert result['lease_changed'] and result['recorded'] is False
+    assert node.load(LEASE) is None
+    assert 'run_scopes' not in node.load_cleanup(LEASE)['row']
+    assert not (c.path / 'runs' / 'run-A' / 'stop.json').exists()
+    assert not any(json.loads(line)['action'] == 'run-stop' for line in node.LOG.read_text().splitlines())
+
+
+@pytest.mark.parametrize('change', ['lease', 'scope', 'directories', 'scope_identity'])
+def test_stop_result_is_not_written_into_a_replaced_registry_entry(run_control, monkeypatch, change):
+    c = run_control
+    backend = node.run
+    def replace_during_stop(*argv, **kwargs):
+        if argv[:2] == ('/usr/bin/systemctl', 'stop'):
+            row = node.load(LEASE)
+            entry = row['run_scopes']['run-A']
+            if change == 'lease':
+                row['created'] += 1
+            elif change == 'scope':
+                entry['scope'] = 'cmlease-job-' + 'f' * 32 + '.scope'
+            elif change == 'directories':
+                entry['directories'][0][1] += 1
+            else:
+                entry['scope_identity'][1] += 1
+            entry.pop('stop_requested')
+            node.save(LEASE, row)
+        return backend(*argv, **kwargs)
+    monkeypatch.setattr(node, 'run', replace_during_stop)
+    result = node.stop_run(LEASE, c.cfg, 'run-A')
+    assert result['lease_changed'] and result['recorded'] is False
+    assert not node.load(LEASE)['run_scopes']['run-A']['finished']
+    assert not (c.path / 'runs' / 'run-A' / 'stop.json').exists()
 
 
 @pytest.mark.parametrize('requested_signal', ['TERM', 'KILL'])
@@ -528,6 +640,98 @@ def test_run_registry_prunes_only_finished_entries_and_disappears_on_release(run
     node.release(LEASE, c.cfg)
     assert node.load(LEASE) is None
     assert 'run_scopes' not in node.load_cleanup(LEASE)['row']
+
+
+@pytest.mark.parametrize('dead_state', ['gone', 'failed'])
+def test_dead_supervisor_records_are_reconciled_outside_the_lock_before_the_cap(run_control, monkeypatch, dead_state):
+    c = run_control
+    monkeypatch.setattr(node, 'MAX_RUN_RECORDS', 2)
+    other = c.register('run-B')
+    if dead_state == 'gone':
+        del c.states[c.scope]
+    else:
+        c.states[c.scope].update(active=False, state='failed')
+    query = node.subprocess.run
+    def unlocked_query(argv, **kwargs):
+        assert_run_state_lock_is_free()
+        assert kwargs['timeout'] == node.UNIT_IO_TIMEOUT
+        return query(argv, **kwargs)
+    monkeypatch.setattr(node.subprocess, 'run', unlocked_query)
+    with (node.STATE / '.lock').open('a+') as lock:
+        node.fcntl.flock(lock, node.fcntl.LOCK_EX)
+        node.reconcile_run_scopes(LEASE, lock)
+    entry = node.load(LEASE)['run_scopes']['run-A']
+    assert entry['finished'] and entry['reconciled'] and entry['rc'] is None and entry['ended'] == 1000
+    assert not node.load(LEASE)['run_scopes']['run-B']['finished']
+    c.register('run-C')
+    assert set(node.load(LEASE)['run_scopes']) == {'run-B', 'run-C'}
+    assert c.states[other]['active']
+
+
+@pytest.mark.parametrize('state', ['foreign', 'unavailable'])
+def test_cap_reconciliation_keeps_unproven_or_foreign_runs_unfinished(run_control, monkeypatch, state):
+    c = run_control
+    monkeypatch.setattr(node, 'MAX_RUN_RECORDS', 1)
+    if state == 'foreign':
+        c.states[c.scope].update(active=False, slice=node.unit('00000000-0000-4000-8000-000000000001'))
+    else:
+        def unavailable(argv, **kwargs):
+            assert_run_state_lock_is_free()
+            raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+        monkeypatch.setattr(node.subprocess, 'run', unavailable)
+    with pytest.raises(node.Refused, match='too many unfinished runs'):
+        c.register('run-B')
+    assert set(node.load(LEASE)['run_scopes']) == {'run-A'}
+    assert not node.load(LEASE)['run_scopes']['run-A']['finished']
+
+
+def test_reconciliation_does_not_finish_a_replaced_run_record(run_control, monkeypatch):
+    monkeypatch.setattr(node, 'MAX_RUN_RECORDS', 1)
+    def replace_during_query(argv, **kwargs):
+        assert_run_state_lock_is_free()
+        row = node.load(LEASE)
+        row['run_scopes']['run-A']['scope_identity'][1] += 1
+        node.save(LEASE, row)
+        return SimpleNamespace(returncode=4, stdout='LoadState=not-found\n')
+    monkeypatch.setattr(node.subprocess, 'run', replace_during_query)
+    with (node.STATE / '.lock').open('a+') as lock:
+        node.fcntl.flock(lock, node.fcntl.LOCK_EX)
+        node.reconcile_run_scopes(LEASE, lock)
+    assert not node.load(LEASE)['run_scopes']['run-A']['finished']
+
+
+@pytest.mark.parametrize('failure', ['launch', 'wait-timeout', 'wait-refused', 'wait-oserror', 'memory'])
+def test_every_launch_failure_path_finishes_the_registry_entry(run_control_cli, monkeypatch, failure):
+    c = run_control_cli
+    monkeypatch.setattr(node, 'isolated_run_command', lambda *args, **kwargs: ['/bin/true'])
+    def launch(argv, **kwargs):
+        if failure == 'launch':
+            raise OSError('launch failed')
+        return object()
+    def wait(*args):
+        if failure == 'wait-timeout':
+            raise subprocess.TimeoutExpired('systemctl', 30)
+        if failure == 'wait-refused':
+            raise node.Refused('scope did not become active')
+        raise OSError('scope query failed')
+    monkeypatch.setattr(node.subprocess, 'Popen', launch)
+    monkeypatch.setattr(node, 'wait_for_scope', wait)
+    if failure == 'memory':
+        def memory(*args):
+            raise OSError('memory read failed')
+        monkeypatch.setattr(node, 'slice_memory', memory)
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
+    with pytest.raises((OSError, node.Refused, subprocess.TimeoutExpired)):
+        node.main()
+    assert node.load(LEASE)['configured'] == c.row['configured']
+    records = node.load(LEASE)['run_scopes']
+    assert len(records) == 2
+    entry = next(entry for name, entry in records.items() if name != 'run-A')
+    assert entry['finished'] and entry['ended'] == 1000 and entry['error']
+    assert entry['rc'] == (127 if failure == 'launch' else None)
+    log = json.loads(node.LOG.read_text().splitlines()[-1])
+    assert log['action'] == 'run-ended' and log['detail']['scope'] == entry['scope']
+    assert_run_state_lock_is_free()
 
 
 @pytest.mark.parametrize('tail', [[], ['--signal', 'TERM'], ['--signal', 'KILL']])
@@ -903,7 +1107,7 @@ def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatc
 
     process = object()
     published = []
-    monkeypatch.setattr(node, 'record_run_scope', lambda ident, cfg, name, scope:
+    monkeypatch.setattr(node, 'record_run_scope', lambda ident, cfg, name, scope, lock:
                         published.append((ident, name, scope)))
     monkeypatch.setattr(node, 'STATE', RootOwnedState())
     monkeypatch.setattr(node, 'config', lambda: cfg)

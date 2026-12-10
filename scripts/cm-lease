@@ -2692,8 +2692,65 @@ def run_lease(ident):
     row = load(ident)
     if not row:
         raise Refused('unknown lease')
+    if not row.get('configured'):
+        raise Refused('lease has not finished configuring')
+    if row['expires'] <= int(time.time()):
+        raise Refused('lease expired')
     if row.get('slice') != unit(ident):
         raise Refused('recorded run lease slice does not match the lease')
+    return row
+
+
+def run_lease_identity(row):
+    return {key: row.get(key) for key in
+            ('owner', 'created', 'workdir', 'slice', 'user', 'iteration', 'iteration_slug', 'configured')}
+
+
+def run_scope_identity(entry):
+    return {key: entry.get(key) for key in ('scope', 'started', 'directories', 'scope_identity')}
+
+
+def matching_run(ident, previous, name, expected):
+    """Caller holds STATE/.lock; never restore a released or replaced record."""
+    row = load(ident)
+    entry = (row or {}).get('run_scopes', {}).get(name)
+    if (not row or run_lease_identity(row) != run_lease_identity(previous)
+            or not entry or run_scope_identity(entry) != run_scope_identity(expected)):
+        return None, None
+    return row, entry
+
+
+def reconcile_run_scopes(ident, lock):
+    """Entered and returned with the lock; only query systemd without it."""
+    previous = run_lease(ident)
+    records = previous.get('run_scopes', {})
+    if len(records) < MAX_RUN_RECORDS:
+        return previous
+    terminal = []
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    try:
+        for name, entry in records.items():
+            if entry.get('finished') or not RUN_SCOPE_RE.fullmatch(entry.get('scope', '')):
+                continue
+            try:
+                if run_scope_state(entry['scope'], previous['slice'])['finished']:
+                    terminal.append((name, entry))
+            except (OSError, subprocess.SubprocessError, Refused):
+                continue  # An unavailable or foreign scope is not proof of exit.
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    row = run_lease(ident)
+    if run_lease_identity(row) != run_lease_identity(previous):
+        raise Refused('lease changed while reconciling runs')
+    changed = False
+    for name, expected in terminal:
+        entry = row.get('run_scopes', {}).get(name)
+        if entry and not entry.get('finished') and run_scope_identity(entry) == run_scope_identity(expected):
+            entry.update(finished=True, rc=None, reconciled=True, ended=int(time.time()))
+            entry.pop('stop_requested', None)
+            changed = True
+    if changed:
+        save(ident, row)
     return row
 
 
@@ -2741,12 +2798,12 @@ def atomic_run_record(directory, name, content):
         return [info.st_dev, info.st_ino]
 
 
-def record_run_scope(ident, cfg, name, scope):
+def record_run_scope(ident, cfg, name, scope, lock):
     """Caller holds STATE/.lock; reserve the exact scope before launching it."""
     checked_run_name(name)
     if not RUN_SCOPE_RE.fullmatch(scope):
         raise Refused('invalid run scope')
-    row = run_lease(ident)
+    row = reconcile_run_scopes(ident, lock)
     records = row.setdefault('run_scopes', {})
     if name in records:
         raise Refused('run name is already recorded')
@@ -2836,70 +2893,92 @@ def lease_runs(ident, cfg, row=None):
             try:
                 item['capture'] = {'holder_written': True, 'rc': run_capture_rc(directory)}
             finally: os.close(directory)
-        except (OSError, ValueError, Refused) as exc:
+        except (OSError, ValueError, subprocess.SubprocessError, Refused) as exc:
             item['capture_error'] = str(exc)
         result.append(item)
     return {'lease_id': ident, 'runs': result}
 
 
 def stop_run(ident, cfg, name, requested_signal='TERM'):
-    """Caller holds STATE/.lock, as for unit-stop. No tenant scope names enter systemctl."""
+    """Own the lock only for intent/result writes; systemd work is bounded and unlocked."""
     if requested_signal not in ('TERM', 'KILL'):
         raise Refused('run stop signal must be TERM or KILL')
-    row = run_lease(ident)
-    try:
-        directory, entry = recorded_run(ident, cfg, row, name)
-    except OSError as exc:
-        raise Refused('run capture is missing or unsafe: ' + str(exc)) from exc
-    try:
-        state = run_scope_state(entry['scope'], row['slice'])  # Final authorization gate.
-        result = {'lease_id': ident, 'run_name': name, 'scope': entry['scope']}
-        if state['finished']:
-            entry['finished'] = True
-            save(ident, row)
-            return {**result, 'stopped': False, 'already_finished': True, 'rc': entry.get('rc')}
-        stopped = {'stopped_by': 'holder', 'stopped_at': int(time.time()), 'signal': requested_signal}
-        entry['stop_requested'] = stopped
-        save(ident, row)  # Intent survives a lost stop response or a dying capture.
+    with (STATE / '.lock').open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = run_lease(ident)
         try:
-            if requested_signal == 'KILL':
-                run('/usr/bin/systemctl', 'kill', '--signal=KILL', '--kill-whom=all', entry['scope'], timeout=UNIT_STOP_TIMEOUT)
-            run('/usr/bin/systemctl', 'stop', entry['scope'], timeout=UNIT_STOP_TIMEOUT)
-        except (OSError, subprocess.SubprocessError):
-            # CollectMode can remove a scope between kill/stop, or as a normal
-            # exit races the stop call. Only a confirmed terminal state is OK.
+            directory, expected = recorded_run(ident, cfg, previous, name)
+        except OSError as exc:
+            raise Refused('run capture is missing or unsafe: ' + str(exc)) from exc
+        try:
+            result = {'lease_id': ident, 'run_name': name, 'scope': expected['scope']}
+            intent = {'requested': True, 'signal': requested_signal, 'by': 'holder',
+                      'at': int(time.time()), 'id': uuid.uuid4().hex}
+            expected['stop_requested'] = intent
+            save(ident, previous)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            error = None
+            already_finished = False
             try:
-                finished = run_scope_state(entry['scope'], row['slice'])['finished']
-            except (OSError, subprocess.SubprocessError, Refused):
-                finished = False
-            if not finished:
-                entry.pop('stop_requested', None)
+                state = run_scope_state(expected['scope'], previous['slice'])  # Final authorization gate.
+                already_finished = state['finished']
+                if not already_finished:
+                    try:
+                        if requested_signal == 'KILL':
+                            run('/usr/bin/systemctl', 'kill', '--signal=KILL', '--kill-whom=all',
+                                expected['scope'], timeout=UNIT_STOP_TIMEOUT)
+                        run('/usr/bin/systemctl', 'stop', expected['scope'], timeout=UNIT_STOP_TIMEOUT)
+                    except (OSError, subprocess.SubprocessError):
+                        # CollectMode can remove a scope between kill/stop.
+                        if not run_scope_state(expected['scope'], previous['slice'])['finished']:
+                            raise
+            except (OSError, subprocess.SubprocessError, Refused) as exc:
+                error = exc
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            row, entry = matching_run(ident, previous, name, expected)
+            if row is None:
+                return {**result, 'lease_changed': True, 'recorded': False,
+                        'message': 'lease released or replaced while stopping; no result recorded'}
+            if entry.get('stop_requested') == intent:
+                entry.pop('stop_requested')
+            if error is not None:
                 save(ident, row)
-                raise
-        entry.pop('stop_requested', None)
-        entry.update(stopped)
-        entry['finished'] = True
-        save(ident, row)
-        result.update(stopped=True, **stopped)
-        try:
-            atomic_run_record(directory, 'stop.json', (json.dumps(stopped, sort_keys=True) + '\n').encode())
-        except (OSError, Refused) as exc:
-            # A full workdir must not prevent stopping the job filling it.
-            result['capture_error'] = str(exc)
-        audit('run-stop', ident, result)
-        return result
-    finally:
-        os.close(directory)
+                raise error
+            entry.update(finished=True, ended=entry.get('ended', int(time.time())))
+            if already_finished:
+                save(ident, row)
+                return {**result, 'stopped': False, 'already_finished': True, 'rc': entry.get('rc')}
+            stopped = run_stop_metadata(intent)
+            entry.update(stopped)
+            save(ident, row)
+            result.update(stopped=True, **stopped)
+            try:
+                atomic_run_record(directory, 'stop.json', (json.dumps(stopped, sort_keys=True) + '\n').encode())
+            except (OSError, Refused) as exc:
+                # A full workdir must not prevent stopping the job filling it.
+                result['capture_error'] = str(exc)
+            audit('run-stop', ident, result)
+            return result
+        finally:
+            os.close(directory)
 
 
-def record_run_exit(ident, name, scope, rc):
+def run_stop_metadata(intent):
+    return {'stopped_by': intent['by'], 'stopped_at': intent['at'], 'signal': intent['signal']}
+
+
+def record_run_exit(ident, name, scope, rc, error=None):
     """Caller reacquires STATE/.lock; never recreate a lease released while waiting."""
     row = load(ident)
     entry = row.get('run_scopes', {}).get(name) if row else None
     if not entry or entry['scope'] != scope:
         return
-    entry.update(entry.pop('stop_requested', {}))
+    if entry.get('stop_requested'):
+        entry.update(run_stop_metadata(entry.pop('stop_requested')))
     entry.update(rc=rc, finished=True, ended=int(time.time()))
+    if error is not None:
+        entry['error'] = error
     save(ident, row)
     audit('run-ended', ident, {'run_name': name, 'scope': scope, 'rc': rc,
                              **{key: entry[key] for key in ('stopped_by', 'stopped_at') if key in entry}})
@@ -3135,6 +3214,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_UN)  # Readonly systemd queries need no global lock.
             result = lease_runs(args.lease_id, cfg, row)
         elif args.action == 'run-stop':
+            fcntl.flock(lock, fcntl.LOCK_UN)  # stop_run owns its short intent/result lock sections.
             result = stop_run(args.lease_id, cfg, args.run, args.signal)
         elif args.action == 'unit-read':
             cap = 64 * 1024 ** 2 if args.tar else 4 * 1024 ** 2
@@ -3301,25 +3381,31 @@ def main():
                 # Otherwise release could tear down the slice between checking
                 # the lease and starting a job, letting a late job recreate it.
                 scope = 'cmlease-job-' + uuid.uuid4().hex + '.scope'
-                record_run_scope(args.lease_id, cfg, run_name, scope)
-                audit('run', args.lease_id, {'network': network, 'network_reason': network_reason,
-                                             **({'delegate_memory': True} if args.delegate_memory else {})})
+                record_run_scope(args.lease_id, cfg, run_name, scope, lock)
+                exit_code, launch_error = None, None
                 try:
-                    process = subprocess.Popen(['/usr/bin/systemd-run', '--quiet', '--scope',
-                              '--unit=' + scope, '--slice=' + row['slice'],
-                              '--property=TimeoutStopSec=30s', '--property=CollectMode=inactive-or-failed',
-                              *(['--property=Delegate=memory'] if args.delegate_memory else []),
-                              '--', *command])
-                except OSError:
-                    record_run_exit(args.lease_id, run_name, scope, 127)
+                    audit('run', args.lease_id, {'network': network, 'network_reason': network_reason,
+                                                 **({'delegate_memory': True} if args.delegate_memory else {})})
+                    try:
+                        process = subprocess.Popen(['/usr/bin/systemd-run', '--quiet', '--scope',
+                                  '--unit=' + scope, '--slice=' + row['slice'],
+                                  '--property=TimeoutStopSec=30s', '--property=CollectMode=inactive-or-failed',
+                                  *(['--property=Delegate=memory'] if args.delegate_memory else []),
+                                  '--', *command])
+                    except OSError:
+                        exit_code = 127
+                        raise
+                    memory_before = slice_memory(row['slice'])
+                    exit_code = wait_for_scope(process, scope, lock)
+                except BaseException as exc:
+                    launch_error = str(exc) or type(exc).__name__
                     raise
-                memory_before = slice_memory(row['slice'])
-                exit_code = wait_for_scope(process, scope, lock)
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                try:
-                    record_run_exit(args.lease_id, run_name, scope, exit_code)
                 finally:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    try:
+                        record_run_exit(args.lease_id, run_name, scope, exit_code, launch_error)
+                    finally:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
                 memory = run_memory_record(memory_before, slice_memory(row['slice']))
                 if memory.get('oom_kill'):
                     print('cm-lease: this run hit the lease memory limit (oom_kill=%d, memory.max=%s); '
