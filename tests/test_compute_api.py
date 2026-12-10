@@ -703,6 +703,43 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             summary = (await api.status(api.StatusRequest(actor=owner.actor), self.request))['queue_summary']
             self.assertIn('(pinned to warm)', summary['head'][0]['waiting_for'])
 
+    async def _warm_box_disabled(self, *, pin_strict):
+        """owner's iteration workspace lives on `warm`, which is then disabled; `cold` is free."""
+        warm = {'name': 'warm', 'ssh_target': 'warm', 'enabled': True, 'slots': ['0,8']}
+        cold = {'name': 'cold', 'ssh_target': 'cold', 'enabled': True, 'slots': ['1,9']}
+        await self.enable_test_boxes([warm, cold])
+        owner = self.body('owner')
+        owner.actor.name = 'Aff-Owner'
+        owner.iteration = True
+        first = await api.request_lease(owner, self.request)
+        grant = (await api.executor_poll(self.request))['action']
+        self.assertEqual(grant['payload']['box'], 'warm')
+        await api.executor_complete(api.ActionReceipt(action_id=grant['action_id'], result={
+            'lease_id': str(first['lease_id']), 'configured': True,
+            'workdir': '/home/cmlease/owners/Aff-Owner'}), self.request)
+        await api.release(api.LeaseChange(actor=owner.actor, lease_id=first['lease_id']), self.request)
+        release = (await api.executor_poll(self.request))['action']
+        await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+            'lease_id': str(first['lease_id']), 'released': True}), self.request)
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE compute_boxes SET enabled=false WHERE name='warm'")
+        owner.pin_strict = pin_strict
+        return owner, await api.request_lease(owner, self.request)
+
+    async def test_a_pin_strict_request_to_a_disabled_box_says_so(self):
+        """Phase 2 #41: RL-Speed-Cache 81ba3b18 (pin_strict) waited on stopped regen2b
+        with only 'its iteration box regen2b cannot take it'. A temporarily disabled
+        box is still waited for (see test_resumed_iteration_admission_uses_only_saved_affinity_box)."""
+        with self.override_config([{'name': 'warm', 'ssh_target': 'warm', 'enabled': True, 'slots': ['0,8']},
+                                   {'name': 'cold', 'ssh_target': 'cold', 'enabled': True, 'slots': ['1,9']}],
+                                  affinity_wait_max_seconds=600):
+            owner, request = await self._warm_box_disabled(pin_strict=True)
+            self.assertEqual(request['status'], 'queued')
+            summary = (await api.status(api.StatusRequest(actor=owner.actor), self.request))['queue_summary']
+            self.assertIn('its pinned box warm is not enabled; it waits for that box '
+                          '(refile with --fresh, or without pin_strict, to run elsewhere)',
+                          summary['head'][0]['waiting_for'])
+
     async def test_pin_strict_needs_a_plain_iteration_request(self):
         for update in ({'pin_strict': True}, {'pin_strict': True, 'iteration': True, 'fresh': True}):
             with self.subTest(update=update), self.assertRaises(api.HTTPException) as exc:

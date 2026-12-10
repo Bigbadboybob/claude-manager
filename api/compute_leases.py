@@ -605,6 +605,7 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
     rows = [dict(row) for row in rows]
     now = now or datetime.now(timezone.utc)
     held_boxes, deferred_boxes, waits = set(), {}, {}
+    enabled_names = {b.name for b in boxes}
     for row in queue_order(rows):
         if _not_started(row, now):
             waits[row['id']] = 'scheduled to start at ' + row['start_after'].isoformat()
@@ -624,7 +625,12 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
         eligible_boxes = [b for b in admitting if not session_cap_blocked(row, rows, effective_policy(policy, b))]
         if not eligible_boxes:
             waits[row['id']] = (f'session cap ({policy.max_slots_per_session} slots per session)' if admitting else
-                                f'its iteration box {affinity} cannot take it' if affinity else
+                                # Phase 2 #41: a pin to a disabled/stopped box waits for that box
+                                # (pin_strict, or no affinity wait); say so instead of a bare 'cannot take it'.
+                                (f'its pinned box {affinity} is not enabled; it waits for that box '
+                                 f'(refile with --fresh, or without pin_strict, to run elsewhere)'
+                                 if affinity not in enabled_names else
+                                 f'its iteration box {affinity} cannot take it') if affinity else
                                 'no enabled box fits')
             continue
         eligible_boxes = [b for b in eligible_boxes if b.name not in deferred_boxes.get(row['team'], ())]
