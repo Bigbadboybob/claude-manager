@@ -659,16 +659,160 @@ def test_run_cache_environment_is_set_after_reset(context, monkeypatch, tmp_path
     assert not workdir.exists() and not account_home.exists()
 
 
-def test_pid_init_creates_the_run_tmpdir_as_the_job_user(tmp_path):
-    """Phase 2 #36: TMPDIR=<workdir>/.tmp exists, mode 0700, before the command starts."""
-    tmp = tmp_path / 'leg' / '.tmp'
-    (tmp_path / 'leg').mkdir()
+@pytest.mark.parametrize('exit_code', [0, 9])
+def test_pid_init_uses_a_short_tmpdir_for_long_unix_socket_names_and_cleans_it(tmp_path, exit_code):
+    """#36c: a short alias preserves workdir storage and fits an 80-char socket name."""
+    workdir = tmp_path / ('lease-' + 'a' * 48)
+    workdir.mkdir()
+    tmp = workdir / '.tmp'
     env = {'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)}
-    probe = 'import os, stat, sys; s = os.stat(os.environ["TMPDIR"]); sys.exit(0 if stat.S_IMODE(s.st_mode) == 0o700 else 3)'
-    result = subprocess.run([sys.executable, '-I', '-c', node.PID_INIT, sys.executable, '-I', '-c', probe],
+    probe = '''import json, os, socket, stat, sys
+path = os.environ['TMPDIR']
+info = os.stat(path)
+print(json.dumps({'tmpdir': path, 'realpath': os.path.realpath(path),
+                  'mode': stat.S_IMODE(info.st_mode), 'uid': info.st_uid,
+                  'link_uid': os.lstat(path).st_uid, 'job_uid': os.geteuid()}), flush=True)
+sock = socket.socket(socket.AF_UNIX)
+name = path + '/' + 's' * 80
+sock.bind(name)
+sock.close()
+os.unlink(name)
+sys.exit(int(sys.argv[1]))
+'''
+    result = subprocess.run([sys.executable, '-I', '-c', node.PID_INIT,
+                             sys.executable, '-I', '-c', probe, str(exit_code)],
+                            env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == exit_code, result.stderr
+    detail = json.loads(result.stdout)
+    short = detail['tmpdir']
+    assert len(short) < 20 and short.startswith('/tmp/cml-')
+    suffix = short.removeprefix('/tmp/cml-')
+    assert len(suffix) == 8 and all(c in '0123456789abcdef' for c in suffix)
+    assert detail['realpath'] == str(tmp)
+    assert detail['mode'] == 0o700
+    assert detail['uid'] == detail['link_uid'] == detail['job_uid'] == os.geteuid()
+    assert not os.path.lexists(short)
+    assert tmp.is_dir()
+
+
+@pytest.mark.parametrize('failure', ['mkdir', 'symlink'])
+def test_pid_init_tmpdir_setup_failure_warns_and_still_runs_the_command(tmp_path, failure):
+    tmp = tmp_path / '.tmp'
+    env = {'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)}
+    setup = '''import os
+def fail(*args, **kwargs):
+    raise PermissionError('injected setup failure')
+os.%s = fail
+''' % ('makedirs' if failure == 'mkdir' else 'symlink')
+    probe = "import os; print('ran:' + os.environ['TMPDIR'])"
+    result = subprocess.run([sys.executable, '-I', '-c', setup + node.PID_INIT,
+                             sys.executable, '-I', '-c', probe],
                             env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
-    assert tmp.is_dir()
+    assert result.stdout.strip() == 'ran:' + str(tmp)
+    assert 'cm-lease: cannot create' in result.stderr
+    assert 'injected setup failure' in result.stderr
+
+
+def test_pid_init_retries_a_tmpdir_symlink_name_collision(tmp_path):
+    tmp = tmp_path / '.tmp'
+    env = {'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)}
+    setup = '''import os
+original_symlink = os.symlink
+names = []
+def collide_once(target, name):
+    names.append(name)
+    if len(names) == 1:
+        raise FileExistsError('injected collision')
+    assert name != names[0]
+    original_symlink(target, name)
+os.symlink = collide_once
+'''
+    probe = "import os; print(os.environ['TMPDIR'])"
+    result = subprocess.run([sys.executable, '-I', '-c', setup + node.PID_INIT,
+                             sys.executable, '-I', '-c', probe],
+                            env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr
+    short = result.stdout.strip()
+    assert short.startswith('/tmp/cml-') and len(short) < 20
+    assert not os.path.lexists(short)
+
+
+@pytest.mark.parametrize('replacement', ['file', 'other-symlink', 'same-target-symlink'])
+def test_pid_init_tmpdir_cleanup_keeps_replacements_and_their_targets(tmp_path, replacement):
+    tmp = tmp_path / '.tmp'
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'keep').write_text('evidence')
+    env = {'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)}
+    probe = '''import os, sys
+short = os.environ['TMPDIR']
+print(short, flush=True)
+kind, target = sys.argv[1:]
+# Keep the replacement on /tmp's filesystem, even if the workdir is on /data.
+stage = short + '.replacement'
+if kind == 'file':
+    with open(stage, 'x') as handle:
+        handle.write('replacement')
+else:
+    os.symlink(os.path.realpath(short) if kind == 'same-target-symlink' else target, stage)
+os.replace(stage, short)
+'''
+    result = subprocess.run([sys.executable, '-I', '-c', node.PID_INIT, sys.executable, '-I', '-c', probe,
+                             replacement, str(outside)],
+                            env=env, capture_output=True, text=True, timeout=30)
+    short = result.stdout.strip()
+    try:
+        assert result.returncode == 0, result.stderr
+        assert short.startswith('/tmp/cml-') and len(short) < 20
+        assert os.path.lexists(short)
+        if replacement == 'file':
+            assert not os.path.islink(short)
+            assert node.Path(short).read_text() == 'replacement'
+        else:
+            assert os.path.islink(short)
+            assert os.readlink(short) == str(tmp if replacement == 'same-target-symlink' else outside)
+        assert (outside / 'keep').read_text() == 'evidence'
+        assert tmp.is_dir()
+    finally:
+        if short.startswith('/tmp/cml-') and os.path.lexists(short):
+            os.unlink(short)
+
+
+@pytest.mark.parametrize('cache_exists', [False, True])
+def test_run_go_offline_defaults_depend_on_the_prefilled_module_cache(context, monkeypatch, tmp_path, cache_exists):
+    cfg, _, _ = context
+    cache = '/opt/cm-toolchains/gomodcache/current'
+    checked = []
+    def is_dir(path):
+        checked.append(str(path))
+        assert str(path) == cache
+        return cache_exists
+    monkeypatch.setattr(node.Path, 'is_dir', is_dir)
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    overrides = ['GOMODCACHE=/custom/modules', 'GOPROXY=file:///custom/proxy', 'GOSUMDB=custom',
+                 'GOFLAGS=-mod=vendor', 'GOTOOLCHAIN=custom']
+    command = ['/usr/bin/env', *overrides, '/bin/true']
+    argv = node.isolated_run_command(cfg, 'lucas', tmp_path, command)
+    defaults = ['GOMODCACHE=' + cache, 'GOPROXY=off', 'GOSUMDB=off',
+                'GOFLAGS=-mod=mod', 'GOTOOLCHAIN=local']
+    env = argv.index('/usr/bin/env')
+    init = argv.index(node.PID_INIT)
+    assert checked == [cache]
+    assert argv.index('--reset-env') < env < init
+    assert argv[init + 1:] == command
+    for assignment in defaults:
+        assert (assignment in argv[env:init]) is cache_exists
+    assert not any(arg.startswith('GOCACHE=') for arg in argv[env:init])
+    if cache_exists:
+        # Execute just the resulting env/command section to prove explicit job
+        # assignments win; PID_INIT's TMPDIR behaviour is covered above.
+        probe = 'import json, os; print(json.dumps({k: os.environ[k] for k in ' + repr([s.split('=')[0] for s in overrides]) + '}))'
+        job = ['/usr/bin/env', *overrides, sys.executable, '-I', '-c', probe]
+        result = subprocess.run([*argv[env:init - 3], *job], capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == dict(assignment.split('=', 1) for assignment in overrides)
 
 
 def test_pid_isolation_refuses_unsafe_config_root_user_and_missing_utilities(context, monkeypatch):

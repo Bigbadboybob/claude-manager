@@ -2318,7 +2318,7 @@ def write_bounded(data):
 
 # This wrapper runs as the lease user, inside the lease scope. The job's
 # combined output is streamed to the caller while also being retained.
-PID_INIT = r"""import os, signal, subprocess, sys
+PID_INIT = r"""import os, signal, stat, subprocess, sys
 # PID 1 must explicitly handle signals and reap orphaned descendants.
 child = None
 pending = []
@@ -2333,22 +2333,55 @@ for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
 # The run's TMPDIR lives in its workdir (Phase 2 #36); create it as the lease
 # user, never as root, so a planted symlink can only point the job at itself.
 tmp = os.environ.get('TMPDIR')
+tmp_link = None
+tmp_link_identity = None
 if tmp:
     try: os.makedirs(tmp, mode=0o700, exist_ok=True)
     except OSError as exc: print('cm-lease: cannot create TMPDIR %s: %s' % (tmp, exc), file=sys.stderr)
+    else:
+        # Keep storage in the workdir, but leave room for Unix socket names.
+        try:
+            for _ in range(16):
+                candidate = '/tmp/cml-' + os.urandom(4).hex()
+                try: os.symlink(tmp, candidate)
+                except FileExistsError: continue
+                info = os.lstat(candidate)
+                if not stat.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid() or os.readlink(candidate) != tmp:
+                    raise OSError('TMPDIR link changed during setup')
+                tmp_link = candidate
+                tmp_link_identity = (info.st_dev, info.st_ino, info.st_uid)
+                os.environ['TMPDIR'] = tmp_link
+                break
+            else:
+                raise OSError('TMPDIR link names already in use')
+        except OSError as exc:
+            print('cm-lease: cannot create short TMPDIR link: %s; using %s' % (exc, tmp), file=sys.stderr)
 try:
-    child = subprocess.Popen(sys.argv[1:], start_new_session=True)
-except OSError as exc:
-    print(str(exc), file=sys.stderr)
-    sys.exit(127)
-for signum in pending: forward(signum, None)
-while True:
-    try: pid, status = os.waitpid(-1, 0)
-    except InterruptedError: continue
-    if pid == child.pid:
-        rc = os.waitstatus_to_exitcode(status)
-        # Exiting PID 1 makes the kernel kill every remaining namespace child.
-        sys.exit(rc if rc >= 0 else 128 - rc)
+    try:
+        child = subprocess.Popen(sys.argv[1:], start_new_session=True)
+    except OSError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(127)
+    for signum in pending: forward(signum, None)
+    while True:
+        try: pid, status = os.waitpid(-1, 0)
+        except InterruptedError: continue
+        if pid == child.pid:
+            rc = os.waitstatus_to_exitcode(status)
+            # Exiting PID 1 makes the kernel kill every remaining namespace child.
+            sys.exit(rc if rc >= 0 else 128 - rc)
+finally:
+    if tmp_link is not None:
+        try:
+            # Never follow the link or unlink a replacement left by the job.
+            info = os.lstat(tmp_link)
+            if (stat.S_ISLNK(info.st_mode)
+                    and (info.st_dev, info.st_ino, info.st_uid) == tmp_link_identity
+                    and os.readlink(tmp_link) == tmp):
+                os.unlink(tmp_link)
+        except FileNotFoundError: pass
+        except OSError as exc:
+            print('cm-lease: cannot remove TMPDIR link %s: %s' % (tmp_link, exc), file=sys.stderr)
 """
 
 
@@ -2418,12 +2451,16 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', 
     account = pwd.getpwnam(user)
     if account.pw_uid == 0:
         raise Refused('PID isolation requires a non-root lease user')
+    go_cache = '/opt/cm-toolchains/gomodcache/current'
+    go_env = (['GOMODCACHE=' + go_cache, 'GOPROXY=off', 'GOSUMDB=off',
+               'GOFLAGS=-mod=mod', 'GOTOOLCHAIN=local'] if Path(go_cache).is_dir() else [])
     job = ['/usr/bin/env', '--chdir=' + str(workdir),
            'XDG_CACHE_HOME=' + str(Path(workdir) / '.cache'),
            'UV_CACHE_DIR=' + str(Path(account.pw_dir) / '.cache' / 'uv'),
            # Temp files land on the workdir's filesystem and go with it at
            # release, not on the box's shared /tmp (Phase 2 #36, regen2b 12-09).
            'TMPDIR=' + str(Path(workdir) / '.tmp'),
+           *go_env,
            *([DELEGATE_MARKER] if delegate_slice else []),
            '/usr/bin/python3', '-I', '-c',
            PID_INIT, *command]

@@ -133,9 +133,14 @@ tenant's own shell, outside the cpuset, cgroup and network namespace. Put the
 commands in a script and give the run either the script on stdin
 (`run_prefix bash -s < job.sh`) or one script path as its argument, after
 shipping it into the workdir through stdin (`run_prefix bash runs/job.sh`).
-`cm-lease run` sets `TMPDIR=<workdir>/.tmp` and creates it (mode 0700) as
-the lease user before the command starts, so `tempfile`, pytest's `tmp_path`
-and most tools write temp files on the workdir's filesystem, and those files go
+`cm-lease run` creates `<workdir>/.tmp` (mode 0700) as the lease user before
+the command starts. The child gets `TMPDIR=/tmp/cml-<8 random hex>`, a short
+symlink to that directory, so long Unix socket names fit within Linux's
+108-byte path limit. The lease user owns the link, allowing it to be followed
+with `fs.protected_symlinks` enabled, and the run supervisor removes its own link when
+the command exits. If directory or link setup fails, it warns and runs the
+command with `TMPDIR=<workdir>/.tmp`. `tempfile`, pytest's `tmp_path` and most
+tools still write temp files on the workdir's filesystem, and those files go
 when the workdir does. A job that hardcodes `/tmp/...` still writes to the
 box's shared `/tmp`; pass pytest `--basetemp` inside the workdir and avoid
 literal `/tmp` paths. The enforce-mode SSH
@@ -480,8 +485,14 @@ Go is on every pool box without a PATH change: `/usr/local/bin/go` and
 at its next pool start). They default `GOTOOLCHAIN` to `local`, so a `go.mod`
 `toolchain` line never downloads another Go into the lease. A leg that sets
 `GOTOOLCHAIN` itself or puts another toolchain first on `PATH` still wins.
-Go's build and module caches are shared by every lease on a box (`~cmlease`).
-That is fine for our own agents, but don't treat them as isolated.
+When `/opt/cm-toolchains/gomodcache/current` is a directory, `cm-lease run`
+sets `GOMODCACHE=/opt/cm-toolchains/gomodcache/current`, `GOPROXY=off`,
+`GOSUMDB=off`, `GOFLAGS=-mod=mod` and `GOTOOLCHAIN=local`. These defaults use
+the box's prefilled module cache without network or toolchain downloads;
+explicit assignments in the job command override them. They are omitted when
+that module cache is absent. Go's build cache stays under
+`XDG_CACHE_HOME=<workdir>/.cache` (normally `.cache/go-build`), while the
+prefilled module cache is shared by leases on the box.
 
 Node is installed the same way: `/usr/local/bin/{node,npm,npx}` wrap
 `/opt/cm-toolchains/node-v22.22.1` (node v22.22.1 and npm 10.9.4, matching the
