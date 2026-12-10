@@ -460,7 +460,7 @@ def test_read_limits_and_tar_limit(context):
     path = c.out / 'run' / 'file'
     path.write_bytes(b'x' * 4096)
     # A file over max-bytes is refused with its size, never silently cut (Phase 2 #40).
-    with pytest.raises(node.Refused, match='file is 4096 bytes, over max-bytes 7'):
+    with pytest.raises(node.Refused, match='file exceeds byte limit: 4096 bytes, limit 7'):
         node.unit_read(LEASE, c.cfg, str(path), 7)
     assert node.unit_read(LEASE, c.cfg, str(path), 4096) == b'x' * 4096
     for limit in (0, -1, True, 4 * 1024 ** 2 + 1):

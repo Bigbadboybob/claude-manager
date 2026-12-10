@@ -477,8 +477,8 @@ if op == 'read':
             stream.seek(offset)
         data = stream.read(request['limit'] + (0 if request.get('truncate') else 1))
     if offset is None and len(data) > request['limit']:
-        raise RuntimeError('file is %d bytes, over max-bytes %d; read it in pages with --offset or use --tar'
-                           % (size, request['limit']))
+        # Shared with unit staging reads, so keep it generic (no CLI hints).
+        raise RuntimeError('file exceeds byte limit: %d bytes, limit %d' % (size, request['limit']))
     sys.stdout.buffer.write(data)
 elif op == 'prepare':
     for path in request['mkdirs']:
