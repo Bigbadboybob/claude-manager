@@ -73,7 +73,6 @@ RUN_SCOPE_RE = re.compile(r'cmlease-job-[0-9a-f]{32}\.scope')
 LEASE_SLICE_RE = re.compile(r'cmlease-([0-9a-f]{32})\.slice')
 ORPHAN_SCAN_SECONDS = 20
 ORPHAN_SWEEP_SECONDS = 30
-ORPHAN_ACTIVE_SECONDS = 20  # Inventory comes off this share; reserve the rest for settled IDs.
 ORPHAN_ENQUEUE_SECONDS = 5
 MAX_RUN_RECORDS = 256
 RUN_RECONCILE_SECONDS = 20
@@ -2477,10 +2476,9 @@ def ensure_orphan_fence(ident, state):
 
 
 def reap_orphans():
-    """One pass deadline, checked between IDs; individual storage stalls are #50."""
+    """Split the remaining budget, plus one minimum attempt per group (#50 for storage)."""
     started = time.monotonic()
     deadline = started + ORPHAN_SWEEP_SECONDS
-    active_deadline = min(deadline, started + ORPHAN_ACTIVE_SECONDS)
     result = {'orphans_stop_requested': 0, 'orphans_still_present': 0, 'orphans_deferred': 0,
               'orphans_failed': 0, 'orphans_skipped': 0, 'orphans_settled': 0}
     try:
@@ -2489,10 +2487,9 @@ def reap_orphans():
         result['orphans_failed'] = 1
         audit('orphan-scan-failed', '*', {'error': str(exc)})
         return result
+    inventory_done = time.monotonic()
+    active_deadline = inventory_done + max(0, deadline - inventory_done) * 2 / 3
     ordered = sorted(candidates.items(), key=lambda pair: pair[1]['lease_id'])
-    if time.monotonic() >= deadline:
-        result['orphans_deferred'] = len(ordered)
-        return result
     try:
         with (STATE / '.lock').open('a+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2520,11 +2517,13 @@ def reap_orphans():
                      + [pair for pair in group if pair[1]['lease_id'] <= cursor])
         groups.append((settled, cursor_key, phase_deadline, group))
     previously_requested = set(requested)
-    # Ending the active share must not skip settled work, even after a late
-    # scan. Each phase gets its own cursor and checks only its own deadline.
+    # After any successful inventory, each nonempty group gets one attempt
+    # even beyond deadline. Further work uses the split and independent cursors.
     for settled, cursor_key, phase_deadline, group in groups:
+        attempted = False
         for index, (name, row) in enumerate(group):
-            if time.monotonic() >= phase_deadline:
+            minimum = not attempted
+            if not minimum and time.monotonic() >= phase_deadline:
                 result['orphans_deferred'] += len(group) - index
                 break
             still_present = False
@@ -2536,7 +2535,7 @@ def reap_orphans():
                     except BlockingIOError:
                         result['orphans_deferred'] += len(group) - index
                         break
-                    if time.monotonic() >= phase_deadline:
+                    if not minimum and time.monotonic() >= phase_deadline:
                         result['orphans_deferred'] += len(group) - index
                         break
                     # Other reap invocations may have progressed while unlocked.
@@ -2544,7 +2543,7 @@ def reap_orphans():
                     requested = set(state['requested']) & loaded
                     state[cursor_key] = ident
                     save_orphan_sweep_state(state)
-                    if time.monotonic() >= phase_deadline:
+                    if not minimum and time.monotonic() >= phase_deadline:
                         result['orphans_deferred'] += len(group) - index
                         break
                     # Re-check and fence before unlock/stop: a later grant cannot
@@ -2554,6 +2553,7 @@ def reap_orphans():
                         state['requested'] = sorted(requested)
                         save_orphan_sweep_state(state)
                         continue
+                    attempted = True
                     if settled:
                         # Fence only this ID, retire its intent and unlock before
                         # considering another. Unreached settled IDs are deferred.
@@ -2568,7 +2568,7 @@ def reap_orphans():
                     requested.add(ident)  # An interrupted/timed-out enqueue may have reached systemd.
                     state['requested'] = sorted(requested)
                     save_orphan_sweep_state(state)
-                remaining = phase_deadline - time.monotonic()
+                remaining = ORPHAN_ENQUEUE_SECONDS if minimum else phase_deadline - time.monotonic()
                 if remaining <= 0:
                     result['orphans_deferred'] += len(group) - index
                     audit('orphan-slice-still-present' if still_present else 'orphan-slice-request-deferred',
@@ -2577,6 +2577,7 @@ def reap_orphans():
                 run('/usr/bin/systemctl', 'stop', '--no-block', name,
                     timeout=min(ORPHAN_ENQUEUE_SECONDS, remaining))
             except (OSError, ValueError, Refused, subprocess.SubprocessError) as exc:
+                attempted = True
                 result['orphans_failed'] += 1
                 audit('orphan-settlement-failed' if settled else
                       'orphan-slice-still-present' if still_present else 'orphan-slice-request-failed',

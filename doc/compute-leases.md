@@ -264,12 +264,13 @@ the lock; live unfenced leases are untouched. A fenced ID is an orphan even
 if an interrupted release left a record. Stops use `systemctl stop --no-block`,
 with at most five seconds to enqueue each request and a shared 30-second budget
 for the scan, active stop requests, then settled fencing. The deadline is checked
-between IDs. Scan time comes off the active share, which ends 20 seconds into
-the pass; settled work receives the remaining budget, reserving at least 10
-seconds after a timely scan. Even if inventory arrives later, the settled phase
-still processes IDs while the overall deadline permits. The node takes the lock
-separately for each ID so grants, releases and expiry can run between them.
-State/fence durability still follows
+between IDs. After successful inventory, active work receives two thirds of
+the time remaining before the global deadline; settled work uses the rest.
+Each nonempty group gets at least one attempt even when inventory or bookkeeping
+has exhausted the deadline. Systemd enqueue calls remain capped at five seconds;
+the minimum attempts can extend the pass to about 40 seconds (30 + 2 × 5). The node takes
+the lock separately for each ID so grants, releases and expiry can run between
+them. State/fence durability still follows
 the node's existing fsync-under-lock design; an individual storage stall cannot
 be interrupted by the deadline and is tracked as #50.
 The sweep records its own successful fence syncs in `.orphan-sweep`, reusing that
