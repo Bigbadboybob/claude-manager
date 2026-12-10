@@ -224,7 +224,7 @@ def test_main_recovery_and_job_actions_smoke_without_unit_config(context, monkey
     class Process:
         def poll(self): return 0
         def wait(self): return 0
-    monkeypatch.setattr(node, 'isolated_run_command', lambda *args: ['/bin/true'])
+    monkeypatch.setattr(node, 'isolated_run_command', lambda *args, **kwargs: ['/bin/true'])
     monkeypatch.setattr(node.subprocess, 'Popen', lambda *args, **kwargs: Process())
     monkeypatch.setattr(node, 'wait_for_scope', lambda *args: 0)
     monkeypatch.setattr(node, 'run', lambda *args, **kwargs: '')
