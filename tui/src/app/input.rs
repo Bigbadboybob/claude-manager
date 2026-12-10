@@ -3530,6 +3530,10 @@ impl App {
                         self.rotate_active_session();
                         return true;
                     }
+                    KeyCode::Char('t') => {
+                        self.cancel_active_rotation();
+                        return true;
+                    }
                     KeyCode::Char('r')
                         if key.modifiers.contains(KeyModifiers::SHIFT) =>
                     {

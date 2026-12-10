@@ -1001,6 +1001,7 @@ pub fn dispatch_request_with_peer_pid(
         "session.rotate_transcript" => {
             DispatchOutcome::Done(dispatch_session_rotate_transcript(state, req))
         }
+        "rotation.cancel" => DispatchOutcome::Done(dispatch_rotation_cancel(state, req)),
 
         // Sub-2b-2: `propose_task` — daemon-side HTTP forwarder
         // to the planning API. Both Operator and Session callers
@@ -2510,6 +2511,19 @@ fn shell_running(proc: &std::path::Path, pid: libc::pid_t) -> Option<String> {
 /// `session.rotate_transcript {uid?, reason?, force?, status?}` (#24): move a
 /// Claude session's conversation to a fresh transcript at the same uid
 /// (`crate::rotation`). `status: true` only reports the latest rotation.
+fn dispatch_rotation_cancel(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
+    if let Err(response) = require_operator(req, "Rotation cancellation is Operator-only") { return response; }
+    let uid = req.params.get("uid").or_else(|| req.params.get("session_uid"))
+        .and_then(serde_json::Value::as_str).map(str::trim).filter(|uid| !uid.is_empty());
+    let Some(uid) = uid else {
+        return Response::err(req.id.clone(), ErrorCode::InvalidParams, "rotation.cancel requires uid");
+    };
+    match crate::rotation::cancel(state, uid) {
+        Ok(value) => Response::ok(req.id.clone(), value),
+        Err((code, message)) => Response::err(req.id.clone(), code, message),
+    }
+}
+
 fn dispatch_session_rotate_transcript(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
     let p = &req.params;
     let asked = p.get("uid").or_else(|| p.get("session_uid")).and_then(serde_json::Value::as_str);

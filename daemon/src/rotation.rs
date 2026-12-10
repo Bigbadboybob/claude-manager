@@ -145,7 +145,7 @@ pub(crate) fn test_registry_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 pub(crate) fn test_drop_arm(uid: &str) {
     arm_remove(uid);
-    unhold(uid, HoldOwner::Due);
+    forget_due_hold(uid);
 }
 
 /// Tests: a rotation record for [`admit`].
@@ -537,8 +537,24 @@ pub(crate) fn start_with(
     origin: Origin,
     checks: Checks,
 ) -> MethodResult {
+    start_with_arm(state_arc, uid, reason, origin, checks, None)
+}
+
+fn start_with_arm(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    uid: &str,
+    reason: &str,
+    origin: Origin,
+    checks: Checks,
+    expected_arm: Option<f64>,
+) -> MethodResult {
     let (snap, record) = {
         let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        if expected_arm.is_some_and(|expected| {
+            arms().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_none_or(|a| a.armed_at != expected)
+        }) {
+            return Err((ErrorCode::Conflict, "rotation arm was cancelled or replaced".into()));
+        }
         // #25: an explicit request may rotate Codex too (`codex fork`); the
         // automatic policy stays Claude-only.
         let engines: &[&str] = if origin == Origin::Policy { &["claude-code"] } else { &["claude-code", "codex"] };
@@ -1904,8 +1920,8 @@ fn arms_path() -> &'static std::sync::OnceLock<PathBuf> {
     &P
 }
 
-fn save_arms(arms: &HashMap<String, Arm>) {
-    let Some(path) = arms_path().get() else { return };
+fn write_arms(arms: &HashMap<String, Arm>) -> std::io::Result<()> {
+    let Some(path) = arms_path().get() else { return Ok(()) };
     let v: serde_json::Map<String, Value> = arms
         .iter()
         .map(|(uid, a)| {
@@ -1913,7 +1929,11 @@ fn save_arms(arms: &HashMap<String, Arm>) {
                                  "requested_by": a.requested_by}))
         })
         .collect();
-    if let Err(e) = crate::state::write_json_atomic(path, &Value::Object(v).to_string(), true) {
+    crate::state::write_json_atomic(path, &Value::Object(v).to_string(), true)
+}
+
+fn save_arms(arms: &HashMap<String, Arm>) {
+    if let Err(e) = write_arms(arms) {
         eprintln!("cm-daemon: rotation arms not saved: {e}");
     }
 }
@@ -2040,16 +2060,15 @@ pub(crate) fn hold(state: &DaemonState, uid: &str, owner: HoldOwner) -> bool {
 }
 
 /// Lift `owner`'s hold on `uid`: queued wakes go to whatever runs there now.
-/// Another owner's hold is left alone. A spent due episode keeps its record
-/// (so it is not renewed at once), only the file goes.
+/// Another owner's hold is left alone. A due episode keeps its original start
+/// even after early release, so a later retry cannot reset the cap.
 pub(crate) fn unhold(uid: &str, owner: HoldOwner) {
     let mut h = holds().lock().unwrap_or_else(|p| p.into_inner());
     let root = match h.get(uid) {
         Some(e) if e.owner != owner => return,
         Some(e) => {
             let root = e.root.clone();
-            let spent = owner == HoldOwner::Due && now() - e.episode_start >= DUE_HOLD_CAP_SECS;
-            if !spent {
+            if owner != HoldOwner::Due {
                 h.remove(uid);
             }
             root
@@ -2061,6 +2080,35 @@ pub(crate) fn unhold(uid: &str, owner: HoldOwner) {
         },
     };
     crate::notifications::clear_hold(&root, uid);
+}
+
+/// Remove only a due hold, including its episode record. The caller owns the
+/// daemon state lock, serializing this with an armed start and a retry.
+fn forget_due_hold(uid: &str) -> bool {
+    let mut h = holds().lock().unwrap_or_else(|p| p.into_inner());
+    if h.get(uid).is_some_and(|entry| entry.owner == HoldOwner::Due) {
+        let entry = h.remove(uid).expect("checked above");
+        crate::notifications::clear_hold(&entry.root, uid);
+        true
+    } else {
+        false
+    }
+}
+
+/// Cancel a queued rotation, never the process of a rotation already running.
+pub fn cancel(state: &Arc<Mutex<DaemonState>>, uid: &str) -> MethodResult {
+    let _state = state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = arms().lock().unwrap_or_else(|p| p.into_inner());
+    let mut next = guard.clone();
+    let was_armed = next.remove(uid).is_some();
+    if was_armed {
+        write_arms(&next).map_err(|e| (ErrorCode::Internal, format!("could not persist rotation cancellation: {e}")))?;
+        *guard = next;
+    }
+    drop(guard);
+    let hold_removed = forget_due_hold(uid);
+    Ok(json!({"ok": true, "session_uid": uid, "cancelled": was_armed,
+           "due_hold_removed": hold_removed, "in_progress": in_progress(uid)}))
 }
 
 /// Who holds `uid`'s wakes in this brain, if anyone.
@@ -2213,6 +2261,7 @@ fn try_due(state_arc: &Arc<Mutex<DaemonState>>, uid: &str) {
     }
     retire_stale_receipts(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid);
     let arm = arms().lock().unwrap_or_else(|p| p.into_inner()).get(uid).cloned();
+    let expected_arm = arm.as_ref().map(|a| a.armed_at);
     let (reason, origin, checks) = match arm {
         // An armed request: no idle wait, no Owner-quiet window; only an
         // operator's (Owner's) own request skips the unsent-draft check.
@@ -2232,12 +2281,15 @@ fn try_due(state_arc: &Arc<Mutex<DaemonState>>, uid: &str) {
             (why, Origin::Policy, Checks { idle: Duration::ZERO, owner_quiet: quiet, draft: true, at_turn_end: true, crons_block: false })
         }
     };
-    match start_with(state_arc, uid, &reason, origin, checks) {
+    match start_with_arm(state_arc, uid, &reason, origin, checks, expected_arm) {
         Ok(_) => eprintln!("cm-daemon: rotating {uid} at its turn end: {reason}"),
         Err((_, why)) if permanent_refusal(&why) => {
             eprintln!("cm-daemon: rotation of {uid} dropped: {why}");
-            arm_remove(uid);
-            unhold(uid, HoldOwner::Due);
+            let _st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+            let matches = expected_arm.is_none_or(|expected| {
+                arms().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_some_and(|a| a.armed_at == expected)
+            });
+            if matches { arm_remove(uid); forget_due_hold(uid); }
         }
         Err((_, why)) => {
             eprintln!("cm-daemon: rotation of {uid} deferred at its turn end: {why}");
@@ -2246,8 +2298,11 @@ fn try_due(state_arc: &Arc<Mutex<DaemonState>>, uid: &str) {
             // (Owner around, a scheduled wakeup) lets them flow meanwhile.
             // Only this feature's own due hold is renewed or lifted, and a
             // due hold is capped per episode (`hold`).
+            let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+            if expected_arm.is_some_and(|expected| {
+                arms().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_none_or(|a| a.armed_at != expected)
+            }) { return; }
             if hold_worthy(&why) {
-                let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
                 hold(&st, uid, HoldOwner::Due);
             } else {
                 unhold(uid, HoldOwner::Due);
@@ -2264,7 +2319,7 @@ pub(crate) fn on_session_exit(uid: &str) {
         return;
     }
     arm_remove(uid);
-    unhold(uid, HoldOwner::Due);
+    forget_due_hold(uid);
 }
 
 /// Publish the policy's before-notice for `uid`'s current transcript, once.
@@ -2348,8 +2403,9 @@ pub fn tick(state_arc: &Arc<Mutex<DaemonState>>) {
     for (uid, armed_at) in asked {
         if now() - armed_at > ARM_EXPIRY_SECS {
             eprintln!("cm-daemon: armed rotation of {uid} expired without a usable turn end");
-            arm_remove(&uid);
-            unhold(&uid, HoldOwner::Due);
+            let _state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+            let same = arms().lock().unwrap_or_else(|p| p.into_inner()).get(&uid).is_some_and(|a| a.armed_at == armed_at);
+            if same { arm_remove(&uid); forget_due_hold(&uid); }
             continue;
         }
         try_due(state_arc, &uid);
@@ -2710,6 +2766,11 @@ mod tests {
         holds().lock().unwrap().remove("ts-own-0");
         assert!(hold(&st, "ts-own-0", HoldOwner::Due));
         assert!(!crate::notifications::held(dir.path(), "ts-own-0", now() + DUE_HOLD_CAP_SECS + 1.0));
+        let first = holds().lock().unwrap().get("ts-own-0").unwrap().episode_start;
+        unhold("ts-own-0", HoldOwner::Due);
+        assert!(!held(), "early refusal releases wakes");
+        assert!(hold(&st, "ts-own-0", HoldOwner::Due));
+        assert_eq!(holds().lock().unwrap().get("ts-own-0").unwrap().episode_start, first, "retry must not reset the episode");
         // An exit ends the episode.
         on_session_exit("ts-own-0");
         assert!(!held() && hold_owner("ts-own-0").is_none());
@@ -2724,6 +2785,29 @@ mod tests {
         assert!(crate::notifications::clear_all_holds(dir.path()) >= 1, "brain start clears leftovers");
         assert!(!crate::notifications::held(dir.path(), "ts-own-2", now()));
         assert!(!crate::notifications::held(dir.path(), "ts-own-1", now()));
+    }
+
+    #[test]
+    fn cancellation_removes_only_the_arm_and_due_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = DaemonState::new();
+        st.messaging_root = dir.path().to_path_buf();
+        let state = Arc::new(Mutex::new(st));
+        let uid = "ts-cancel-test";
+        arm_insert(uid, Arm { reason: "test".into(), origin: Origin::Operator, armed_at: 12.0, requested_by: None });
+        assert!(hold(&state.lock().unwrap(), uid, HoldOwner::Due));
+        let result = cancel(&state, uid).unwrap();
+        assert_eq!(result["cancelled"], true);
+        assert!(!armed(uid));
+        assert!(!crate::notifications::held(dir.path(), uid, now()));
+        assert_eq!(cancel(&state, uid).unwrap()["cancelled"], false);
+        assert!(hold(&state.lock().unwrap(), uid, HoldOwner::Handoff));
+        cancel(&state, uid).unwrap();
+        assert!(crate::notifications::held(dir.path(), uid, now()), "unrelated hold survives");
+        unhold(uid, HoldOwner::Handoff);
+        let checks = Checks { idle: Duration::ZERO, owner_quiet: Duration::ZERO, draft: false, at_turn_end: true, crons_block: false };
+        let error = start_with_arm(&state, uid, "test", Origin::Operator, checks, Some(12.0)).unwrap_err();
+        assert!(error.1.contains("cancelled or replaced"), "a stale retry cannot start");
     }
 
     /// A forced request while a rotation of that session runs is refused,
