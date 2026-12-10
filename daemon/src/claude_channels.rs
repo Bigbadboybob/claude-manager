@@ -44,7 +44,10 @@ fn is_cm_consent(screen: &str) -> bool {
     text.contains("WARNING:Loadingdevelopmentchannels")
         && text.contains("--dangerously-load-development-channelsisforlocalchanneldevelopmentonly.")
         && text.contains("Channels:server:claude-manager❯1.Iamusingthisforlocaldevelopment2.Exit")
-        && text.contains("Entertoconfirm")
+        // Claude 2.1.345 renders the same confirmation with a lowercase
+        // "enter". Keep the exact warning, flag, sole channel, and choices
+        // above; only the key label is case-insensitive.
+        && (text.contains("Entertoconfirm") || text.contains("entertoconfirm"))
 }
 
 /// Arm only from the successful spawn funnel. One bounded watcher, one Enter,
@@ -130,6 +133,23 @@ mod tests {
         assert!(client_ready("❯ \n ⏵⏵ bypass permissions on (shift+tab to cycle)"));
         assert!(client_ready("  ? for shortcuts"));
         assert!(!client_ready(SCREEN), "the consent dialog itself is not the composer");
+    }
+
+    #[test]
+    fn recognizes_lowercase_enter_in_the_cm_channel_consent() {
+        let current = SCREEN.replace("Enter to confirm", "enter to confirm · esc to cancel");
+        assert!(is_cm_consent(&current));
+        assert!(!is_cm_consent(&current.replace("server:claude-manager", "server:other")));
+        assert!(!is_cm_consent(&current.replace("2. Exit", "2. Something else")));
+    }
+
+    #[test]
+    fn recognizes_real_2_1_345_pty_consent_screen() {
+        let bytes = include_bytes!("../tests/fixtures/claude-channel-consent-2.1.345.pty");
+        let mut terminal = PtyModeTracker::with_size(120, 40);
+        terminal.feed(bytes, Instant::now());
+        let screen = terminal.visible_text();
+        assert!(is_cm_consent(&screen), "rendered screen was: {screen}");
     }
 
     #[test]
