@@ -1,6 +1,6 @@
 """Transactional lease reservations on a disposable PostgreSQL instance."""
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
 import json
 import os
@@ -2270,10 +2270,10 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                     (future, other, 'granting', 'd6'), (inflight, other, 'released', 'd6'),
                     (missing, owner, 'releasing', 'd8')):
                 await conn.execute("""INSERT INTO compute_leases
-                    (id,owner,purpose,priority,class,cpus,mem_gb,duration_seconds,status,box,slot_ids)
-                    VALUES ($1,$2,$3,'normal','burst',2,16,300,$4,$5,$6)""",
+                    (id,owner,purpose,priority,class,cpus,mem_gb,duration_seconds,status,box,slot_ids,cpuset)
+                    VALUES ($1,$2,$3,'normal','burst',2,16,300,$4,$5,$6,$7)""",
                                    ident, actor.pid, 'private-purpose' if actor == other else 'visibility',
-                                   state, box, reservations.get(ident))
+                                   state, box, reservations.get(ident), ','.join(reservations.get(ident, [])) or None)
             async def action(index, lease, kind, age, state='pending', due=None, claimed_until=None):
                 await conn.execute("""INSERT INTO compute_lease_actions
                     (id,lease_id,kind,payload,status,created_at,not_before,claimed_until)
@@ -2281,7 +2281,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                                    {'box': 'd7' if lease == extension else 'd6', 'purpose': 'private-action'},
                                    state, at - timedelta(seconds=age),
                                    due if due is not None else at - timedelta(seconds=1), claimed_until)
-            # Current in-flight work comes first; expired claims rejoin poll order.
+            # Unexpired claims have no rank; expired claims rejoin poll order.
             await action(100, inflight, 'cleanup', 300, 'claimed', claimed_until=at + timedelta(minutes=5))
             await action(101, foreign, 'grant', 60, 'claimed', claimed_until=at - timedelta(seconds=1))
             # Insert tied actions in reverse UUID order: ID breaks the timestamp tie.
@@ -2305,9 +2305,9 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             leases = {lease['id']: lease for lease in result['leases']}
             self.assertEqual(set(leases), {release, grant, extension, idle, missing})
             self.assertEqual(leases[release]['pending_action'],
-                             {'kind': 'release', 'state': 'ready', 'age_seconds': 40, 'position': 1})
+                             {'kind': 'release', 'state': 'ready', 'age_seconds': 40, 'position': 2})
             self.assertEqual(leases[grant]['pending_action'],
-                             {'kind': 'grant', 'state': 'ready', 'age_seconds': 40, 'position': 2})
+                             {'kind': 'grant', 'state': 'ready', 'age_seconds': 40, 'position': 3})
             self.assertEqual(leases[extension]['pending_action'],
                              {'kind': 'extend', 'state': 'ready', 'age_seconds': 20, 'position': 1})
             self.assertEqual(leases[extension]['status'], 'active')
@@ -2318,18 +2318,26 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(private, encoded)
             exact = await api.status(api.StatusRequest(actor=owner, lease_id=release), self.request)
             self.assertEqual([lease['id'] for lease in exact['leases']], [release])
-            self.assertEqual(exact['leases'][0]['pending_action']['position'], 1)
+            self.assertEqual(exact['leases'][0]['pending_action']['position'], 2)
             other_result = await api.status(api.StatusRequest(actor=other), self.request)
             other_leases = {lease['id']: lease for lease in other_result['leases']}
-            self.assertIsNone(other_leases[foreign]['pending_action']['position'])
-            self.assertEqual(other_leases[foreign]['pending_action']['state'], 'claimed')
-            self.assertEqual(other_leases[foreign]['pending_action']['last_result'], 'none')
-            self.assertEqual(other_leases[foreign]['pending_action']['claimed_until'], at - timedelta(seconds=1))
+            self.assertEqual(other_leases[foreign]['pending_action']['position'], 1)
+            self.assertEqual(other_leases[foreign]['pending_action']['state'], 'ready')
+            self.assertEqual(other_leases[foreign]['pending_action']['prior_claim_until'], at - timedelta(seconds=1))
+            self.assertNotIn('claimed_until', other_leases[foreign]['pending_action'])
+            self.assertNotIn('last_result', other_leases[foreign]['pending_action'])
             self.assertNotIn('claim_age_seconds', other_leases[foreign]['pending_action'])
             self.assertIsNone(other_leases[future]['pending_action']['position'])
             self.assertEqual(other_leases[future]['pending_action']['state'], 'delayed')
             self.assertEqual(other_leases[future]['pending_action']['eligible_at'], at + timedelta(hours=1))
             self.assertNotIn(release, other_leases)
+            poll_body = api.PollRequest(exclude_boxes=['d7', 'd8'])
+            first_poll = (await api.executor_poll(self.request, poll_body))['action']
+            self.assertEqual((first_poll['action_id'], first_poll['lease_id']), (uuid.UUID(int=101), foreign))
+            ready = await api.status(api.StatusRequest(actor=owner), self.request)
+            ready = {lease['id']: lease['pending_action'] for lease in ready['leases'] if lease.get('pending_action')}
+            self.assertEqual((ready[release]['position'], ready[grant]['position']), (1, 2))
+            self.assertEqual((await api.executor_poll(self.request, poll_body))['action']['lease_id'], release)
             async with self.pool.acquire() as conn:
                 await conn.execute("""UPDATE compute_lease_actions SET status='claimed', claimed_until=$2,
                     result=$3::jsonb WHERE id=$1""", uuid.UUID(int=103), at + timedelta(minutes=4),
@@ -2341,6 +2349,49 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(api.HTTPException) as exc:
                 await api.status(api.StatusRequest(actor=owner, lease_id=foreign), self.request)
             self.assertEqual(exc.exception.status_code, 404)
+
+    async def test_status_and_real_poll_share_claim_and_not_before_boundaries(self):
+        boxes = [{'name': 'd6', 'ssh_target': 'd6', 'enabled': True,
+                  'slots': ['0,8', '1,9', '2,10', '3,11']}]
+        with self.override_config(boxes):
+            owners = [self.body(name) for name in ('expired', 'equal', 'unexpired', 'delayed')]
+            leases = [await api.request_lease(owner, self.request) for owner in owners]
+            # Nested endpoint transactions share this real PostgreSQL transaction,
+            # so now() and status's clock are exactly equal, without sleeps.
+            async with self.pool.acquire() as conn, conn.transaction():
+                at = await conn.fetchval('SELECT now()')
+                offsets = [(-1, 0), (0, 0), (1, 0), (-1, 1)]
+                for index, (lease, (claim_us, due_us)) in enumerate(zip(leases, offsets)):
+                    await conn.execute("""UPDATE compute_lease_actions
+                        SET status='claimed', claimed_until=$2, not_before=$3, created_at=$4
+                        WHERE lease_id=$1 AND kind='grant'""", lease['lease_id'],
+                                       at + timedelta(microseconds=claim_us), at + timedelta(microseconds=due_us),
+                                       at - timedelta(seconds=60-index))
+                @asynccontextmanager
+                async def acquire():
+                    yield conn
+                request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+                    pool=SimpleNamespace(acquire=acquire))))
+                real_datetime = api.datetime
+                class FixedDatetime(real_datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return at
+                with patch.object(api, 'datetime', FixedDatetime):
+                    pending = []
+                    for owner, lease in zip(owners, leases):
+                        result = await api.status(api.StatusRequest(actor=owner.actor, lease_id=lease['lease_id']), request)
+                        pending.append(result['leases'][0]['pending_action'])
+                    self.assertEqual([action['state'] for action in pending], ['ready', 'ready', 'claimed', 'delayed'])
+                    self.assertEqual([action['position'] for action in pending], [1, 2, None, None])
+                    self.assertEqual(pending[0]['prior_claim_until'], at - timedelta(microseconds=1))
+                    self.assertEqual(pending[1]['prior_claim_until'], at)
+                    self.assertEqual(pending[2]['claimed_until'], at + timedelta(microseconds=1))
+                    self.assertEqual(pending[3]['eligible_at'], at + timedelta(microseconds=1))
+                    for lease in leases[:2]:
+                        action = (await api.executor_poll(request))['action']
+                        self.assertEqual(action['lease_id'], lease['lease_id'])
+                    self.assertIsNone((await api.executor_poll(request))['action'])
 
     async def test_stale_receipt_for_attempt_a_cannot_classify_reclaimed_attempt_b_or_change_ready_ranks(self):
         boxes = [{'name': 'd6', 'ssh_target': 'd6', 'enabled': True, 'slots': ['0,8', '1,9', '2,10']}]

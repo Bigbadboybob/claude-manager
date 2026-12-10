@@ -30,6 +30,9 @@ RECENT_LEASE_LIMIT = 50
 STATUS_MAX_BYTES = 1024 * 1024
 STATUS_DETAIL_BYTES = 16 * 1024
 PENDING_ACTION_POSITION_LIMIT = 50
+# Shared by poll and status. A claim is reclaimable at its exact deadline.
+ACTION_READY_SQL = """a.not_before <= {now} AND
+    (a.status='pending' OR (a.status='claimed' AND a.claimed_until <= {now}))"""
 
 
 class Actor(BaseModel):
@@ -1008,11 +1011,11 @@ async def _pending_action_visibility(conn, leases, now):
         return action_counts, {}
     # Both reads can use the partial unfinished-action index. Filter boxes,
     # take a bounded prefix before WindowAgg, and transfer only own metadata.
-    actions = await conn.fetch("""WITH scoped AS MATERIALIZED (
+    actions = await conn.fetch(f"""WITH scoped AS MATERIALIZED (
         SELECT a.id, a.lease_id, a.kind, a.created_at, a.claimed_until, l.box, l.status AS lease_status,
-            CASE WHEN a.status='claimed' THEN 'claimed'
-                 WHEN a.not_before > $3 THEN 'delayed'
-                 ELSE 'ready' END AS state,
+            CASE WHEN a.not_before > $3 THEN 'delayed'
+                 WHEN {ACTION_READY_SQL.format(now='$3')} THEN 'ready'
+                 ELSE 'claimed' END AS state,
             a.not_before AS eligible_at,
             CASE WHEN a.result->>'retryable'='true' THEN 'retryable'
                  WHEN NULLIF(trim(a.result->>'error'),'') IS NOT NULL THEN 'error'
@@ -1044,6 +1047,8 @@ async def _pending_action_visibility(conn, leases, now):
            if action['state'] == 'ready' and action['position'] is None else {}),
         **({'claimed_until': action['claimed_until'], 'last_result': action['last_result']}
            if action['state'] == 'claimed' else {}),
+        **({'prior_claim_until': action['claimed_until']}
+           if action['state'] == 'ready' and action['claimed_until'] is not None else {}),
         **({'eligible_at': action['eligible_at']} if action['state'] == 'delayed' else {}),
     } for action in actions}
     return action_counts, details
@@ -1632,11 +1637,10 @@ async def executor_poll(request: Request, body: PollRequest | None = None):
             await conn.execute("UPDATE compute_leases SET status='releasing' WHERE id=$1", row['id'])
             await _action(conn, row['id'], 'release', {'box': row['box']})
         await _schedule(conn, p, boxes)
-        action = await conn.fetchrow("""SELECT a.* FROM compute_lease_actions a
+        action = await conn.fetchrow(f"""SELECT a.* FROM compute_lease_actions a
             JOIN compute_leases l ON l.id=a.lease_id
-            WHERE a.kind IN ('grant','extend','release','cleanup') AND a.not_before <= now()
-                  AND NOT (l.box=ANY($1::text[])) AND
-                  (a.status='pending' OR (a.status='claimed' AND a.claimed_until < now()))
+            WHERE a.kind IN ('grant','extend','release','cleanup')
+                  AND NOT (l.box=ANY($1::text[])) AND {ACTION_READY_SQL.format(now='now()')}
             ORDER BY (a.kind='cleanup'), a.created_at, a.id LIMIT 1 FOR UPDATE OF a""", body.exclude_boxes if body else [])
         if not action:
             return {'action': None}
