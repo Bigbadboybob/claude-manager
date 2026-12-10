@@ -16,7 +16,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from api.auth import verify_token
 from dispatch.compute_scheduler import Box, Policy, box_admits, duration_exceeded, earliest_fit_box, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
@@ -75,6 +75,22 @@ class LeaseChange(BaseModel):
     duration: int | None = Field(default=None, gt=0, strict=True)
     # An operator releasing another holder's granted lease must say why (Phase 2 #17).
     reason: str | None = Field(default=None, max_length=500)
+
+
+class LeaseAmend(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    actor: Actor
+    lease_id: uuid.UUID
+    duration_seconds: int | None = Field(default=None, gt=0, strict=True)
+    mem_gb: int | None = Field(default=None, gt=0, strict=True)
+    cpus: int | None = Field(default=None, gt=0, strict=True)
+
+    @model_validator(mode='after')
+    def has_changes(self):
+        changes = self.model_dump(exclude_unset=True, exclude={'actor', 'lease_id'})
+        if not changes or any(value is None for value in changes.values()):
+            raise ValueError('provide duration_seconds, mem_gb or cpus as positive integers')
+        return self
 
 
 class StatusRequest(BaseModel):
@@ -319,9 +335,9 @@ def _duration_refusal(requested, policies):
     return detail
 
 
-def _check_admission(body, requested, policy, boxes):
+def _check_admission(requested, policy, boxes):
     policies = [effective_policy(policy, b) for b in boxes] or [policy]
-    if not body.purpose.strip():
+    if not requested['purpose'].strip():
         raise HTTPException(422, 'purpose must not be blank')
     candidates = [candidate for candidate in policies if not duration_exceeded(requested, candidate)]
     if not candidates:
@@ -439,11 +455,11 @@ async def _requeue_refused_grant(conn, lease):
         (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,
          justification,status,created_at,iteration,iteration_slug,
          previous_iteration_box,previous_iteration_workdir,holder_name,
-         pin_strict,start_after,boxes,grant_refusals)
+         pin_strict,start_after,boxes,grant_refusals,amendments)
         SELECT $2,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,
                justification,'queued',created_at,iteration,iteration_slug,
                previous_iteration_box,previous_iteration_workdir,holder_name,
-               pin_strict,start_after,boxes,grant_refusals
+               pin_strict,start_after,boxes,grant_refusals,amendments
         FROM compute_leases WHERE id=$1""", lease['id'], ident)
     await conn.execute("""UPDATE compute_leases SET status='failed', released_at=now(),
         error=$2, replaced_by=$3 WHERE id=$1""", lease['id'], f"{lease['error']}; requeued as {ident}", ident)
@@ -896,7 +912,7 @@ async def request_lease(body: LeaseRequest, request: Request):
         raise HTTPException(422, 'invalid priority or class; priority must be v221-gate, normal, or low; class must be burst or long')
     policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
     requested = body.model_dump()
-    _check_admission(body, requested, policy, boxes)
+    _check_admission(requested, policy, boxes)
     if body.fresh and not body.iteration:
         raise HTTPException(422, 'fresh requires iteration=true')
     if body.pin_strict and (not body.iteration or body.fresh):
@@ -926,7 +942,7 @@ async def request_lease(body: LeaseRequest, request: Request):
         preexisting = await conn.fetchrow('SELECT * FROM compute_iteration_affinity WHERE owner=$1', owner) if body.iteration and not body.fresh else None
         if preexisting and preexisting['box']:
             requested['iteration_affinity_box'] = preexisting['box']
-            _check_admission(body, requested, policy, [b for b in boxes if b.name == preexisting['box']])
+            _check_admission(requested, policy, [b for b in boxes if b.name == preexisting['box']])
         if named_boxes:
             if not _fits_any_box(requested, policy, [b for b in boxes if b.name in named_boxes]):
                 raise HTTPException(409, 'none of the named boxes can ever fit this request')
@@ -974,16 +990,7 @@ async def request_lease(body: LeaseRequest, request: Request):
         await _schedule(conn, p, boxes)
         rows = await _rows(conn)
         row = next(x for x in rows if x['id'] == ident)
-        if row['status'] == 'queued':
-            ordered = queue_order(rows)
-            result = {'lease_id': ident, 'status': 'queued', 'queue_position': 1 + ordered.index(row),
-                      'eta': queue_eta(rows, datetime.now(timezone.utc)),
-                      'eta_basis': 'earliest_capacity_change_not_guaranteed_start'}
-            if start_after:
-                result.update(start_after=start_after, eta=start_after, eta_basis='start_after')
-        else:
-            result = {'lease_id': ident, 'status': row['status'], 'queue_position': 0,
-                      'eta': None}
+        result = _request_result(row, rows, datetime.now(timezone.utc))
     if body.iteration:
         result['iteration_slug'] = iteration_slug
         result['iteration_workdir'] = '/home/cmlease/owners/' + iteration_slug
@@ -994,6 +1001,53 @@ async def request_lease(body: LeaseRequest, request: Request):
         logger.info('v221-gate request lease=%s owner=%r team=%r purpose=%r time=%s',
                     ident, owner, team, body.purpose, row['created_at'].isoformat())
     return result
+
+
+def _request_result(row, rows, now):
+    if row['status'] != 'queued':
+        return {'lease_id': row['id'], 'status': row['status'], 'queue_position': 0, 'eta': None}
+    result = {'lease_id': row['id'], 'status': 'queued', 'queue_position': 1 + queue_order(rows).index(row),
+              'eta': queue_eta(rows, now), 'eta_basis': 'earliest_capacity_change_not_guaranteed_start'}
+    if row['start_after']:
+        result.update(start_after=row['start_after'], eta=row['start_after'], eta_basis='start_after')
+    return result
+
+
+@router.post('/amend')
+async def amend(body: LeaseAmend, request: Request):
+    owner = body.actor.checked()
+    p, boxes = settings()
+    policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
+    changes = body.model_dump(exclude_unset=True, exclude={'actor', 'lease_id'})
+    async with _pool(request).acquire() as conn, conn.transaction():
+        await _lock(conn)
+        row = await _resolve_lease(conn, body.lease_id, owner)
+        if not row:
+            raise HTTPException(404, 'lease not found')
+        if row['status'] != 'queued':
+            raise HTTPException(409, f"lease is {row['status']}; only queued requests can be amended")
+        requested = dict(row)
+        requested.update(changes)
+        targets = [box for box in boxes if not row['boxes'] or box.name in row['boxes']]
+        affinity = await conn.fetchrow('SELECT box FROM compute_iteration_affinity WHERE owner=$1', owner) if row['iteration'] else None
+        if affinity and affinity['box']:
+            requested['iteration_affinity_box'] = affinity['box']
+            targets = [box for box in targets if box.name == affinity['box']]
+        _check_admission(requested, policy, targets)
+        if not row['boxes'] and not (affinity and affinity['box']):
+            enabled = {r['name'] for r in await conn.fetch('SELECT name FROM compute_boxes WHERE enabled')}
+            if not _fits_any_box(requested, policy, [box for box in targets if box.configured_enabled and box.name in enabled]):
+                raise HTTPException(409, 'no enabled box fits this request')
+        at = datetime.now(timezone.utc).isoformat()
+        entries = [{'at': at, 'field': field, 'old': row[field], 'new': value}
+                   for field, value in changes.items() if row[field] != value]
+        await conn.execute("""UPDATE compute_leases SET duration_seconds=$2,mem_gb=$3,cpus=$4,
+            amendments=amendments || $5::jsonb WHERE id=$1""", row['id'],
+                           requested['duration_seconds'], requested['mem_gb'], requested['cpus'], entries)
+        await _schedule(conn, p, boxes)
+        rows = await _rows(conn)
+        updated = next(lease for lease in rows if lease['id'] == row['id'])
+        return {**_public(updated, boxes), **_request_result(updated, rows, datetime.now(timezone.utc))}
 
 
 async def _pending_action_visibility(conn, leases, now):

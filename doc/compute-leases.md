@@ -60,6 +60,23 @@ left out of `waiting_for`. So jd (2 slots of 7 GB) takes only requests with
 burst waits for d6/d7/d8 only (CM 12-09). Ask for the memory you need, not a
 round number: 14 GB fits jd, 16 GB does not.
 
+### Amend a queued request
+
+`POST /compute/amend` accepts the authenticated `actor`, `lease_id` and one or
+more of `duration_seconds`, `mem_gb` and `cpus` (positive integers). Duration is
+the new total in **seconds**, so 90 minutes is `duration_seconds=5400`; it must
+fit the request's existing class. Only the owner may amend, and an old lease id
+follows its owner-scoped replacement chain. A request must still be `queued`;
+otherwise the API returns 409 with its current status.
+
+The row keeps its id and original queue time. Class, priority, boxes,
+`pin_strict`, iteration settings and other request fields are immutable. The
+API revalidates limits and box fit, appends `{at, field, old, new}` to the
+`amendments` audit array, then schedules under the same lock. Its response
+contains the updated lease row and queue position; an amendment that now fits
+may return `granting`. Client/MCP support requires the later daemon proxy
+update; this endpoint is API-only initially.
+
 **Big windows are leases** (EP-LANE-GRANT-IDENTITY-1209.x1). A window of
 more than 4 slots (for example 10 CPUs / 64 GiB for 2 h) is an ordinary
 request with a justification, not a lane grant:
