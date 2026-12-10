@@ -48,6 +48,9 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(node, 'READER_STATE', tmp_path / 'reader-state')
     monkeypatch.setattr(node, 'CLEANUP_STATE', tmp_path / 'cleanup')
     monkeypatch.setattr(node, 'FENCE_STATE', tmp_path / 'fences')
+    # Orphan inventory/stop behavior is covered by the node tests; never query
+    # the host's loaded units from these unit-class fixtures.
+    monkeypatch.setattr(node, 'reap_orphans', lambda: {'orphans_stopped': 0, 'orphans_failed': 0, 'orphans_skipped': 0})
     monkeypatch.setattr(node, 'LINGER_ROOT', tmp_path / 'linger')
     monkeypatch.setattr(node, 'USER_RUNTIME_ROOT', tmp_path / 'runtime')
     monkeypatch.setattr(node, 'LOG', tmp_path / 'audit.log')

@@ -70,6 +70,8 @@ OPEN_TREE_CLONE = 1
 MOVE_MOUNT_F_EMPTY_PATH = 0x00000004
 RUN_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 RUN_SCOPE_RE = re.compile(r'cmlease-job-[0-9a-f]{32}\.scope')
+LEASE_SLICE_RE = re.compile(r'cmlease-([0-9a-f]{32})\.slice')
+ORPHAN_SCAN_SECONDS = 20
 MAX_RUN_RECORDS = 256
 RUN_RECONCILE_SECONDS = 20
 RUN_LAUNCHER_STOP_SECONDS = 5
@@ -2322,7 +2324,99 @@ def probe(ident):
     return {'lease_id': ident, 'exists': False, 'unit_inactive': True}
 
 
+def orphan_unit_scan():
+    """One bounded inventory and show batch; no node state is trusted unlocked."""
+    deadline = time.monotonic() + ORPHAN_SCAN_SECONDS
+    listing = run('/usr/bin/systemctl', 'list-units', '--all', '--type=slice,scope',
+                  '--plain', '--no-legend', '--no-pager', 'cmlease-*.slice', 'cmlease-job-*.scope',
+                  timeout=ORPHAN_SCAN_SECONDS)
+    names = {line.split()[0] for line in listing.splitlines() if line.strip()}
+    valid = {name for name in names if LEASE_SLICE_RE.fullmatch(name) or RUN_SCOPE_RE.fullmatch(name)}
+    skipped = len(names - valid)
+    if not valid:
+        return {}, skipped
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Refused('orphan unit scan deadline exceeded')
+    try:
+        output = run('/usr/bin/systemctl', 'show', *sorted(valid), '--no-pager',
+                     '--property=Id', '--property=Slice', '--property=LoadState', timeout=remaining)
+    except subprocess.CalledProcessError as exc:
+        # A collected scope can make show fail for the batch. Other complete,
+        # explicitly named results still describe units that can be inspected.
+        if not isinstance(exc.stdout, str) or not exc.stdout.strip():
+            raise
+        output = exc.stdout
+    records, seen = {}, set()
+    for block in output.split('\n\n'):
+        fields = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+        name = fields.get('Id')
+        if name not in valid:
+            continue
+        if name in seen:
+            records.pop(name, None)
+            continue
+        seen.add(name)
+        records[name] = fields
+    leases = {}
+    for name in valid:
+        match = LEASE_SLICE_RE.fullmatch(name)
+        if match is None:
+            continue
+        fields = records.get(name, {})
+        ident = str(uuid.UUID(hex=match[1]))
+        if fields.get('LoadState') == 'loaded' and fields.get('Slice') == 'cmlease.slice' and unit(ident) == name:
+            leases[name] = ident
+        else:
+            skipped += 1
+    for name in valid:
+        if RUN_SCOPE_RE.fullmatch(name):
+            fields = records.get(name, {})
+            if fields.get('LoadState') != 'loaded' or fields.get('Slice') not in leases:
+                skipped += 1
+    # Stopping a verified lease slice also stops its scopes; deduplicate parents.
+    return leases, skipped
+
+
+def reap_orphans():
+    """Own short state locks; inventory and bounded systemd stops run unlocked."""
+    result = {'orphans_stopped': 0, 'orphans_failed': 0, 'orphans_skipped': 0}
+    try:
+        candidates, result['orphans_skipped'] = orphan_unit_scan()
+    except (OSError, ValueError, Refused, subprocess.SubprocessError) as exc:
+        result['orphans_failed'] = 1
+        audit('orphan-scan-failed', '*', {'error': str(exc)})
+        return result
+    for name, ident in sorted(candidates.items()):
+        try:
+            with (STATE / '.lock').open('a+') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                # Re-check after the scan, immediately before reserving this
+                # orphan identity. A fence denotes a released lease even if an
+                # interrupted release left its node record behind.
+                if not lease_is_fenced(ident) and load(ident) is not None:
+                    continue
+                # Close check/unlock/stop: a later grant cannot acquire this ID.
+                fence_lease(ident)
+            run('/usr/bin/systemctl', 'stop', name, timeout=UNIT_STOP_TIMEOUT)
+        except (OSError, ValueError, Refused, subprocess.SubprocessError) as exc:
+            result['orphans_failed'] += 1
+            audit('orphan-slice-failed', ident, {'unit': name, 'error': str(exc)})
+        else:
+            result['orphans_stopped'] += 1
+            audit('orphan-slice-stopped', ident, {'unit': name})
+    return result
+
+
 def reap(cfg):
+    with (STATE / '.lock').open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = _reap_leases(cfg)
+    result.update(reap_orphans())
+    return result
+
+
+def _reap_leases(cfg):
     released, failed = [], []
     for path in STATE.glob('*.json'):
         try:
@@ -3404,6 +3498,7 @@ def main():
         elif args.action == 'purge':
             result = purge(args.lease_id, cfg)
         elif args.action == 'reap':
+            fcntl.flock(lock, fcntl.LOCK_UN)  # reap owns cleanup's lock and unlocks for orphan work.
             result = reap(cfg)
         elif args.action == 'probe':
             result = probe(args.lease_id)
@@ -3611,7 +3706,7 @@ for name, content in [('lease_id', sys.argv[5] + '\n'), ('cmd', shlex.join(json.
                     pass
                 sys.exit(exit_code)
     print(json.dumps(result, sort_keys=True))
-    if args.action == 'reap' and result['failed']:
+    if args.action == 'reap' and (result['failed'] or result.get('orphans_failed')):
         sys.exit(3)
 
 
