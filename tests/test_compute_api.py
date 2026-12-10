@@ -5,6 +5,7 @@ from datetime import timedelta
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -215,6 +216,20 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             for box in boxes:
                 await conn.execute("""INSERT INTO compute_boxes (name,enabled,checked_at,evidence)
                     VALUES ($1,true,now(),'{}'::jsonb) ON CONFLICT (name) DO UPDATE SET enabled=true""", box['name'])
+
+    async def test_lease_projection_matches_migrated_columns_except_amendments(self):
+        async with self.pool.acquire() as conn:
+            # Discover future lease-table migrations too, even before they are
+            # added to the fixture's explicit supporting-migration list.
+            for migration in sorted((ROOT / 'sql').glob('*.sql')):
+                sql = migration.read_text()
+                if re.search(r'\b(?:CREATE|ALTER)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:public\.)?compute_leases\b', sql, re.IGNORECASE):
+                    await conn.execute(sql)
+            columns = {row['column_name'] for row in await conn.fetch("""SELECT column_name
+                FROM information_schema.columns WHERE table_schema='public' AND table_name='compute_leases'""")}
+        projected = {column.strip().removeprefix('l.') for column in api.LEASE_COLUMNS_SQL.split(',')}
+        self.assertSetEqual(projected, columns - {'amendments'},
+                            'Update LEASE_COLUMNS_SQL when compute_leases columns change; exclude only amendments')
 
     async def test_reserving_a_busy_pair_keeps_the_box_placing_and_refuses_its_extend(self):
         """EP-REZ-1208: a reserved pair stays in the slot map (no quarantine), is never
