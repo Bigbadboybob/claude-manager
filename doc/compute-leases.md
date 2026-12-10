@@ -134,16 +134,16 @@ commands in a script and give the run either the script on stdin
 (`run_prefix bash -s < job.sh`) or one script path as its argument, after
 shipping it into the workdir through stdin (`run_prefix bash runs/job.sh`).
 `cm-lease run` creates `<workdir>/.tmp` (mode 0700) as the lease user before
-the command starts. The child gets `TMPDIR=/tmp/cml-<8 random hex>`, a short
-symlink to that directory, so long Unix socket names fit within Linux's
-108-byte path limit. The lease user owns the link, allowing it to be followed
-with `fs.protected_symlinks` enabled, and the run supervisor removes its own link when
-the command exits. If directory or link setup fails, it warns and runs the
-command with `TMPDIR=<workdir>/.tmp`. `tempfile`, pytest's `tmp_path` and most
-tools still write temp files on the workdir's filesystem, and those files go
-when the workdir does. A job that hardcodes `/tmp/...` still writes to the
-box's shared `/tmp`; pass pytest `--basetemp` inside the workdir and avoid
-literal `/tmp` paths. The enforce-mode SSH
+the command starts. Inside the run's private mount namespace, that directory
+is bound over both `/tmp` and `/var/tmp` before dropping privileges, and the
+child gets `TMPDIR=/tmp`. Those mounts are private to the run; the host and
+other runs keep their own `/tmp` views. Even tools with literal `/tmp/...`
+paths write to the workdir's filesystem, while short socket paths fit within
+Linux's 108-byte limit. The bind uses an open directory descriptor validated
+for ownership, private permissions and no symlink components. The mounts
+vanish with the run's namespace; temporary files remain in `<workdir>/.tmp`
+until workdir cleanup. If the bind is unavailable, the run warns and continues
+with the host's temporary directories. The enforce-mode SSH
 guard refuses the unquoted form (see "Lease SSH scope").
 
 **Run tests with the checkout's own `.venv`**, built offline in the lease by
