@@ -431,7 +431,10 @@ ssh lease-<box> sudo -n /usr/local/bin/cm-lease run-stop --lease-id <L> --run <r
 ```
 
 The default is a normal systemd stop with TERM grace. Add `--signal KILL` to
-kill the selected scope immediately, then stop it. A finished run is a clean
+kill the selected scope immediately, then stop it. `--signal INT` sends SIGINT
+without a following stop, allowing tools such as pytest to write their failure
+details and JUnit output before exiting. Delivery stays unconfirmed until the
+job exits or the verified scope becomes inactive or absent. A finished run is a clean
 no-op. These commands use the same holder access as `run` and `unit-stop`;
 the recorded scope must belong to the specified lease's slice.
 On a shared box, a lease UUID is bearer-equivalent: anyone with tenant access
@@ -443,12 +446,14 @@ their cleanup belongs to reap and the operator.
 recorded exit code. The root-owned lease registry and systemd supply the
 control fields; `capture` data is explicitly labelled `holder_written` and
 does not authorize a stop. Holder stops carry `stopped_by=holder` and
-`stopped_at` in the registry, audit log and an informational `stop.json`
-beside the capture's numeric `rc` file.
-These fields require a successful stop/kill call or confirmation that the
-scope stopped after that call. A pending `stop_requested` stays separate;
-if the job exits before confirmation, its normal rc is retained and the request
-has outcome `unconfirmed`. A supervisor error with no proof of scope exit is
+`stopped_at` in the registry and audit log. Synchronous confirmations also write
+an informational `stop.json` beside the capture's numeric `rc` file.
+Matching confirmed stop statuses (143 TERM, 137 KILL, 130 INT) retain their rc
+and report `exit_reason=holder_stop` without a supervisor-crash error.
+For TERM/KILL these fields require a successful stop/kill call or confirmation
+that the scope stopped after that call. INT requires the exit evidence described
+above. A job that finishes before any control call keeps its normal rc and an
+`unconfirmed` request intent. A supervisor error with no proof of scope exit is
 recorded as `uncertain`, so the run keeps its registry slot.
 The root registry records each launcher's PID and `/proc` start time. A missing
 scope counts as finished only after that launcher is proven gone; uncertain

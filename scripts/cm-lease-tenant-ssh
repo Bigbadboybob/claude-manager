@@ -187,7 +187,7 @@ def classify(original):
             valid = (valid and len(args) in (8, 10) and args[6] == '--run'
                      and RUN_NAME_RE.fullmatch(args[7]) is not None)
             if len(args) == 10:
-                valid = valid and args[8] == '--signal' and args[9] in ('TERM', 'KILL')
+                valid = valid and args[8] == '--signal' and args[9] in ('TERM', 'KILL', 'INT')
         if not valid:
             info['reason'] = 'invalid run-control arguments'
             return None, info

@@ -74,6 +74,7 @@ LEASE_SLICE_RE = re.compile(r'cmlease-([0-9a-f]{32})\.slice')
 ORPHAN_SCAN_SECONDS = 20
 ORPHAN_SWEEP_SECONDS = 30
 ORPHAN_ENQUEUE_SECONDS = 5
+ORPHAN_MINIMUM_SKIPS = 8
 MAX_RUN_RECORDS = 256
 RUN_RECONCILE_SECONDS = 20
 RUN_LAUNCHER_STOP_SECONDS = 5
@@ -2521,6 +2522,7 @@ def reap_orphans():
     # even beyond deadline. Further work uses the split and independent cursors.
     for settled, cursor_key, phase_deadline, group in groups:
         attempted = False
+        minimum_skips = 0
         for index, (name, row) in enumerate(group):
             minimum = not attempted
             if not minimum and time.monotonic() >= phase_deadline:
@@ -2552,6 +2554,11 @@ def reap_orphans():
                         requested.discard(ident)
                         state['requested'] = sorted(requested)
                         save_orphan_sweep_state(state)
+                        if minimum:
+                            minimum_skips += 1
+                            if minimum_skips >= ORPHAN_MINIMUM_SKIPS:
+                                result['orphans_deferred'] += len(group) - index - 1
+                                break
                         continue
                     attempted = True
                     if settled:
@@ -3097,6 +3104,7 @@ def reconcile_run_scopes(ident, lock):
                 entry.pop('uncertain', None)
                 if entry.get('stop_requested') and entry['stop_requested'].get('outcome') != 'confirmed':
                     entry['stop_requested']['outcome'] = 'unconfirmed'
+                confirm_interrupt_exit(entry)
             elif state != 'live':
                 entry['uncertain'] = True
             changed = True
@@ -3266,27 +3274,43 @@ def lease_runs(ident, cfg, row=None):
     row = run_lease(ident) if row is None else row
     result = []
     for name, entry in sorted(row.get('run_scopes', {}).items(), key=lambda pair: (pair[1]['started'], pair[0])):
-        item = {'run_name': name, 'scope': entry['scope'], 'started': entry['started'],
-                'rc': entry.get('rc'), **{key: entry[key] for key in
-                    ('stopped_by', 'stopped_at', 'stop_requested', 'uncertain', 'reconciled', 'error') if key in entry}}
+        item = {'run_name': name, 'scope': entry['scope'], 'started': entry['started'], 'rc': entry.get('rc')}
+        state = {}
         try:
             if not RUN_SCOPE_RE.fullmatch(entry['scope']):
                 raise Refused('invalid recorded run scope')
-            item.update(run_scope_state(entry['scope'], row['slice'], entry.get('launcher')))
+            state = run_scope_state(entry['scope'], row['slice'], entry.get('launcher'))
+            if state['finished'] and pending_interrupt(entry):
+                with (STATE / '.lock').open('a+') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    current, current_entry = matching_run(ident, row, name, entry)
+                    if (current_entry and current_entry.get('stop_requested', {}).get('id')
+                            == entry['stop_requested']['id'] and pending_interrupt(current_entry)):
+                        current_entry.update(finished=True, ended=int(time.time()))
+                        current_entry.pop('uncertain', None)
+                        confirm_interrupt_exit(current_entry)
+                        save(ident, current)
+                        audit('run-stop', ident, {'run_name': name, 'scope': current_entry['scope'],
+                                                 'finished': True, **run_stop_metadata(current_entry['stop_requested'])})
+                        entry = current_entry
             directory, _ = recorded_run(ident, cfg, row, name)
             try:
                 item['capture'] = {'holder_written': True, 'rc': run_capture_rc(directory)}
             finally: os.close(directory)
         except (OSError, ValueError, subprocess.SubprocessError, Refused) as exc:
             item['capture_error'] = str(exc)
+        item.update({key: entry[key] for key in
+                     ('stopped_by', 'stopped_at', 'stop_requested', 'uncertain', 'reconciled', 'error', 'exit_reason')
+                     if key in entry})
+        item.update(state)
         result.append(item)
     return {'lease_id': ident, 'runs': result}
 
 
 def stop_run(ident, cfg, name, requested_signal='TERM'):
     """Own the lock only for intent/result writes; systemd work is bounded and unlocked."""
-    if requested_signal not in ('TERM', 'KILL'):
-        raise Refused('run stop signal must be TERM or KILL')
+    if requested_signal not in ('TERM', 'KILL', 'INT'):
+        raise Refused('run stop signal must be TERM, KILL or INT')
     with (STATE / '.lock').open('a+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = run_lease(ident)
@@ -3305,6 +3329,7 @@ def stop_run(ident, cfg, name, requested_signal='TERM'):
             already_finished = False
             confirmed = False
             terminal = False
+            interrupt_sent = False
             try:
                 state = run_scope_state(expected['scope'], previous['slice'], expected.get('launcher'))
                 already_finished = state['finished']
@@ -3315,8 +3340,15 @@ def stop_run(ident, cfg, name, requested_signal='TERM'):
                             run('/usr/bin/systemctl', 'kill', '--signal=KILL', '--kill-whom=all',
                                 expected['scope'], timeout=UNIT_STOP_TIMEOUT)
                             confirmed = True
-                        run('/usr/bin/systemctl', 'stop', expected['scope'], timeout=UNIT_STOP_TIMEOUT)
-                        confirmed = terminal = True
+                        if requested_signal == 'INT':
+                            run('/usr/bin/systemctl', 'kill', '--signal=SIGINT', '--kill-whom=all',
+                                expected['scope'], timeout=UNIT_STOP_TIMEOUT)
+                            interrupt_sent = True
+                            terminal = run_scope_state(expected['scope'], previous['slice'], expected.get('launcher'))['finished']
+                            confirmed = terminal
+                        else:
+                            run('/usr/bin/systemctl', 'stop', expected['scope'], timeout=UNIT_STOP_TIMEOUT)
+                            confirmed = terminal = True
                     except (OSError, subprocess.SubprocessError) as exc:
                         # CollectMode can remove a scope between kill/stop.
                         try:
@@ -3335,9 +3367,13 @@ def stop_run(ident, cfg, name, requested_signal='TERM'):
             if row is None:
                 return {**result, 'lease_changed': True, 'recorded': False,
                         'message': 'lease released or replaced while stopping; no result recorded'}
+            terminal = terminal or (entry.get('finished') and not entry.get('uncertain'))
+            if requested_signal == 'INT' and interrupt_sent and terminal:
+                confirmed = True
             if entry.get('stop_requested', {}).get('id') == intent['id']:
                 entry['stop_requested']['outcome'] = 'confirmed' if confirmed else 'unconfirmed'
-            terminal = terminal or (entry.get('finished') and not entry.get('uncertain'))
+                if interrupt_sent:
+                    entry['stop_requested']['delivered'] = True
             entry['finished'] = bool(terminal)
             if terminal:
                 entry.setdefault('ended', int(time.time()))
@@ -3350,6 +3386,11 @@ def stop_run(ident, cfg, name, requested_signal='TERM'):
                 stopped = run_stop_metadata(intent)
                 entry.update(stopped)
                 result.update(stopped=True, finished=bool(terminal), **stopped)
+            elif requested_signal == 'INT':
+                result.update(stopped=False, finished=bool(terminal), stop_requested=entry.get('stop_requested'))
+            normalize_holder_stop_exit(entry)
+            if entry.get('exit_reason'):
+                result['exit_reason'] = entry['exit_reason']
             save(ident, row)
             if confirmed:
                 try:
@@ -3370,6 +3411,31 @@ def stop_run(ident, cfg, name, requested_signal='TERM'):
 
 def run_stop_metadata(intent):
     return {'stopped_by': intent['by'], 'stopped_at': intent['at'], 'signal': intent['signal']}
+
+
+def pending_interrupt(entry):
+    intent = entry.get('stop_requested', {})
+    return (intent.get('signal') == 'INT' and intent.get('by') == 'holder'
+            and intent.get('delivered') is True and intent.get('outcome') != 'confirmed')
+
+
+def normalize_holder_stop_exit(entry):
+    intent = entry.get('stop_requested', {})
+    expected = {'TERM': 143, 'KILL': 137, 'INT': 130}.get(intent.get('signal'))
+    if (entry.get('stopped_by') == 'holder' and intent.get('outcome') == 'confirmed'
+            and expected is not None and entry.get('rc') == expected):
+        entry['exit_reason'] = 'holder_stop'
+        if entry.get('error') == f'run supervisor exited abnormally with status {expected}':
+            entry.pop('error')
+    elif entry.get('exit_reason') == 'holder_stop':
+        entry.pop('exit_reason')
+
+
+def confirm_interrupt_exit(entry):
+    if entry.get('finished') and not entry.get('uncertain') and pending_interrupt(entry):
+        entry['stop_requested']['outcome'] = 'confirmed'
+        entry.update(run_stop_metadata(entry['stop_requested']))
+    normalize_holder_stop_exit(entry)
 
 
 def record_run_exit(ident, name, scope, rc, error=None, *, terminal=True, expected=None, launcher=None):
@@ -3399,10 +3465,11 @@ def record_run_exit(ident, name, scope, rc, error=None, *, terminal=True, expect
         entry.update(finished=False, uncertain=True)
     if error is not None:
         entry['error'] = error
+    confirm_interrupt_exit(entry)
     save(ident, row)
     audit('run-ended' if terminal else 'run-uncertain', ident,
           {'run_name': name, 'scope': scope, 'rc': entry.get('rc'),
-           **{key: entry[key] for key in ('stopped_by', 'stopped_at', 'stop_requested', 'error') if key in entry}})
+           **{key: entry[key] for key in ('stopped_by', 'stopped_at', 'stop_requested', 'error', 'exit_reason') if key in entry}})
 
 
 CAPTURE_RUN = r"""
@@ -3500,7 +3567,7 @@ except (OSError, ValueError): print('{}')
         row = load(ident)
         entry = (row or {}).get('run_scopes', {}).get(Path(result['last_run']['path']).name, {})
         result['last_run'].update({key: entry[key] for key in
-                                  ('stopped_by', 'stopped_at', 'stop_requested', 'uncertain') if key in entry})
+                                  ('stopped_by', 'stopped_at', 'stop_requested', 'uncertain', 'exit_reason') if key in entry})
     return result
 
 
@@ -3521,7 +3588,7 @@ def parser():
         q.add_argument('--lease-id', type=lease_id, required=True)
         if action == 'run-stop':
             q.add_argument('--run', required=True)
-            q.add_argument('--signal', choices=('TERM', 'KILL'), default='TERM')
+            q.add_argument('--signal', choices=('TERM', 'KILL', 'INT'), default='TERM')
         if action == 'run':
             q.add_argument('--junit', default='')
             q.add_argument('--network', choices=('none', 'host'))

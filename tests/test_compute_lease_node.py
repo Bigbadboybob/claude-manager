@@ -652,6 +652,35 @@ def test_many_slow_orphans_do_not_delay_the_next_expiry_pass(orphan_control):
     assert second['failed'] == [] and second['orphans_failed'] == 4
 
 
+def test_orphan_minimum_mode_caps_live_recheck_skips_per_group_and_resumes(orphan_control, monkeypatch):
+    c = orphan_control
+    identifiers = add_orphan_backlog(c, 32)
+    for ident in identifiers[16:]:
+        c.units[node.unit(ident)].update(ActiveState='inactive', SubState='dead')
+    def became_live_after_inventory():
+        for ident in identifiers:
+            node.save(ident, {'lease_id': ident})
+        c.clock.now = 31  # Minimum mode runs even beyond the global deadline.
+    c.after_scan = became_live_after_inventory
+    load, visited = node.load, []
+    def checked_live(ident):
+        visited.append(ident)
+        return load(ident)
+    monkeypatch.setattr(node, 'load', checked_live)
+    first = node.reap_orphans()
+    assert visited == identifiers[:8] + identifiers[16:24]
+    assert first['orphans_deferred'] == 16 and first['orphans_failed'] == 0
+    assert first['orphans_stop_requested'] == first['orphans_settled'] == 0 and not c.stops
+    state = json.loads((node.STATE / '.orphan-sweep').read_text())
+    assert state['last_id'] == identifiers[7] and state['settled_last_id'] == identifiers[23]
+    assert state['durable_fences'] == []
+    visited.clear()
+    second = node.reap_orphans()
+    assert visited == identifiers[8:16] + identifiers[24:]
+    assert second['orphans_deferred'] == 16 and second['orphans_failed'] == 0
+    assert not c.stops
+
+
 def test_release_absent_fences_a_delayed_grant_before_any_node_work(context):
     cfg, args, calls = context
     result = node.release(LEASE, cfg)
@@ -1188,7 +1217,7 @@ def test_run_controls_require_a_configured_unexpired_lease(run_control_cli, monk
     assert not c.calls and 'stop_requested' not in node.load(LEASE)['run_scopes']['run-A']
 
 
-@pytest.mark.parametrize('requested_signal', ['TERM', 'KILL'])
+@pytest.mark.parametrize('requested_signal', ['TERM', 'KILL', 'INT'])
 def test_run_stop_systemd_work_is_bounded_and_outside_the_global_lock(run_control_cli, monkeypatch, capsys,
                                                                     requested_signal):
     c = run_control_cli
@@ -1209,8 +1238,12 @@ def test_run_stop_systemd_work_is_bounded_and_outside_the_global_lock(run_contro
     monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run-stop', '--lease-id', LEASE,
                                          '--run', 'run-A', '--signal', requested_signal])
     node.main()
-    assert json.loads(capsys.readouterr().out)['stopped']
-    assert not c.states[c.scope]['active']
+    result = json.loads(capsys.readouterr().out)
+    assert result['stopped'] is (requested_signal != 'INT')
+    assert c.states[c.scope]['active'] is (requested_signal == 'INT')
+    if requested_signal == 'INT':
+        assert ('/usr/bin/systemctl', 'kill', '--signal=SIGINT', '--kill-whom=all', c.scope) in c.calls
+        assert not any(call[:2] == ('/usr/bin/systemctl', 'stop') for call in c.calls)
 
 
 def test_lease_released_during_stop_is_not_recreated_or_given_a_stop_receipt(run_control, monkeypatch):
@@ -1279,15 +1312,68 @@ def test_holder_stops_one_live_run_and_keeps_the_lease_and_other_runs(run_contro
         assert kills == [('/usr/bin/systemctl', 'kill', '--signal=KILL', '--kill-whom=all', c.scope)]
     stopped = json.loads((capture / 'stop.json').read_text())
     assert stopped == {'stopped_by': 'holder', 'stopped_at': 1000, 'signal': requested_signal}
-    node.record_run_exit(LEASE, 'run-A', c.scope, 143)
+    rc = 143 if requested_signal == 'TERM' else 137
+    node.record_run_exit(LEASE, 'run-A', c.scope, rc, f'run supervisor exited abnormally with status {rc}')
     entry = node.load(LEASE)['run_scopes']['run-A']
-    assert entry['rc'] == 143 and entry['stopped_by'] == 'holder'
+    assert entry['rc'] == rc and entry['stopped_by'] == 'holder'
+    assert entry['exit_reason'] == 'holder_stop' and 'error' not in entry
     log = json.loads(node.LOG.read_text().splitlines()[-1])
     assert log['action'] == 'run-ended' and log['detail']['stopped_by'] == 'holder'
+    assert log['detail']['exit_reason'] == 'holder_stop' and 'error' not in log['detail']
     with monkeypatch.context() as scoped:
         scoped.setattr(node.os, 'geteuid', lambda: 0)
         detail = REAL_LAST_RUN_DETAIL(c.path, c.row['user'], LEASE)['last_run']
     assert detail['stopped_by'] == 'holder' and detail['stopped_at'] == 1000
+    assert detail['exit_reason'] == 'holder_stop'
+
+
+@pytest.mark.parametrize('evidence', ['job-exit', 'inactive', 'absent'])
+def test_int_requests_a_graceful_interrupt_without_stop_and_waits_for_evidence(run_control, evidence):
+    c = run_control
+    other = c.register('run-B')
+    result = node.stop_run(LEASE, c.cfg, 'run-A', 'INT')
+    assert result['stopped'] is False and result['finished'] is False
+    entry = node.load(LEASE)['run_scopes']['run-A']
+    assert entry['stop_requested']['signal'] == 'INT'
+    assert entry['stop_requested']['delivered'] and entry['stop_requested']['outcome'] == 'unconfirmed'
+    assert 'stopped_by' not in entry and c.states[c.scope]['active'] and c.states[other]['active']
+    assert ('/usr/bin/systemctl', 'kill', '--signal=SIGINT', '--kill-whom=all', c.scope) in c.calls
+    assert not any(call[:2] == ('/usr/bin/systemctl', 'stop') for call in c.calls)
+    # A holder-written capture code is never proof that the scope stopped.
+    (c.path / 'runs' / 'run-A' / 'rc').write_text('130\n')
+    node.lease_runs(LEASE, c.cfg)
+    assert node.load(LEASE)['run_scopes']['run-A']['stop_requested']['outcome'] == 'unconfirmed'
+    if evidence == 'absent':
+        del c.states[c.scope]
+    else:
+        c.states[c.scope]['active'] = False
+    if evidence == 'job-exit':
+        node.record_run_exit(LEASE, 'run-A', c.scope, 130, 'run supervisor exited abnormally with status 130')
+    result = node.lease_runs(LEASE, c.cfg)['runs'][0]
+    assert result['stopped_by'] == 'holder' and result['stop_requested']['outcome'] == 'confirmed'
+    assert result['finished'] and not result.get('uncertain')
+    if evidence != 'job-exit':
+        node.record_run_exit(LEASE, 'run-A', c.scope, 130, 'run supervisor exited abnormally with status 130')
+    entry = node.load(LEASE)['run_scopes']['run-A']
+    assert entry['rc'] == 130 and entry['exit_reason'] == 'holder_stop' and 'error' not in entry
+    assert node.load(LEASE)['configured'] and c.states[other]['active']
+    assert not any(call[:2] == ('/usr/bin/systemctl', 'stop') for call in c.calls)
+
+
+@pytest.mark.parametrize('confirmed,rc', [(False, 143), (True, 137)])
+def test_abnormal_exit_error_is_kept_without_a_matching_confirmed_stop(run_control, confirmed, rc):
+    c = run_control
+    row = node.load(LEASE)
+    entry = row['run_scopes']['run-A']
+    entry['stop_requested'] = {'signal': 'TERM', 'by': 'holder', 'at': 1000,
+                               'outcome': 'confirmed' if confirmed else 'unconfirmed'}
+    if confirmed:
+        entry.update(stopped_by='holder', stopped_at=1000)
+    node.save(LEASE, row)
+    error = f'run supervisor exited abnormally with status {rc}'
+    node.record_run_exit(LEASE, 'run-A', c.scope, rc, error)
+    entry = node.load(LEASE)['run_scopes']['run-A']
+    assert entry['rc'] == rc and entry['error'] == error and 'exit_reason' not in entry
 
 
 def test_run_scope_is_readonly_and_published_with_the_root_registry(run_control):
@@ -1413,7 +1499,8 @@ def test_stop_confirmation_after_the_supervisor_exits_preserves_both_outcomes(ru
             assert_run_state_lock_is_free()
             with (node.STATE / '.lock').open('a+') as lock:
                 node.fcntl.flock(lock, node.fcntl.LOCK_EX)
-                node.record_run_exit(LEASE, 'run-A', c.scope, 143)
+                node.record_run_exit(LEASE, 'run-A', c.scope, 143,
+                                     'run supervisor exited abnormally with status 143')
             entry = node.load(LEASE)['run_scopes']['run-A']
             assert 'stopped_by' not in entry and entry['stop_requested']['outcome'] == 'unconfirmed'
         return backend(*argv, **kwargs)
@@ -1422,6 +1509,7 @@ def test_stop_confirmation_after_the_supervisor_exits_preserves_both_outcomes(ru
     entry = node.load(LEASE)['run_scopes']['run-A']
     assert entry['finished'] and entry['rc'] == 143 and entry['stopped_by'] == 'holder'
     assert entry['stop_requested']['outcome'] == 'confirmed'
+    assert entry['exit_reason'] == 'holder_stop' and 'error' not in entry
 
 
 def test_successful_kill_does_not_prove_terminal_state_when_stop_fails(run_control, monkeypatch):
@@ -1684,7 +1772,7 @@ def test_launch_errors_need_terminal_evidence_before_finishing(run_control_cli, 
     assert_run_state_lock_is_free()
 
 
-@pytest.mark.parametrize('tail', [[], ['--signal', 'TERM'], ['--signal', 'KILL']])
+@pytest.mark.parametrize('tail', [[], ['--signal', 'TERM'], ['--signal', 'KILL'], ['--signal', 'INT']])
 def test_tenant_allowlist_accepts_run_controls_as_single_argv(tail):
     loader = importlib.machinery.SourceFileLoader('cm_run_control_tenant', 'scripts/cm-lease-tenant-ssh')
     spec = importlib.util.spec_from_loader(loader.name, loader)
