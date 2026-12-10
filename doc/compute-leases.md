@@ -238,15 +238,33 @@ the kernel and the rest of its scope is stopped, so it exits 137 or 143; with
 `oom_kill > 0` the run also prints a `cm-lease: this run hit the lease memory
 limit` line on stderr. Request more `mem_gb` or run fewer workers.
 Reservations remain occupied until release is confirmed.
-An explicit node grant refusal is reported to the owner; its lease becomes
-failed after the node confirms release, so a transport error never frees capacity.
+An explicit node grant refusal is reported to the owner; except for the low-space
+retry below, its lease becomes failed after the node confirms release, so a
+transport error never frees capacity.
 Set pool policy `quarantine_operator_pid` to the operator session's stable
 `agent:<daemon_id>:<session_uid>` identity to receive native system notices on
 new quarantines. A null or omitted value disables this optional recipient; the
 lease owner still receives a notice and the executor logs quarantine changes.
 
-A node capacity refusal, repeated transport failures, or an unconfirmed expired
-node operation disables and quarantines the box persistently.
+### Low-space grant refusals (Phase 2 #28 / #38)
+
+If a node refuses a grant with `insufficient free space…`, an ordinary request
+is requeued after the node confirms release, with a **new lease id** and its
+original queue time. The old row ends `failed` with an error ending
+`requeued as <id>`, and the holder push names the new id. The old id keeps
+working for `compute_status`, `compute_release` and `compute_extend`: each
+follows the replacement chain within the same owner. Node samples still use
+the literal id and never follow replacements.
+
+The box is skipped for 10 minutes. Status shows `disk_low_until` and
+`disk_low_reason`; a request waiting on that box shows a `waiting_for` reason
+such as `disk low on d7 until 16:10Z` (UTC). Refusals count across the chain:
+the third low-space refusal fails the request instead of requeueing it again.
+Iteration requests are not requeued. A holder release, or an operator cancel
+while the lease is `releasing`, blocks any pending requeue.
+
+A node capacity refusal (`box capacity exceeded`), repeated transport failures,
+or an unconfirmed expired node operation disables and quarantines the box persistently.
 After investigating it, the quarantine operator (or a session in
 `queue_cancel_pids`) clears it with `compute_clear_quarantine(box, reason)`.
 The call is refused while any lease on the box is still granting, active or
