@@ -2335,7 +2335,7 @@ def orphan_unit_scan(deadline=None):
         raise Refused('orphan sweep deadline exceeded before inventory')
     listing = run('/usr/bin/systemctl', 'list-units', '--all', '--type=slice,scope',
                   '--plain', '--no-legend', '--no-pager', 'cmlease-*.slice', 'cmlease-job-*.scope',
-                  timeout=deadline - started)
+                  timeout=min(ORPHAN_SCAN_SECONDS, max(0.001, deadline - started)))
     names = {line.split()[0] for line in listing.splitlines() if line.strip()}
     valid = {name for name in names if LEASE_SLICE_RE.fullmatch(name) or RUN_SCOPE_RE.fullmatch(name)}
     # Even a malformed child name can keep a verified parent from settling.
@@ -2351,7 +2351,8 @@ def orphan_unit_scan(deadline=None):
     try:
         output = run('/usr/bin/systemctl', 'show', *sorted(inspected), '--no-pager',
                      '--property=Id', '--property=Slice', '--property=LoadState',
-                     '--property=ActiveState', '--property=SubState', timeout=remaining)
+                     '--property=ActiveState', '--property=SubState',
+                     timeout=min(ORPHAN_SCAN_SECONDS, max(0.001, remaining)))
     except subprocess.CalledProcessError as exc:
         # A collected scope can make show fail for the batch. Other complete,
         # explicitly named results still describe units that can be inspected.
@@ -2582,7 +2583,7 @@ def reap_orphans():
                           ident, {'unit': name, 'deferred': True})
                     break
                 run('/usr/bin/systemctl', 'stop', '--no-block', name,
-                    timeout=min(ORPHAN_ENQUEUE_SECONDS, remaining))
+                    timeout=min(ORPHAN_ENQUEUE_SECONDS, max(0.001, remaining)))
             except (OSError, ValueError, Refused, subprocess.SubprocessError) as exc:
                 attempted = True
                 result['orphans_failed'] += 1
