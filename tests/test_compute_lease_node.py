@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -653,8 +654,21 @@ def test_run_cache_environment_is_set_after_reset(context, monkeypatch, tmp_path
     assert argv[env + 1:env + 4] == ['--chdir=' + str(workdir),
                                     'XDG_CACHE_HOME=' + str(workdir / '.cache'),
                                     'UV_CACHE_DIR=' + str(account_home / '.cache' / 'uv')]
+    assert argv[env + 4] == 'TMPDIR=' + str(workdir / '.tmp')
     assert 'UV_CACHE_DIR=' + str(workdir / '.cache' / 'uv') not in argv
     assert not workdir.exists() and not account_home.exists()
+
+
+def test_pid_init_creates_the_run_tmpdir_as_the_job_user(tmp_path):
+    """Phase 2 #36: TMPDIR=<workdir>/.tmp exists, mode 0700, before the command starts."""
+    tmp = tmp_path / 'leg' / '.tmp'
+    (tmp_path / 'leg').mkdir()
+    env = {'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)}
+    probe = 'import os, stat, sys; s = os.stat(os.environ["TMPDIR"]); sys.exit(0 if stat.S_IMODE(s.st_mode) == 0o700 else 3)'
+    result = subprocess.run([sys.executable, '-I', '-c', node.PID_INIT, sys.executable, '-I', '-c', probe],
+                            env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert tmp.is_dir()
 
 
 def test_pid_isolation_refuses_unsafe_config_root_user_and_missing_utilities(context, monkeypatch):

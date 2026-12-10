@@ -2330,6 +2330,12 @@ def forward(signum, frame):
     except ProcessLookupError: pass
 for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(signum, forward)
+# The run's TMPDIR lives in its workdir (Phase 2 #36); create it as the lease
+# user, never as root, so a planted symlink can only point the job at itself.
+tmp = os.environ.get('TMPDIR')
+if tmp:
+    try: os.makedirs(tmp, mode=0o700, exist_ok=True)
+    except OSError as exc: print('cm-lease: cannot create TMPDIR %s: %s' % (tmp, exc), file=sys.stderr)
 try:
     child = subprocess.Popen(sys.argv[1:], start_new_session=True)
 except OSError as exc:
@@ -2415,6 +2421,9 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', 
     job = ['/usr/bin/env', '--chdir=' + str(workdir),
            'XDG_CACHE_HOME=' + str(Path(workdir) / '.cache'),
            'UV_CACHE_DIR=' + str(Path(account.pw_dir) / '.cache' / 'uv'),
+           # Temp files land on the workdir's filesystem and go with it at
+           # release, not on the box's shared /tmp (Phase 2 #36, regen2b 12-09).
+           'TMPDIR=' + str(Path(workdir) / '.tmp'),
            *([DELEGATE_MARKER] if delegate_slice else []),
            '/usr/bin/python3', '-I', '-c',
            PID_INIT, *command]

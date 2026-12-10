@@ -133,7 +133,12 @@ tenant's own shell, outside the cpuset, cgroup and network namespace. Put the
 commands in a script and give the run either the script on stdin
 (`run_prefix bash -s < job.sh`) or one script path as its argument, after
 shipping it into the workdir through stdin (`run_prefix bash runs/job.sh`).
-Keep `TMPDIR` and pytest `--basetemp` inside the workdir. The enforce-mode SSH
+`cm-lease run` sets `TMPDIR=<workdir>/.tmp` and creates it (mode 0700) as
+the lease user before the command starts, so `tempfile`, pytest's `tmp_path`
+and most tools write temp files on the workdir's filesystem, and those files go
+when the workdir does. A job that hardcodes `/tmp/...` still writes to the
+box's shared `/tmp`; pass pytest `--basetemp` inside the workdir and avoid
+literal `/tmp` paths. The enforce-mode SSH
 guard refuses the unquoted form (see "Lease SSH scope").
 
 **Run tests with the checkout's own `.venv`**, built offline in the lease by
