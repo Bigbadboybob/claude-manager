@@ -2337,15 +2337,20 @@ def orphan_unit_scan(deadline=None):
                   timeout=deadline - started)
     names = {line.split()[0] for line in listing.splitlines() if line.strip()}
     valid = {name for name in names if LEASE_SLICE_RE.fullmatch(name) or RUN_SCOPE_RE.fullmatch(name)}
+    # Even a malformed child name can keep a verified parent from settling.
+    # These extra names are inspected read-only and never become stop targets.
+    scopes = {name for name in names if name.startswith('cmlease-job-') and name.endswith('.scope')}
+    inspected = valid | scopes
     skipped = len(names - valid)
-    if not valid:
+    if not inspected:
         return {}, skipped
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise Refused('orphan unit scan deadline exceeded')
     try:
-        output = run('/usr/bin/systemctl', 'show', *sorted(valid), '--no-pager',
-                     '--property=Id', '--property=Slice', '--property=LoadState', timeout=remaining)
+        output = run('/usr/bin/systemctl', 'show', *sorted(inspected), '--no-pager',
+                     '--property=Id', '--property=Slice', '--property=LoadState',
+                     '--property=ActiveState', '--property=SubState', timeout=remaining)
     except subprocess.CalledProcessError as exc:
         # A collected scope can make show fail for the batch. Other complete,
         # explicitly named results still describe units that can be inspected.
@@ -2356,7 +2361,7 @@ def orphan_unit_scan(deadline=None):
     for block in output.split('\n\n'):
         fields = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
         name = fields.get('Id')
-        if name not in valid:
+        if name not in inspected:
             continue
         if name in seen:
             records.pop(name, None)
@@ -2371,14 +2376,29 @@ def orphan_unit_scan(deadline=None):
         fields = records.get(name, {})
         ident = str(uuid.UUID(hex=match[1]))
         if fields.get('LoadState') == 'loaded' and fields.get('Slice') == 'cmlease.slice' and unit(ident) == name:
-            leases[name] = ident
+            leases[name] = {'lease_id': ident, 'settled': fields.get('ActiveState') == 'inactive'
+                            and fields.get('SubState') == 'dead'}
         else:
             skipped += 1
-    for name in valid:
-        if RUN_SCOPE_RE.fullmatch(name):
-            fields = records.get(name, {})
-            if fields.get('LoadState') != 'loaded' or fields.get('Slice') not in leases:
-                skipped += 1
+    unknown_parent = False
+    for name in scopes:
+        fields = records.get(name, {})
+        parent = fields.get('Slice')
+        if name in valid and (fields.get('LoadState') != 'loaded' or parent not in leases):
+            skipped += 1
+        if fields.get('LoadState') == 'not-found':
+            continue
+        if not parent:
+            unknown_parent = True
+        elif parent in leases and (fields.get('LoadState') != 'loaded'
+                or (fields.get('ActiveState'), fields.get('SubState'))
+                not in (('inactive', 'dead'), ('failed', 'failed'))):
+            # Active, activating, deactivating and unknown children all keep
+            # the parent eligible for a stop, even if the parent looks dead.
+            leases[parent]['settled'] = False
+    if unknown_parent:
+        for candidate in leases.values():
+            candidate['settled'] = False
     # Stopping a verified lease slice also stops its scopes; deduplicate parents.
     return leases, skipped
 
@@ -2388,26 +2408,29 @@ def load_orphan_sweep_state():
     try:
         fd = os.open(STATE / '.orphan-sweep', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
-        return {'last_id': None, 'requested': []}
+        return {'last_id': None, 'requested': [], 'durable_fences': []}
     with os.fdopen(fd) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise Refused('orphan sweep state must be a protected node-owned regular file')
         state = json.load(stream)
     if (not isinstance(state, dict) or not isinstance(state.get('requested'), list)
-            or any(not isinstance(ident, str) for ident in state['requested'])
+            or not isinstance(state.get('durable_fences', []), list)
+            or any(not isinstance(ident, str) for ident in [*state['requested'], *state.get('durable_fences', [])])
             or (state.get('last_id') is not None and not isinstance(state['last_id'], str))):
         raise Refused('invalid orphan sweep state')
     try:
-        for ident in [*state['requested'], *([state['last_id']] if state.get('last_id') is not None else [])]:
+        for ident in [*state['requested'], *state.get('durable_fences', []),
+                      *([state['last_id']] if state.get('last_id') is not None else [])]:
             lease_id(ident)
     except argparse.ArgumentTypeError as exc:
         raise Refused('invalid UUID in orphan sweep state') from exc
-    return {'last_id': state.get('last_id'), 'requested': sorted(set(state['requested']))}
+    return {'last_id': state.get('last_id'), 'requested': sorted(set(state['requested'])),
+            'durable_fences': sorted(set(state.get('durable_fences', [])))}
 
 
 def save_orphan_sweep_state(state):
-    """Atomic advisory cursor/request intents; caller holds STATE/.lock."""
+    """Atomic cursor, request intents and fence proofs; caller holds STATE/.lock."""
     directory = open_directory((STATE / '.orphan-sweep').parent)
     temporary = '.orphan-sweep-' + uuid.uuid4().hex
     try:
@@ -2417,6 +2440,8 @@ def save_orphan_sweep_state(state):
             json.dump(state, stream, sort_keys=True)
             stream.flush()
             os.fchmod(stream.fileno(), 0o600)
+            # Like lease saves/release fences, this sync holds STATE/.lock.
+            # The systemd deadline cannot bound a storage stall (Phase 2 #50).
             os.fsync(stream.fileno())
         os.replace(temporary, '.orphan-sweep', src_dir_fd=directory, dst_dir_fd=directory)
         os.fsync(directory)
@@ -2429,29 +2454,60 @@ def save_orphan_sweep_state(state):
             os.close(directory)
 
 
+def ensure_orphan_fence(ident, state):
+    """Re-check under STATE/.lock; cache only our own successful fence syncs."""
+    fenced = lease_is_fenced(ident)
+    if not fenced and load(ident) is not None:
+        return False
+    durable = set(state['durable_fences'])
+    if not fenced or ident not in durable:
+        if ident in durable:
+            # If the marker disappeared, discard the old proof before a retry
+            # can publish a new marker and then fail its durability sync.
+            durable.discard(ident)
+            state['durable_fences'] = sorted(durable)
+            save_orphan_sweep_state(state)
+        fence_lease(ident)
+        durable.add(ident)  # Existence alone is not proof that fsync succeeded.
+        state['durable_fences'] = sorted(durable)
+    return True
+
+
 def reap_orphans():
-    """Share one deadline across inventory and asynchronous stop requests."""
+    """Bound systemd inventory/enqueues; state durability uses the node lock (#50)."""
     deadline = time.monotonic() + ORPHAN_SWEEP_SECONDS
     result = {'orphans_stop_requested': 0, 'orphans_still_present': 0, 'orphans_deferred': 0,
-              'orphans_failed': 0, 'orphans_skipped': 0}
+              'orphans_failed': 0, 'orphans_skipped': 0, 'orphans_settled': 0}
     try:
         candidates, result['orphans_skipped'] = orphan_unit_scan(deadline)
     except (OSError, ValueError, Refused, subprocess.SubprocessError) as exc:
         result['orphans_failed'] = 1
         audit('orphan-scan-failed', '*', {'error': str(exc)})
         return result
-    ordered = sorted(candidates.items(), key=lambda pair: pair[1])
-    if time.monotonic() >= deadline:
-        result['orphans_deferred'] = len(ordered)
-        return result
+    ordered = sorted(((name, row['lease_id']) for name, row in candidates.items() if not row['settled']),
+                     key=lambda pair: pair[1])
     try:
         with (STATE / '.lock').open('a+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             state = load_orphan_sweep_state()
-            loaded = set(candidates.values())
+            previous = state.copy()
+            loaded = {row['lease_id'] for row in candidates.values()}
             requested = set(state['requested']) & loaded
-            if requested != set(state['requested']):
-                state['requested'] = sorted(requested)
+            # Settled retained units need no stop budget or cursor slot. Keep
+            # their fences/proofs so a later launcher cannot revive a grant.
+            for name, row in sorted(candidates.items()):
+                if not row['settled']:
+                    continue
+                ident = row['lease_id']
+                try:
+                    if ensure_orphan_fence(ident, state):
+                        result['orphans_settled'] += 1
+                    requested.discard(ident)
+                except (OSError, ValueError, Refused) as exc:
+                    result['orphans_failed'] += 1
+                    audit('orphan-settlement-failed', ident, {'unit': name, 'error': str(exc)})
+            state['requested'] = sorted(requested)
+            if state != previous:
                 save_orphan_sweep_state(state)
     except BlockingIOError:
         result['orphans_deferred'] = len(ordered)
@@ -2483,10 +2539,9 @@ def reap_orphans():
                     break
                 state['last_id'] = ident
                 save_orphan_sweep_state(state)
-                # Re-check after the scan, immediately before reserving this
-                # orphan identity. A fence denotes a released lease even if an
-                # interrupted release left its node record behind.
-                if not lease_is_fenced(ident) and load(ident) is not None:
+                # Re-check and fence before unlock/stop: a later grant cannot
+                # acquire this ID. Fences win over interrupted-release records.
+                if not ensure_orphan_fence(ident, state):
                     requested.discard(ident)
                     state['requested'] = sorted(requested)
                     save_orphan_sweep_state(state)
@@ -2494,8 +2549,6 @@ def reap_orphans():
                 still_present = ident in previously_requested
                 if still_present:
                     result['orphans_still_present'] += 1
-                # Close check/unlock/stop: a later grant cannot acquire this ID.
-                fence_lease(ident)
                 requested.add(ident)  # An interrupted/timed-out enqueue may have reached systemd.
                 state['requested'] = sorted(requested)
                 save_orphan_sweep_state(state)

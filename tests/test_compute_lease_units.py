@@ -51,7 +51,7 @@ def context(tmp_path, monkeypatch):
     # Orphan inventory/stop behavior is covered by the node tests; never query
     # the host's loaded units from these unit-class fixtures.
     monkeypatch.setattr(node, 'reap_orphans', lambda: {'orphans_stop_requested': 0, 'orphans_still_present': 0,
-                          'orphans_deferred': 0, 'orphans_failed': 0, 'orphans_skipped': 0})
+                          'orphans_deferred': 0, 'orphans_failed': 0, 'orphans_skipped': 0, 'orphans_settled': 0})
     monkeypatch.setattr(node, 'LINGER_ROOT', tmp_path / 'linger')
     monkeypatch.setattr(node, 'USER_RUNTIME_ROOT', tmp_path / 'runtime')
     monkeypatch.setattr(node, 'LOG', tmp_path / 'audit.log')

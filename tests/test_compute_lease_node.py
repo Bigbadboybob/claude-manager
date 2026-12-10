@@ -65,7 +65,7 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(node, 'record_run_scope', lambda *args: None)
     monkeypatch.setattr(node, 'record_run_launcher', lambda *args: None)
     monkeypatch.setattr(node, 'reap_orphans', lambda: {'orphans_stop_requested': 0, 'orphans_still_present': 0,
-                          'orphans_deferred': 0, 'orphans_failed': 0, 'orphans_skipped': 0})
+                          'orphans_deferred': 0, 'orphans_failed': 0, 'orphans_skipped': 0, 'orphans_settled': 0})
     calls = []
     monkeypatch.setattr(node, 'run', lambda *args, **kwargs: calls.append(args) or ('1 path' if '/usr/bin/du' in args else ''))
     cfg = dict(user='lucas', max_slots=4, cpus_per_slot=2, mem_gb_per_slot=16,
@@ -83,9 +83,10 @@ def orphan_control(context, monkeypatch):
     c = SimpleNamespace(cfg=cfg, args=args, units={}, scans=[], stops=[], normal_stops=[], after_scan=None,
                         at_stop=None, timeout=None, partial_show=False, delays={}, clock=clock, stop_options=[])
     monkeypatch.setattr(node, 'time', SimpleNamespace(time=lambda: 1000 + clock.now, monotonic=lambda: clock.now))
-    def add(name=None, parent='cmlease.slice', loaded='loaded'):
+    def add(name=None, parent='cmlease.slice', loaded='loaded', active='active', substate='running'):
         name = name or node.unit(LEASE)
-        c.units[name] = {'Id': name, 'Slice': parent, 'LoadState': loaded}
+        c.units[name] = {'Id': name, 'Slice': parent, 'LoadState': loaded,
+                         'ActiveState': active, 'SubState': substate}
         return name
     c.add = add
     def backend(*argv, **kwargs):
@@ -153,12 +154,14 @@ def test_reap_requests_an_orphan_slice_stop_without_holding_the_lock(orphan_cont
     assert event['detail'] == {'unit': parent}
 
 
-def test_orphan_sweep_never_touches_a_live_unfenced_lease(orphan_control):
+@pytest.mark.parametrize('active,substate', [('active', 'active'), ('inactive', 'dead')])
+def test_orphan_sweep_never_touches_a_live_unfenced_lease(orphan_control, active, substate):
     c = orphan_control
     node.grant(c.args, c.cfg)
-    c.add()
+    c.add(active=active, substate=substate)
     result = node.reap(c.cfg)
     assert result['orphans_stop_requested'] == result['orphans_failed'] == 0 and c.stops == []
+    assert result['orphans_settled'] == 0
     assert node.load(LEASE)['configured'] and not node.lease_is_fenced(LEASE)
 
 
@@ -309,6 +312,166 @@ def test_orphan_stop_is_re_requested_once_per_pass_until_the_unit_disappears(orp
     assert json.loads((node.STATE / '.orphan-sweep').read_text())['requested'] == []
 
 
+@pytest.mark.parametrize('preexisting', [False, True])
+def test_orphan_sweep_syncs_a_fence_once_only_after_its_own_success(orphan_control, monkeypatch, preexisting):
+    c = orphan_control
+    c.add()
+    if preexisting:
+        node.fence_lease(LEASE)  # Existence from release is not a sweep durability proof.
+    fence, synced = node.fence_lease, []
+    def synced_fence(ident):
+        assert_run_state_lock_is_held()
+        synced.append(ident)
+        return fence(ident)
+    monkeypatch.setattr(node, 'fence_lease', synced_fence)
+    first, second = node.reap(c.cfg), node.reap(c.cfg)
+    assert first['orphans_stop_requested'] == second['orphans_stop_requested'] == 1
+    assert second['orphans_still_present'] == 1 and synced == [LEASE]
+    state = json.loads((node.STATE / '.orphan-sweep').read_text())
+    assert state['durable_fences'] == [LEASE]
+    c.units.clear()
+    node.reap(c.cfg)
+    assert json.loads((node.STATE / '.orphan-sweep').read_text())['durable_fences'] == [LEASE]
+    c.add()
+    assert node.reap(c.cfg)['orphans_stop_requested'] == 1 and synced == [LEASE]
+
+
+def test_failed_fence_sync_is_not_cached_even_when_it_leaves_a_marker(orphan_control, monkeypatch):
+    c = orphan_control
+    c.add()
+    fence, synced = node.fence_lease, []
+    def uncertain_fence(ident):
+        synced.append(ident)
+        fence(ident)
+        if len(synced) == 1:
+            raise OSError('fence durability uncertain')
+    monkeypatch.setattr(node, 'fence_lease', uncertain_fence)
+    first = node.reap(c.cfg)
+    assert first['orphans_failed'] == 1 and first['orphans_stop_requested'] == 0
+    assert node.lease_is_fenced(LEASE)
+    assert json.loads((node.STATE / '.orphan-sweep').read_text())['durable_fences'] == []
+    assert node.reap(c.cfg)['orphans_stop_requested'] == 1
+    assert node.reap(c.cfg)['orphans_stop_requested'] == 1 and synced == [LEASE, LEASE]
+
+
+def test_legacy_orphan_request_state_does_not_imply_a_durable_sweep_fence(orphan_control, monkeypatch):
+    c = orphan_control
+    c.add()
+    node.fence_lease(LEASE)
+    (node.STATE / '.orphan-sweep').write_text(json.dumps({'last_id': LEASE, 'requested': [LEASE]}))
+    fence, synced = node.fence_lease, []
+    def synced_fence(ident):
+        synced.append(ident)
+        return fence(ident)
+    monkeypatch.setattr(node, 'fence_lease', synced_fence)
+    assert node.reap(c.cfg)['orphans_still_present'] == 1
+    assert node.reap(c.cfg)['orphans_still_present'] == 1 and synced == [LEASE]
+
+
+def test_missing_cached_fence_discards_its_proof_before_a_failed_replacement(orphan_control, monkeypatch):
+    c = orphan_control
+    c.add()
+    node.reap(c.cfg)
+    (node.FENCE_STATE / LEASE).unlink()
+    fence, synced = node.fence_lease, []
+    def uncertain_fence(ident):
+        synced.append(ident)
+        fence(ident)
+        if len(synced) == 1:
+            raise OSError('replacement fence durability uncertain')
+    monkeypatch.setattr(node, 'fence_lease', uncertain_fence)
+    assert node.reap(c.cfg)['orphans_failed'] == 1
+    assert json.loads((node.STATE / '.orphan-sweep').read_text())['durable_fences'] == []
+    assert node.reap(c.cfg)['orphans_stop_requested'] == 1
+    assert node.reap(c.cfg)['orphans_stop_requested'] == 1 and synced == [LEASE, LEASE]
+
+
+def test_retained_inactive_orphan_settles_and_drops_its_request_intent(orphan_control, monkeypatch):
+    c = orphan_control
+    parent = c.add()
+    assert node.reap(c.cfg)['orphans_stop_requested'] == 1
+    c.units[parent].update(ActiveState='inactive', SubState='dead')
+    def unexpected_fence(ident):
+        pytest.fail('a successfully synced sweep fence must not be synced again')
+    monkeypatch.setattr(node, 'fence_lease', unexpected_fence)
+    for _ in range(2):
+        result = node.reap(c.cfg)
+        assert result['orphans_settled'] == 1
+        assert result['orphans_stop_requested'] == result['orphans_still_present'] == result['orphans_deferred'] == 0
+        assert result['orphans_failed'] == 0
+    assert c.stops == [parent] and node.lease_is_fenced(LEASE)
+    state = json.loads((node.STATE / '.orphan-sweep').read_text())
+    assert state['requested'] == [] and state['durable_fences'] == [LEASE] and state['last_id'] == LEASE
+    assert '--property=ActiveState' in c.scans[1][0] and '--property=SubState' in c.scans[1][0]
+
+
+def test_first_seen_inactive_orphan_is_fenced_without_using_a_cursor_slot(orphan_control):
+    c = orphan_control
+    c.add(active='inactive', substate='dead')
+    result = node.reap(c.cfg)
+    assert result['orphans_settled'] == 1 and result['orphans_stop_requested'] == result['orphans_failed'] == 0
+    assert not c.stops and node.lease_is_fenced(LEASE)
+    state = json.loads((node.STATE / '.orphan-sweep').read_text())
+    assert state == {'last_id': None, 'requested': [], 'durable_fences': [LEASE]}
+
+
+def test_settled_orphan_that_reactivates_gets_a_new_stop_request(orphan_control, monkeypatch):
+    c = orphan_control
+    parent = c.add()
+    assert node.reap(c.cfg)['orphans_stop_requested'] == 1
+    def unexpected_fence(ident):
+        pytest.fail('reactivation must reuse the successful sweep fence')
+    monkeypatch.setattr(node, 'fence_lease', unexpected_fence)
+    c.units[parent].update(ActiveState='inactive', SubState='dead')
+    assert node.reap(c.cfg)['orphans_settled'] == 1
+    c.units[parent].update(ActiveState='active', SubState='active')
+    result = node.reap(c.cfg)
+    assert result['orphans_stop_requested'] == 1 and result['orphans_settled'] == result['orphans_still_present'] == 0
+    assert c.stops == [parent, parent]
+    again = node.reap(c.cfg)
+    assert again['orphans_stop_requested'] == again['orphans_still_present'] == 1
+
+
+@pytest.mark.parametrize('active,substate,settled', [
+    ('active', 'running', False), ('activating', 'start', False), ('deactivating', 'stop-sigterm', False),
+    ('', '', False), ('inactive', '', False), ('inactive', 'dead', True), ('failed', 'failed', True),
+])
+@pytest.mark.parametrize('scope', ['cmlease-job-' + '1' * 32 + '.scope', 'cmlease-job-malformed.scope'])
+def test_inactive_orphan_requires_all_child_scopes_to_be_stopped(orphan_control, active, substate, settled, scope):
+    c = orphan_control
+    parent = c.add(active='inactive', substate='dead')
+    c.add(scope, parent, active=active, substate=substate)
+    result = node.reap(c.cfg)
+    assert result['orphans_settled'] == int(settled) and result['orphans_stop_requested'] == int(not settled)
+    assert result['orphans_failed'] == 0 and result['orphans_skipped'] == int('malformed' in scope)
+    assert c.stops == ([] if settled else [parent])
+
+
+def test_unknown_child_parent_keeps_an_inactive_orphan_eligible_for_stop(orphan_control):
+    c = orphan_control
+    parent = c.add(active='inactive', substate='dead')
+    c.add('cmlease-job-' + '1' * 32 + '.scope', parent='')
+    result = node.reap(c.cfg)
+    assert result['orphans_settled'] == 0 and result['orphans_stop_requested'] == result['orphans_skipped'] == 1
+    assert c.stops == [parent]
+
+
+def test_settled_retained_slices_do_not_consume_stop_budget_or_cursor_slots(orphan_control):
+    c = orphan_control
+    identifiers = add_orphan_backlog(c, 20)
+    for ident in identifiers[8:]:
+        c.units[node.unit(ident)].update(ActiveState='inactive', SubState='dead')
+    c.delays['stop'] = 5
+    result = node.reap(c.cfg)
+    assert c.clock.now == node.ORPHAN_SWEEP_SECONDS
+    assert result['orphans_settled'] == 12 and result['orphans_stop_requested'] == 6
+    assert result['orphans_deferred'] == 2 and result['orphans_failed'] == 0
+    assert c.stops == [node.unit(ident) for ident in identifiers[:6]]
+    state = json.loads((node.STATE / '.orphan-sweep').read_text())
+    assert state['last_id'] == identifiers[5] and state['requested'] == identifiers[:6]
+    assert set(state['durable_fences']) == set(identifiers[:6] + identifiers[8:])
+
+
 def test_orphan_sweep_shares_its_deadline_between_scan_and_enqueue_and_defers_the_rest(orphan_control):
     c = orphan_control
     identifiers = add_orphan_backlog(c, 20)
@@ -346,7 +509,7 @@ def test_orphan_cursor_rotates_the_backlog_after_the_last_id_reached(orphan_cont
 def test_busy_state_lock_defers_the_sweep_without_waiting(orphan_control, monkeypatch):
     c = orphan_control
     parent = c.add()
-    monkeypatch.setattr(node, 'orphan_unit_scan', lambda deadline: ({parent: LEASE}, 0))
+    monkeypatch.setattr(node, 'orphan_unit_scan', lambda deadline: ({parent: {'lease_id': LEASE, 'settled': False}}, 0))
     real_flock = node.fcntl.flock
     def nonblocking(fd, operation):
         assert operation & node.fcntl.LOCK_NB  # A mutation must fail instead of hanging this test.

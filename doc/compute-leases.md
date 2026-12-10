@@ -263,11 +263,19 @@ state under the lock, and fences absent orphan IDs before stopping outside
 the lock; live unfenced leases are untouched. A fenced ID is an orphan even
 if an interrupted release left a record. Stops use `systemctl stop --no-block`,
 with at most five seconds to enqueue each request and a shared 30-second budget
-for the scan and all requests. Expiry runs first. The next pass verifies the
-inventory and re-requests previously requested slices that remain loaded,
-logging each once per pass. A locked cursor rotates through sorted lease IDs
-so a backlog cannot starve later IDs. Reap JSON reports `orphans_stop_requested`,
-`orphans_still_present`, `orphans_deferred`, `orphans_failed` and `orphans_skipped`;
+for systemd inventory and enqueue calls. State/fence durability still follows
+the node's existing fsync-under-lock design; storage stalls are tracked as #50.
+The sweep records its own successful fence syncs in `.orphan-sweep`, reusing that
+proof on later passes only while the fence still exists. A pre-existing release
+fence gets one sweep sync before it is recorded as durable. Expiry runs first.
+The next pass verifies the inventory and re-requests active, activating,
+deactivating or unknown orphan slices, logging each once per pass. A retained
+inactive/dead slice with no running or uncertain child scope is settled: its
+request intent is dropped, its fence is kept, and it uses no stop budget or
+cursor slot. If it becomes active again, the next pass requests a stop again.
+A locked cursor rotates through sorted lease IDs so a backlog cannot starve
+later IDs. Reap JSON reports `orphans_stop_requested`, `orphans_still_present`,
+`orphans_settled`, `orphans_deferred`, `orphans_failed` and `orphans_skipped`;
 deferred targets are retried on later passes. A crashed grant that created a slice without a record is
 also fenced: the executor's retry is refused with exit 3, the API fails the
 request without quarantining the box, and the holder submits a new request.
