@@ -622,7 +622,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                          [('duration_seconds', 90, 5400), ('mem_gb', 8, 16), ('cpus', 1, 2)])
         for entry in after['amendments']:
             self.assertIsNotNone(api.datetime.fromisoformat(entry['at']).tzinfo)
-        for field in before:
+        for field in before.keys():
             if field not in ('duration_seconds', 'mem_gb', 'cpus', 'amendments'):
                 self.assertEqual(after[field], before[field], field)
         again = await api.amend(api.LeaseAmend(actor=owner.actor, lease_id=waiting['lease_id'], duration_seconds=6000), self.request)
