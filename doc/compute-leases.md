@@ -452,7 +452,9 @@ Matching confirmed stop statuses (143 TERM, 137 KILL, 130 INT) retain their rc
 and report `exit_reason=holder_stop` without a supervisor-crash error.
 For TERM/KILL these fields require a successful stop/kill call or confirmation
 that the scope stopped after that call. INT requires the exit evidence described
-above. A job that finishes before any control call keeps its normal rc and an
+above and successful signal delivery. The init and capture wrappers survive
+scope-wide INT so the job can finish its handler and the wrapper can record rc/JUnit.
+A job that finishes before any control call keeps its normal rc and an
 `unconfirmed` request intent. A supervisor error with no proof of scope exit is
 recorded as `uncertain`, so the run keeps its registry slot.
 The root registry records each launcher's PID and `/proc` start time. A missing

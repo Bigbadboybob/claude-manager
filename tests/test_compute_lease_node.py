@@ -1360,6 +1360,125 @@ def test_int_requests_a_graceful_interrupt_without_stop_and_waits_for_evidence(r
     assert not any(call[:2] == ('/usr/bin/systemctl', 'stop') for call in c.calls)
 
 
+@pytest.mark.parametrize('collected', [False, True])
+def test_failed_int_delivery_followed_by_natural_exit_does_not_attribute_a_holder_stop(run_control, monkeypatch, collected):
+    c = run_control
+    backend = node.run
+    def failed_interrupt(*argv, **kwargs):
+        if argv[:2] == ('/usr/bin/systemctl', 'kill'):
+            if collected:
+                del c.states[c.scope]
+            else:
+                c.states[c.scope]['active'] = False
+            with (node.STATE / '.lock').open('a+') as lock:
+                node.fcntl.flock(lock, node.fcntl.LOCK_EX)
+                node.record_run_exit(LEASE, 'run-A', c.scope, 0)
+            raise subprocess.CalledProcessError(1, argv)
+        return backend(*argv, **kwargs)
+    monkeypatch.setattr(node, 'run', failed_interrupt)
+    result = node.stop_run(LEASE, c.cfg, 'run-A', 'INT')
+    assert result['stopped'] is False and result['finished'] is True
+    for entry in (node.load(LEASE)['run_scopes']['run-A'], node.lease_runs(LEASE, c.cfg)['runs'][0]):
+        assert entry['stop_requested']['signal'] == 'INT'
+        assert entry['stop_requested']['outcome'] == 'unconfirmed'
+        assert not entry['stop_requested'].get('delivered')
+        assert 'stopped_by' not in entry and 'exit_reason' not in entry
+        assert entry['rc'] == 0
+    assert not (c.path / 'runs' / 'run-A' / 'stop.json').exists()
+
+
+def test_real_pid_init_capture_tree_keeps_draining_during_one_int_per_process(tmp_path):
+    import signal
+    run_name = '20261210T185000.000001Z-deadbeef'
+    child = r"""import json, os, pathlib, signal, sys, time
+work = pathlib.Path(sys.argv[1])
+assert signal.getsignal(signal.SIGINT) != signal.SIG_IGN
+received = 0
+def interrupted(signum, frame):
+    global received
+    received += 1
+    if received != 1:
+        os._exit(90)
+    time.sleep(0.5)
+    print('INT handler completed; output drained', flush=True)
+    (work / 'report.xml').write_text('<testsuite tests="1"><testcase name="interrupt"/></testsuite>')
+    sys.exit(1)
+signal.signal(signal.SIGINT, interrupted)
+(work / 'ready.json').write_text(json.dumps({'child': os.getpid(), 'wrapper': os.getppid()}))
+while True:
+    signal.pause()
+"""
+    # Real test-user processes and the production payloads; no systemd, root,
+    # namespaces or mocked signal/subprocess calls are needed for this proof.
+    process = subprocess.Popen([sys.executable, '-I', '-c', node.PID_INIT,
+        sys.executable, '-I', '-c', node.CAPTURE_RUN, str(tmp_path), 'report.xml', run_name,
+        LEASE, 'none', '', sys.executable, '-I', '-c', child, str(tmp_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    identities = {}
+    def identity(pid):
+        fields = (node.Path('/proc') / str(pid) / 'stat').read_text().rpartition(')')[2].split()
+        return int(fields[1]), fields[19]
+    def remember_children(pid):
+        try:
+            children = (node.Path('/proc') / str(pid) / 'task' / str(pid) / 'children').read_text().split()
+        except FileNotFoundError:
+            return
+        for value in children:
+            child_pid = int(value)
+            try:
+                parent, starttime = identity(child_pid)
+            except FileNotFoundError:
+                continue
+            if parent == pid:
+                identities[child_pid] = starttime
+                remember_children(child_pid)
+    try:
+        identities[process.pid] = identity(process.pid)[1]
+        deadline = time.monotonic() + 10
+        ready = tmp_path / 'ready.json'
+        while not ready.exists():
+            remember_children(process.pid)
+            if process.poll() is not None or time.monotonic() >= deadline:
+                pytest.fail('the real PID_INIT/capture/job chain did not become ready')
+            time.sleep(0.01)
+        # The file can become visible just before its short JSON write completes.
+        while True:
+            try:
+                tree = json.loads(ready.read_text())
+                break
+            except ValueError:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        assert identity(tree['wrapper'])[0] == process.pid
+        assert identity(tree['child'])[0] == tree['wrapper']
+        for pid in (tree['wrapper'], tree['child']):
+            identities[pid] = identity(pid)[1]
+        for pid in (process.pid, tree['wrapper'], tree['child']):
+            os.kill(pid, signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 1 and 'KeyboardInterrupt' not in stderr
+        assert 'INT handler completed; output drained' in stdout
+        capture = tmp_path / 'runs' / run_name
+        assert 'INT handler completed; output drained' in (capture / 'stdout.log').read_text()
+        assert (tmp_path / 'report.xml').is_file()
+        assert (capture / 'junit').read_text() == (tmp_path / 'report.xml').read_text()
+        assert (capture / 'rc').read_text().strip() == '1'
+    finally:
+        if process.poll() is None:
+            remember_children(process.pid)
+        for pid, starttime in reversed(list(identities.items())):
+            try:
+                if identity(pid)[1] == starttime:
+                    os.kill(pid, signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+        process.stdout.close()
+        process.stderr.close()
+
+
 @pytest.mark.parametrize('confirmed,rc', [(False, 143), (True, 137)])
 def test_abnormal_exit_error_is_kept_without_a_matching_confirmed_stop(run_control, confirmed, rc):
     c = run_control

@@ -2826,8 +2826,11 @@ def forward(signum, frame):
         return
     try: os.killpg(child.pid, signum)
     except ProcessLookupError: pass
-for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+for signum in (signal.SIGTERM, signal.SIGHUP):
     signal.signal(signum, forward)
+# systemctl kill targets every scope process. The job receives INT directly;
+# forwarding it would interrupt a graceful handler twice.
+signal.signal(signal.SIGINT, signal.SIG_IGN)
 try:
     child = subprocess.Popen(sys.argv[1:], start_new_session=True)
 except OSError as exc:
@@ -3356,7 +3359,7 @@ def stop_run(ident, cfg, name, requested_signal='TERM'):
                         except (OSError, subprocess.SubprocessError, Refused):
                             terminal = False
                         if terminal:
-                            confirmed = True
+                            confirmed = requested_signal != 'INT' or interrupt_sent
                         else:
                             error = exc
             except (OSError, subprocess.SubprocessError, Refused) as exc:
@@ -3473,7 +3476,10 @@ def record_run_exit(ident, name, scope, rc, error=None, *, terminal=True, expect
 
 
 CAPTURE_RUN = r"""
-import os, pathlib, re, shlex, shutil, subprocess, sys, time
+import os, pathlib, re, shlex, shutil, signal, subprocess, sys, time
+# Keep draining/waiting after the scope-wide INT. A caught no-op disposition
+# resets to default across the job's exec; SIG_IGN would leak into the job.
+signal.signal(signal.SIGINT, lambda signum, frame: None)
 work = pathlib.Path(sys.argv[1]); junit = sys.argv[2]; name = sys.argv[3]; lease_id = sys.argv[4]
 network = sys.argv[5]; reason = sys.argv[6]; command = sys.argv[7:]
 runs = work / 'runs'
