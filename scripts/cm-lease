@@ -71,6 +71,7 @@ MOVE_MOUNT_F_EMPTY_PATH = 0x00000004
 RUN_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 RUN_SCOPE_RE = re.compile(r'cmlease-job-[0-9a-f]{32}\.scope')
 MAX_RUN_RECORDS = 256
+RUN_RECONCILE_SECONDS = 20
 
 
 class Refused(Exception):
@@ -2726,32 +2727,70 @@ def reconcile_run_scopes(ident, lock):
     records = previous.get('run_scopes', {})
     if len(records) < MAX_RUN_RECORDS:
         return previous
-    terminal = []
+    candidates = {name: entry for name, entry in records.items()
+                  if not entry.get('finished') or entry.get('uncertain')}
+    deadline = time.monotonic() + RUN_RECONCILE_SECONDS
+    states = {}
     fcntl.flock(lock, fcntl.LOCK_UN)
     try:
-        for name, entry in records.items():
-            if entry.get('finished') or not RUN_SCOPE_RE.fullmatch(entry.get('scope', '')):
-                continue
+        scopes = [entry['scope'] for entry in candidates.values()
+                  if RUN_SCOPE_RE.fullmatch(entry.get('scope', ''))]
+        if scopes:
             try:
-                if run_scope_state(entry['scope'], previous['slice'])['finished']:
-                    terminal.append((name, entry))
+                states = reconcile_scope_states(scopes, previous['slice'], deadline)
             except (OSError, subprocess.SubprocessError, Refused):
-                continue  # An unavailable or foreign scope is not proof of exit.
+                pass  # Unsettled entries stay uncertain; never grant extra time per scope.
     finally:
         fcntl.flock(lock, fcntl.LOCK_EX)
     row = run_lease(ident)
     if run_lease_identity(row) != run_lease_identity(previous):
         raise Refused('lease changed while reconciling runs')
     changed = False
-    for name, expected in terminal:
+    for name, expected in candidates.items():
         entry = row.get('run_scopes', {}).get(name)
-        if entry and not entry.get('finished') and run_scope_identity(entry) == run_scope_identity(expected):
-            entry.update(finished=True, rc=None, reconciled=True, ended=int(time.time()))
-            entry.pop('stop_requested', None)
+        if (entry and (not entry.get('finished') or entry.get('uncertain'))
+                and run_scope_identity(entry) == run_scope_identity(expected)):
+            if states.get(entry['scope']) is True:
+                entry.update(finished=True, rc=entry.get('rc'), reconciled=True, ended=int(time.time()))
+                entry.pop('uncertain', None)
+                if entry.get('stop_requested') and entry['stop_requested'].get('outcome') != 'confirmed':
+                    entry['stop_requested']['outcome'] = 'unconfirmed'
+            elif entry['scope'] not in states:
+                entry['uncertain'] = True
             changed = True
     if changed:
         save(ident, row)
     return row
+
+
+def reconcile_scope_states(scopes, lease_slice, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {}
+    result = subprocess.run(['/usr/bin/systemctl', 'show', *scopes, '--no-pager', '--property=Id',
+                             '--property=Slice', '--property=LoadState', '--property=ActiveState'],
+                            text=True, capture_output=True, timeout=remaining)
+    # A not-found unit can make the batch exit nonzero. Trust only complete,
+    # explicitly named results, and never treat a foreign slice as finished.
+    states, seen = {}, set()
+    for block in result.stdout.split('\n\n'):
+        values = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+        scope = values.get('Id')
+        if scope not in scopes:
+            continue
+        if scope in seen:
+            states.pop(scope, None)
+            continue
+        seen.add(scope)
+        if values.get('LoadState') == 'not-found':
+            states[scope] = True
+        elif values.get('LoadState') == 'loaded' and values.get('Slice') == lease_slice:
+            active = values.get('ActiveState')
+            if active in ('inactive', 'failed'):
+                states[scope] = True
+            elif active in ('active', 'activating', 'deactivating', 'reloading', 'refreshing'):
+                states[scope] = False
+    return states
 
 
 def open_run_capture(ident, cfg, row, name):
@@ -2810,10 +2849,11 @@ def record_run_scope(ident, cfg, name, scope, lock):
     for old in sorted(records, key=lambda key: (records[key]['started'], key)):
         if len(records) < MAX_RUN_RECORDS:
             break
-        if records[old].get('finished'):
+        if records[old].get('finished') and not records[old].get('uncertain'):
             del records[old]
     if len(records) >= MAX_RUN_RECORDS:
-        raise Refused('lease has too many unfinished runs; stop a run before starting another')
+        raise Refused('lease has too many unfinished runs (including uncertain entries); '
+                      'bounded reconciliation did not free a slot; stop a run before starting another')
     run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/python3', '-I', '-c',
         RUN_CAPTURE_SETUP, row['workdir'], name, timeout=10)
     directory, identities = open_run_capture(ident, cfg, row, name)
@@ -2884,7 +2924,8 @@ def lease_runs(ident, cfg, row=None):
     result = []
     for name, entry in sorted(row.get('run_scopes', {}).items(), key=lambda pair: (pair[1]['started'], pair[0])):
         item = {'run_name': name, 'scope': entry['scope'], 'started': entry['started'],
-                'rc': entry.get('rc'), **{key: entry[key] for key in ('stopped_by', 'stopped_at') if key in entry}}
+                'rc': entry.get('rc'), **{key: entry[key] for key in
+                    ('stopped_by', 'stopped_at', 'stop_requested', 'uncertain', 'reconciled', 'error') if key in entry}}
         try:
             if not RUN_SCOPE_RE.fullmatch(entry['scope']):
                 raise Refused('invalid recorded run scope')
@@ -2919,19 +2960,30 @@ def stop_run(ident, cfg, name, requested_signal='TERM'):
             fcntl.flock(lock, fcntl.LOCK_UN)
             error = None
             already_finished = False
+            confirmed = False
+            terminal = False
             try:
                 state = run_scope_state(expected['scope'], previous['slice'])  # Final authorization gate.
                 already_finished = state['finished']
+                terminal = already_finished
                 if not already_finished:
                     try:
                         if requested_signal == 'KILL':
                             run('/usr/bin/systemctl', 'kill', '--signal=KILL', '--kill-whom=all',
                                 expected['scope'], timeout=UNIT_STOP_TIMEOUT)
+                            confirmed = True
                         run('/usr/bin/systemctl', 'stop', expected['scope'], timeout=UNIT_STOP_TIMEOUT)
-                    except (OSError, subprocess.SubprocessError):
+                        confirmed = terminal = True
+                    except (OSError, subprocess.SubprocessError) as exc:
                         # CollectMode can remove a scope between kill/stop.
-                        if not run_scope_state(expected['scope'], previous['slice'])['finished']:
-                            raise
+                        try:
+                            terminal = run_scope_state(expected['scope'], previous['slice'])['finished']
+                        except (OSError, subprocess.SubprocessError, Refused):
+                            terminal = False
+                        if terminal:
+                            confirmed = True
+                        else:
+                            error = exc
             except (OSError, subprocess.SubprocessError, Refused) as exc:
                 error = exc
             finally:
@@ -2940,25 +2992,34 @@ def stop_run(ident, cfg, name, requested_signal='TERM'):
             if row is None:
                 return {**result, 'lease_changed': True, 'recorded': False,
                         'message': 'lease released or replaced while stopping; no result recorded'}
-            if entry.get('stop_requested') == intent:
-                entry.pop('stop_requested')
+            if entry.get('stop_requested', {}).get('id') == intent['id']:
+                entry['stop_requested']['outcome'] = 'confirmed' if confirmed else 'unconfirmed'
+            terminal = terminal or (entry.get('finished') and not entry.get('uncertain'))
+            entry['finished'] = bool(terminal)
+            if terminal:
+                entry.setdefault('ended', int(time.time()))
+                entry.pop('uncertain', None)
+            else:
+                entry['uncertain'] = True
             if error is not None:
-                save(ident, row)
-                raise error
-            entry.update(finished=True, ended=entry.get('ended', int(time.time())))
-            if already_finished:
-                save(ident, row)
-                return {**result, 'stopped': False, 'already_finished': True, 'rc': entry.get('rc')}
-            stopped = run_stop_metadata(intent)
-            entry.update(stopped)
+                entry['error'] = str(error)
+            if confirmed:
+                stopped = run_stop_metadata(intent)
+                entry.update(stopped)
+                result.update(stopped=True, finished=bool(terminal), **stopped)
             save(ident, row)
-            result.update(stopped=True, **stopped)
-            try:
-                atomic_run_record(directory, 'stop.json', (json.dumps(stopped, sort_keys=True) + '\n').encode())
-            except (OSError, Refused) as exc:
-                # A full workdir must not prevent stopping the job filling it.
-                result['capture_error'] = str(exc)
-            audit('run-stop', ident, result)
+            if confirmed:
+                try:
+                    atomic_run_record(directory, 'stop.json', (json.dumps(stopped, sort_keys=True) + '\n').encode())
+                except (OSError, Refused) as exc:
+                    # A full workdir must not prevent stopping the job filling it.
+                    result['capture_error'] = str(exc)
+                audit('run-stop', ident, {**result, **({'error': str(error)} if error else {})})
+            if error is not None:
+                raise error
+            if already_finished:
+                return {**result, 'stopped': False, 'already_finished': True, 'rc': entry.get('rc'),
+                        'stop_requested': entry.get('stop_requested')}
             return result
         finally:
             os.close(directory)
@@ -2968,20 +3029,26 @@ def run_stop_metadata(intent):
     return {'stopped_by': intent['by'], 'stopped_at': intent['at'], 'signal': intent['signal']}
 
 
-def record_run_exit(ident, name, scope, rc, error=None):
+def record_run_exit(ident, name, scope, rc, error=None, *, terminal=True):
     """Caller reacquires STATE/.lock; never recreate a lease released while waiting."""
     row = load(ident)
     entry = row.get('run_scopes', {}).get(name) if row else None
     if not entry or entry['scope'] != scope:
         return
-    if entry.get('stop_requested'):
-        entry.update(run_stop_metadata(entry.pop('stop_requested')))
-    entry.update(rc=rc, finished=True, ended=int(time.time()))
+    if entry.get('stop_requested') and entry['stop_requested'].get('outcome') != 'confirmed':
+        entry['stop_requested']['outcome'] = 'unconfirmed'
+    terminal = terminal or (entry.get('finished') and not entry.get('uncertain'))
+    if terminal:
+        entry.update(rc=rc if rc is not None else entry.get('rc'), finished=True, ended=int(time.time()))
+        entry.pop('uncertain', None)
+    else:
+        entry.update(finished=False, uncertain=True)
     if error is not None:
         entry['error'] = error
     save(ident, row)
-    audit('run-ended', ident, {'run_name': name, 'scope': scope, 'rc': rc,
-                             **{key: entry[key] for key in ('stopped_by', 'stopped_at') if key in entry}})
+    audit('run-ended' if terminal else 'run-uncertain', ident,
+          {'run_name': name, 'scope': scope, 'rc': entry.get('rc'),
+           **{key: entry[key] for key in ('stopped_by', 'stopped_at', 'stop_requested', 'error') if key in entry}})
 
 
 CAPTURE_RUN = r"""
@@ -3078,7 +3145,8 @@ except (OSError, ValueError): print('{}')
     if result.get('last_run') and os.geteuid() == 0:
         row = load(ident)
         entry = (row or {}).get('run_scopes', {}).get(Path(result['last_run']['path']).name, {})
-        result['last_run'].update({key: entry[key] for key in ('stopped_by', 'stopped_at') if key in entry})
+        result['last_run'].update({key: entry[key] for key in
+                                  ('stopped_by', 'stopped_at', 'stop_requested', 'uncertain') if key in entry})
     return result
 
 
@@ -3383,6 +3451,7 @@ def main():
                 scope = 'cmlease-job-' + uuid.uuid4().hex + '.scope'
                 record_run_scope(args.lease_id, cfg, run_name, scope, lock)
                 exit_code, launch_error = None, None
+                launched, terminal = False, False
                 try:
                     audit('run', args.lease_id, {'network': network, 'network_reason': network_reason,
                                                  **({'delegate_memory': True} if args.delegate_memory else {})})
@@ -3392,18 +3461,28 @@ def main():
                                   '--property=TimeoutStopSec=30s', '--property=CollectMode=inactive-or-failed',
                                   *(['--property=Delegate=memory'] if args.delegate_memory else []),
                                   '--', *command])
+                        launched = True
                     except OSError:
                         exit_code = 127
                         raise
                     memory_before = slice_memory(row['slice'])
                     exit_code = wait_for_scope(process, scope, lock)
+                    terminal = True
                 except BaseException as exc:
                     launch_error = str(exc) or type(exc).__name__
                     raise
                 finally:
+                    if not launched:
+                        terminal = True
+                    elif not terminal:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                        try:
+                            terminal = run_scope_state(scope, row['slice'])['finished']
+                        except (OSError, subprocess.SubprocessError, Refused):
+                            pass  # A supervisor error alone cannot prove that its scope ended.
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     try:
-                        record_run_exit(args.lease_id, run_name, scope, exit_code, launch_error)
+                        record_run_exit(args.lease_id, run_name, scope, exit_code, launch_error, terminal=terminal)
                     finally:
                         fcntl.flock(lock, fcntl.LOCK_UN)
                 memory = run_memory_record(memory_before, slice_memory(row['slice']))

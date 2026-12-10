@@ -338,6 +338,16 @@ def run_control(context, monkeypatch):
     def systemd(argv, **kwargs):
         assert argv[:1] == ['/usr/bin/systemctl']
         if argv[1] == 'show':
+            if '--property=Id' in argv:
+                blocks = []
+                for scope in argv[2:argv.index('--no-pager')]:
+                    state = states.get(scope)
+                    if state is None:
+                        blocks.append(f'Id={scope}\nLoadState=not-found\n')
+                    else:
+                        active = state.get('state', 'active' if state['active'] else 'inactive')
+                        blocks.append(f"Id={scope}\nLoadState=loaded\nSlice={state['slice']}\nActiveState={active}\n")
+                return SimpleNamespace(returncode=0, stdout='\n'.join(blocks))
             state = states.get(argv[2])
             if state is None:
                 return SimpleNamespace(returncode=4, stdout='LoadState=not-found\n')
@@ -586,8 +596,67 @@ def test_failed_systemd_stop_does_not_report_the_run_as_stopped(run_control, mon
     with pytest.raises(subprocess.CalledProcessError):
         node.stop_run(LEASE, c.cfg, 'run-A')
     entry = node.load(LEASE)['run_scopes']['run-A']
-    assert not entry['finished'] and 'stopped_by' not in entry and 'stop_requested' not in entry
+    assert not entry['finished'] and 'stopped_by' not in entry
+    assert entry['uncertain'] and entry['stop_requested']['outcome'] == 'unconfirmed'
     assert c.states[c.scope]['active']
+
+
+def test_natural_exit_before_stop_is_confirmed_keeps_only_an_unconfirmed_intent(run_control, monkeypatch):
+    c = run_control
+    query = node.subprocess.run
+    def natural_exit(argv, **kwargs):
+        assert_run_state_lock_is_free()
+        if argv[1] == 'show':
+            c.states[c.scope]['active'] = False
+            with (node.STATE / '.lock').open('a+') as lock:
+                node.fcntl.flock(lock, node.fcntl.LOCK_EX)
+                node.record_run_exit(LEASE, 'run-A', c.scope, 0)
+        return query(argv, **kwargs)
+    monkeypatch.setattr(node.subprocess, 'run', natural_exit)
+    result = node.stop_run(LEASE, c.cfg, 'run-A')
+    entry = node.load(LEASE)['run_scopes']['run-A']
+    assert result['already_finished'] and not result['stopped']
+    assert entry['finished'] and entry['rc'] == 0 and 'stopped_by' not in entry
+    assert entry['stop_requested']['outcome'] == 'unconfirmed'
+    assert not (c.path / 'runs' / 'run-A' / 'stop.json').exists()
+    assert not any(call[:2] == ('/usr/bin/systemctl', 'stop') for call in c.calls)
+    log = json.loads(node.LOG.read_text().splitlines()[-1])
+    assert log['action'] == 'run-ended' and 'stopped_by' not in log['detail']
+    assert log['detail']['stop_requested']['outcome'] == 'unconfirmed'
+
+
+def test_stop_confirmation_after_the_supervisor_exits_preserves_both_outcomes(run_control, monkeypatch):
+    c = run_control
+    backend = node.run
+    def supervisor_exits(*argv, **kwargs):
+        if argv[:2] == ('/usr/bin/systemctl', 'stop'):
+            assert_run_state_lock_is_free()
+            with (node.STATE / '.lock').open('a+') as lock:
+                node.fcntl.flock(lock, node.fcntl.LOCK_EX)
+                node.record_run_exit(LEASE, 'run-A', c.scope, 143)
+            entry = node.load(LEASE)['run_scopes']['run-A']
+            assert 'stopped_by' not in entry and entry['stop_requested']['outcome'] == 'unconfirmed'
+        return backend(*argv, **kwargs)
+    monkeypatch.setattr(node, 'run', supervisor_exits)
+    assert node.stop_run(LEASE, c.cfg, 'run-A')['stopped']
+    entry = node.load(LEASE)['run_scopes']['run-A']
+    assert entry['finished'] and entry['rc'] == 143 and entry['stopped_by'] == 'holder'
+    assert entry['stop_requested']['outcome'] == 'confirmed'
+
+
+def test_successful_kill_does_not_prove_terminal_state_when_stop_fails(run_control, monkeypatch):
+    c = run_control
+    backend = node.run
+    def failed_stop(*argv, **kwargs):
+        if argv[:2] == ('/usr/bin/systemctl', 'stop'):
+            raise subprocess.CalledProcessError(1, argv)
+        return backend(*argv, **kwargs)
+    monkeypatch.setattr(node, 'run', failed_stop)
+    with pytest.raises(subprocess.CalledProcessError):
+        node.stop_run(LEASE, c.cfg, 'run-A', 'KILL')
+    entry = node.load(LEASE)['run_scopes']['run-A']
+    assert not entry['finished'] and entry['uncertain']
+    assert entry['stopped_by'] == 'holder' and entry['stop_requested']['outcome'] == 'confirmed'
 
 
 def test_killed_scope_collected_before_stop_is_still_a_success(run_control, monkeypatch):
@@ -647,6 +716,9 @@ def test_dead_supervisor_records_are_reconciled_outside_the_lock_before_the_cap(
     c = run_control
     monkeypatch.setattr(node, 'MAX_RUN_RECORDS', 2)
     other = c.register('run-B')
+    row = node.load(LEASE)
+    row['run_scopes']['run-A']['uncertain'] = True
+    node.save(LEASE, row)
     if dead_state == 'gone':
         del c.states[c.scope]
     else:
@@ -654,7 +726,7 @@ def test_dead_supervisor_records_are_reconciled_outside_the_lock_before_the_cap(
     query = node.subprocess.run
     def unlocked_query(argv, **kwargs):
         assert_run_state_lock_is_free()
-        assert kwargs['timeout'] == node.UNIT_IO_TIMEOUT
+        assert 0 < kwargs['timeout'] <= node.RUN_RECONCILE_SECONDS
         return query(argv, **kwargs)
     monkeypatch.setattr(node.subprocess, 'run', unlocked_query)
     with (node.STATE / '.lock').open('a+') as lock:
@@ -662,6 +734,7 @@ def test_dead_supervisor_records_are_reconciled_outside_the_lock_before_the_cap(
         node.reconcile_run_scopes(LEASE, lock)
     entry = node.load(LEASE)['run_scopes']['run-A']
     assert entry['finished'] and entry['reconciled'] and entry['rc'] is None and entry['ended'] == 1000
+    assert not entry.get('uncertain')
     assert not node.load(LEASE)['run_scopes']['run-B']['finished']
     c.register('run-C')
     assert set(node.load(LEASE)['run_scopes']) == {'run-B', 'run-C'}
@@ -692,7 +765,7 @@ def test_reconciliation_does_not_finish_a_replaced_run_record(run_control, monke
         row = node.load(LEASE)
         row['run_scopes']['run-A']['scope_identity'][1] += 1
         node.save(LEASE, row)
-        return SimpleNamespace(returncode=4, stdout='LoadState=not-found\n')
+        return SimpleNamespace(returncode=4, stdout=f'Id={run_control.scope}\nLoadState=not-found\n')
     monkeypatch.setattr(node.subprocess, 'run', replace_during_query)
     with (node.STATE / '.lock').open('a+') as lock:
         node.fcntl.flock(lock, node.fcntl.LOCK_EX)
@@ -700,13 +773,86 @@ def test_reconciliation_does_not_finish_a_replaced_run_record(run_control, monke
     assert not node.load(LEASE)['run_scopes']['run-A']['finished']
 
 
-@pytest.mark.parametrize('failure', ['launch', 'wait-timeout', 'wait-refused', 'wait-oserror', 'memory'])
-def test_every_launch_failure_path_finishes_the_registry_entry(run_control_cli, monkeypatch, failure):
+def test_cap_reconciliation_uses_one_batch_and_one_overall_deadline(run_control, monkeypatch):
+    c = run_control
+    c.register('run-B')
+    c.register('run-C')
+    monkeypatch.setattr(node, 'MAX_RUN_RECORDS', 3)
+    times = iter([100, 105])
+    monkeypatch.setattr(node, 'time', SimpleNamespace(time=lambda: 1000, monotonic=lambda: next(times)))
+    queries = []
+    def deadline_expires(argv, **kwargs):
+        assert_run_state_lock_is_free()
+        assert kwargs['timeout'] == 15
+        assert set(argv[2:argv.index('--no-pager')]) == set(c.states)
+        queries.append(argv)
+        raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+    monkeypatch.setattr(node.subprocess, 'run', deadline_expires)
+    with pytest.raises(node.Refused, match='bounded reconciliation did not free a slot'):
+        c.register('run-D')
+    assert len(queries) == 1
+    records = node.load(LEASE)['run_scopes']
+    assert set(records) == {'run-A', 'run-B', 'run-C'}
+    assert all(not entry['finished'] and entry['uncertain'] for entry in records.values())
+
+
+def test_uncertain_entry_is_not_pruned_even_if_previously_marked_finished(run_control, monkeypatch):
+    c = run_control
+    monkeypatch.setattr(node, 'MAX_RUN_RECORDS', 1)
+    row = node.load(LEASE)
+    row['run_scopes']['run-A'].update(finished=True, uncertain=True)
+    node.save(LEASE, row)
+    queries = []
+    def unavailable(argv, **kwargs):
+        assert_run_state_lock_is_free()
+        queries.append(argv)
+        raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+    monkeypatch.setattr(node.subprocess, 'run', unavailable)
+    with pytest.raises(node.Refused, match='too many unfinished runs'):
+        c.register('run-B')
+    assert len(queries) == 1
+    assert set(node.load(LEASE)['run_scopes']) == {'run-A'}
+    assert node.load(LEASE)['run_scopes']['run-A']['uncertain']
+
+
+def test_batch_reconciliation_settles_only_explicit_terminal_units(run_control, monkeypatch):
+    c = run_control
+    other = c.register('run-B')
+    c.register('run-C')
+    monkeypatch.setattr(node, 'MAX_RUN_RECORDS', 3)
+    def partial(argv, **kwargs):
+        assert_run_state_lock_is_free()
+        return SimpleNamespace(returncode=4, stdout=(
+            f'Id={c.scope}\nLoadState=not-found\n\n'
+            f'Id={other}\nLoadState=loaded\nSlice={node.unit(LEASE)}\nActiveState=active\n'))
+    monkeypatch.setattr(node.subprocess, 'run', partial)
+    with (node.STATE / '.lock').open('a+') as lock:
+        node.fcntl.flock(lock, node.fcntl.LOCK_EX)
+        node.reconcile_run_scopes(LEASE, lock)
+    records = node.load(LEASE)['run_scopes']
+    assert records['run-A']['finished'] and records['run-A']['reconciled']
+    assert not records['run-B']['finished'] and not records['run-B'].get('uncertain')
+    assert not records['run-C']['finished'] and records['run-C']['uncertain']
+    c.register('run-D')
+    assert set(node.load(LEASE)['run_scopes']) == {'run-B', 'run-C', 'run-D'}
+
+
+@pytest.mark.parametrize('failure,state,terminal', [
+    ('launch', 'unavailable', True), ('wait-timeout', 'unavailable', False),
+    ('wait-refused', 'active', False), ('wait-oserror', 'active', False), ('memory', 'active', False),
+    ('wait-refused', 'gone', True), ('wait-refused', 'failed', True),
+])
+def test_launch_errors_need_terminal_evidence_before_finishing(run_control_cli, monkeypatch, failure, state, terminal):
     c = run_control_cli
     monkeypatch.setattr(node, 'isolated_run_command', lambda *args, **kwargs: ['/bin/true'])
     def launch(argv, **kwargs):
         if failure == 'launch':
             raise OSError('launch failed')
+        scope = next(arg.removeprefix('--unit=') for arg in argv if arg.startswith('--unit='))
+        if state != 'gone':
+            c.states[scope] = {'slice': node.unit(LEASE), 'active': state != 'failed'}
+        if state == 'failed':
+            c.states[scope]['state'] = 'failed'
         return object()
     def wait(*args):
         if failure == 'wait-timeout':
@@ -716,6 +862,15 @@ def test_every_launch_failure_path_finishes_the_registry_entry(run_control_cli, 
         raise OSError('scope query failed')
     monkeypatch.setattr(node.subprocess, 'Popen', launch)
     monkeypatch.setattr(node, 'wait_for_scope', wait)
+    query = node.subprocess.run
+    queried = []
+    def unlocked_query(argv, **kwargs):
+        assert_run_state_lock_is_free()
+        queried.append(argv)
+        if state == 'unavailable':
+            raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+        return query(argv, **kwargs)
+    monkeypatch.setattr(node.subprocess, 'run', unlocked_query)
     if failure == 'memory':
         def memory(*args):
             raise OSError('memory read failed')
@@ -727,10 +882,15 @@ def test_every_launch_failure_path_finishes_the_registry_entry(run_control_cli, 
     records = node.load(LEASE)['run_scopes']
     assert len(records) == 2
     entry = next(entry for name, entry in records.items() if name != 'run-A')
-    assert entry['finished'] and entry['ended'] == 1000 and entry['error']
-    assert entry['rc'] == (127 if failure == 'launch' else None)
+    assert entry['finished'] is terminal and entry['error']
+    assert entry.get('rc') == (127 if failure == 'launch' else None)
+    if terminal:
+        assert entry['ended'] == 1000 and not entry.get('uncertain')
+    else:
+        assert entry['uncertain'] and 'ended' not in entry
+    assert bool(queried) is (failure != 'launch')
     log = json.loads(node.LOG.read_text().splitlines()[-1])
-    assert log['action'] == 'run-ended' and log['detail']['scope'] == entry['scope']
+    assert log['action'] == ('run-ended' if terminal else 'run-uncertain') and log['detail']['scope'] == entry['scope']
     assert_run_state_lock_is_free()
 
 

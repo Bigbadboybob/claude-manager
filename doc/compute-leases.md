@@ -411,11 +411,18 @@ control fields; `capture` data is explicitly labelled `holder_written` and
 does not authorize a stop. Holder stops carry `stopped_by=holder` and
 `stopped_at` in the registry, audit log and an informational `stop.json`
 beside the capture's numeric `rc` file.
+These fields require a successful stop/kill call or confirmation that the
+scope stopped after that call. A pending `stop_requested` stays separate;
+if the job exits before confirmation, its normal rc is retained and the request
+has outcome `unconfirmed`. A supervisor error with no proof of scope exit is
+recorded as `uncertain`, so the run keeps its registry slot.
 
 Only runs started with scope recording can be stopped this way; pre-upgrade
 runs still need an operator. The registry retains at most 256 runs, pruning
 finished entries first. Before enforcing the cap, admission reconciles unfinished
-records whose systemd scopes are gone or failed; their exit code is unknown.
+or uncertain records with one systemd batch and a 20-second overall deadline.
+Confirmed absent or inactive scopes become finished; their exit code may be
+unknown. Unresolved entries stay uncertain and are not pruned.
 If all 256 remain unfinished, stop one before starting another. Release removes
 the registry. MCP/client passthrough is a later item.
 
