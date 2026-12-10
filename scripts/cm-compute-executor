@@ -108,8 +108,6 @@ def _execute(action, routes, observation=None):
                             '--lease-id', str(action['lease_id'])])
         checked = subprocess.run(remote_command(route, probe), check=True,
                                  text=True, capture_output=True, timeout=90)
-        if observation is not None:
-            observation['rc'] = 0
         evidence = json.loads(checked.stdout)
         if (evidence.get('lease_id') != str(action['lease_id']) or
                 evidence.get('exists') is not False or evidence.get('unit_inactive') is not True):
@@ -131,7 +129,8 @@ def execute(action, routes, *, observation=None):
     outcome = 'error'
     try:
         result = _execute(action, routes, observation)
-        outcome = 'refused' if result.get('refused') else 'error' if result.get('retryable') else 'ok'
+        outcome = ('failed_absent' if result.get('absent') else 'refused' if result.get('refused')
+                   else 'error' if result.get('retryable') else 'ok')
         return result
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         outcome = 'timeout' if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else 'error'

@@ -69,6 +69,30 @@ def test_action_end_is_logged_when_completion_api_fails(monkeypatch, caplog):
     assert 'private-api-error' not in caplog.text
 
 
+@pytest.mark.parametrize('rc', [3, 255])
+def test_extend_absence_probe_logs_original_failure_rc_and_failed_absent(monkeypatch, caplog, rc):
+    import subprocess
+    action = {'action_id': 'extend-absent', 'kind': 'extend', 'lease_id': '21da6f57-full-id',
+              'payload': {'box': 'd6', 'expires_epoch': 123}}
+    calls, receipts = [], []
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(rc, argv, stderr='private-extend-failure')
+        return SimpleNamespace(returncode=0, stdout=json.dumps({
+            'lease_id': action['lease_id'], 'exists': False, 'unit_inactive': True}))
+    monkeypatch.setattr(executor.subprocess, 'run', run)
+    monkeypatch.setattr(executor, 'api', lambda path, body: receipts.append(body))
+    with caplog.at_level('INFO', logger='cm-compute-executor'):
+        executor.run_action(action, {'d6': {'argv': ['ssh', 'd6']}})
+    assert len(calls) == 2 and ' probe ' in calls[1][-1]
+    assert len(caplog.records) == 2
+    assert f'rc={rc}' in caplog.records[-1].getMessage()
+    assert caplog.records[-1].getMessage().endswith('outcome=failed_absent phase=end')
+    assert 'private-extend-failure' not in caplog.text
+    assert receipts[0]['result'] == {'lease_id': action['lease_id'], 'absent': True, 'unit_inactive': True}
+
+
 def test_ssh_route_uses_dedicated_key_without_gcloud_or_agent_config(tmp_path):
     import os
     key = tmp_path / 'executor-key'

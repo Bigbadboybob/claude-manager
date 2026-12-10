@@ -29,6 +29,7 @@ LOCK_KEY = 746392015
 RECENT_LEASE_LIMIT = 50
 STATUS_MAX_BYTES = 1024 * 1024
 STATUS_DETAIL_BYTES = 16 * 1024
+PENDING_ACTION_POSITION_LIMIT = 50
 
 
 class Actor(BaseModel):
@@ -992,6 +993,58 @@ async def request_lease(body: LeaseRequest, request: Request):
     return result
 
 
+async def _pending_action_visibility(conn, leases, now):
+    """Caller holds the status lock; aggregate globally, rank only relevant boxes."""
+    ids = [lease['id'] for lease in leases if lease['status'] in ('granting', 'releasing', 'extending', 'active')]
+    counts = await conn.fetch("""SELECT l.box, count(*) AS pending_actions,
+        bool_or(a.lease_id=ANY($1::uuid[]) AND
+            (l.status IN ('granting','releasing','extending') OR (l.status='active' AND a.kind='extend'))) AS detail_needed
+        FROM compute_lease_actions a JOIN compute_leases l ON l.id=a.lease_id
+        WHERE a.status <> 'done' AND a.kind IN ('grant','extend','release','cleanup')
+        GROUP BY l.box""", ids)
+    action_counts = {row['box']: row['pending_actions'] for row in counts}
+    boxes = [row['box'] for row in counts if row['detail_needed'] and row['box'] is not None]
+    if not boxes:
+        return action_counts, {}
+    # Both reads can use the partial unfinished-action index. Filter boxes,
+    # take a bounded prefix before WindowAgg, and transfer only own metadata.
+    actions = await conn.fetch("""WITH scoped AS MATERIALIZED (
+        SELECT a.id, a.lease_id, a.kind, a.created_at, l.box, l.status AS lease_status,
+            CASE WHEN a.status='claimed' AND a.claimed_until > $3 THEN
+                    CASE WHEN a.result->>'_attempt_finished'='true' THEN 'retry_backoff' ELSE 'in_flight' END
+                 WHEN a.not_before > $3 THEN 'delayed'
+                 WHEN a.status='pending' OR (a.status='claimed' AND a.claimed_until < $3) THEN 'ready'
+                 ELSE 'delayed' END AS state,
+            CASE WHEN a.status='claimed' THEN GREATEST(a.not_before,a.claimed_until)
+                 ELSE a.not_before END AS eligible_at
+        FROM compute_lease_actions a JOIN compute_leases l ON l.id=a.lease_id
+        WHERE a.status <> 'done' AND a.kind IN ('grant','extend','release','cleanup')
+              AND l.box=ANY($2::text[])
+    ), ordered AS (
+        SELECT *, CASE state WHEN 'in_flight' THEN 0 WHEN 'ready' THEN 1 ELSE 2 END AS phase,
+            CASE WHEN state IN ('retry_backoff','delayed') THEN eligible_at END AS waiting_until
+        FROM scoped
+    ), ranked AS (
+        SELECT id, row_number() OVER (PARTITION BY box ORDER BY phase, waiting_until,
+            (kind='cleanup'), created_at, id) AS position
+        FROM unnest($2::text[]) AS wanted(box_name) CROSS JOIN LATERAL (
+            SELECT o.* FROM ordered o WHERE o.box=wanted.box_name
+            ORDER BY o.phase, o.waiting_until, (o.kind='cleanup'), o.created_at, o.id LIMIT $4
+        ) prefix
+    ) SELECT DISTINCT ON (o.lease_id) o.lease_id, o.kind, o.created_at, o.state, r.position
+      FROM ordered o LEFT JOIN ranked r ON r.id=o.id
+      WHERE o.lease_id=ANY($1::uuid[]) AND (o.lease_status <> 'active' OR o.kind='extend')
+      ORDER BY o.lease_id, o.phase, o.waiting_until, (o.kind='cleanup'), o.created_at, o.id""",
+                               ids, boxes, now, PENDING_ACTION_POSITION_LIMIT)
+    details = {action['lease_id']: {
+        'kind': action['kind'], 'state': action['state'],
+        'age_seconds': max(0, int((now - action['created_at']).total_seconds())),
+        'position': action['position'],
+        **({'position_limit': PENDING_ACTION_POSITION_LIMIT} if action['position'] is None else {}),
+    } for action in actions}
+    return action_counts, details
+
+
 @router.post('/status')
 async def status(body: StatusRequest, request: Request):
     owner = body.actor.checked()
@@ -1074,35 +1127,12 @@ async def status(body: StatusRequest, request: Request):
             for lease in mine:
                 if lease['id'] in by_id:
                     lease['last_run'] = by_id[lease['id']]
-        # Notice rows use a separate delivery path. Rank only executor work,
-        # including the in-flight action and deferred cleanup, for every owner.
-        pending_actions = await conn.fetch("""SELECT a.lease_id, a.kind, a.created_at, l.box,
-            count(*) OVER (PARTITION BY l.box) AS pending_actions,
-            row_number() OVER (PARTITION BY l.box ORDER BY
-                COALESCE(a.status='claimed' AND a.claimed_until > $1, false) DESC,
-                (a.not_before > $1),
-                CASE WHEN a.not_before > $1 THEN a.not_before END,
-                (a.kind='cleanup'), a.created_at, a.id) AS position
-            FROM compute_lease_actions a JOIN compute_leases l ON l.id=a.lease_id
-            WHERE a.status <> 'done' AND a.kind IN ('grant','extend','release','cleanup')
-            ORDER BY l.box, position""", now)
-        action_counts = {action['box']: action['pending_actions'] for action in pending_actions}
-        mine_by_id = {lease['id']: lease for lease in mine
-                      if lease['status'] in ('granting', 'releasing', 'extending', 'active')}
-        for lease in mine_by_id.values():
-            if lease['status'] != 'active':
+        action_counts, action_details = await _pending_action_visibility(conn, mine, now)
+        for lease in mine:
+            if lease['id'] in action_details:
+                lease['pending_action'] = action_details[lease['id']]
+            elif lease['status'] in ('granting', 'releasing', 'extending'):
                 lease['pending_action'] = None
-        for action in pending_actions:
-            lease = mine_by_id.get(action['lease_id'])
-            if (lease is not None and not lease.get('pending_action')
-                    and (lease['status'] != 'active' or action['kind'] == 'extend')):
-                # Extending leases retain their stored active status until the
-                # node confirms the new expiry; expose their pending extension.
-                lease['pending_action'] = {
-                    'kind': action['kind'],
-                    'age_seconds': max(0, int((now - action['created_at']).total_seconds())),
-                    'position': action['position'],
-                }
         released = {lease['id']: lease for lease in mine
                     if lease['status'] == 'released' or (lease['status'] == 'failed' and lease['released_at'])}
         if released:
@@ -1606,7 +1636,10 @@ async def executor_poll(request: Request, body: PollRequest | None = None):
             ORDER BY (a.kind='cleanup'), a.created_at, a.id LIMIT 1 FOR UPDATE OF a""", body.exclude_boxes if body else [])
         if not action:
             return {'action': None}
-        await conn.execute("UPDATE compute_lease_actions SET status='claimed', claimed_until=now() + make_interval(secs => $2) WHERE id=$1", action['id'], float(p['action_claim_seconds']))
+        await conn.execute("""UPDATE compute_lease_actions SET status='claimed',
+            claimed_until=now() + make_interval(secs => $2),
+            result=CASE WHEN jsonb_typeof(result)='object' THEN result - '_attempt_finished' ELSE result END
+            WHERE id=$1""", action['id'], float(p['action_claim_seconds']))
         payload = action['payload']
         if isinstance(payload, str):
             payload = json.loads(payload)
@@ -1650,6 +1683,11 @@ async def executor_complete(body: ActionReceipt, request: Request):
             await conn.execute("UPDATE compute_lease_actions SET status='done',result=$2::jsonb WHERE id=$1", action['id'], body.result)
             return {'ok': True}
         recorded_result = body.result
+        if body.result.get('retryable') is True:
+            # Keep the claim's backoff, but distinguish an acknowledged attempt
+            # from a worker still executing it. Poll clears only this marker.
+            await conn.execute('UPDATE compute_lease_actions SET result=$2::jsonb WHERE id=$1',
+                               action['id'], {**body.result, '_attempt_finished': True})
         if body.result.get('transport_error') is True and body.result.get('retryable') is True:
             await _record_transport_failure(conn, lease, p, action)
         elif body.result.get('retryable') is not True or body.result.get('transport_error') is False:
