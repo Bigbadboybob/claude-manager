@@ -62,6 +62,172 @@ def context(tmp_path, monkeypatch):
     return cfg, args, calls
 
 
+def test_release_absent_fences_a_delayed_grant_before_any_node_work(context):
+    cfg, args, calls = context
+    result = node.release(LEASE, cfg)
+    assert result['released'] and result['already_absent']
+    fence = node.STATE / 'fenced' / LEASE
+    assert json.loads(fence.read_text()) == {'lease_id': LEASE, 'fenced_at': 1000}
+    assert fence.stat().st_uid == os.geteuid() and fence.stat().st_mode & 0o777 == 0o600
+    assert fence.parent.stat().st_mode & 0o777 == 0o700
+    before = fence.stat()
+    assert node.release(LEASE, cfg)['already_absent']
+    assert (fence.stat().st_ino, fence.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert not list(fence.parent.glob('.*'))
+    with pytest.raises(node.Refused, match='^lease id fenced by an earlier release$'):
+        node.grant(args, cfg)
+    assert node.load(LEASE) is None and not (node.Path(cfg['workdir_root']) / LEASE).exists()
+    assert calls == []
+
+
+def test_normal_release_fences_even_if_cleanup_receipts_are_removed(context):
+    cfg, args, calls = context
+    node.grant(args, cfg)
+    assert node.release(LEASE, cfg)['released']
+    node.cleanup_path(LEASE).unlink()
+    calls.clear()
+    with pytest.raises(node.Refused, match='lease id fenced by an earlier release'):
+        node.grant(args, cfg)
+    assert node.lease_is_fenced(LEASE) and node.load(LEASE) is None and calls == []
+
+
+def test_fence_failure_keeps_the_live_reservation_and_never_confirms_absence(context, monkeypatch):
+    cfg, args, _ = context
+    node.grant(args, cfg)
+    def fail_fence(*args, **kwargs):
+        raise OSError('fence filesystem full')
+    monkeypatch.setattr(node, 'fence_lease', fail_fence)
+    with pytest.raises(OSError, match='fence filesystem full'):
+        node.release(LEASE, cfg)
+    assert node.load(LEASE) is not None
+    other = '00000000-0000-4000-8000-000000000001'
+    with pytest.raises(OSError, match='fence filesystem full'):
+        node.release(other, cfg)
+
+
+def test_reap_prunes_only_fences_older_than_seven_days(context, monkeypatch):
+    cfg, _, _ = context
+    recent = '00000000-0000-4000-8000-000000000001'
+    for ident, stamp in ((LEASE, 999), (recent, 1000)):
+        node.release(ident, cfg)
+        os.utime(node.STATE / 'fenced' / ident, (stamp, stamp))
+    monkeypatch.setattr(node.time, 'time', lambda: 1000 + node.LEASE_FENCE_RETENTION_SECONDS)
+    result = node.reap(cfg)
+    assert result['failed'] == [] and result['fences_pruned'] == 1
+    assert not node.lease_is_fenced(LEASE) and node.lease_is_fenced(recent)
+
+
+@pytest.mark.parametrize('operation', ['grant', 'release', 'reap'])
+def test_fence_directory_symlink_never_redirects_an_operation(context, tmp_path, operation):
+    cfg, args, calls = context
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    evidence = outside / LEASE
+    evidence.write_text('keep external evidence')
+    (node.STATE / 'fenced').symlink_to(outside, target_is_directory=True)
+    if operation == 'reap':
+        result = node.reap(cfg)
+        assert result['failed'] and result['fences_pruned'] == 0
+    else:
+        with pytest.raises((OSError, node.Refused)):
+            node.grant(args, cfg) if operation == 'grant' else node.release(LEASE, cfg)
+    assert evidence.read_text() == 'keep external evidence' and not node.load(LEASE)
+    assert not (node.Path(cfg['workdir_root']) / LEASE).exists() and calls == []
+
+
+@pytest.mark.parametrize('replacement', ['symlink', 'directory'])
+def test_replaced_fence_directory_cannot_confirm_a_release(context, tmp_path, monkeypatch, replacement):
+    cfg, _, _ = context
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    saved = node.STATE / 'original-fenced'
+    directory = node.STATE / 'fenced'
+    replace = node.os.replace
+    def replace_directory(source, target, **kwargs):
+        if target == LEASE:
+            directory.rename(saved)
+            if replacement == 'symlink':
+                directory.symlink_to(outside, target_is_directory=True)
+            else:
+                directory.mkdir(mode=0o700)
+        return replace(source, target, **kwargs)
+    monkeypatch.setattr(node.os, 'replace', replace_directory)
+    with pytest.raises(node.Refused, match='fence directory.*unchanged'):
+        node.release(LEASE, cfg)
+    assert not list(outside.iterdir()) and (saved / LEASE).is_file()
+    if replacement == 'directory':
+        assert not list(directory.iterdir())
+
+
+def test_replaced_fence_directory_is_detected_before_grant_work(context, tmp_path, monkeypatch):
+    cfg, args, calls = context
+    node.release(LEASE, cfg)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    directory = node.STATE / 'fenced'
+    original_stat = node.os.stat
+    def replace_on_read(path, **kwargs):
+        result = original_stat(path, **kwargs)
+        if path == LEASE and kwargs.get('dir_fd') is not None:
+            directory.rename(node.STATE / 'original-fenced')
+            directory.symlink_to(outside, target_is_directory=True)
+        return result
+    monkeypatch.setattr(node.os, 'stat', replace_on_read)
+    with pytest.raises(node.Refused, match='fence directory.*unchanged'):
+        node.grant(args, cfg)
+    assert calls == [] and node.load(LEASE) is None and not list(outside.iterdir())
+
+
+@pytest.mark.parametrize('bad', ['directory-mode', 'directory-owner', 'marker-mode', 'marker-symlink'])
+def test_unsafe_fence_metadata_refuses_grants(context, tmp_path, monkeypatch, bad):
+    cfg, args, calls = context
+    node.release(LEASE, cfg)
+    directory = node.STATE / 'fenced'
+    if bad == 'directory-mode':
+        directory.chmod(0o707)
+    elif bad == 'directory-owner':
+        original_fstat = node.os.fstat
+        inode = directory.stat().st_ino
+        def foreign_owner(fd):
+            info = original_fstat(fd)
+            if info.st_ino == inode:
+                fields = list(info)
+                fields[4] = os.geteuid() + 1
+                return os.stat_result(fields)
+            return info
+        monkeypatch.setattr(node.os, 'fstat', foreign_owner)
+    elif bad == 'marker-mode':
+        (directory / LEASE).chmod(0o666)
+    else:
+        outside = tmp_path / 'evidence'
+        outside.write_text('keep')
+        (directory / LEASE).unlink()
+        (directory / LEASE).symlink_to(outside)
+    with pytest.raises(node.Refused, match='lease fence'):
+        node.grant(args, cfg)
+    assert calls == [] and node.load(LEASE) is None
+    if bad == 'marker-symlink':
+        assert outside.read_text() == 'keep'
+
+
+def test_grant_refuses_cpuset_overlap_even_with_spare_slot_capacity(context):
+    cfg, args, calls = context
+    args.pin = '0,8'
+    node.grant(args, cfg)
+    other = SimpleNamespace(**vars(args))
+    other.lease_id = '00000000-0000-4000-8000-000000000001'
+    other.pin = '1,8'
+    calls.clear()
+    with pytest.raises(node.Refused, match='requested CPUs overlap live lease .*: 8') as error:
+        node.grant(other, cfg)
+    assert 'box capacity exceeded' not in str(error.value)
+    assert node.load(other.lease_id) is None and not (node.Path(cfg['workdir_root']) / other.lease_id).exists()
+    assert calls == []
+    other.pin = '1,9'
+    assert node.grant(other, cfg)['configured']
+    assert node.grant(args, cfg)['configured']  # An idempotent retry never conflicts with itself.
+
+
 @pytest.mark.parametrize('key,bad', [('min_free_gb', 0), ('min_free_gb', True),
                                       ('owner_dir_cap_gb', '20'), ('owner_dir_cap_gb', -1)])
 def test_invalid_disk_policy_refuses_grant_but_not_release(context, key, bad):
@@ -1131,7 +1297,7 @@ def test_release_deletes_only_checkout_keeps_evidence_and_reports_allocated_hard
     assert 'repo-main' in result['checkout_retained_entries']
     assert external.read_bytes() == b'b' * 32768 and external.stat().st_nlink == 1
     assert node.release(LEASE, cfg)['checkout_bytes_freed'] == expected
-    with pytest.raises(node.Refused, match='released lease ID'):
+    with pytest.raises(node.Refused, match='lease id fenced by an earlier release'):
         node.grant(args, cfg)
 
 

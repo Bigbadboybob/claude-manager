@@ -246,6 +246,14 @@ Set pool policy `quarantine_operator_pid` to the operator session's stable
 new quarantines. A null or omitted value disables this optional recipient; the
 lease owner still receives a notice and the executor logs quarantine changes.
 
+Every successful node release, including `already_absent`, records a root-owned
+grant fence for that UUID under `/run/cm-lease/fenced` (Phase 2 #45). A delayed
+grant then refuses with `lease id fenced by an earlier release`, using exit 3,
+the existing terminal refusal code; it does not quarantine the box. Release and
+grant check the fence under the same node lock. `reap` removes fences older than
+7 days. Grants also refuse CPU sets overlapping another live lease's recorded
+CPU set, even when the box has spare slots.
+
 ### Low-space grant refusals (Phase 2 #28 / #38)
 
 If a node refuses a grant with `insufficient free space…`, an ordinary request

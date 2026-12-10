@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import json
 import shlex
 from types import SimpleNamespace
 
@@ -143,9 +144,10 @@ def test_pre_enable_check_failure_keeps_boxes_disabled(monkeypatch, tmp_path):
     assert not enabled
 
 
-def test_node_grant_refusal_and_transport_failure_are_reported(monkeypatch):
+@pytest.mark.parametrize('reason', ['box capacity exceeded', 'lease id fenced by an earlier release',
+                                  'requested CPUs overlap live lease other: 8'])
+def test_node_grant_refusal_and_transport_failure_are_reported(monkeypatch, reason):
     import subprocess
-    import pytest
     action = {'kind': 'grant', 'lease_id': 'lease-id', 'payload': {'box': 'box', 'owner': 'agent:d:s',
               'slots': 1, 'mem_gb': 16, 'expires_epoch': 123}}
     routes = {'box': {'argv': ['gcloud', 'compute', 'ssh', 'vm']}}
@@ -153,8 +155,8 @@ def test_node_grant_refusal_and_transport_failure_are_reported(monkeypatch):
         def run(argv, **kwargs):
             raise subprocess.CalledProcessError(returncode, argv, stderr=stderr)
         return run
-    monkeypatch.setattr(executor.subprocess, 'run', fail(3, 'banner\n{"refused":true,"error":"box capacity exceeded"}\n'))
-    assert executor.execute(action, routes) == {'lease_id': 'lease-id', 'refused': True, 'error': 'box capacity exceeded'}
+    monkeypatch.setattr(executor.subprocess, 'run', fail(3, 'banner\n' + json.dumps({'refused': True, 'error': reason}) + '\n'))
+    assert executor.execute(action, routes) == {'lease_id': 'lease-id', 'refused': True, 'error': reason}
     monkeypatch.setattr(executor.subprocess, 'run', fail(3, '{"error":"unknown user","refused":false}'))
     assert executor.execute(action, routes) == {'lease_id': 'lease-id', 'retryable': True, 'transport_error': False, 'error': 'unknown user'}
     for code, stderr in [(255, '{"refused":true,"error":"connection lost"}'),
@@ -166,7 +168,6 @@ def test_node_grant_refusal_and_transport_failure_are_reported(monkeypatch):
 
 def test_failed_extension_requires_explicit_node_absence(monkeypatch):
     import subprocess
-    import pytest
     action = {'kind': 'extend', 'lease_id': 'lease-id',
               'payload': {'box': 'box', 'expires_epoch': 123}}
     routes = {'box': {'argv': ['gcloud', 'compute', 'ssh', 'vm']}}
@@ -191,7 +192,6 @@ def test_failed_extension_requires_explicit_node_absence(monkeypatch):
 
 def test_failed_extension_does_not_infer_absence_from_uncertain_probe(monkeypatch):
     import subprocess
-    import pytest
     action = {'kind': 'extend', 'lease_id': 'lease-id',
               'payload': {'box': 'box', 'expires_epoch': 123}}
     routes = {'box': {'argv': ['gcloud', 'compute', 'ssh', 'vm']}}
