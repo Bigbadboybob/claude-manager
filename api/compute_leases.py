@@ -1074,6 +1074,35 @@ async def status(body: StatusRequest, request: Request):
             for lease in mine:
                 if lease['id'] in by_id:
                     lease['last_run'] = by_id[lease['id']]
+        # Notice rows use a separate delivery path. Rank only executor work,
+        # including the in-flight action and deferred cleanup, for every owner.
+        pending_actions = await conn.fetch("""SELECT a.lease_id, a.kind, a.created_at, l.box,
+            count(*) OVER (PARTITION BY l.box) AS pending_actions,
+            row_number() OVER (PARTITION BY l.box ORDER BY
+                COALESCE(a.status='claimed' AND a.claimed_until > $1, false) DESC,
+                (a.not_before > $1),
+                CASE WHEN a.not_before > $1 THEN a.not_before END,
+                (a.kind='cleanup'), a.created_at, a.id) AS position
+            FROM compute_lease_actions a JOIN compute_leases l ON l.id=a.lease_id
+            WHERE a.status <> 'done' AND a.kind IN ('grant','extend','release','cleanup')
+            ORDER BY l.box, position""", now)
+        action_counts = {action['box']: action['pending_actions'] for action in pending_actions}
+        mine_by_id = {lease['id']: lease for lease in mine
+                      if lease['status'] in ('granting', 'releasing', 'extending', 'active')}
+        for lease in mine_by_id.values():
+            if lease['status'] != 'active':
+                lease['pending_action'] = None
+        for action in pending_actions:
+            lease = mine_by_id.get(action['lease_id'])
+            if (lease is not None and not lease.get('pending_action')
+                    and (lease['status'] != 'active' or action['kind'] == 'extend')):
+                # Extending leases retain their stored active status until the
+                # node confirms the new expiry; expose their pending extension.
+                lease['pending_action'] = {
+                    'kind': action['kind'],
+                    'age_seconds': max(0, int((now - action['created_at']).total_seconds())),
+                    'position': action['position'],
+                }
         released = {lease['id']: lease for lease in mine
                     if lease['status'] == 'released' or (lease['status'] == 'failed' and lease['released_at'])}
         if released:
@@ -1134,6 +1163,7 @@ async def status(body: StatusRequest, request: Request):
                     for r in live if set(r['slot_ids'] or []) & b.reserved_slots],
             } if b.reserved_slots else {}
             occupancy.append({'box': b.name, 'enabled': b.configured_enabled and b.name in enabled,
+                              'pending_actions': action_counts.get(b.name, 0),
                               'total_slots': len(b.grantable_slots), **reserved,
                               # Grantable pairs only, so free = total - occupied; leases
                               # still on a reserved pair show in reserved_pending_drain.

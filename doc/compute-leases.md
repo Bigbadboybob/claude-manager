@@ -238,6 +238,8 @@ the kernel and the rest of its scope is stopped, so it exits 137 or 143; with
 `oom_kill > 0` the run also prints a `cm-lease: this run hit the lease memory
 limit` line on stderr. Request more `mem_gb` or run fewer workers.
 Reservations remain occupied until release is confirmed.
+Status includes each box's unfinished executor `pending_actions` count and the caller's `pending_action` kind, age and box queue position (including pending extensions).
+The executor journal logs action starts and ends with identifiers, return code, elapsed seconds and outcome; payloads and command output are omitted.
 An explicit node grant refusal is reported to the owner; except for the low-space
 retry below, its lease becomes failed after the node confirms release, so a
 transport error never frees capacity.

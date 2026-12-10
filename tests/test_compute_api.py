@@ -2252,6 +2252,79 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([lease['id'] for lease in result['leases']], [mine['lease_id']])
         self.assertEqual([entry['lease_id'] for entry in result['queue']], [mine['lease_id']])
 
+    async def test_status_pending_executor_counts_positions_ages_and_owner_scope(self):
+        import uuid
+        boxes = [{'name': name, 'ssh_target': name, 'enabled': True, 'slots': ['0,8', '1,9', '2,10', '3,11']}
+                 for name in ('d6', 'd7', 'd8')]
+        owner, other = self.body('visibility').actor, self.body('private-holder').actor
+        release, grant, extension, idle, foreign, cleanup, future, inflight, missing = [
+            uuid.UUID(int=index) for index in range(1, 10)]
+        reservations = {release: ['0,8'], grant: ['1,9'], foreign: ['2,10'], future: ['3,11'],
+                        extension: ['0,8'], idle: ['0,8'], missing: ['1,9']}
+        async with self.pool.acquire() as conn:
+            at = await conn.fetchval('SELECT now()')
+            for ident, actor, state, box in (
+                    (release, owner, 'releasing', 'd6'), (grant, owner, 'granting', 'd6'),
+                    (extension, owner, 'active', 'd7'), (idle, owner, 'active', 'd8'),
+                    (foreign, other, 'granting', 'd6'), (cleanup, other, 'released', 'd6'),
+                    (future, other, 'granting', 'd6'), (inflight, other, 'released', 'd6'),
+                    (missing, owner, 'releasing', 'd8')):
+                await conn.execute("""INSERT INTO compute_leases
+                    (id,owner,purpose,priority,class,cpus,mem_gb,duration_seconds,status,box,slot_ids)
+                    VALUES ($1,$2,$3,'normal','burst',2,16,300,$4,$5,$6)""",
+                                   ident, actor.pid, 'private-purpose' if actor == other else 'visibility',
+                                   state, box, reservations.get(ident))
+            async def action(index, lease, kind, age, state='pending', due=None, claimed_until=None):
+                await conn.execute("""INSERT INTO compute_lease_actions
+                    (id,lease_id,kind,payload,status,created_at,not_before,claimed_until)
+                    VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8)""", uuid.UUID(int=index), lease, kind,
+                                   {'box': 'd7' if lease == extension else 'd6', 'purpose': 'private-action'},
+                                   state, at - timedelta(seconds=age),
+                                   due if due is not None else at - timedelta(seconds=1), claimed_until)
+            # Current in-flight work comes first; expired claims rejoin poll order.
+            await action(100, inflight, 'cleanup', 300, 'claimed', claimed_until=at + timedelta(minutes=5))
+            await action(101, foreign, 'grant', 60, 'claimed', claimed_until=at - timedelta(seconds=1))
+            # Insert tied actions in reverse UUID order: ID breaks the timestamp tie.
+            await action(103, grant, 'grant', 40)
+            await action(102, release, 'release', 40)
+            await action(104, cleanup, 'cleanup', 120)
+            await action(105, future, 'grant', 200, due=at + timedelta(hours=1))
+            await action(106, extension, 'extend', 20)
+            await action(107, release, 'release', 400, 'done')
+            await action(108, release, 'idle_notice', 500)  # Not executor work.
+        real_datetime = api.datetime
+        class FixedDatetime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return at
+        with self.override_config(boxes), patch.object(api, 'datetime', FixedDatetime):
+            await self.enable_test_boxes(boxes)
+            result = await api.status(api.StatusRequest(actor=owner), self.request)
+            self.assertEqual({box['box']: box['pending_actions'] for box in result['pool']},
+                             {'d6': 6, 'd7': 1, 'd8': 0})
+            leases = {lease['id']: lease for lease in result['leases']}
+            self.assertEqual(set(leases), {release, grant, extension, idle, missing})
+            self.assertEqual(leases[release]['pending_action'], {'kind': 'release', 'age_seconds': 40, 'position': 3})
+            self.assertEqual(leases[grant]['pending_action'], {'kind': 'grant', 'age_seconds': 40, 'position': 4})
+            self.assertEqual(leases[extension]['pending_action'], {'kind': 'extend', 'age_seconds': 20, 'position': 1})
+            self.assertEqual(leases[extension]['status'], 'active')
+            self.assertNotIn('pending_action', leases[idle])
+            self.assertIsNone(leases[missing]['pending_action'])
+            encoded = json.dumps(api.jsonable_encoder(result))
+            for private in (other.pid, 'private-purpose', 'private-action', str(foreign)):
+                self.assertNotIn(private, encoded)
+            exact = await api.status(api.StatusRequest(actor=owner, lease_id=release), self.request)
+            self.assertEqual([lease['id'] for lease in exact['leases']], [release])
+            self.assertEqual(exact['leases'][0]['pending_action']['position'], 3)
+            other_result = await api.status(api.StatusRequest(actor=other), self.request)
+            other_leases = {lease['id']: lease for lease in other_result['leases']}
+            self.assertEqual(other_leases[foreign]['pending_action']['position'], 2)
+            self.assertEqual(other_leases[future]['pending_action']['position'], 6)
+            self.assertNotIn(release, other_leases)
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.status(api.StatusRequest(actor=owner, lease_id=foreign), self.request)
+            self.assertEqual(exc.exception.status_code, 404)
+
     async def test_status_bounds_multimegabyte_run_details_and_explicit_final_cap(self):
         owner = self.body('owner')
         lease = await api.request_lease(owner, self.request)
