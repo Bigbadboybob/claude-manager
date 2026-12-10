@@ -494,9 +494,12 @@ another. An explicit `npm_config_cache` wins. The portal frontend gate is
 
 Each lease may record up to `max_units_per_lease` units (8 on every box since 12-09), including failed
 starts; use a fresh name for every start. `unit-read --path` returns the whole
-file, up to `--max-bytes` (default and maximum 4 MiB). A larger file is
-refused with its size; it is never cut short (before 12-10 it was cut at 4 MiB
-without a word). To read a big file, page it with `--offset N --max-bytes M`:
+file, up to `--max-bytes` (default and maximum 4 MiB). For a larger file it
+writes the first `--max-bytes` bytes, then prints
+`cm-lease: unit-read TRUNCATED: returned the first N bytes; …` on stderr and
+exits with status **4**. Check the exit status before trusting or hashing the
+output. Before 12-10 it cut the file at 4 MiB with exit status 0 and no
+message. To read a big file, page it with `--offset N --max-bytes M`:
 each call returns up to M bytes from byte N and prints
 `cm-lease: unit-read offset=N bytes=K more=yes|no next_offset=N+K` on stderr,
 so loop until `more=no`. Or use `--tar` (up to 64 MiB, refused above that),

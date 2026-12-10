@@ -2676,8 +2676,15 @@ def main():
             slot = acquire_reader_slot(args.lease_id)
             try:
                 limit = cap if args.max_bytes is None else args.max_bytes
-                if args.offset is None:
-                    data = unit_read(args.lease_id, cfg, args.tar or args.path, limit, bool(args.tar))
+                truncated = False
+                if args.tar:
+                    data = unit_read(args.lease_id, cfg, args.tar, limit, True)
+                elif args.offset is None:
+                    # Whole-file read: a file over --max-bytes still yields its first
+                    # bytes (the lease sheet runner logs unit stdout this way), but
+                    # never silently: a TRUNCATED line on stderr and exit status 4
+                    # (Phase 2 #40; Perps-Delay hashed a cut 4.5 MB file as complete).
+                    data, truncated = unit_read_range(args.lease_id, cfg, args.path, limit, 0)
                 else:
                     data, more = unit_read_range(args.lease_id, cfg, args.path, limit, args.offset)
                     print('cm-lease: unit-read offset=%d bytes=%d more=%s next_offset=%d'
@@ -2685,6 +2692,12 @@ def main():
                           file=sys.stderr)
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 write_bounded(data)
+                if truncated:
+                    sys.stdout.flush()
+                    print('cm-lease: unit-read TRUNCATED: returned the first %d bytes; the file is larger. '
+                          'Read the rest with --offset %d (repeat until more=no) or use --tar.' % (len(data), len(data)),
+                          file=sys.stderr)
+                    sys.exit(4)
                 return
             finally:
                 release_reader_slot(slot)

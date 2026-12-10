@@ -819,7 +819,10 @@ def test_runtime_bus_environment_is_unset_even_if_spec_supplies_it(context):
     assert '--property=UnsetEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS' in c.calls[-1]
 
 
-def test_unit_read_unlocks_before_writing_to_a_slow_caller(context, monkeypatch):
+@pytest.mark.parametrize('more', [False, True])
+def test_unit_read_unlocks_before_writing_to_a_slow_caller(context, monkeypatch, capsys, more):
+    """more=True: a whole read over max-bytes still writes its first bytes, then says
+    TRUNCATED on stderr and exits 4, never silently (Phase 2 #40)."""
     c = context
     state = node.STATE
     class RootOwnedState:
@@ -842,6 +845,7 @@ def test_unit_read_unlocks_before_writing_to_a_slow_caller(context, monkeypatch)
             with (state / '.lock').open('w') as another:
                 fcntl.flock(another, fcntl.LOCK_EX | fcntl.LOCK_NB)
             assert data == b'bounded output'
+        def flush(self): pass
     monkeypatch.setattr(node, 'STATE', RootOwnedState())
     monkeypatch.setattr(node, 'UNIT_STATE', RootOwnedState())
     monkeypatch.setattr(node, 'READER_STATE', RootOwnedReaderState())
@@ -854,8 +858,15 @@ def test_unit_read_unlocks_before_writing_to_a_slow_caller(context, monkeypatch)
         with (state / '.lock').open('w') as another, pytest.raises(BlockingIOError):
             fcntl.flock(another, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return b'bounded output'
-    monkeypatch.setattr(node, 'unit_read', read)
-    node.main()
+    monkeypatch.setattr(node, 'unit_read_range', lambda *args: (read(*args), more))
+    if not more:
+        node.main()
+        assert 'TRUNCATED' not in capsys.readouterr().err
+        return
+    with pytest.raises(SystemExit) as exc:
+        node.main()
+    assert exc.value.code == 4
+    assert 'unit-read TRUNCATED: returned the first 14 bytes' in capsys.readouterr().err
 
 
 def test_service_name_uses_entire_lease_uuid():
