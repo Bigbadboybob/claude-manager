@@ -18,6 +18,7 @@ file MODE_FILE:
   Everything else is refused,
   including interactive logins, scp/rsync/sftp, unquoted shell operators and
   anything the host shell would expand ($, backticks, globs, ~).
+  Each refusal emits one stderr line with a fixed reason code and exits 3.
   A released lease has no node record, so cm-lease itself refuses it.
 
 Runs with python3 -I: the cmlease home is tenant-writable, so no user site or
@@ -44,8 +45,18 @@ CM_LEASE = '/usr/local/bin/cm-lease'
 TENANT_ACTIONS = frozenset({'run', 'runs', 'run-stop', 'unit-start', 'unit-status', 'unit-read', 'unit-stop'})
 SHELL_OPERATOR_CHARS = frozenset('();<>|&\n')
 HOST_EXPANSION_CHARS = frozenset('*?[')
-DOC = 'doc/compute-leases.md "Lease SSH scope"'
 SFTP_SERVER = '/usr/lib/openssh/sftp-server'
+REFUSAL_CODES = {
+    'interactive login': 'interactive-login',
+    'unparseable quoting': 'unparseable-quoting',
+    'not a cm-lease command': 'command-not-allowed',
+    'cm-lease action not allowed for tenants': 'action-not-allowed',
+    'repeated --lease-id': 'repeated-lease-id',
+    'unquoted shell operator (quote the job command)': 'shell-operator',
+    'host shell expansion ($, backtick, glob or ~; quote the job command)': 'host-expansion',
+    'invalid run-control arguments': 'invalid-run-control',
+    'pre-v13 runner probe': 'pre-v13-runner-probe',
+}
 # The lease runner's two mirror operations (EP 923d0e1e, early enforce): the pin push and a
 # read-only object probe. Exact argv only. The mirror is still tenant-writable (M1), so its
 # hooks and repo config are tenant-controlled: command-line -c overrides (which beat repo
@@ -159,6 +170,10 @@ def classify(original):
     if form and not operators and not expansion:
         info['action'] = form[0]
         return list(form[1]), info
+    if (len(args) == 3 and args[:2] == ['test', '-f'] and args[2].endswith('/HEAD')
+            and not operators and not expansion):
+        info['reason'] = 'pre-v13 runner probe'
+        return None, info
     if len(args) < 6 or args[0] not in ('sudo', '/usr/bin/sudo') or args[1] != '-n' or args[2] != CM_LEASE:
         info['reason'] = 'not a cm-lease command'
         return None, info
@@ -196,7 +211,7 @@ def classify(original):
 
 def record(current_mode, verdict, info, note):
     fields = ['mode=' + current_mode, 'verdict=' + verdict]
-    for key in ('reason', 'action', 'lease', 'prog', 'flags', 'shell_ops', 'host_expand', 'len'):
+    for key in ('reason', 'reason_code', 'action', 'lease', 'prog', 'flags', 'shell_ops', 'host_expand', 'len'):
         if key in info:
             fields.append(f'{key}={shlex.quote(str(info[key]))}')
     client = os.environ.get('SSH_CLIENT', '').split(' ')[0]
@@ -236,10 +251,9 @@ def main():
         os.environ.pop('SSH_ORIGINAL_COMMAND', None)
         os.execv(path, command)
     if argv is None:
+        info['reason_code'] = REFUSAL_CODES.get(info.get('reason'), 'refused')
         record(current_mode, 'refuse', info, note)
-        print('cm-lease-tenant-ssh: refused ({}). The lease key runs only '
-              '`sudo -n {} {{{}}} --lease-id <id> ...`; quote the job command. See {}.'.format(info.get('reason', 'refused'), CM_LEASE, ','.join(sorted(TENANT_ACTIONS)), DOC),
-              file=sys.stderr)
+        print('cm-lease-tenant-ssh: REFUSED ' + info['reason_code'], file=sys.stderr)
         return 3
     record(current_mode, 'allow', info, note)
     # client-sent GIT_CONFIG_PARAMETERS / GIT_CONFIG_COUNT / GIT_EXEC_PATH would beat the -c set

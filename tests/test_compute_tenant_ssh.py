@@ -45,7 +45,7 @@ def harness(monkeypatch, tmp_path):
     return SimpleNamespace(logged=logged, set_mode=set_mode, invoke=invoke)
 
 
-def test_api_prefix_with_quoted_job_runs_as_argv_without_a_shell(harness):
+def test_api_prefix_with_quoted_job_runs_as_argv_without_a_shell(harness, capsys):
     harness.set_mode('enforce')
     job = shlex.join(['bash', '-c', 'cd x && uv run pytest -q tests/a.py; echo "$HOME" > out.txt'])
     kind, argv = harness.invoke(PREFIX + ' -- ' + job)
@@ -54,48 +54,124 @@ def test_api_prefix_with_quoted_job_runs_as_argv_without_a_shell(harness):
                     'bash', '-c', 'cd x && uv run pytest -q tests/a.py; echo "$HOME" > out.txt']
     assert 'verdict=allow' in harness.logged[-1] and 'action=run' in harness.logged[-1]
     assert 'lease=invalid' in harness.logged[-1] and 'client=10.0.0.9' in harness.logged[-1]
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ''
 
 
 @pytest.mark.parametrize('action', ['unit-start', 'unit-status', 'unit-read', 'unit-stop'])
-def test_unit_actions_are_tenant_actions(harness, action):
+def test_unit_actions_are_tenant_actions(harness, capsys, action):
     harness.set_mode('enforce')
     kind, argv = harness.invoke(f'/usr/bin/sudo -n /usr/local/bin/cm-lease {action} --lease-id L --name job1')
     assert kind == 'exec' and argv[3:] == [action, '--lease-id', 'L', '--name', 'job1']
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ''
 
 
-@pytest.mark.parametrize('original,reason', [
-    ('', 'interactive login'),
-    ('   ', 'interactive login'),
-    ('bash', 'not a cm-lease command'),
-    ('rm -rf /home/cmlease/lease/0123-abcd/repo', 'not a cm-lease command'),
-    ('scp -t /home/cmlease/lease/x', 'not a cm-lease command'),
-    ('rsync --server -logDtpre.iLsfxCIvu . /home/cmlease/x', 'not a cm-lease command'),
-    ('/usr/lib/openssh/sftp-server', 'not a cm-lease command'),
-    ('sudo /usr/local/bin/cm-lease run --lease-id L -- true', 'not a cm-lease command'),
-    ('sudo -n cm-lease run --lease-id L -- true', 'not a cm-lease command'),
-    ('sudo -n /usr/local/bin/cm-lease release --lease-id L', 'cm-lease action not allowed for tenants'),
-    ('sudo -n /usr/local/bin/cm-lease purge --lease-id L', 'cm-lease action not allowed for tenants'),
-    ('sudo -n /usr/local/bin/cm-lease run --owner L -- true', 'cm-lease action not allowed for tenants'),
+@pytest.mark.parametrize('original,reason,code', [
+    ('', 'interactive login', 'interactive-login'),
+    ('   ', 'interactive login', 'interactive-login'),
+    ('bash', 'not a cm-lease command', 'command-not-allowed'),
+    ('rm -rf /home/cmlease/lease/0123-abcd/repo', 'not a cm-lease command', 'command-not-allowed'),
+    ('scp -t /home/cmlease/lease/x', 'not a cm-lease command', 'command-not-allowed'),
+    ('rsync --server -logDtpre.iLsfxCIvu . /home/cmlease/x', 'not a cm-lease command', 'command-not-allowed'),
+    ('/usr/lib/openssh/sftp-server', 'not a cm-lease command', 'command-not-allowed'),
+    ('sudo /usr/local/bin/cm-lease run --lease-id L -- true', 'not a cm-lease command', 'command-not-allowed'),
+    ('sudo -n cm-lease run --lease-id L -- true', 'not a cm-lease command', 'command-not-allowed'),
+    ('sudo -n /usr/local/bin/cm-lease release --lease-id L', 'cm-lease action not allowed for tenants', 'action-not-allowed'),
+    ('sudo -n /usr/local/bin/cm-lease purge --lease-id L', 'cm-lease action not allowed for tenants', 'action-not-allowed'),
+    ('sudo -n /usr/local/bin/cm-lease run --owner L -- true', 'cm-lease action not allowed for tenants', 'action-not-allowed'),
     # The ClockFix 12-09 slip: the second command would run on the host, outside the scope.
     (PREFIX + ' -- bash -c uv run python freeze_cone.py; uv run python freeze_cone.py',
-     'unquoted shell operator (quote the job command)'),
-    (PREFIX + ' -- pytest -q 2>&1', 'unquoted shell operator (quote the job command)'),
-    (PREFIX + ' -- true && rm -rf /home/cmlease/owners', 'unquoted shell operator (quote the job command)'),
-    (PREFIX + ' -- true\nrm -rf x', 'unquoted shell operator (quote the job command)'),
-    (PREFIX + ' -- true # trailing', 'unquoted shell operator (quote the job command)'),
-    (PREFIX + ' -- echo $HOME', 'host shell expansion ($, backtick, glob or ~; quote the job command)'),
-    (PREFIX + ' -- bash -c "echo $HOME"', 'host shell expansion ($, backtick, glob or ~; quote the job command)'),
-    (PREFIX + ' -- ls *.log', 'host shell expansion ($, backtick, glob or ~; quote the job command)'),
-    (PREFIX + ' -- ls ~/x', 'host shell expansion ($, backtick, glob or ~; quote the job command)'),
-    (PREFIX + ' -- echo `id`', 'host shell expansion ($, backtick, glob or ~; quote the job command)'),
-    (PREFIX + " -- bash -c 'unterminated", 'unparseable quoting'),
+     'unquoted shell operator (quote the job command)', 'shell-operator'),
+    (PREFIX + ' -- pytest -q 2>&1', 'unquoted shell operator (quote the job command)', 'shell-operator'),
+    (PREFIX + ' -- true && rm -rf /home/cmlease/owners', 'unquoted shell operator (quote the job command)', 'shell-operator'),
+    (PREFIX + ' -- true\nrm -rf x', 'unquoted shell operator (quote the job command)', 'shell-operator'),
+    (PREFIX + ' -- true # trailing', 'unquoted shell operator (quote the job command)', 'shell-operator'),
+    (PREFIX + ' -- echo $HOME', 'host shell expansion ($, backtick, glob or ~; quote the job command)', 'host-expansion'),
+    (PREFIX + ' -- bash -c "echo $HOME"', 'host shell expansion ($, backtick, glob or ~; quote the job command)', 'host-expansion'),
+    (PREFIX + ' -- ls *.log', 'host shell expansion ($, backtick, glob or ~; quote the job command)', 'host-expansion'),
+    (PREFIX + ' -- ls ~/x', 'host shell expansion ($, backtick, glob or ~; quote the job command)', 'host-expansion'),
+    (PREFIX + ' -- echo `id`', 'host shell expansion ($, backtick, glob or ~; quote the job command)', 'host-expansion'),
+    (PREFIX + " -- bash -c 'unterminated", 'unparseable quoting', 'unparseable-quoting'),
+    (PREFIX + ' --lease-id other -- true', 'repeated --lease-id', 'repeated-lease-id'),
+    ('sudo -n /usr/local/bin/cm-lease runs --lease-id bad', 'invalid run-control arguments', 'invalid-run-control'),
+    ('sudo -n /usr/local/bin/cm-lease run-stop --lease-id 21da6f57-0d54-4e75-a19d-4a9faab79aaa --run ../bad',
+     'invalid run-control arguments', 'invalid-run-control'),
+    ('test -f /var/lib/cm-mirror/predictionTrading.git/HEAD', 'pre-v13 runner probe', 'pre-v13-runner-probe'),
 ])
-def test_enforce_refuses_everything_else(harness, capsys, original, reason):
+def test_enforce_refuses_everything_else(harness, capsys, original, reason, code):
     harness.set_mode('enforce')
     assert harness.invoke(original) == ('exit', 3)
     assert 'verdict=refuse' in harness.logged[-1]
     assert 'reason=' + shlex.quote(reason) in harness.logged[-1]
-    assert 'refused (' + reason + ')' in capsys.readouterr().err
+    assert 'reason_code=' + code in harness.logged[-1]
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == f'cm-lease-tenant-ssh: REFUSED {code}\n'
+
+
+@pytest.mark.parametrize('original', [
+    'test -f /var/lib/cm-mirror/predictionTrading.git/HEAD',
+    "test   -f '/private/s3cr3t value/HEAD'",
+    'test -f relative/mirror/HEAD',
+])
+def test_old_runner_probe_is_refused_with_specific_code_without_the_path(harness, capsys, original):
+    harness.set_mode('enforce')
+    assert harness.invoke(original) == ('exit', 3)
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == 'cm-lease-tenant-ssh: REFUSED pre-v13-runner-probe\n'
+    assert 's3cr3t' not in harness.logged[-1] and '/private' not in harness.logged[-1]
+
+
+@pytest.mark.parametrize('original', [
+    'test -e /var/lib/cm-mirror/predictionTrading.git/HEAD',
+    'test -f /var/lib/cm-mirror/predictionTrading.git/config',
+    'test -f /var/lib/cm-mirror/predictionTrading.git/HEAD extra',
+    'test -f /var/lib/cm-mirror/predictionTrading.git/HEAD; id',
+    "sh -c 'test -f /var/lib/cm-mirror/predictionTrading.git/HEAD'",
+])
+def test_other_shell_commands_do_not_get_the_old_probe_code(harness, capsys, original):
+    harness.set_mode('enforce')
+    assert harness.invoke(original) == ('exit', 3)
+    assert capsys.readouterr().err == 'cm-lease-tenant-ssh: REFUSED command-not-allowed\n'
+
+
+@pytest.mark.parametrize('original,code', [
+    ('s3cr3t-token --api-key=private-value', 'command-not-allowed'),
+    (PREFIX + ' -- true; s3cr3t-token\nnext', 'shell-operator'),
+    (PREFIX + ' -- echo $s3cr3t_token', 'host-expansion'),
+    (PREFIX + " -- echo 's3cr3t-token\x1b[2J", 'unparseable-quoting'),
+    (PREFIX + ' --lease-id s3cr3t-token -- true', 'repeated-lease-id'),
+    ('sudo -n /usr/local/bin/cm-lease s3cr3t-token --lease-id L', 'action-not-allowed'),
+])
+def test_refusal_stderr_never_carries_command_text(harness, capsys, original, code):
+    harness.set_mode('enforce')
+    assert harness.invoke(original) == ('exit', 3)
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == f'cm-lease-tenant-ssh: REFUSED {code}\n'
+    assert 's3cr3t' not in captured.err and '\x1b' not in captured.err
+
+
+def test_refusal_line_survives_a_journal_write_failure(harness, monkeypatch, capsys):
+    def unavailable(*args, **kwargs):
+        raise OSError('journal unavailable')
+    harness.set_mode('enforce')
+    monkeypatch.setattr(tenant.syslog, 'syslog', unavailable)
+    assert harness.invoke('s3cr3t-token') == ('exit', 3)
+    assert capsys.readouterr().err == 'cm-lease-tenant-ssh: REFUSED command-not-allowed\n'
+
+
+@pytest.mark.parametrize('suffix', ['runs', 'run-stop --run pytest --signal TERM',
+                                   'run-stop --run pytest --signal KILL', 'run-stop --run pytest --signal INT'])
+def test_allowed_run_control_prints_no_extra_output(harness, capsys, suffix):
+    harness.set_mode('enforce')
+    action, _, options = suffix.partition(' ')
+    kind, _ = harness.invoke(f'sudo -n /usr/local/bin/cm-lease {action} --lease-id 21da6f57-0d54-4e75-a19d-4a9faab79aaa {options}')
+    assert kind == 'exec'
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ''
 
 
 @pytest.mark.parametrize('job', [
@@ -188,6 +264,7 @@ def test_enforce_refuses_a_repeated_lease_id_before_the_job(harness, capsys, ext
     harness.set_mode('enforce')
     assert harness.invoke(f'{PREFIX} {extra} -- true') == ('exit', 3)
     assert "reason='repeated --lease-id'" in harness.logged[-1]
+    assert capsys.readouterr().err == 'cm-lease-tenant-ssh: REFUSED repeated-lease-id\n'
 
 
 @pytest.mark.parametrize('extra', ['--limit 3', '--lx', '--', '--json'])
@@ -230,7 +307,7 @@ MIRROR_PROBE = 'git --git-dir=/var/lib/cm-mirror/predictionTrading.git cat-file 
     (MIRROR_PUSH, 'mirror-push', ['receive-pack', '/var/lib/cm-mirror/predictionTrading.git']),
     (MIRROR_PROBE, 'mirror-probe', ['--git-dir=/var/lib/cm-mirror/predictionTrading.git', 'cat-file', '--batch-check']),
 ])
-def test_enforce_allows_the_two_mirror_forms_with_hooks_and_config_commands_off(harness, original, action, tail):
+def test_enforce_allows_the_two_mirror_forms_with_hooks_and_config_commands_off(harness, capsys, original, action, tail):
     harness.set_mode('enforce')
     kind, argv = harness.invoke(original)
     assert kind == 'exec' and argv[0] == '/usr/bin/git' and argv[-len(tail):] == tail
@@ -240,6 +317,8 @@ def test_enforce_allows_the_two_mirror_forms_with_hooks_and_config_commands_off(
     assert all(pairs[f'gpg.{k}program'] == '/bin/false' for k in ('', 'openpgp.', 'x509.', 'ssh.'))
     assert argv.index('-c') < argv.index(tail[0])  # overrides precede the subcommand
     assert f'action={action}' in harness.logged[-1] and 'verdict=allow' in harness.logged[-1]
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ''
 
 
 @pytest.mark.parametrize('original', [
@@ -254,10 +333,11 @@ def test_enforce_allows_the_two_mirror_forms_with_hooks_and_config_commands_off(
     MIRROR_PUSH + '; id',
     MIRROR_PROBE + ' > /tmp/x',
 ])
-def test_enforce_refuses_anything_near_the_mirror_forms(harness, original):
+def test_enforce_refuses_anything_near_the_mirror_forms(harness, capsys, original):
     harness.set_mode('enforce')
     assert harness.invoke(original) == ('exit', 3)
     assert 'verdict=refuse' in harness.logged[-1]
+    assert capsys.readouterr().err == 'cm-lease-tenant-ssh: REFUSED command-not-allowed\n'
 
 
 def test_enforce_drops_client_git_environment_before_exec(harness, monkeypatch):
