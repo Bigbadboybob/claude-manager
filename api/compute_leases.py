@@ -391,7 +391,74 @@ def _disk_low_until(evidence, now):
         until = datetime.fromisoformat(raw) if isinstance(raw, str) else None
     except ValueError:
         return None
-    return until if until and until > now else None
+    return until if until and until.tzinfo is not None and until > now else None
+
+
+def _placement_boxes(boxes, box_rows, now):
+    """Use the same enabled/disk-low snapshot for placement and queue status."""
+    enabled = {r['name']: r for r in box_rows if r['enabled']}
+    available, disk_low = [], {}
+    for box in boxes:
+        if not box.configured_enabled or box.name not in enabled:
+            continue
+        until = _disk_low_until(_json_object(enabled[box.name]['evidence']), now)
+        if until:
+            disk_low[box.name] = (box, until)
+        else:
+            available.append(box)
+    return available, disk_low
+
+
+async def _requeue_refused_grant(conn, lease):
+    """Only after confirmed node release: a new identity isolates old RPCs."""
+    ident = uuid.uuid4()
+    await conn.execute("""INSERT INTO compute_leases
+        (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,
+         justification,status,created_at,iteration,iteration_slug,
+         previous_iteration_box,previous_iteration_workdir,holder_name,
+         pin_strict,start_after,boxes,grant_refusals)
+        SELECT $2,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,
+               justification,'queued',created_at,iteration,iteration_slug,
+               previous_iteration_box,previous_iteration_workdir,holder_name,
+               pin_strict,start_after,boxes,grant_refusals
+        FROM compute_leases WHERE id=$1""", lease['id'], ident)
+    await conn.execute("""UPDATE compute_leases SET status='failed', released_at=now(),
+        error=$2 WHERE id=$1""", lease['id'], f"{lease['error']}; requeued as {ident}")
+    await _owner_push(conn, lease,
+        f"[cm-lease] lease {lease['id']} grant refused; requeued as {ident}; "
+        "the request is back in the queue in its original place",
+        f"compute-lease-requeued:{lease['id']}")
+    return ident
+
+
+async def _cancel_unsent_disk_grants(conn, box):
+    # Poll and completion hold the same advisory lock. claimed_until survives
+    # claim expiry/retry: a pending action alone does not prove it was unsent.
+    rows = await conn.fetch("""SELECT l.*, a.id AS action_id FROM compute_leases l
+        JOIN compute_lease_actions a ON a.lease_id=l.id
+        WHERE l.box=$1 AND l.status='granting' AND a.kind='grant'
+          AND a.status='pending' AND a.claimed_until IS NULL AND a.result IS NULL
+          AND NOT EXISTS (SELECT 1 FROM compute_lease_actions old
+              WHERE old.lease_id=l.id AND old.kind='grant'
+                AND (old.claimed_until IS NOT NULL OR old.status='claimed'
+                     OR (old.result IS NOT NULL AND old.result->>'cancelled' IS NULL)))""", box)
+    for row in rows:
+        await conn.execute("""UPDATE compute_lease_actions SET status='done',
+            result='{"cancelled":"disk low before grant was sent"}'::jsonb WHERE id=$1""", row['action_id'])
+        if row['release_requested']:
+            await conn.execute("""UPDATE compute_leases SET status='released', released_at=now(),
+                error='grant cancelled: disk low before grant was sent' WHERE id=$1""", row['id'])
+            detail = 'released'
+        else:
+            # No RPC ever left the service, so this identity is safe to reuse,
+            # including iteration requests (their affinity stays intact).
+            await conn.execute("""UPDATE compute_leases SET status='queued', box=NULL, cpuset=NULL,
+                slot_ids=NULL, expires_at=NULL, ssh_target=NULL, pinned=false, granted_at=NULL,
+                error=NULL, last_activity_at=now() WHERE id=$1""", row['id'])
+            detail = 'back in the queue in its original place'
+        await _owner_push(conn, row,
+            f"[cm-lease] lease {row['id']} grant cancelled before being sent: disk low on {box}; {detail}",
+            f"compute-lease-unsent-disk-low:{row['action_id']}")
 
 
 async def _mark_disk_low(conn, box, reason):
@@ -402,6 +469,7 @@ async def _mark_disk_low(conn, box, reason):
     evidence['disk_low_until'] = (datetime.now(timezone.utc) + timedelta(seconds=DISK_LOW_SECONDS)).isoformat()
     evidence['disk_low_reason'] = reason[:500]
     await conn.execute('UPDATE compute_boxes SET evidence=$2::jsonb WHERE name=$1', box, evidence)
+    await _cancel_unsent_disk_grants(conn, box)
     logger.warning('compute box %s marked disk-low for %ds: %s', box, DISK_LOW_SECONDS, reason)
 
 
@@ -511,12 +579,8 @@ async def _notice_action(conn, row, kind, extra=None):
 
 async def _schedule(conn, policy_data, boxes):
     policy = scheduling_policy(Policy(**{k: policy_data[k] for k in Policy.__dataclass_fields__}), boxes)
-    box_rows = await conn.fetch('SELECT name, evidence FROM compute_boxes WHERE enabled')
-    enabled = {r['name'] for r in box_rows}
-    # A disk-low box (a recent free-space refusal) takes no new grants until the mark lapses.
-    marked_at = datetime.now(timezone.utc)
-    disk_low = {r['name'] for r in box_rows if _disk_low_until(_json_object(r['evidence']), marked_at)}
-    boxes = [box for box in boxes if box.configured_enabled and box.name in enabled and box.name not in disk_low]
+    box_rows = await conn.fetch('SELECT name, enabled, evidence FROM compute_boxes WHERE enabled')
+    boxes, _ = _placement_boxes(boxes, box_rows, datetime.now(timezone.utc))
     rows = await _rows(conn)
     held_boxes = set()
     deferred_boxes = {}
@@ -630,7 +694,26 @@ def _capacity_hold(row, rows, eligible_boxes, held_boxes, policy):
     return {first.name} if first else {b.name for b in open_boxes}
 
 
-def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
+def _disk_low_wait(row, policy, boxes, disk_low, now, wait_max=0):
+    if _not_started(row, now):
+        return None
+    affinity = row.get('iteration_affinity_box') if row.get('iteration') else None
+    if _affinity_fallback(row, affinity, wait_max, now):
+        affinity = None
+        row = dict(row, iteration_affinity_box=None)
+
+    def admits(box):
+        return ((not affinity or box.name == affinity)
+                and (not row.get('boxes') or box.name in row['boxes'])
+                and box_admits(row, box, policy))
+
+    if any(admits(box) for box in boxes):
+        return None
+    return '; '.join(f'disk low on {name} until {until:%H:%MZ}'
+                     for name, (box, until) in disk_low.items() if admits(box)) or None
+
+
+def _queue_waits(rows, policy, boxes, wait_max=0, now=None, *, disk_low=None):
     """Why each queued request is not granted, by walking the queue as _schedule does.
 
     Read-only: runs on copies, so a request _schedule would grant on its next
@@ -660,14 +743,19 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
         admitting = [b for b in candidates if (not affinity or b.name == affinity) and box_admits(row, b, policy)]
         eligible_boxes = [b for b in admitting if not session_cap_blocked(row, rows, effective_policy(policy, b))]
         if not eligible_boxes:
-            waits[row['id']] = (f'session cap ({policy.max_slots_per_session} slots per session)' if admitting else
-                                # Phase 2 #41: a pin to a disabled/stopped box waits for that box
-                                # (pin_strict, or no affinity wait); say so instead of a bare 'cannot take it'.
-                                (f'its pinned box {affinity} is not enabled; it waits for that box '
-                                 f'(refile with --fresh, or without pin_strict, to run elsewhere)'
-                                 if affinity not in enabled_names else
-                                 f'its iteration box {affinity} cannot take it') if affinity else
-                                'no enabled box fits')
+            disk_wait = _disk_low_wait(row, policy, boxes, disk_low or {}, now, wait_max)
+            if admitting:
+                waits[row['id']] = f'session cap ({policy.max_slots_per_session} slots per session)'
+            elif disk_wait:
+                waits[row['id']] = disk_wait
+            elif affinity:
+                # Phase 2 #41: a pin to a disabled/stopped box waits for that box.
+                waits[row['id']] = (f'its pinned box {affinity} is not enabled; it waits for that box '
+                                    '(refile with --fresh, or without pin_strict, to run elsewhere)'
+                                    if affinity not in enabled_names else
+                                    f'its iteration box {affinity} cannot take it')
+            else:
+                waits[row['id']] = 'no enabled box fits'
             continue
         eligible_boxes = [b for b in eligible_boxes if b.name not in deferred_boxes.get(row['team'], ())]
         if not eligible_boxes:
@@ -694,10 +782,10 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None):
     return waits
 
 
-def _queue_summary(rows, policy, boxes, now, *, head=10, wait_max=0):
+def _queue_summary(rows, policy, boxes, now, *, head=10, wait_max=0, disk_low=None):
     """All-holder queue depth, oldest wait and the first entries with their rule."""
     ordered = queue_order(rows)
-    waits = _queue_waits(rows, policy, boxes, wait_max, now) if ordered else {}
+    waits = _queue_waits(rows, policy, boxes, wait_max, now, disk_low=disk_low) if ordered else {}
     by_priority = {}
     for row in ordered:
         by_priority[row['priority']] = by_priority.get(row['priority'], 0) + 1
@@ -716,10 +804,10 @@ def _queue_summary(rows, policy, boxes, now, *, head=10, wait_max=0):
     }
 
 
-def _safe_queue_summary(rows, policy, boxes, now, wait_max=0):
+def _safe_queue_summary(rows, policy, boxes, now, wait_max=0, *, disk_low=None):
     """The summary is advisory; a fault in it must not take compute_status down."""
     try:
-        return _queue_summary(rows, policy, boxes, now, wait_max=wait_max)
+        return _queue_summary(rows, policy, boxes, now, wait_max=wait_max, disk_low=disk_low)
     except Exception:  # logged; every caller's own status still answers
         logger.exception('compute queue summary failed')
         return {'unavailable': True}
@@ -873,7 +961,12 @@ async def status(body: StatusRequest, request: Request):
         box_state = {r['name']: r for r in box_rows}
         enabled = {r['name'] for r in box_rows if r['enabled']}
         enabled_boxes = [b for b in boxes if b.configured_enabled and b.name in enabled]
+        now = datetime.now(timezone.utc)
+        placement_boxes, disk_low = _placement_boxes(boxes, box_rows, now)
         policy = scheduling_policy(Policy(**{k: p[k] for k in Policy.__dataclass_fields__}), boxes)
+        disk_waits = {r['id']: wait for r in rows if r['status'] == 'queued'
+                      if (wait := _disk_low_wait(r, policy, placement_boxes, disk_low, now,
+                                                p['affinity_wait_max_seconds']))}
         no_fit = {r['id'] for r in rows if r['status'] == 'queued' and
                   not _fits_any_box(r, policy, [b for b in enabled_boxes if not r.get('boxes') or b.name in r['boxes']],
                                     check_justification=False)}
@@ -893,7 +986,11 @@ async def status(body: StatusRequest, request: Request):
                 lease['waiting_for_box'] = box
                 lease['waiting_reason'] = ('quarantined' if (evidence or {}).get('quarantine_reason') or mismatch else
                                            'disabled' if box not in {b.name for b in enabled_boxes} else 'full')
-            if lease['id'] in no_fit:
+            if lease['id'] in disk_waits:
+                lease['waiting'] = disk_waits[lease['id']]
+                if affinity:
+                    lease['waiting_reason'] = disk_waits[lease['id']]
+            elif lease['id'] in no_fit:
                 lease['waiting'] = 'no enabled box fits'
             elif lease['id'] in unjustified:
                 lease['waiting'] = 'justification required'
@@ -963,7 +1060,8 @@ async def status(body: StatusRequest, request: Request):
                   'owner': r['owner'], 'team': r['team'], 'purpose': r['purpose'], 'justification': r['justification'],
                   'position': i + 1,
                   **({'missing_justification': True} if r['id'] in unjustified else {}),
-                  **({'waiting': 'no enabled box fits'} if r['id'] in no_fit else
+                  **({'waiting': disk_waits[r['id']]} if r['id'] in disk_waits else
+                     {'waiting': 'no enabled box fits'} if r['id'] in no_fit else
                      {'waiting': 'justification required'} if r['id'] in unjustified else {})}
                  for i, r in enumerate(ordered) if r['owner'] == owner and
                  (not body.lease_id or r['id'] == body.lease_id)]
@@ -991,11 +1089,11 @@ async def status(body: StatusRequest, request: Request):
                               'quarantined': bool(reason), 'quarantine_reason': reason,
                               'quarantine_reasons': (evidence or {}).get('quarantine_reasons', [reason] if reason else []),
                               # Phase 2 #38: no new grants here until this time (a recent free-space refusal).
-                              **({'disk_low_until': _disk_low_until(evidence, datetime.now(timezone.utc)).isoformat(),
+                              **({'disk_low_until': disk_low[b.name][1].isoformat(),
                                   'disk_low_reason': (evidence or {}).get('disk_low_reason')}
-                                 if _disk_low_until(evidence, datetime.now(timezone.utc)) else {})})
-        now = datetime.now(timezone.utc)
-        summary = _safe_queue_summary(rows, policy, enabled_boxes, now, p['affinity_wait_max_seconds'])
+                                 if b.name in disk_low else {})})
+        summary = _safe_queue_summary(rows, policy, placement_boxes, now, p['affinity_wait_max_seconds'],
+                                      disk_low=disk_low)
         if 'unavailable' not in summary:
             summary['affinity_wait_max_seconds'] = p['affinity_wait_max_seconds']
             summary['affinity_fallbacks_24h'] = await conn.fetchval("""SELECT count(*) FROM compute_leases
@@ -1364,7 +1462,8 @@ async def executor_enable(body: BoxEnable, request: Request):
             SET enabled=true, checked_at=now(), evidence=EXCLUDED.evidence, ever_enabled=true""",
             body.box, {'local_drained': True, 'node_drained': True,
                        'node_max_slots': body.node_max_slots,
-                       'node_max_duration_seconds': body.node_max_duration_seconds})
+                       'node_max_duration_seconds': body.node_max_duration_seconds,
+                       **{key: value for key, value in evidence.items() if key.startswith('disk_low_')}})
         await _schedule(conn, p, boxes)
     return {'enabled': True, 'box': body.box}
 
@@ -1496,12 +1595,11 @@ async def executor_complete(body: ActionReceipt, request: Request):
                 requeue = False
                 if _disk_refusal(reason):
                     await _mark_disk_low(conn, lease['box'], reason)
-                    earlier = await conn.fetchval("""SELECT count(*) FROM compute_lease_actions
-                        WHERE lease_id=$1 AND kind='grant' AND id<>$2 AND result->>'refused'='true'""",
-                        lease['id'], action['id'])
+                    refusals = await conn.fetchval("""UPDATE compute_leases
+                        SET grant_refusals=grant_refusals+1 WHERE id=$1 RETURNING grant_refusals""", lease['id'])
                     # Iteration rows keep today's behaviour until their affinity is restored too (#30).
                     requeue = (not lease['iteration'] and not lease['release_requested']
-                               and earlier < MAX_GRANT_REQUEUES - 1)
+                               and refusals < MAX_GRANT_REQUEUES)
                 # A refusal may follow a partial node operation. Keep the slot
                 # until release confirms that the node is no longer using it.
                 await _action(conn, lease['id'], 'release', {'box': lease['box'], 'failed_grant': True,
@@ -1509,7 +1607,7 @@ async def executor_complete(body: ActionReceipt, request: Request):
                 detail = (f"; box {lease['box']} quarantined; manual review required"
                           if reason == 'box capacity exceeded' else
                           f"; box {lease['box']} skipped for {DISK_LOW_SECONDS // 60} min; "
-                          "the request goes back to the queue in its place" if requeue else '')
+                          "a new request will go back to the queue after release is confirmed" if requeue else '')
                 await _owner_push(conn, lease, f"[cm-lease] lease {lease['id']} grant refused: {reason}{detail}",
                                   f"compute-lease-grant-refused:{action['id']}")
             elif body.result.get('expired') is True and body.result.get('released') is True:
@@ -1609,13 +1707,9 @@ async def executor_complete(body: ActionReceipt, request: Request):
             payload = action['payload']
             if isinstance(payload, str):
                 payload = json.loads(payload)
-            if payload.get('requeue') is True and not lease['release_requested']:
-                # Phase 2 #28: the refused grant never reached a workdir; the node
-                # has confirmed the slot is free. Back to the queue, same place
-                # (created_at is kept), without a box.
-                await conn.execute("""UPDATE compute_leases SET status='queued', box=NULL, cpuset=NULL,
-                    slot_ids=NULL, expires_at=NULL, ssh_target=NULL, pinned=false, granted_at=NULL,
-                    last_activity_at=now() WHERE id=$1""", lease['id'])
+            if (payload.get('requeue') is True and not lease['release_requested']
+                    and not lease['iteration'] and lease['grant_refusals'] < MAX_GRANT_REQUEUES):
+                await _requeue_refused_grant(conn, lease)
             else:
                 terminal = 'failed' if payload.get('failed_grant') is True else 'released'
                 await conn.execute('UPDATE compute_leases SET status=$2, released_at=now() WHERE id=$1', lease['id'], terminal)
