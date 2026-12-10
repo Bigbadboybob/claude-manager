@@ -2,9 +2,16 @@
 
 Status: plan agreed with Owner 2026-11-06. Phases 1–4 are live; phase 5
 (retire the legacy TUI column and reject new legacy creates) landed 2026-11-21.
-Phase 6, the two latency optimization teams, went live the same day. The Ingest lead (Claude Opus, member
-`ingest`, division `ingest`, marked continuous) runs on cm-manager under
-[ingest-charter-draft.md](ingest-charter-draft.md) v3. A few legacy scheduler
+Phase 6, the two latency optimization teams, went live the same day. Ingest
+runs under [ingest-charter-draft.md](ingest-charter-draft.md) v3 with two
+leads (clarified 2026-12-10). The **Ingest lead** (Claude Opus, member
+`ingest`, team and division `ingest`) is the division lead: an interactive,
+persistent session on cm-sessions, **not** a continuous team. It was first
+launched as one on cm-manager; that plan changed. **Ingest-Continuous**
+(member `ingest-continuous`, team `ingest-continuous`, marked continuous,
+woken every 30 min on cm-manager) is the continuous orchestrator: it owns the
+recurring sweeps and the absorbed scraper tasks and reports to the Ingest
+lead. A few legacy scheduler
 records remain and keep running until migration is complete.
 
 ## Why
@@ -58,7 +65,9 @@ The test for each feature: would we want it outside continuous tasks?
 
 ## Team map
 
-**Ingest (new org).** One Claude Opus lead; everything below runs on
+**Ingest (new org).** One Claude Opus division lead (interactive, on
+cm-sessions) and one Claude continuous lead, Ingest-Continuous (on
+cm-manager), which runs the merged scraper teams below; workers run on
 Terra or Luna. Owner writes the org's guidelines before any lead starts.
 
 - Scraper fixes: scraper-triage and scraper-opt merged.
