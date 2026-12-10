@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import errno
 import json
 import os
 import subprocess
@@ -127,6 +128,46 @@ def test_persistent_fence_creation_syncs_file_then_rename_then_directory(context
     assert events[-1] == 'directory-sync'
 
 
+@pytest.mark.parametrize('failure', ['file', 'fences', 'parent-link', 'fences-link'])
+def test_release_retry_resyncs_existing_fence_and_directory_links_after_eio(context, tmp_path, monkeypatch, failure):
+    cfg, _, calls = context
+    monkeypatch.setattr(node, 'FENCE_STATE', tmp_path / 'new-service-state' / 'fences')
+    fence = node.FENCE_STATE / LEASE
+    target = {'file': fence, 'fences': node.FENCE_STATE, 'parent-link': node.FENCE_STATE.parent.parent,
+              'fences-link': node.FENCE_STATE.parent}[failure]
+    sync = node.os.fsync
+    events = []
+    failed = False
+    def identity(info): return (info.st_dev, info.st_ino)
+    def synced(fd):
+        nonlocal failed
+        info = os.fstat(fd)
+        events.append(identity(info))
+        ready = (fence.exists() if failure in ('file', 'fences') else
+                 node.FENCE_STATE.parent.exists() if failure == 'parent-link' else node.FENCE_STATE.exists())
+        if not failed and ready and target.exists() and identity(info) == identity(target.stat()):
+            failed = True
+            raise OSError(errno.EIO, 'injected fence durability failure')
+        return sync(fd)
+    monkeypatch.setattr(node.os, 'fsync', synced)
+    with pytest.raises(OSError, match='injected fence durability failure'):
+        node.release(LEASE, cfg)
+    assert failed
+    assert fence.exists() is (failure in ('file', 'fences'))
+    previous = fence.stat().st_ino if fence.exists() else None
+    events.clear()
+    assert node.release(LEASE, cfg)['already_absent']
+    file_key = identity(fence.stat())
+    directory_key = identity(node.FENCE_STATE.stat())
+    assert file_key in events and directory_key in events
+    assert identity(node.FENCE_STATE.parent.stat()) in events
+    assert identity(node.FENCE_STATE.parent.parent.stat()) in events
+    assert events.index(file_key) < events.index(directory_key)
+    if previous is not None:
+        assert fence.stat().st_ino == previous
+    assert calls == []
+
+
 def test_persistent_fence_parent_symlink_is_refused_without_creating_anything(context, tmp_path, monkeypatch):
     cfg, _, _ = context
     outside = tmp_path / 'outside'
@@ -153,19 +194,21 @@ def test_fence_failure_keeps_the_live_reservation_and_never_confirms_absence(con
         node.release(other, cfg)
 
 
-def test_reap_prunes_only_fences_older_than_seven_days(context, monkeypatch):
-    cfg, _, _ = context
-    recent = '00000000-0000-4000-8000-000000000001'
-    for ident, stamp in ((LEASE, 999), (recent, 1000)):
-        node.release(ident, cfg)
-        os.utime(node.FENCE_STATE / ident, (stamp, stamp))
-    monkeypatch.setattr(node.time, 'time', lambda: 1000 + node.LEASE_FENCE_RETENTION_SECONDS)
+def test_reap_keeps_permanent_fences_regardless_of_age(context, monkeypatch):
+    cfg, args, _ = context
+    node.release(LEASE, cfg)
+    fence = node.FENCE_STATE / LEASE
+    os.utime(fence, (0, 0))
+    inode = fence.stat().st_ino
+    monkeypatch.setattr(node.time, 'time', lambda: 1000 + 100 * 365 * 24 * 3600)
     result = node.reap(cfg)
-    assert result['failed'] == [] and result['fences_pruned'] == 1
-    assert not node.lease_is_fenced(LEASE) and node.lease_is_fenced(recent)
+    assert result['failed'] == [] and 'fences_pruned' not in result
+    assert fence.stat().st_ino == inode and node.lease_is_fenced(LEASE)
+    with pytest.raises(node.Refused, match='lease id fenced by an earlier release'):
+        node.grant(args, cfg)
 
 
-@pytest.mark.parametrize('operation', ['grant', 'release', 'reap'])
+@pytest.mark.parametrize('operation', ['grant', 'release'])
 def test_fence_directory_symlink_never_redirects_an_operation(context, tmp_path, operation):
     cfg, args, calls = context
     outside = tmp_path / 'outside'
@@ -173,12 +216,8 @@ def test_fence_directory_symlink_never_redirects_an_operation(context, tmp_path,
     evidence = outside / LEASE
     evidence.write_text('keep external evidence')
     node.FENCE_STATE.symlink_to(outside, target_is_directory=True)
-    if operation == 'reap':
-        result = node.reap(cfg)
-        assert result['failed'] and result['fences_pruned'] == 0
-    else:
-        with pytest.raises((OSError, node.Refused)):
-            node.grant(args, cfg) if operation == 'grant' else node.release(LEASE, cfg)
+    with pytest.raises((OSError, node.Refused)):
+        node.grant(args, cfg) if operation == 'grant' else node.release(LEASE, cfg)
     assert evidence.read_text() == 'keep external evidence' and not node.load(LEASE)
     assert not (node.Path(cfg['workdir_root']) / LEASE).exists() and calls == []
 

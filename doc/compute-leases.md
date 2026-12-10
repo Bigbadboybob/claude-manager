@@ -251,8 +251,11 @@ grant fence for that UUID under `/var/lib/cm-lease/fences` (Phase 2 #45), so it
 survives a reboot even when `/run/cm-lease` is cleared. A delayed
 grant then refuses with `lease id fenced by an earlier release`, using exit 3,
 the existing terminal refusal code; it does not quarantine the box. Release and
-grant check the fence under the same node lock. `reap` removes fences older than
-7 days.
+grant check the fence under the same node lock. Every release retry re-syncs the
+fence file and its directory links before confirming, including an existing fence.
+Fences are permanent node state, like the checkout-cleanup receipts; `reap`
+never deletes them. Never delete them by hand while any lease from before the
+fence could still be valid. Removing old fences is an operator decision.
 
 ### Low-space grant refusals (Phase 2 #28 / #38)
 

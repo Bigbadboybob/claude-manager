@@ -68,7 +68,6 @@ SYS_MOVE_MOUNT = 429
 AT_EMPTY_PATH = 0x1000
 OPEN_TREE_CLONE = 1
 MOVE_MOUNT_F_EMPTY_PATH = 0x00000004
-LEASE_FENCE_RETENTION_SECONDS = 7 * 24 * 3600
 
 
 class Refused(Exception):
@@ -210,17 +209,15 @@ def open_directory(path, *, create=False):
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in path.parts[1:]:
-            try:
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            except FileNotFoundError:
-                if not create:
-                    raise
+            if create:
                 try:
                     os.mkdir(part, 0o700, dir_fd=fd)
-                    os.fsync(fd)
                 except FileExistsError:
                     pass
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                # A previous mkdir may have succeeded before its fsync failed.
+                # Re-sync every possible created link, including on retries.
+                os.fsync(fd)
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
         return fd
@@ -256,9 +253,9 @@ def lease_fences(create=False):
         if create:
             try:
                 os.mkdir(FENCE_STATE.name, 0o700, dir_fd=parent)
-                os.fsync(parent)
             except FileExistsError:
                 pass
+            os.fsync(parent)  # Existing does not imply that its link survived a prior failed sync.
         try:
             directory = os.open(FENCE_STATE.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                                 dir_fd=parent)
@@ -294,47 +291,39 @@ def lease_is_fenced(ident):
 
 
 def fence_lease(ident):
-    """Publish before confirming release; repeat releases do not refresh its age."""
+    """Publish and ensure durability on every release, including idempotent retries."""
     ident = lease_id(ident)
     with lease_fences(create=True) as directory:
-        if lease_fence_info(directory, ident) is not None:
-            return
-        temporary = '.' + ident + '-' + uuid.uuid4().hex
+        if lease_fence_info(directory, ident) is None:
+            temporary = '.' + ident + '-' + uuid.uuid4().hex
+            try:
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             0o600, dir_fd=directory)
+                with os.fdopen(fd, 'w') as stream:
+                    json.dump({'lease_id': ident, 'fenced_at': int(time.time())}, stream)
+                    stream.flush()
+                    os.fchmod(stream.fileno(), 0o600)
+                    os.fsync(stream.fileno())
+                os.replace(temporary, ident, src_dir_fd=directory, dst_dir_fd=directory)
+            finally:
+                try:
+                    os.unlink(temporary, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+        # A prior attempt may have renamed successfully and then failed fsync.
+        # Re-open the published inode, never a substituted symlink or special file.
+        expected = lease_fence_info(directory, ident)
+        fd = os.open(ident, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
         try:
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                         0o600, dir_fd=directory)
-            with os.fdopen(fd, 'w') as stream:
-                json.dump({'lease_id': ident, 'fenced_at': int(time.time())}, stream)
-                stream.flush()
-                os.fchmod(stream.fileno(), 0o600)
-                os.fsync(stream.fileno())
-            os.replace(temporary, ident, src_dir_fd=directory, dst_dir_fd=directory)
-            os.fsync(directory)
+            info = os.fstat(fd)
+            if (expected is None or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1
+                    or (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino)):
+                raise Refused('lease fence changed before durability could be confirmed')
+            os.fsync(fd)
         finally:
-            try:
-                os.unlink(temporary, dir_fd=directory)
-            except FileNotFoundError:
-                pass
-
-
-def prune_lease_fences():
-    count = 0
-    cutoff = time.time() - LEASE_FENCE_RETENTION_SECONDS
-    with lease_fences() as directory:
-        if directory is None:
-            return count
-        for name in os.listdir(directory):
-            try:
-                ident = lease_id(name)
-            except argparse.ArgumentTypeError:
-                continue
-            info = lease_fence_info(directory, ident)
-            if info is not None and info.st_mtime < cutoff:
-                os.unlink(ident, dir_fd=directory)
-                count += 1
-        if count:
-            os.fsync(directory)
-    return count
+            os.close(fd)
+        os.fsync(directory)
 
 
 def check_path_ancestors(path, user_uid):
@@ -2362,13 +2351,8 @@ def reap(cfg):
                     clean_unit_scripts(ident)
             except (argparse.ArgumentTypeError, Refused, OSError, ValueError, subprocess.SubprocessError) as exc:
                 failed.append({'lease_id': path.name, 'error': str(exc)})
-    fences_pruned = 0
-    try:
-        fences_pruned = prune_lease_fences()
-    except (OSError, Refused) as exc:
-        failed.append({'lease_id': '*', 'error': 'lease fence pruning failed: ' + str(exc)})
     audit('reap', '*')
-    return {'released': released, 'failed': failed, 'cleanups': cleanups, 'fences_pruned': fences_pruned}
+    return {'released': released, 'failed': failed, 'cleanups': cleanups}
 
 
 def _proc_starttime(pid):
