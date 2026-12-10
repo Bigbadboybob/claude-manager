@@ -133,7 +133,8 @@ tenant's own shell, outside the cpuset, cgroup and network namespace. Put the
 commands in a script and give the run either the script on stdin
 (`run_prefix bash -s < job.sh`) or one script path as its argument, after
 shipping it into the workdir through stdin (`run_prefix bash runs/job.sh`).
-`cm-lease run` creates `<workdir>/.tmp` (mode 0700) as the lease user before
+`cm-lease run` creates `<workdir>/.tmp/<run_name>` (mode 0700, with a private
+0700 `.tmp` parent) as the lease user before
 the command starts. Inside the run's private mount namespace, that directory
 is bound over both `/tmp` and `/var/tmp` before dropping privileges, and the
 child gets `TMPDIR=/tmp`. Those mounts are private to the run; the host and
@@ -141,8 +142,11 @@ other runs keep their own `/tmp` views. Even tools with literal `/tmp/...`
 paths write to the workdir's filesystem, while short socket paths fit within
 Linux's 108-byte limit. The bind uses an open directory descriptor validated
 for ownership, private permissions and no symlink components. The mounts
-vanish with the run's namespace; temporary files remain in `<workdir>/.tmp`
-until workdir cleanup. If the bind is unavailable, the run warns and continues
+vanish with the run's namespace. Each run has a unique leaf, including runs
+within one lease. Leaves stay until release stops the slice and removes
+`.tmp` through the guarded cleanup path; `reap` retries leftovers. Iteration
+workspaces retain their source and evidence, while `.tmp` is discarded there
+too. If the bind is unavailable, the run warns and continues
 with the host's temporary directories. The enforce-mode SSH
 guard refuses the unquoted form (see "Lease SSH scope").
 
@@ -726,7 +730,7 @@ Node slices use `cmlease-<32 hex digits>.slice` under `cmlease.slice`. Job
 scopes use `CollectMode=inactive-or-failed`, and after a job exits the node
 also resets any failed job scope. After `checkout_cleanup_grace_hours`
 (default zero), one-off release removes the real directories `<workdir>/repo`,
-`<workdir>/.cache`, and `<workdir>/<child>/repo` at exactly depth two. It does
+`<workdir>/.cache`, `<workdir>/.tmp`, and `<workdir>/<child>/repo` at exactly depth two. It does
 not search deeper (`a/b/repo` stays). The workdir, child directories and their
 other files, `OWNER.md`, `runs/`, logs and evidence remain. Iteration workspaces
 remain for reuse. No cleanup directory may cross a filesystem boundary;

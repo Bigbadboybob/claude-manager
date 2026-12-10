@@ -37,7 +37,7 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(node, 'STATE', state)
     monkeypatch.setattr(node, 'CLEANUP_STATE', tmp_path / 'cleanup-state')
     monkeypatch.setattr(node, 'checkout_busy_processes', lambda path: [])
-    monkeypatch.setattr(node, 'inspect_checkout', lambda *args: {'workdir': [1,2], 'checkout': None,
+    monkeypatch.setattr(node, 'inspect_checkout', lambda *args, **kwargs: {'workdir': [1,2], 'checkout': None,
                           'logical_bytes': 0, 'retained_entries': ['OWNER.md']})
     monkeypatch.setattr(node, 'LOG', tmp_path / 'audit.log')
     # Never read the host's real unit state (EACCES for a lease user; Phase 2 #12).
@@ -446,6 +446,7 @@ def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatc
     if effective == 'none':
         assert argv.index('/usr/bin/unshare') < argv.index(node.NETWORK_INIT) < argv.index('/usr/bin/setpriv')
     capture = argv.index(node.CAPTURE_RUN)
+    assert argv[argv.index(node.MOUNT_TMP) + 1] == row['workdir'] + '/.tmp/' + argv[capture + 3]
     assert argv[capture + 5:capture + 7] == [effective, reason]
     entry = json.loads(node.LOG.read_text().splitlines()[-1])
     assert entry['action'] == 'run'
@@ -650,7 +651,7 @@ def test_run_cache_environment_is_set_after_reset(context, monkeypatch, tmp_path
     monkeypatch.setattr(node.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_uid=1, pw_gid=1,
                                                                       pw_dir=str(account_home)))
     argv = node.isolated_run_command(cfg, 'lucas', workdir, ['/bin/true'], pin, network,
-                                     delegate_slice=delegate)
+                                     delegate_slice=delegate, run_name='run-A')
     env = argv.index('/usr/bin/env')
     assert argv.index('--reset-env') < env
     assert argv[env + 1:env + 4] == ['--chdir=' + str(workdir),
@@ -659,7 +660,7 @@ def test_run_cache_environment_is_set_after_reset(context, monkeypatch, tmp_path
     assert argv[env + 4] == 'TMPDIR=/tmp'
     mount = argv.index(node.MOUNT_TMP)
     assert argv.index('/usr/bin/unshare') < mount < argv.index('/usr/bin/setpriv') < env
-    assert argv[mount + 1:mount + 4] == [str(workdir / '.tmp'), '1', '--']
+    assert argv[mount + 1:mount + 4] == [str(workdir / '.tmp' / 'run-A'), '1', '--']
     if network == 'none':
         assert mount < argv.index(node.NETWORK_INIT) < argv.index('/usr/bin/setpriv')
     if delegate:
@@ -686,18 +687,37 @@ def test_run_tmp_is_prepared_as_the_lease_user_with_private_mode(tmp_path, monke
     def as_user(*argv, timeout):
         calls.append(argv)
         assert argv[:7] == ('/usr/sbin/runuser', '-u', 'cmlease', '--', '/usr/bin/python3', '-I', '-c')
-        assert argv[7:] == (node.RUN_TMP_SETUP, str(workdir))
+        assert argv[7:] == (node.RUN_TMP_SETUP, str(workdir), 'run-A')
         assert timeout == 10
         # Exercise the as-user payload under this test's own unprivileged UID.
         with monkeypatch.context() as scoped:
-            scoped.setattr(sys, 'argv', ['-c', str(workdir)])
+            scoped.setattr(sys, 'argv', ['-c', str(workdir), 'run-A'])
             exec(argv[7], {'__name__': 'cm_lease_run_tmp_test'})
     monkeypatch.setattr(node, 'run', as_user)
-    node.prepare_run_tmp(workdir, 'cmlease')
+    node.prepare_run_tmp(workdir, 'cmlease', 'run-A')
     assert len(calls) == 1
     assert tmp.is_dir() and not tmp.is_symlink()
     assert tmp.stat().st_uid == os.geteuid()
     assert tmp.stat().st_mode & 0o777 == 0o700
+    leaf = tmp / 'run-A'
+    assert leaf.is_dir() and leaf.stat().st_mode & 0o777 == 0o700
+    assert leaf.stat().st_uid == os.geteuid()
+
+
+def test_runs_in_one_lease_bind_distinct_temp_leaves(context, monkeypatch, tmp_path):
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    sources = []
+    for run_name in ('run-A', 'run-B'):
+        argv = node.isolated_run_command(context[0], 'lucas', tmp_path, ['/bin/true'], run_name=run_name)
+        sources.append(argv[argv.index(node.MOUNT_TMP) + 1])
+    assert sources == [str(tmp_path / '.tmp' / name) for name in ('run-A', 'run-B')]
+
+
+@pytest.mark.parametrize('name', ['', '..', '../other', '/tmp/other', 'a/b'])
+def test_temp_leaf_refuses_invalid_run_names(context, monkeypatch, name):
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    with pytest.raises(node.Refused, match='invalid run name'):
+        node.isolated_run_command(context[0], 'lucas', '/work', ['/bin/true'], run_name=name)
 
 
 def test_run_tmp_preparation_failure_warns_and_still_builds_the_run(context, monkeypatch, capsys):
@@ -1152,6 +1172,61 @@ def test_due_checkout_cleanup_records_receipt_once_and_retains_marker(context, m
     assert node.release(LEASE, cfg)['checkout_bytes_freed'] == result['checkout_bytes_freed']
 
 
+@pytest.mark.parametrize('iteration', [False, True])
+def test_release_and_reap_remove_run_temp_leaves_including_iteration_workspaces(context, monkeypatch, tmp_path, iteration):
+    if iteration:
+        cfg, args, path = _iteration_grant(context, tmp_path, monkeypatch)
+    else:
+        cfg, args, _ = context
+        _use_local_workdir_commands(monkeypatch)
+    row = node.grant(args, cfg)
+    path = node.Path(row['workdir'])
+    for name in ('run-A', 'run-B'):
+        leaf = path / '.tmp' / name
+        leaf.mkdir(parents=True, mode=0o700)
+        (leaf / 'temp').write_bytes(b't' * 4096)
+    (path / 'evidence.txt').write_text('keep evidence')
+    if iteration:
+        (path / 'repo').mkdir()
+        (path / 'repo' / 'source').write_text('keep iteration source')
+    busy = True
+    monkeypatch.setattr(node, 'checkout_busy_processes', lambda candidate:
+                        [42] if busy and node.Path(candidate).name == '.tmp' else [])
+    cfg['checkout_cleanup_grace_hours'] = 0.5
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'pending'
+    assert [c['path'] for c in result['checkout_candidates']] == ['.tmp']
+    assert (path / '.tmp' / 'run-A' / 'temp').is_file()
+    busy = False
+    monkeypatch.setattr(node.time, 'time', lambda: 2801)
+    result = node.reap(cfg)['cleanups'][0]
+    assert result['checkout_cleanup_state'] == ('retained_iteration' if iteration else 'done')
+    assert not (path / '.tmp').exists()
+    assert (path / 'evidence.txt').read_text() == 'keep evidence'
+    if iteration:
+        assert (path / 'repo' / 'source').read_text() == 'keep iteration source'
+        args.lease_id = '00000000-0000-4000-8000-000000000001'
+        args.expires_epoch = 4000
+        node.grant(args, cfg)
+        assert not (path / '.tmp').exists()
+        assert (path / 'repo' / 'source').read_text() == 'keep iteration source'
+
+
+def test_iteration_release_discards_temp_without_the_checkout_grace(context, monkeypatch, tmp_path):
+    cfg, args, path = _iteration_grant(context, tmp_path, monkeypatch)
+    node.grant(args, cfg)
+    leaf = path / '.tmp' / 'run-A'
+    leaf.mkdir(parents=True)
+    (leaf / 'scratch').write_text('discard')
+    (path / 'repo').mkdir()
+    (path / 'repo' / 'source').write_text('retain')
+    cfg['checkout_cleanup_grace_hours'] = 12
+    result = node.release(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'retained_iteration'
+    assert not (path / '.tmp').exists()
+    assert (path / 'repo' / 'source').read_text() == 'retain'
+
+
 def test_cleanup_skips_process_cwd_then_retries_without_new_lease(context, monkeypatch, tmp_path):
     cfg, args, _ = context
     _use_local_workdir_commands(monkeypatch)
@@ -1306,7 +1381,7 @@ def test_release_cleans_nested_exports_and_cache_keeps_evidence_and_shared_uv_ca
     assert node.release(LEASE, cfg)['checkout_candidates'] == receipts
 
 
-@pytest.mark.parametrize('relative', ['tv5390/repo', '.cache'])
+@pytest.mark.parametrize('relative', ['tv5390/repo', '.cache', '.tmp'])
 def test_cleanup_lists_symlinked_candidates_and_never_touches_their_targets(context, monkeypatch, tmp_path, relative):
     cfg, args, _ = context
     _use_local_workdir_commands(monkeypatch)
@@ -1347,7 +1422,7 @@ def test_cleanup_ignores_depth_three_repos_and_symlinked_parents(context, monkey
     assert (outside / 'repo' / 'payload').read_text() == 'keep outside'
 
 
-@pytest.mark.parametrize('relative', ['tv5390/repo', '.cache'])
+@pytest.mark.parametrize('relative', ['tv5390/repo', '.cache', '.tmp'])
 def test_cleanup_refuses_replaced_nested_checkout_or_cache(context, monkeypatch, relative):
     cfg, args, _ = context
     _use_local_workdir_commands(monkeypatch)

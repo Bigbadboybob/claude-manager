@@ -1652,7 +1652,7 @@ def release(ident, cfg):
         if row.get('iteration'):
             result['workdir_bytes'] = int(run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/du', '-sb', '--', str(path)).split()[0])
             prepare_iteration_workdir(path, row['owner'], ident, row['user'], holder=True)
-            result.update(checkout_cleanup_state='retained_iteration', checkout_bytes_freed=0)
+            job['identity'] = inspect_checkout(path, row['user'], temporary_only=True)
         else:
             # Re-label every retained workdir, including when the job removed
             # its marker. A marker the tenant edited/replaced is preserved, never
@@ -1671,21 +1671,22 @@ def release(ident, cfg):
                 result[key] = reason
                 audit(key.replace('_', '-'), ident, {'reason': reason})
             job['identity'] = inspect_checkout(path, row['user'])
-            result.update(checkout_cleanup_state='pending', checkout_bytes_freed=0,
-                          checkout_accounting_complete=True,
-                          checkout_logical_bytes=job['identity']['logical_bytes'],
-                          checkout_retained_entries=job['identity']['retained_entries'],
-                          checkout_candidates=checkout_candidate_receipts(job['identity']))
-            for candidate in result['checkout_candidates']:
-                if candidate['state'] == 'skipped':
-                    audit('checkout-cleanup-skipped', ident, candidate)
-            hours = cfg.get('checkout_cleanup_grace_hours', 0)
-            if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours < 0:
-                raise Refused('checkout_cleanup_grace_hours must be finite and nonnegative')
-            due = time.time() + hours * 3600
-            if not math.isfinite(due) or due > 253402300799:
-                raise Refused('checkout_cleanup_grace_hours exceeds the supported timestamp range')
-            result['checkout_cleanup_after_epoch'] = due
+        result.update(checkout_cleanup_state='pending', checkout_bytes_freed=0,
+                      checkout_accounting_complete=True,
+                      checkout_logical_bytes=job['identity']['logical_bytes'],
+                      checkout_retained_entries=job['identity']['retained_entries'],
+                      checkout_candidates=checkout_candidate_receipts(job['identity']))
+        for candidate in result['checkout_candidates']:
+            if candidate['state'] == 'skipped':
+                audit('checkout-cleanup-skipped', ident, candidate)
+        # Iteration source persists, but its temporary files are never evidence.
+        hours = 0 if row.get('iteration') else cfg.get('checkout_cleanup_grace_hours', 0)
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours < 0:
+            raise Refused('checkout_cleanup_grace_hours must be finite and nonnegative')
+        due = time.time() + hours * 3600
+        if not math.isfinite(due) or due > 253402300799:
+            raise Refused('checkout_cleanup_grace_hours exceeds the supported timestamp range')
+        result['checkout_cleanup_after_epoch'] = due
     except (Refused, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         result['cleanup_skipped'] = helper_error(exc)
         result['checkout_cleanup_state'] = 'skipped'
@@ -1752,8 +1753,9 @@ try:
     work = os.fstat(fd)
     if expected and identity(work) != expected['workdir']:
         raise RuntimeError('workdir identity changed')
-    retained = sorted(name for name in os.listdir(fd) if name not in ('repo', '.cache'))[:1000]
-    if mode == 'inspect':
+    disposable = ('.tmp',) if mode == 'inspect-tmp' else ('repo', '.cache', '.tmp')
+    retained = sorted(name for name in os.listdir(fd) if name not in disposable)[:1000]
+    if mode in ('inspect', 'inspect-tmp'):
         def logical(directory, seen):
             directory_info = os.fstat(directory)
             if directory_info.st_dev != work.st_dev: raise RuntimeError('checkout crosses a filesystem boundary')
@@ -1788,12 +1790,14 @@ try:
                 finally: os.close(root)
             except (OSError, RuntimeError) as exc:
                 candidate.update(state='skipped', error=str(exc))
-        inspect(fd, 'repo', 'repo')
-        inspect(fd, '.cache', '.cache')
-        for name in sorted(os.listdir(fd)):
+        if mode == 'inspect':
+            inspect(fd, 'repo', 'repo')
+            inspect(fd, '.cache', '.cache')
+        inspect(fd, '.tmp', '.tmp')
+        for name in (sorted(os.listdir(fd)) if mode == 'inspect' else ()):
             # These roots are already covered; staging names are retry state,
             # never a source of newly discovered cleanup candidates.
-            if name in ('repo', '.cache') or name.startswith('.cm-checkout-'): continue
+            if name in ('repo', '.cache', '.tmp') or name.startswith('.cm-checkout-'): continue
             try: info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError: continue
             if not stat.S_ISDIR(info.st_mode): continue
@@ -1817,7 +1821,7 @@ try:
         try: root = os.open(target, flags, dir_fd=fd)
         except FileNotFoundError:
             parts = expected.get('path', 'repo').split('/')
-            if (parts not in (['repo'], ['.cache']) and
+            if (parts not in (['repo'], ['.cache'], ['.tmp']) and
                     (len(parts) != 2 or parts[1] != 'repo' or parts[0] in ('', '.', '..'))):
                 raise RuntimeError('invalid checkout relative path')
             parent = os.dup(fd) if len(parts) == 1 else os.open(parts[0], flags, dir_fd=fd)
@@ -1883,8 +1887,9 @@ finally: os.close(fd)
 '''
 
 
-def inspect_checkout(path, user):
-    return json.loads(run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-c', CHECKOUT_IO, str(path), 'inspect'))
+def inspect_checkout(path, user, *, temporary_only=False):
+    mode = 'inspect-tmp' if temporary_only else 'inspect'
+    return json.loads(run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-c', CHECKOUT_IO, str(path), mode))
 
 
 def recorded_checkouts(identity):
@@ -2111,7 +2116,7 @@ def cleanup_checkout(ident, cfg):
     row, identity = job['row'], job['identity']
     try:
         path = Path(row['workdir'])
-        expected = workdir_root(cfg) / ident
+        expected = iteration_workdir(cfg, row.get('iteration_slug')) if row.get('iteration') else workdir_root(cfg) / ident
         if path != expected or path.is_symlink() or path.resolve() != expected:
             raise Refused('workdir realpath must be the lease directory directly under workdir_root')
         for state in STATE.glob('*.json'):
@@ -2161,6 +2166,8 @@ def cleanup_checkout(ident, cfg):
         result['checkout_cleanup_state'] = ('pending' if 'pending' in states else
                                             'skipped' if 'skipped' in states else
                                             'done' if receipts else 'absent')
+        if row.get('iteration') and result['checkout_cleanup_state'] in ('done', 'absent'):
+            result['checkout_cleanup_state'] = 'retained_iteration'
         if 'pending' in states:
             result['checkout_cleanup_after_epoch'] = time.time() + 60
         if busy_pids:
@@ -2325,17 +2332,22 @@ try:
     try: os.mkdir('.tmp', mode=0o700, dir_fd=work)
     except FileExistsError: pass
     tmp = os.open('.tmp', flags, dir_fd=work)
-    try: os.fchmod(tmp, 0o700)
+    try:
+        os.fchmod(tmp, 0o700)
+        os.mkdir(sys.argv[2], mode=0o700, dir_fd=tmp)
+        leaf = os.open(sys.argv[2], flags, dir_fd=tmp)
+        try: os.fchmod(leaf, 0o700)
+        finally: os.close(leaf)
     finally: os.close(tmp)
 finally:
     os.close(work)
 """
 
 
-def prepare_run_tmp(workdir, user):
+def prepare_run_tmp(workdir, user, run_name):
     try:
         run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
-            RUN_TMP_SETUP, str(workdir), timeout=10)
+            RUN_TMP_SETUP, str(workdir), run_name, timeout=10)
     except (OSError, subprocess.SubprocessError) as exc:
         print(f'cm-lease: cannot prepare run .tmp: {exc}; temporary directory bind may be unavailable',
               file=sys.stderr)
@@ -2494,7 +2506,7 @@ os.execv(argv[0], argv)
 """
 
 
-def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', delegate_slice=None):
+def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', delegate_slice=None, run_name=None):
     # Do not let a bad isolation setting prevent operator release/status.
     if cfg.get('process_isolation', 'pid') != 'pid':
         raise Refused('process_isolation must be pid; host process execution is disabled')
@@ -2504,14 +2516,17 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', 
     account = pwd.getpwnam(user)
     if account.pw_uid == 0:
         raise Refused('PID isolation requires a non-root lease user')
-    prepare_run_tmp(workdir, user)
+    run_name = uuid.uuid4().hex if run_name is None else run_name
+    if not isinstance(run_name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', run_name):
+        raise Refused('invalid run name for temporary directory')
+    prepare_run_tmp(workdir, user, run_name)
     go_cache = '/opt/cm-toolchains/gomodcache/current'
     go_env = (['GOMODCACHE=' + go_cache, 'GOPROXY=off', 'GOSUMDB=off',
                'GOFLAGS=-mod=mod', 'GOTOOLCHAIN=local'] if Path(go_cache).is_dir() else [])
     job = ['/usr/bin/env', '--chdir=' + str(workdir),
            'XDG_CACHE_HOME=' + str(Path(workdir) / '.cache'),
            'UV_CACHE_DIR=' + str(Path(account.pw_dir) / '.cache' / 'uv'),
-           # MOUNT_TMP binds the workdir's .tmp inside this run's namespace.
+           # MOUNT_TMP binds this run's private leaf inside its namespace.
            'TMPDIR=/tmp',
            *go_env,
            *([DELEGATE_MARKER] if delegate_slice else []),
@@ -2532,7 +2547,7 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', 
     elif network != 'host':
         raise Refused('network must be "none" or "host"')
     job = ['/usr/bin/python3', '-I', '-c', MOUNT_TMP,
-           str(Path(workdir) / '.tmp'), str(account.pw_uid), '--', *job]
+           str(Path(workdir) / '.tmp' / run_name), str(account.pw_uid), '--', *job]
     isolated = ['/usr/bin/unshare', '--pid', '--fork', '--mount', '--mount-proc',
                 '--propagation', 'private', '--kill-child=KILL', *network_flags, '--', *job]
     if delegate_slice:
@@ -2918,7 +2933,7 @@ def main():
                            ['/usr/bin/python3', '-I', '-c', CAPTURE_RUN, str(workdir),
                             args.junit, run_name, args.lease_id, network, network_reason, *command],
                            row['pin'], network=network,
-                           delegate_slice=row['slice'] if args.delegate_memory else None)
+                           delegate_slice=row['slice'] if args.delegate_memory else None, run_name=run_name)
                 # Serialize starting the scope with release. Unlock only once
                 # systemd has made the scope active (or the process exited).
                 # Otherwise release could tear down the slice between checking
