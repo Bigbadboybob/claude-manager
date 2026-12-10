@@ -2411,6 +2411,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(old['released_at'])
         self.assertTrue(old['error'].startswith('node refused grant: insufficient free space'))
         self.assertTrue(old['error'].endswith(f"; requeued as {row['id']}"))
+        self.assertEqual(old['replaced_by'], row['id'])
         self.assertIn(f"requeued as {row['id']}", push)
         for key in ('owner', 'team', 'cpus', 'mem_gb', 'duration_seconds', 'class', 'priority', 'purpose',
                     'justification', 'boxes', 'start_after', 'created_at', 'holder_name', 'iteration',
@@ -2485,7 +2486,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('requeued as', old['error'])
                 self.assertEqual(count, api.MAX_GRANT_REQUEUES)
 
-    async def test_old_grant_and_release_receipts_do_not_change_a_requeued_grant(self):
+    async def test_old_receipts_are_inert_and_old_id_releases_the_active_replacement(self):
         boxes = [dict(name=name, ssh_target=name, enabled=True, slots=['0,8']) for name in ('d6', 'd7')]
         with self.override_config(boxes):
             await self.enable_test_boxes(boxes)
@@ -2509,15 +2510,127 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 'lease_id': str(refused['lease_id']), 'configured': True, 'workdir': '/work/old'})
             self.assertTrue((await api.executor_complete(delayed, self.request))['already_done'])
             self.assertTrue((await api.executor_complete(receipt, self.request))['already_done'])
-            self.assertEqual((await api.release(api.LeaseChange(actor=owner.actor, lease_id=refused['lease_id']),
-                                                self.request))['status'], 'failed')
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', replacement['lease_id']), 'active')
+            released = await api.release(api.LeaseChange(actor=owner.actor, lease_id=refused['lease_id']), self.request)
+            self.assertEqual(released, {'lease_id': replacement['lease_id'], 'status': 'releasing'})
             async with self.pool.acquire() as conn:
                 old = await conn.fetchrow('SELECT status,box FROM compute_leases WHERE id=$1', refused['lease_id'])
                 new = await conn.fetchrow('SELECT status,box,workdir FROM compute_leases WHERE id=$1', replacement['lease_id'])
                 self.assertEqual(tuple(old.values()), ('failed', 'd6'))
-                self.assertEqual(tuple(new.values()), ('active', 'd7', '/work/new'))
+                self.assertEqual(tuple(new.values()), ('releasing', 'd7', '/work/new'))
                 self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_lease_actions WHERE lease_id=$1 AND kind='release'",
-                                                    replacement['lease_id']), 0)
+                                                    replacement['lease_id']), 1)
+
+    async def _complete_disk_requeue(self, lease_id):
+        release = await self._refuse_for_disk(lease_id)
+        await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+            'lease_id': str(lease_id), 'released': True}), self.request)
+        async with self.pool.acquire() as conn:
+            replacement = await conn.fetchval('SELECT replaced_by FROM compute_leases WHERE id=$1', lease_id)
+        self.assertIsNotNone(replacement)
+        return replacement
+
+    async def test_release_and_status_follow_the_old_id_to_a_queued_replacement(self):
+        owner = self.body('one')
+        old = await api.request_lease(owner, self.request)
+        replacement = await self._complete_disk_requeue(old['lease_id'])
+        status = await api.status(api.StatusRequest(actor=owner.actor, lease_id=old['lease_id']), self.request)
+        self.assertEqual([r['id'] for r in status['leases']], [replacement])
+        self.assertEqual([r['lease_id'] for r in status['queue']], [replacement])
+        result = await api.release(api.LeaseChange(actor=owner.actor, lease_id=old['lease_id']), self.request)
+        self.assertEqual(result, {'lease_id': replacement, 'status': 'released'})
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', old['lease_id']), 'failed')
+            self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', replacement), 'released')
+
+    async def test_release_and_status_follow_two_replacement_hops(self):
+        owner = self.body('one')
+        original = await api.request_lease(owner, self.request)
+        middle = await self._complete_disk_requeue(original['lease_id'])
+        await self._lapse_disk_low()
+        latest = await self._complete_disk_requeue(middle)
+        status = await api.status(api.StatusRequest(actor=owner.actor, lease_id=original['lease_id']), self.request)
+        self.assertEqual(status['leases'][0]['id'], latest)
+        self.assertEqual(status['queue'][0]['lease_id'], latest)
+        result = await api.release(api.LeaseChange(actor=owner.actor, lease_id=original['lease_id']), self.request)
+        self.assertEqual(result, {'lease_id': latest, 'status': 'released'})
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT replaced_by FROM compute_leases WHERE id=$1', original['lease_id']), middle)
+            self.assertEqual(await conn.fetchval('SELECT replaced_by FROM compute_leases WHERE id=$1', middle), latest)
+            self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', latest), 'released')
+
+    async def test_replacement_chain_is_owner_scoped_at_every_hop(self):
+        owner, outsider = self.body('one'), self.body('outsider')
+        old = await api.request_lease(owner, self.request)
+        replacement = await self._complete_disk_requeue(old['lease_id'])
+        for operation, body in (
+                (api.release, api.LeaseChange(actor=outsider.actor, lease_id=old['lease_id'])),
+                (api.status, api.StatusRequest(actor=outsider.actor, lease_id=old['lease_id']))):
+            with self.assertRaises(api.HTTPException) as exc:
+                await operation(body, self.request)
+            self.assertEqual(exc.exception.status_code, 404)
+        # Even a stored link to another owner's row must never escape scope.
+        async with self.pool.acquire() as conn:
+            await conn.execute('UPDATE compute_leases SET owner=$2 WHERE id=$1', replacement, outsider.actor.pid)
+        for operation, body in (
+                (api.release, api.LeaseChange(actor=owner.actor, lease_id=old['lease_id'])),
+                (api.status, api.StatusRequest(actor=owner.actor, lease_id=old['lease_id']))):
+            with self.assertRaises(api.HTTPException) as exc:
+                await operation(body, self.request)
+            self.assertEqual(exc.exception.status_code, 404)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', replacement), 'queued')
+
+    async def test_holder_release_racing_requeue_is_honored_in_both_lock_orders(self):
+        for release_first in (True, False):
+            with self.subTest(release_first=release_first):
+                await self._lapse_disk_low()
+                owner = self.body('race-' + str(release_first))
+                old = await api.request_lease(owner, self.request)
+                action = await self._refuse_for_disk(old['lease_id'])
+                entered, resume = asyncio.Event(), asyncio.Event()
+                change = api.LeaseChange(actor=owner.actor, lease_id=old['lease_id'])
+                receipt = api.ActionReceipt(action_id=action['action_id'], result={
+                    'lease_id': str(old['lease_id']), 'released': True})
+                if release_first:
+                    original = api._record_activity
+                    target = '_record_activity'
+                    first_op, first_body = api.release, change
+                    second_op, second_body = api.executor_complete, receipt
+                else:
+                    original = api._requeue_refused_grant
+                    target = '_requeue_refused_grant'
+                    first_op, first_body = api.executor_complete, receipt
+                    second_op, second_body = api.release, change
+                async def hold(conn, *args, **kwargs):
+                    result = await original(conn, *args, **kwargs)
+                    entered.set()
+                    await resume.wait()
+                    return result
+                with patch.object(api, target, side_effect=hold):
+                    first = asyncio.create_task(first_op(first_body, self.request))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 5)
+                        second = asyncio.create_task(second_op(second_body, self.request))
+                        await asyncio.sleep(0)
+                    finally:
+                        resume.set()
+                    results = await asyncio.wait_for(asyncio.gather(first, second), 5)
+                released = results[0 if release_first else 1]
+                async with self.pool.acquire() as conn:
+                    rows = await conn.fetch('SELECT id,status,replaced_by FROM compute_leases WHERE owner=$1', owner.actor.pid)
+                if release_first:
+                    self.assertEqual(released, {'lease_id': old['lease_id'], 'status': 'releasing'})
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]['status'], 'failed')
+                    self.assertIsNone(rows[0]['replaced_by'])
+                else:
+                    original_row = next(r for r in rows if r['id'] == old['lease_id'])
+                    replacement = next(r for r in rows if r['id'] != old['lease_id'])
+                    self.assertEqual(original_row['replaced_by'], replacement['id'])
+                    self.assertEqual(released, {'lease_id': replacement['id'], 'status': 'released'})
+                    self.assertEqual(replacement['status'], 'released')
 
     async def test_a_disk_refused_iteration_grant_does_not_requeue(self):
         owner = self.body('iteration').model_copy(update={'iteration': True})
@@ -2597,8 +2710,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                     for key in ('box', 'cpuset', 'slot_ids', 'expires_at', 'ssh_target', 'granted_at'):
                         self.assertIsNone(row[key], key)
                 affinity = await conn.fetchrow('SELECT box,slug FROM compute_iteration_affinity WHERE owner=$1', iteration_owner.actor.pid)
-                self.assertEqual(affinity['box'], 'd6')
-                self.assertEqual(affinity['slug'], iteration['iteration_slug'])
+                self.assertIsNone(affinity)
                 for lease, action in claims:
                     self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', lease['lease_id']), 'granting')
                     self.assertEqual(await conn.fetchval('SELECT status FROM compute_lease_actions WHERE id=$1', action['action_id']), 'claimed')
@@ -2608,7 +2720,8 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await conn.fetchval('SELECT count(*) FROM compute_leases'), 6)
                 self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_lease_actions WHERE kind='release'"), 1)
             status = await api.status(api.StatusRequest(actor=iteration_owner.actor), self.request)
-            self.assertTrue(status['leases'][0]['waiting_reason'].startswith('disk low on d6 until '))
+            self.assertNotIn('waiting_for_box', status['leases'][0])
+            self.assertTrue(status['leases'][0]['waiting'].startswith('disk low on d6 until '))
 
     async def test_disk_low_does_not_cancel_a_pending_grant_with_an_old_claim(self):
         boxes = [dict(name='d6', ssh_target='d6', enabled=True, slots=['0,8', '1,9'])]
@@ -2625,6 +2738,104 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             async with self.pool.acquire() as conn:
                 self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', attempted['lease_id']), 'granting')
                 self.assertEqual(await conn.fetchval('SELECT status FROM compute_lease_actions WHERE id=$1', action['action_id']), 'pending')
+
+    async def test_cancel_unsent_iteration_fallback_restores_the_warm_affinity(self):
+        boxes = [dict(name='warm', ssh_target='warm', enabled=True, slots=['0,8']),
+                 dict(name='cold', ssh_target='cold', enabled=True, slots=['1,9'])]
+        with self.override_config(boxes, affinity_wait_max_seconds=600):
+            owner, waiting = await self._pinned_waiter(pin_strict=False)
+            async with self.pool.acquire() as conn:
+                before = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', waiting['lease_id'])
+                self.assertEqual((before['status'], before['box']), ('granting', 'cold'))
+                snapshot = api._json_object(before['iteration_placement_snapshot'])
+                self.assertEqual(snapshot['affinity'], {'box': 'warm', 'slug': 'Aff-Owner',
+                                                       'workdir': '/home/cmlease/owners/Aff-Owner'})
+                self.assertIsNotNone(before['affinity_fallback'])
+                async with conn.transaction():
+                    await api._lock(conn)
+                    await api._mark_disk_low(conn, 'cold', 'insufficient free space on cold')
+                    p, configured = api.settings()
+                    await api._schedule(conn, p, configured)
+                affinity = await conn.fetchrow('SELECT box,slug,workdir FROM compute_iteration_affinity WHERE owner=$1', owner.actor.pid)
+                row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', waiting['lease_id'])
+                self.assertEqual(dict(affinity), snapshot['affinity'])
+                self.assertEqual(row['status'], 'queued')
+                for key in ('affinity_fallback', 'previous_iteration_box', 'previous_iteration_workdir',
+                            'iteration_placement_snapshot', 'box', 'slot_ids'):
+                    self.assertIsNone(row[key], key)
+            status = await api.status(api.StatusRequest(actor=owner.actor), self.request)
+            self.assertEqual(status['leases'][0]['waiting_for_box'], 'warm')
+            self.assertEqual(status['queue_summary']['affinity_fallbacks_24h'], 0)
+
+    async def _assert_first_iteration_cancellation_restores_no_affinity(self, *, pin_strict):
+        boxes = [dict(name=name, ssh_target=name, enabled=True, slots=['0,8']) for name in ('d6', 'd7')]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_boxes SET enabled=false WHERE name='d7'")
+            owner = self.body('iteration').model_copy(update={'iteration': True, 'pin_strict': pin_strict})
+            lease = await api.request_lease(owner, self.request)
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', lease['lease_id'])
+                snapshot = api._json_object(row['iteration_placement_snapshot'])
+                self.assertIsNone(snapshot['affinity'])
+                self.assertEqual((row['status'], row['box']), ('granting', 'd6'))
+                async with conn.transaction():
+                    await api._lock(conn)
+                    await api._mark_disk_low(conn, 'd6', 'insufficient free space on d6')
+                self.assertIsNone(await conn.fetchrow('SELECT * FROM compute_iteration_affinity WHERE owner=$1', owner.actor.pid))
+                row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', lease['lease_id'])
+                self.assertEqual(row['status'], 'queued')
+                for key in ('affinity_fallback', 'previous_iteration_box', 'previous_iteration_workdir',
+                            'iteration_placement_snapshot', 'box'):
+                    self.assertIsNone(row[key], key)
+                # With no speculative pin left, even pin_strict can use d7.
+                async with conn.transaction():
+                    await api._lock(conn)
+                    await conn.execute("UPDATE compute_boxes SET enabled=true WHERE name='d7'")
+                    p, configured = api.settings()
+                    await api._schedule(conn, p, configured)
+                row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', lease['lease_id'])
+                self.assertEqual((row['status'], row['box'], row['pin_strict']), ('granting', 'd7', pin_strict))
+                affinity = await conn.fetchrow('SELECT box,slug FROM compute_iteration_affinity WHERE owner=$1', owner.actor.pid)
+                self.assertEqual((affinity['box'], affinity['slug']), ('d7', lease['iteration_slug']))
+
+    async def test_cancel_first_iteration_grant_leaves_no_affinity(self):
+        await self._assert_first_iteration_cancellation_restores_no_affinity(pin_strict=False)
+
+    async def test_cancel_first_pin_strict_iteration_can_place_elsewhere(self):
+        await self._assert_first_iteration_cancellation_restores_no_affinity(pin_strict=True)
+
+    async def test_cancel_unsent_fresh_iteration_preserves_its_request_metadata(self):
+        owner = self.body('fresh').model_copy(update={'iteration': True, 'fresh': True})
+        async with self.pool.acquire() as conn:
+            await conn.execute("""INSERT INTO compute_iteration_affinity(owner,box,slug,workdir)
+                VALUES ($1,'d6','warm','/home/cmlease/owners/warm')""", owner.actor.pid)
+        lease = await api.request_lease(owner, self.request)
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await api._lock(conn)
+                await api._mark_disk_low(conn, 'd6', 'insufficient free space on d6')
+            row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', lease['lease_id'])
+            self.assertEqual(row['status'], 'queued')
+            self.assertEqual((row['previous_iteration_box'], row['previous_iteration_workdir']),
+                             ('d6', '/home/cmlease/owners/warm'))
+            self.assertIsNone(row['affinity_fallback'])
+            self.assertIsNone(row['iteration_placement_snapshot'])
+            self.assertIsNone(await conn.fetchrow('SELECT * FROM compute_iteration_affinity WHERE owner=$1', owner.actor.pid))
+
+    async def test_disk_low_leaves_a_legacy_iteration_grant_without_a_snapshot_alone(self):
+        owner = self.body('legacy').model_copy(update={'iteration': True})
+        lease = await api.request_lease(owner, self.request)
+        async with self.pool.acquire() as conn:
+            await conn.execute('UPDATE compute_leases SET iteration_placement_snapshot=NULL WHERE id=$1', lease['lease_id'])
+            before = await conn.fetchrow('SELECT * FROM compute_iteration_affinity WHERE owner=$1', owner.actor.pid)
+            async with conn.transaction():
+                await api._lock(conn)
+                await api._mark_disk_low(conn, 'd6', 'insufficient free space on d6')
+            self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', lease['lease_id']), 'granting')
+            self.assertEqual(await conn.fetchval("SELECT status FROM compute_lease_actions WHERE lease_id=$1 AND kind='grant'", lease['lease_id']), 'pending')
+            self.assertEqual(await conn.fetchrow('SELECT * FROM compute_iteration_affinity WHERE owner=$1', owner.actor.pid), before)
 
     async def test_status_uses_one_disk_mark_snapshot_and_resumes_advice_after_expiry(self):
         owner = self.body('waiting').model_copy(update={'boxes': ['d6']})

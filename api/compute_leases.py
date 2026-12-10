@@ -279,6 +279,23 @@ async def _rows(conn):
            WHERE l.status IN ('queued','granting','active','releasing')""")]
 
 
+async def _owned_replacement(conn, ident, owner):
+    """Resolve every hop under the caller's scheduling lock and owner scope."""
+    seen = set()
+    while ident is not None:
+        if ident in seen:
+            raise HTTPException(409, 'lease replacement chain contains a cycle')
+        seen.add(ident)
+        row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1 AND owner=$2', ident, owner)
+        if row is None:
+            if len(seen) == 1:
+                return None
+            raise HTTPException(404, 'lease replacement not found')
+        if row['replaced_by'] is None:
+            return row
+        ident = row['replaced_by']
+
+
 def _fits_any_box(row, policy, boxes, *, check_justification=True):
     return any(box_admits(row, box, policy, check_justification=check_justification) for box in boxes)
 
@@ -423,12 +440,29 @@ async def _requeue_refused_grant(conn, lease):
                pin_strict,start_after,boxes,grant_refusals
         FROM compute_leases WHERE id=$1""", lease['id'], ident)
     await conn.execute("""UPDATE compute_leases SET status='failed', released_at=now(),
-        error=$2 WHERE id=$1""", lease['id'], f"{lease['error']}; requeued as {ident}")
+        error=$2, replaced_by=$3 WHERE id=$1""", lease['id'], f"{lease['error']}; requeued as {ident}", ident)
     await _owner_push(conn, lease,
         f"[cm-lease] lease {lease['id']} grant refused; requeued as {ident}; "
         "the request is back in the queue in its original place",
         f"compute-lease-requeued:{lease['id']}")
     return ident
+
+
+async def _restore_unsent_iteration(conn, row, snapshot):
+    affinity = snapshot['affinity']
+    if affinity is None:
+        await conn.execute('DELETE FROM compute_iteration_affinity WHERE owner=$1', row['owner'])
+    else:
+        await conn.execute("""INSERT INTO compute_iteration_affinity(owner,box,slug,workdir)
+            VALUES ($1,$2,$3,$4) ON CONFLICT(owner) DO UPDATE
+            SET box=EXCLUDED.box,slug=EXCLUDED.slug,workdir=EXCLUDED.workdir""",
+            row['owner'], affinity['box'], affinity['slug'], affinity['workdir'])
+    # Restore only placement effects. In particular, fresh requests may have
+    # previous_iteration_* metadata before placement that must be retained.
+    await conn.execute("""UPDATE compute_leases SET iteration_placement_snapshot=NULL,
+        affinity_fallback=$2::jsonb,previous_iteration_box=$3,previous_iteration_workdir=$4 WHERE id=$1""",
+        row['id'], snapshot['affinity_fallback'], snapshot['previous_iteration_box'],
+        snapshot['previous_iteration_workdir'])
 
 
 async def _cancel_unsent_disk_grants(conn, box):
@@ -443,6 +477,14 @@ async def _cancel_unsent_disk_grants(conn, box):
                 AND (old.claimed_until IS NOT NULL OR old.status='claimed'
                      OR (old.result IS NOT NULL AND old.result->>'cancelled' IS NULL)))""", box)
     for row in rows:
+        if row['iteration']:
+            snapshot = _json_object(row['iteration_placement_snapshot'])
+            if snapshot is None:
+                # A pre-migration placement has no recoverable prior affinity.
+                # Let its receipt reconcile it, as for an attempted grant.
+                logger.warning('keeping unsent iteration grant %s: no prior affinity snapshot', row['id'])
+                continue
+            await _restore_unsent_iteration(conn, row, snapshot)
         await conn.execute("""UPDATE compute_lease_actions SET status='done',
             result='{"cancelled":"disk low before grant was sent"}'::jsonb WHERE id=$1""", row['action_id'])
         if row['release_requested']:
@@ -451,7 +493,7 @@ async def _cancel_unsent_disk_grants(conn, box):
             detail = 'released'
         else:
             # No RPC ever left the service, so this identity is safe to reuse,
-            # including iteration requests (their affinity stays intact).
+            # including iteration requests (their prior affinity is restored).
             await conn.execute("""UPDATE compute_leases SET status='queued', box=NULL, cpuset=NULL,
                 slot_ids=NULL, expires_at=NULL, ssh_target=NULL, pinned=false, granted_at=NULL,
                 error=NULL, last_activity_at=now() WHERE id=$1""", row['id'])
@@ -626,6 +668,13 @@ async def _schedule(conn, policy_data, boxes):
             held_boxes.update(_capacity_hold(row, rows, eligible_boxes, held_boxes, policy))
             continue
         box, selected = choice
+        if row.get('iteration'):
+            snapshot = {'affinity': dict(affinity) if affinity else None,
+                        'affinity_fallback': _json_object(row.get('affinity_fallback')),
+                        'previous_iteration_box': row.get('previous_iteration_box'),
+                        'previous_iteration_workdir': row.get('previous_iteration_workdir')}
+            await conn.execute('UPDATE compute_leases SET iteration_placement_snapshot=$2::jsonb WHERE id=$1',
+                               row['id'], snapshot)
         expires = datetime.now(timezone.utc) + timedelta(seconds=row['duration_seconds'])
         cpuset = ','.join(selected)
         await conn.execute("UPDATE compute_leases SET status='granting', box=$2, cpuset=$3, slot_ids=$4, expires_at=$5, ssh_target=$6, pinned=true WHERE id=$1",
@@ -951,11 +1000,13 @@ async def status(body: StatusRequest, request: Request):
     p, boxes = settings()
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
+        selected_lease_id = body.lease_id
         if body.lease_id:
-            row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1 AND owner=$2', body.lease_id, owner)
+            row = await _owned_replacement(conn, body.lease_id, owner)
             if not row:
                 raise HTTPException(404, 'lease not found')
-            await _record_activity(conn, body.lease_id, owner, only_issued_notice=True)
+            selected_lease_id = row['id']
+            await _record_activity(conn, selected_lease_id, owner, only_issued_notice=True)
         rows = await _rows(conn)
         box_rows = await conn.fetch('SELECT name,enabled,evidence FROM compute_boxes')
         box_state = {r['name']: r for r in box_rows}
@@ -1064,7 +1115,7 @@ async def status(body: StatusRequest, request: Request):
                      {'waiting': 'no enabled box fits'} if r['id'] in no_fit else
                      {'waiting': 'justification required'} if r['id'] in unjustified else {})}
                  for i, r in enumerate(ordered) if r['owner'] == owner and
-                 (not body.lease_id or r['id'] == body.lease_id)]
+                 (not selected_lease_id or r['id'] == selected_lease_id)]
         occupancy = []
         for b in boxes:
             evidence = _json_object(box_state[b.name]['evidence']) if b.name in box_state else {}
@@ -1172,41 +1223,39 @@ async def _operator_release_granted(conn, row, operator, reason):
 async def release(body: LeaseChange, request: Request):
     owner = body.actor.checked()
     p, boxes = settings()
-    # This is evidence of attention even if the requested transition is busy.
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
-        await _record_activity(conn, body.lease_id, owner)
-    async with _pool(request).acquire() as conn, conn.transaction():
-        await _lock(conn)
-        row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1 AND owner=$2', body.lease_id, owner)
+        row = await _owned_replacement(conn, body.lease_id, owner)
         if not row and owner in _queue_cancellers(p):
             return await _operator_cancel_queued(conn, body.lease_id, owner, p, boxes, body.reason)
         if not row:
             raise HTTPException(404, 'lease not found')
+        lease_id = row['id']
+        await _record_activity(conn, lease_id, owner)
         if row['status'] == 'queued':
-            await conn.execute("UPDATE compute_leases SET status='released', released_at=now(), last_activity_at=now() WHERE id=$1", body.lease_id)
+            await conn.execute("UPDATE compute_leases SET status='released', released_at=now(), last_activity_at=now() WHERE id=$1", lease_id)
             await _schedule(conn, p, boxes)
-            return {'lease_id': body.lease_id, 'status': 'released'}
+            return {'lease_id': lease_id, 'status': 'released'}
         if row['status'] == 'granting':
             # The remote grant may already be in flight. Keep capacity until
             # it is confirmed and then immediately dispatch teardown.
-            await conn.execute('UPDATE compute_leases SET release_requested=true WHERE id=$1', body.lease_id)
-            return {'lease_id': body.lease_id, 'status': 'release_requested'}
+            await conn.execute('UPDATE compute_leases SET release_requested=true WHERE id=$1', lease_id)
+            return {'lease_id': lease_id, 'status': 'release_requested'}
         if row['status'] == 'active':
-            pending = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM compute_lease_actions WHERE lease_id=$1 AND kind='extend' AND status <> 'done')", body.lease_id)
+            pending = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM compute_lease_actions WHERE lease_id=$1 AND kind='extend' AND status <> 'done')", lease_id)
             if pending:
-                await conn.execute('UPDATE compute_leases SET release_requested=true WHERE id=$1', body.lease_id)
-                return {'lease_id': body.lease_id, 'status': 'release_requested'}
-            await conn.execute("UPDATE compute_leases SET status='releasing', last_activity_at=now() WHERE id=$1", body.lease_id)
-            await _action(conn, body.lease_id, 'release', {'box': row['box']})
-            return {'lease_id': body.lease_id, 'status': 'releasing'}
+                await conn.execute('UPDATE compute_leases SET release_requested=true WHERE id=$1', lease_id)
+                return {'lease_id': lease_id, 'status': 'release_requested'}
+            await conn.execute("UPDATE compute_leases SET status='releasing', last_activity_at=now() WHERE id=$1", lease_id)
+            await _action(conn, lease_id, 'release', {'box': row['box']})
+            return {'lease_id': lease_id, 'status': 'releasing'}
         if row['status'] == 'releasing' and not row['release_requested']:
             # A refused grant on its way back to the queue (#28) must stay released.
-            await conn.execute('UPDATE compute_leases SET release_requested=true WHERE id=$1', body.lease_id)
+            await conn.execute('UPDATE compute_leases SET release_requested=true WHERE id=$1', lease_id)
         # released / releasing / failed and any other settled state: report it,
         # don't ask the holder to retry a release that has nothing left to do
         # (Phase 2 #33; RL-Speed-Boot 5d8bfe16 got a 409 for a failed row).
-        return {'lease_id': body.lease_id, 'status': row['status']}
+        return {'lease_id': lease_id, 'status': row['status']}
 
 
 class QuarantineClear(BaseModel):
