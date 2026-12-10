@@ -279,18 +279,20 @@ async def _rows(conn):
            WHERE l.status IN ('queued','granting','active','releasing')""")]
 
 
-async def _owned_replacement(conn, ident, owner):
-    """Resolve every hop under the caller's scheduling lock and owner scope."""
+async def _resolve_lease(conn, ident, owner=None):
+    """Caller holds the lock; an operator inherits the first row's owner scope."""
     seen = set()
     while ident is not None:
         if ident in seen:
             raise HTTPException(409, 'lease replacement chain contains a cycle')
         seen.add(ident)
-        row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1 AND owner=$2', ident, owner)
+        row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1 AND ($2::text IS NULL OR owner=$2)', ident, owner)
         if row is None:
             if len(seen) == 1:
                 return None
             raise HTTPException(404, 'lease replacement not found')
+        if owner is None:
+            owner = row['owner']
         if row['replaced_by'] is None:
             return row
         ident = row['replaced_by']
@@ -1002,7 +1004,7 @@ async def status(body: StatusRequest, request: Request):
         await _lock(conn)
         selected_lease_id = body.lease_id
         if body.lease_id:
-            row = await _owned_replacement(conn, body.lease_id, owner)
+            row = await _resolve_lease(conn, body.lease_id, owner)
             if not row:
                 raise HTTPException(404, 'lease not found')
             selected_lease_id = row['id']
@@ -1176,11 +1178,19 @@ async def _operator_cancel_queued(conn, lease_id, operator, p, boxes, reason=Non
     only with a reason (min 10 chars), never while an extension is in flight; the reason is
     logged, stored in the lease's error field and pushed to the holder.
     """
-    row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', lease_id)
+    if operator not in _queue_cancellers(p):
+        raise HTTPException(403, "only a queue operator may cancel another holder's lease")
+    row = await _resolve_lease(conn, lease_id)
     if not row:
         raise HTTPException(404, 'lease not found')
+    lease_id = row['id']
     if row['status'] in ('granting', 'active'):
         return await _operator_release_granted(conn, row, operator, reason)
+    if row['status'] == 'releasing' and not row['release_requested']:
+        await conn.execute('UPDATE compute_leases SET release_requested=true WHERE id=$1', lease_id)
+        await _owner_push(conn, row,
+            f'[cm-lease] operator {operator} cancelled lease {lease_id} while releasing; it will not requeue',
+            f'compute-lease-operator-cancel:{lease_id}')
     if row['status'] != 'queued':
         # released / releasing / any terminal state: report it, never invite a retry loop
         return {'lease_id': lease_id, 'status': row['status']}
@@ -1225,7 +1235,7 @@ async def release(body: LeaseChange, request: Request):
     p, boxes = settings()
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
-        row = await _owned_replacement(conn, body.lease_id, owner)
+        row = await _resolve_lease(conn, body.lease_id, owner)
         if not row and owner in _queue_cancellers(p):
             return await _operator_cancel_queued(conn, body.lease_id, owner, p, boxes, body.reason)
         if not row:
@@ -1328,12 +1338,16 @@ async def extend(body: LeaseChange, request: Request):
     # transition, but must not erase evidence that its owner is paying attention.
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
-        await _record_activity(conn, body.lease_id, owner)
-    async with _pool(request).acquire() as conn, conn.transaction():
-        await _lock(conn)
-        row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1 AND owner=$2', body.lease_id, owner)
+        row = await _resolve_lease(conn, body.lease_id, owner)
         if not row:
             raise HTTPException(404, 'lease not found')
+        await _record_activity(conn, row['id'], owner)
+    async with _pool(request).acquire() as conn, conn.transaction():
+        await _lock(conn)
+        row = await _resolve_lease(conn, body.lease_id, owner)
+        if not row:
+            raise HTTPException(404, 'lease not found')
+        lease_id = row['id']
         if row['status'] != 'active':
             raise HTTPException(409, 'lease is not active')
         if row['expires_at'] <= datetime.now(timezone.utc):
@@ -1364,7 +1378,7 @@ async def extend(body: LeaseChange, request: Request):
             limit = p.get('ep_extend_max_seconds', 1200)
             used = await conn.fetchval(
                 "SELECT count(*) FROM compute_lease_actions WHERE lease_id=$1 AND kind='extend' "
-                "AND payload->>'queue_exception' = 'true'", body.lease_id)
+                "AND payload->>'queue_exception' = 'true'", lease_id)
             if not (row['priority'] == 'v221-gate' and EP_WORD.search(row['purpose'] or '')
                     and body.duration <= limit and used == 0):
                 raise HTTPException(409, 'other sessions are waiting' + (
@@ -1379,17 +1393,17 @@ async def extend(body: LeaseChange, request: Request):
         if target.stop_at and expires > target.stop_at:
             raise HTTPException(409, f'box {target.name} stops at {target.stop_at:%Y-%m-%dT%H:%M:%SZ}; '
                                      'this extension would run past it')
-        pending = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM compute_lease_actions WHERE lease_id=$1 AND kind='extend' AND status <> 'done')", body.lease_id)
+        pending = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM compute_lease_actions WHERE lease_id=$1 AND kind='extend' AND status <> 'done')", lease_id)
         if pending:
             raise HTTPException(409, 'extension already pending')
-        await conn.execute('UPDATE compute_leases SET last_activity_at=now() WHERE id=$1', body.lease_id)
+        await conn.execute('UPDATE compute_leases SET last_activity_at=now() WHERE id=$1', lease_id)
         payload = {'box': row['box'], 'expires_epoch': int(expires.timestamp())}
         if queue_exception:
             payload['queue_exception'] = True
             logger.info('EP-word extend past queue lease=%s owner=%r seconds=%s purpose=%r',
-                        body.lease_id, owner, body.duration, row['purpose'])
-        await _action(conn, body.lease_id, 'extend', payload)
-        result = {'lease_id': body.lease_id, 'status': 'extending', 'requested_expires_at': expires}
+                        lease_id, owner, body.duration, row['purpose'])
+        await _action(conn, lease_id, 'extend', payload)
+        result = {'lease_id': lease_id, 'status': 'extending', 'requested_expires_at': expires}
         if queue_exception:
             result['queue_exception'] = True
         return result
@@ -1848,6 +1862,7 @@ async def sample(body: SampleReceipt, request: Request):
     p, boxes = settings()
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
+        # Node telemetry describes this exact lease; never credit a replacement.
         row = await conn.fetchrow("SELECT * FROM compute_leases WHERE id=$1 AND status='active'", body.lease_id)
         if not row:
             return {'accepted': False}

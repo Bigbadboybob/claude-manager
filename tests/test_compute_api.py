@@ -2566,6 +2566,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         replacement = await self._complete_disk_requeue(old['lease_id'])
         for operation, body in (
                 (api.release, api.LeaseChange(actor=outsider.actor, lease_id=old['lease_id'])),
+                (api.extend, api.LeaseChange(actor=outsider.actor, lease_id=old['lease_id'], duration=60)),
                 (api.status, api.StatusRequest(actor=outsider.actor, lease_id=old['lease_id']))):
             with self.assertRaises(api.HTTPException) as exc:
                 await operation(body, self.request)
@@ -2575,12 +2576,150 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute('UPDATE compute_leases SET owner=$2 WHERE id=$1', replacement, outsider.actor.pid)
         for operation, body in (
                 (api.release, api.LeaseChange(actor=owner.actor, lease_id=old['lease_id'])),
+                (api.extend, api.LeaseChange(actor=owner.actor, lease_id=old['lease_id'], duration=60)),
                 (api.status, api.StatusRequest(actor=owner.actor, lease_id=old['lease_id']))):
             with self.assertRaises(api.HTTPException) as exc:
                 await operation(body, self.request)
             self.assertEqual(exc.exception.status_code, 404)
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', replacement), 'queued')
+
+    async def _active_disk_replacement(self, owner):
+        old = await api.request_lease(owner, self.request)
+        replacement = await self._complete_disk_requeue(old['lease_id'])
+        await self._lapse_disk_low()
+        grant = (await api.executor_poll(self.request))['action']
+        self.assertEqual((grant['kind'], grant['lease_id']), ('grant', replacement))
+        await api.executor_complete(api.ActionReceipt(action_id=grant['action_id'], result={
+            'lease_id': str(replacement), 'configured': True, 'workdir': '/work/replacement'}), self.request)
+        return old['lease_id'], replacement
+
+    async def test_operator_cancels_a_queued_replacement_using_the_old_id(self):
+        owner, operator = self.body('one'), self.body('operator')
+        boxes = [dict(name='d6', ssh_target='d6', enabled=True, slots=['0,8'])]
+        with self.override_config(boxes, queue_cancel_pids=[operator.actor.pid]):
+            old = await api.request_lease(owner, self.request)
+            replacement = await self._complete_disk_requeue(old['lease_id'])
+            result = await api.release(api.LeaseChange(actor=operator.actor, lease_id=old['lease_id']), self.request)
+            self.assertEqual(result, {'lease_id': replacement, 'status': 'released',
+                                      'cancelled_by_operator': operator.actor.pid})
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', replacement), 'released')
+                push = await conn.fetchval('SELECT text FROM item_pushes WHERE dedupe=$1',
+                                           f'compute-lease-operator-cancel:{replacement}')
+                self.assertIn(str(replacement), push)
+
+    async def test_operator_release_of_an_active_replacement_keeps_the_reason_check(self):
+        owner, operator = self.body('one'), self.body('operator')
+        boxes = [dict(name='d6', ssh_target='d6', enabled=True, slots=['0,8'])]
+        with self.override_config(boxes, queue_cancel_pids=[operator.actor.pid]):
+            old, replacement = await self._active_disk_replacement(owner)
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.release(api.LeaseChange(actor=operator.actor, lease_id=old), self.request)
+            self.assertEqual(exc.exception.status_code, 403)
+            result = await api.release(api.LeaseChange(actor=operator.actor, lease_id=old,
+                reason='holder is unavailable'), self.request)
+            self.assertEqual((result['lease_id'], result['status']), (replacement, 'releasing'))
+            self.assertEqual(result['released_by_operator'], operator.actor.pid)
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_lease_actions WHERE lease_id=$1 AND kind='release'", replacement), 1)
+                self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', old), 'failed')
+
+    async def test_operator_cancellation_while_releasing_prevents_the_requeue(self):
+        owner, operator = self.body('one'), self.body('operator')
+        boxes = [dict(name='d6', ssh_target='d6', enabled=True, slots=['0,8'])]
+        with self.override_config(boxes, queue_cancel_pids=[operator.actor.pid]):
+            old = await api.request_lease(owner, self.request)
+            release = await self._refuse_for_disk(old['lease_id'])
+            self.assertTrue(release['payload']['requeue'])
+            result = await api.release(api.LeaseChange(actor=operator.actor, lease_id=old['lease_id']), self.request)
+            self.assertEqual(result, {'lease_id': old['lease_id'], 'status': 'releasing'})
+            async with self.pool.acquire() as conn:
+                self.assertTrue(await conn.fetchval('SELECT release_requested FROM compute_leases WHERE id=$1', old['lease_id']))
+            await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+                'lease_id': str(old['lease_id']), 'released': True}), self.request)
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT count(*) FROM compute_leases WHERE owner=$1', owner.actor.pid), 1)
+                self.assertIsNone(await conn.fetchval('SELECT replaced_by FROM compute_leases WHERE id=$1', old['lease_id']))
+                self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', old['lease_id']), 'failed')
+
+    async def test_operator_cannot_follow_a_replacement_into_another_owner(self):
+        owner, operator = self.body('one'), self.body('operator')
+        boxes = [dict(name='d6', ssh_target='d6', enabled=True, slots=['0,8'])]
+        with self.override_config(boxes, queue_cancel_pids=[operator.actor.pid]):
+            old = await api.request_lease(owner, self.request)
+            replacement = await self._complete_disk_requeue(old['lease_id'])
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET owner='agent:d:foreign' WHERE id=$1", replacement)
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.release(api.LeaseChange(actor=operator.actor, lease_id=old['lease_id']), self.request)
+            self.assertEqual(exc.exception.status_code, 404)
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', replacement), 'queued')
+
+    async def test_extend_old_id_targets_and_acknowledges_the_active_replacement(self):
+        owner = self.body('one')
+        old, replacement = await self._active_disk_replacement(owner)
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE compute_leases SET last_activity_at=now()-interval '3 hours' WHERE id=$1", replacement)
+            row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', replacement)
+            await api._notice_action(conn, row, 'idle_notice')
+        result = await api.extend(api.LeaseChange(actor=owner.actor, lease_id=old, duration=60), self.request)
+        self.assertEqual((result['lease_id'], result['status']), (replacement, 'extending'))
+        with self.assertRaises(api.HTTPException) as exc:
+            await api.extend(api.LeaseChange(actor=owner.actor, lease_id=old, duration=60), self.request)
+        self.assertEqual(exc.exception.detail, 'extension already pending')
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_lease_actions WHERE lease_id=$1 AND kind='extend'", old), 0)
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_lease_actions WHERE lease_id=$1 AND kind='extend'", replacement), 1)
+            self.assertIsNotNone(await conn.fetchval('SELECT answered_at FROM compute_lease_notices WHERE lease_id=$1', replacement))
+            self.assertTrue(await conn.fetchval("SELECT last_activity_at>now()-interval '1 minute' FROM compute_leases WHERE id=$1", replacement))
+
+    async def test_status_old_id_answers_only_the_replacements_issued_notice(self):
+        owner = self.body('one')
+        old, replacement = await self._active_disk_replacement(owner)
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE compute_leases SET last_activity_at=now()-interval '3 hours' WHERE id=$1", replacement)
+            prior_old = await conn.fetchval('SELECT last_activity_at FROM compute_leases WHERE id=$1', old)
+            row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', replacement)
+            await api._notice_action(conn, row, 'idle_notice')
+        status = await api.status(api.StatusRequest(actor=owner.actor, lease_id=old), self.request)
+        self.assertEqual(status['leases'][0]['id'], replacement)
+        async with self.pool.acquire() as conn:
+            self.assertIsNotNone(await conn.fetchval('SELECT answered_at FROM compute_lease_notices WHERE lease_id=$1', replacement))
+            self.assertEqual(await conn.fetchval('SELECT last_activity_at FROM compute_leases WHERE id=$1', old), prior_old)
+            self.assertTrue(await conn.fetchval("SELECT last_activity_at>now()-interval '1 minute' FROM compute_leases WHERE id=$1", replacement))
+
+    async def test_a_sample_for_the_old_id_does_not_touch_the_replacement(self):
+        owner = self.body('one')
+        old, replacement = await self._active_disk_replacement(owner)
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE compute_leases SET last_activity_at=now()-interval '3 hours' WHERE id=$1", replacement)
+            before = await conn.fetchval('SELECT last_activity_at FROM compute_leases WHERE id=$1', replacement)
+        result = await api.sample(api.SampleReceipt(lease_id=old, cpu_usage_usec=9000,
+                                                   last_run={'tail': 'stale node'}), self.request)
+        self.assertEqual(result, {'accepted': False})
+        async with self.pool.acquire() as conn:
+            for table in ('compute_lease_samples', 'compute_lease_sampling_epochs', 'compute_lease_run_details'):
+                self.assertEqual(await conn.fetchval(f'SELECT count(*) FROM {table} WHERE lease_id=$1', replacement), 0)
+            self.assertEqual(await conn.fetchval('SELECT last_activity_at FROM compute_leases WHERE id=$1', replacement), before)
+
+    async def test_replacement_cycles_are_refused_by_holder_and_operator_entry_points(self):
+        owner, operator = self.body('one'), self.body('operator')
+        boxes = [dict(name='d6', ssh_target='d6', enabled=True, slots=['0,8'])]
+        with self.override_config(boxes, queue_cancel_pids=[operator.actor.pid]):
+            old = await api.request_lease(owner, self.request)
+            replacement = await self._complete_disk_requeue(old['lease_id'])
+            async with self.pool.acquire() as conn:
+                await conn.execute('UPDATE compute_leases SET replaced_by=$2 WHERE id=$1', replacement, old['lease_id'])
+            for operation, body in (
+                    (api.release, api.LeaseChange(actor=owner.actor, lease_id=old['lease_id'])),
+                    (api.release, api.LeaseChange(actor=operator.actor, lease_id=old['lease_id'])),
+                    (api.extend, api.LeaseChange(actor=owner.actor, lease_id=old['lease_id'], duration=60)),
+                    (api.status, api.StatusRequest(actor=owner.actor, lease_id=old['lease_id']))):
+                with self.assertRaises(api.HTTPException) as exc:
+                    await operation(body, self.request)
+                self.assertEqual(exc.exception.status_code, 409)
 
     async def test_holder_release_racing_requeue_is_honored_in_both_lock_orders(self):
         for release_first in (True, False):
