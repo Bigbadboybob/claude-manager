@@ -68,6 +68,9 @@ SYS_MOVE_MOUNT = 429
 AT_EMPTY_PATH = 0x1000
 OPEN_TREE_CLONE = 1
 MOVE_MOUNT_F_EMPTY_PATH = 0x00000004
+RUN_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
+RUN_SCOPE_RE = re.compile(r'cmlease-job-[0-9a-f]{32}\.scope')
+MAX_RUN_RECORDS = 256
 
 
 class Refused(Exception):
@@ -1809,6 +1812,7 @@ def release(ident, cfg):
         audit('checkout-cleanup-skipped', ident, {'reason': result['cleanup_skipped']})
     # Save before dropping the active record: a lost response must not lose a
     # cleanup job, its accounting, or the fact that this UUID was released.
+    row.pop('run_scopes', None)  # Run control ends with the active lease.
     save_cleanup(ident, job)
     record_path(ident).unlink()
     audit('release', ident)
@@ -2623,7 +2627,7 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', 
     if account.pw_uid == 0:
         raise Refused('PID isolation requires a non-root lease user')
     run_name = uuid.uuid4().hex if run_name is None else run_name
-    if not isinstance(run_name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', run_name):
+    if not isinstance(run_name, str) or not RUN_NAME_RE.fullmatch(run_name):
         raise Refused('invalid run name for temporary directory')
     prepare_run_tmp(workdir, user, run_name)
     go_cache = '/opt/cm-toolchains/gomodcache/current'
@@ -2664,6 +2668,243 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', 
     return isolated
 
 
+RUN_CAPTURE_SETUP = r"""import os, sys
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+work = os.open(sys.argv[1], flags)
+try:
+    try: os.mkdir('runs', mode=0o700, dir_fd=work)
+    except FileExistsError: pass
+    runs = os.open('runs', flags, dir_fd=work)
+    try:
+        os.mkdir(sys.argv[2], mode=0o700, dir_fd=runs)
+    finally: os.close(runs)
+finally: os.close(work)
+"""
+
+
+def checked_run_name(name):
+    if not isinstance(name, str) or not RUN_NAME_RE.fullmatch(name):
+        raise Refused('invalid run name')
+    return name
+
+
+def run_lease(ident):
+    row = load(ident)
+    if not row:
+        raise Refused('unknown lease')
+    if row.get('slice') != unit(ident):
+        raise Refused('recorded run lease slice does not match the lease')
+    return row
+
+
+def open_run_capture(ident, cfg, row, name):
+    checked_run_name(name)
+    path = Path(row['workdir'])
+    expected = iteration_workdir(cfg, row.get('iteration_slug')) if row.get('iteration') else workdir_root(cfg) / ident
+    if path != expected:
+        raise Refused('invalid lease workdir for run capture')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open('/', flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd); fd = child
+        identities = [[os.fstat(fd).st_dev, os.fstat(fd).st_ino]]
+        uid = pwd.getpwnam(row['user']).pw_uid
+        for part in ('runs', name):
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd); fd = child
+            info = os.fstat(fd)
+            if info.st_uid != uid or info.st_mode & 0o077:
+                raise Refused('run capture directories must be lease-owned and private')
+            identities.append([info.st_dev, info.st_ino])
+        return fd, identities
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def atomic_run_record(directory, name, content):
+    """Publish a readonly root file; callers only use pinned capture dir FDs."""
+    temporary = '.' + name + '-' + uuid.uuid4().hex
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o444, dir_fd=directory)
+    with os.fdopen(fd, 'wb') as handle:
+        handle.write(content); handle.flush(); os.fsync(handle.fileno())
+        os.fchmod(handle.fileno(), 0o444)
+        info = os.fstat(handle.fileno())
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        published = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if (published.st_dev, published.st_ino) != (info.st_dev, info.st_ino):
+            raise Refused('run record changed during publication')
+        os.fsync(directory)
+        return [info.st_dev, info.st_ino]
+
+
+def record_run_scope(ident, cfg, name, scope):
+    """Caller holds STATE/.lock; reserve the exact scope before launching it."""
+    checked_run_name(name)
+    if not RUN_SCOPE_RE.fullmatch(scope):
+        raise Refused('invalid run scope')
+    row = run_lease(ident)
+    records = row.setdefault('run_scopes', {})
+    if name in records:
+        raise Refused('run name is already recorded')
+    for old in sorted(records, key=lambda key: (records[key]['started'], key)):
+        if len(records) < MAX_RUN_RECORDS:
+            break
+        if records[old].get('finished'):
+            del records[old]
+    if len(records) >= MAX_RUN_RECORDS:
+        raise Refused('lease has too many unfinished runs; stop a run before starting another')
+    run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/python3', '-I', '-c',
+        RUN_CAPTURE_SETUP, row['workdir'], name, timeout=10)
+    directory, identities = open_run_capture(ident, cfg, row, name)
+    try:
+        scope_identity = atomic_run_record(directory, 'scope', (scope + '\n').encode('ascii'))
+    finally:
+        os.close(directory)
+    records[name] = {'scope': scope, 'started': int(time.time()), 'directories': identities,
+                     'scope_identity': scope_identity, 'finished': False}
+    save(ident, row)
+
+
+def recorded_run(ident, cfg, row, name):
+    checked_run_name(name)
+    entry = row.get('run_scopes', {}).get(name)
+    if not entry or not RUN_SCOPE_RE.fullmatch(entry.get('scope', '')):
+        raise Refused('run is not recorded for this lease')
+    directory, identities = open_run_capture(ident, cfg, row, name)
+    try:
+        if identities != entry['directories']:
+            raise Refused('run capture directory was replaced')
+        fd = os.open('scope', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o222
+                    or [info.st_dev, info.st_ino] != entry['scope_identity'] or info.st_size > 128):
+                raise Refused('run scope record is unprotected or replaced')
+            if os.read(fd, 129) != (entry['scope'] + '\n').encode('ascii'):
+                raise Refused('run scope record does not match the registry')
+        finally:
+            os.close(fd)
+        return directory, entry
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def run_scope_state(scope, lease_slice):
+    result = subprocess.run(['/usr/bin/systemctl', 'show', scope, '--no-pager', '--property=Slice',
+                             '--property=LoadState', '--property=ActiveState'],
+                            text=True, capture_output=True, timeout=UNIT_IO_TIMEOUT)
+    values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    if values.get('LoadState') == 'not-found':
+        return {'active': False, 'finished': True}
+    if result.returncode or values.get('Slice') != lease_slice:
+        raise Refused('recorded run scope is not in this lease slice')
+    active = subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', scope],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=UNIT_IO_TIMEOUT).returncode == 0
+    return {'active': active, 'finished': values.get('ActiveState') in ('inactive', 'failed')}
+
+
+def run_capture_rc(directory):
+    # Display-only holder-written data. It never decides whether to stop a unit.
+    try:
+        fd = os.open('rc', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise Refused('capture rc is not a regular file')
+            return int(os.read(fd, 64).strip())
+        finally: os.close(fd)
+    except FileNotFoundError:
+        return None
+
+
+def lease_runs(ident, cfg, row=None):
+    row = run_lease(ident) if row is None else row
+    result = []
+    for name, entry in sorted(row.get('run_scopes', {}).items(), key=lambda pair: (pair[1]['started'], pair[0])):
+        item = {'run_name': name, 'scope': entry['scope'], 'started': entry['started'],
+                'rc': entry.get('rc'), **{key: entry[key] for key in ('stopped_by', 'stopped_at') if key in entry}}
+        try:
+            if not RUN_SCOPE_RE.fullmatch(entry['scope']):
+                raise Refused('invalid recorded run scope')
+            item.update(run_scope_state(entry['scope'], row['slice']))
+            directory, _ = recorded_run(ident, cfg, row, name)
+            try:
+                item['capture'] = {'holder_written': True, 'rc': run_capture_rc(directory)}
+            finally: os.close(directory)
+        except (OSError, ValueError, Refused) as exc:
+            item['capture_error'] = str(exc)
+        result.append(item)
+    return {'lease_id': ident, 'runs': result}
+
+
+def stop_run(ident, cfg, name, requested_signal='TERM'):
+    """Caller holds STATE/.lock, as for unit-stop. No tenant scope names enter systemctl."""
+    if requested_signal not in ('TERM', 'KILL'):
+        raise Refused('run stop signal must be TERM or KILL')
+    row = run_lease(ident)
+    try:
+        directory, entry = recorded_run(ident, cfg, row, name)
+    except OSError as exc:
+        raise Refused('run capture is missing or unsafe: ' + str(exc)) from exc
+    try:
+        state = run_scope_state(entry['scope'], row['slice'])  # Final authorization gate.
+        result = {'lease_id': ident, 'run_name': name, 'scope': entry['scope']}
+        if state['finished']:
+            entry['finished'] = True
+            save(ident, row)
+            return {**result, 'stopped': False, 'already_finished': True, 'rc': entry.get('rc')}
+        stopped = {'stopped_by': 'holder', 'stopped_at': int(time.time()), 'signal': requested_signal}
+        entry['stop_requested'] = stopped
+        save(ident, row)  # Intent survives a lost stop response or a dying capture.
+        try:
+            if requested_signal == 'KILL':
+                run('/usr/bin/systemctl', 'kill', '--signal=KILL', '--kill-whom=all', entry['scope'], timeout=UNIT_STOP_TIMEOUT)
+            run('/usr/bin/systemctl', 'stop', entry['scope'], timeout=UNIT_STOP_TIMEOUT)
+        except (OSError, subprocess.SubprocessError):
+            # CollectMode can remove a scope between kill/stop, or as a normal
+            # exit races the stop call. Only a confirmed terminal state is OK.
+            try:
+                finished = run_scope_state(entry['scope'], row['slice'])['finished']
+            except (OSError, subprocess.SubprocessError, Refused):
+                finished = False
+            if not finished:
+                entry.pop('stop_requested', None)
+                save(ident, row)
+                raise
+        entry.pop('stop_requested', None)
+        entry.update(stopped)
+        entry['finished'] = True
+        save(ident, row)
+        result.update(stopped=True, **stopped)
+        try:
+            atomic_run_record(directory, 'stop.json', (json.dumps(stopped, sort_keys=True) + '\n').encode())
+        except (OSError, Refused) as exc:
+            # A full workdir must not prevent stopping the job filling it.
+            result['capture_error'] = str(exc)
+        audit('run-stop', ident, result)
+        return result
+    finally:
+        os.close(directory)
+
+
+def record_run_exit(ident, name, scope, rc):
+    """Caller reacquires STATE/.lock; never recreate a lease released while waiting."""
+    row = load(ident)
+    entry = row.get('run_scopes', {}).get(name) if row else None
+    if not entry or entry['scope'] != scope:
+        return
+    entry.update(entry.pop('stop_requested', {}))
+    entry.update(rc=rc, finished=True, ended=int(time.time()))
+    save(ident, row)
+    audit('run-ended', ident, {'run_name': name, 'scope': scope, 'rc': rc,
+                             **{key: entry[key] for key in ('stopped_by', 'stopped_at') if key in entry}})
+
+
 CAPTURE_RUN = r"""
 import os, pathlib, re, shlex, shutil, subprocess, sys, time
 work = pathlib.Path(sys.argv[1]); junit = sys.argv[2]; name = sys.argv[3]; lease_id = sys.argv[4]
@@ -2672,7 +2913,8 @@ runs = work / 'runs'
 if runs.is_symlink(): raise RuntimeError('runs must not be a symlink')
 runs.mkdir(mode=0o700, exist_ok=True)
 out = runs / name
-out.mkdir(mode=0o700)
+if out.is_symlink(): raise RuntimeError('run directory must not be a symlink')
+out.mkdir(mode=0o700, exist_ok=True)
 fd = os.open(out / 'network', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
 with os.fdopen(fd, 'w') as f: f.write(network + '\n' + (reason + '\n' if reason else ''))
 delegated = os.environ.get('CM_LEASE_CGROUP', '')
@@ -2753,7 +2995,12 @@ try:
     print(json.dumps({'last_run': detail}))
 except (OSError, ValueError): print('{}')
 """
-    return json.loads(run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-c', code, str(path), ident))
+    result = json.loads(run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-c', code, str(path), ident))
+    if result.get('last_run') and os.geteuid() == 0:
+        row = load(ident)
+        entry = (row or {}).get('run_scopes', {}).get(Path(result['last_run']['path']).name, {})
+        result['last_run'].update({key: entry[key] for key in ('stopped_by', 'stopped_at') if key in entry})
+    return result
 
 
 def parser():
@@ -2768,9 +3015,12 @@ def parser():
     g.add_argument('--iteration', action='store_true')
     g.add_argument('--owner-slug')
     g.add_argument('--expires-epoch', type=int, required=True)
-    for action in ('release', 'status', 'run', 'probe', 'cleanup', 'purge'):
-        q = sub.add_parser(action)
+    for action in ('release', 'status', 'run', 'probe', 'cleanup', 'purge', 'runs', 'run-stop'):
+        q = sub.add_parser(action, **({'allow_abbrev': False} if action in ('runs', 'run-stop') else {}))
         q.add_argument('--lease-id', type=lease_id, required=True)
+        if action == 'run-stop':
+            q.add_argument('--run', required=True)
+            q.add_argument('--signal', choices=('TERM', 'KILL'), default='TERM')
         if action == 'run':
             q.add_argument('--junit', default='')
             q.add_argument('--network', choices=('none', 'host'))
@@ -2860,7 +3110,7 @@ def main():
     args = parser().parse_args()
     if os.geteuid() != 0:
         raise Refused('must run as root')
-    if args.action in ('release', 'reap', 'probe', 'unit-stop', 'unit-status', 'unit-read'):
+    if args.action in ('release', 'reap', 'probe', 'unit-stop', 'unit-status', 'unit-read', 'runs', 'run-stop'):
         cfg = config(validate_unit=False)
     else:
         cfg = config()
@@ -2880,6 +3130,12 @@ def main():
             result = unit_status(args.lease_id, cfg, args.name)
         elif args.action == 'unit-stop':
             result = unit_stop(args.lease_id, cfg, args.name)
+        elif args.action == 'runs':
+            row = run_lease(args.lease_id)
+            fcntl.flock(lock, fcntl.LOCK_UN)  # Readonly systemd queries need no global lock.
+            result = lease_runs(args.lease_id, cfg, row)
+        elif args.action == 'run-stop':
+            result = stop_run(args.lease_id, cfg, args.run, args.signal)
         elif args.action == 'unit-read':
             cap = 64 * 1024 ** 2 if args.tar else 4 * 1024 ** 2
             authorize_unit_read(args.lease_id, cfg, args.tar or args.path,
@@ -3045,15 +3301,25 @@ def main():
                 # Otherwise release could tear down the slice between checking
                 # the lease and starting a job, letting a late job recreate it.
                 scope = 'cmlease-job-' + uuid.uuid4().hex + '.scope'
+                record_run_scope(args.lease_id, cfg, run_name, scope)
                 audit('run', args.lease_id, {'network': network, 'network_reason': network_reason,
                                              **({'delegate_memory': True} if args.delegate_memory else {})})
-                process = subprocess.Popen(['/usr/bin/systemd-run', '--quiet', '--scope',
-                          '--unit=' + scope, '--slice=' + row['slice'],
-                          '--property=TimeoutStopSec=30s', '--property=CollectMode=inactive-or-failed',
-                          *(['--property=Delegate=memory'] if args.delegate_memory else []),
-                          '--', *command])
+                try:
+                    process = subprocess.Popen(['/usr/bin/systemd-run', '--quiet', '--scope',
+                              '--unit=' + scope, '--slice=' + row['slice'],
+                              '--property=TimeoutStopSec=30s', '--property=CollectMode=inactive-or-failed',
+                              *(['--property=Delegate=memory'] if args.delegate_memory else []),
+                              '--', *command])
+                except OSError:
+                    record_run_exit(args.lease_id, run_name, scope, 127)
+                    raise
                 memory_before = slice_memory(row['slice'])
                 exit_code = wait_for_scope(process, scope, lock)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    record_run_exit(args.lease_id, run_name, scope, exit_code)
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
                 memory = run_memory_record(memory_before, slice_memory(row['slice']))
                 if memory.get('oom_kill'):
                     print('cm-lease: this run hit the lease memory limit (oom_kill=%d, memory.max=%s); '

@@ -1,6 +1,8 @@
 # Review with visudo. Replace the old unrestricted cm-lease entry.
 # Shared agent account: the action is fixed before the wildcard.
-lucas ALL=(root) NOPASSWD: /usr/local/bin/cm-lease run --lease-id *
+lucas ALL=(root) NOPASSWD: /usr/local/bin/cm-lease run --lease-id *, /usr/local/bin/cm-lease runs --lease-id *, /usr/local/bin/cm-lease run-stop --lease-id *
+# The existing tenant lease-key principal gets only the new per-run controls here.
+cmlease ALL=(root) NOPASSWD: /usr/local/bin/cm-lease runs --lease-id *, /usr/local/bin/cm-lease run-stop --lease-id *
 # regen2b only, with an operator-approved unit section in /etc/cm-lease.json:
 # cmlease ALL=(root) NOPASSWD: /usr/local/bin/cm-lease unit-start *, /usr/local/bin/cm-lease unit-status *, /usr/local/bin/cm-lease unit-stop *, /usr/local/bin/cm-lease unit-read *
 # Dedicated management account: no run, shell, rm, or arbitrary systemctl.

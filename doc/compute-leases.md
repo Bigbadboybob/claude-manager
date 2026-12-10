@@ -386,6 +386,33 @@ the marker for the right owner. The receipts in
 `/var/lib/cm-lease/checkout-cleanup` are therefore ownership state: never
 prune them while retained iteration workspaces exist.
 
+## Stop one run
+
+List recorded runs, then stop the selected run without releasing its lease or
+stopping sibling runs:
+
+```sh
+ssh lease-<box> sudo -n /usr/local/bin/cm-lease runs --lease-id <L>
+ssh lease-<box> sudo -n /usr/local/bin/cm-lease run-stop --lease-id <L> --run <run_name>
+```
+
+The default is a normal systemd stop with TERM grace. Add `--signal KILL` to
+kill the selected scope immediately, then stop it. A finished run is a clean
+no-op. These commands use the same holder access as `run` and `unit-stop`;
+the recorded scope must belong to the specified lease's slice.
+
+`runs` returns JSON with `run_name`, `scope`, `started`, `active` and any
+recorded exit code. The root-owned lease registry and systemd supply the
+control fields; `capture` data is explicitly labelled `holder_written` and
+does not authorize a stop. Holder stops carry `stopped_by=holder` and
+`stopped_at` in the registry, audit log and an informational `stop.json`
+beside the capture's numeric `rc` file.
+
+Only runs started with scope recording can be stopped this way; pre-upgrade
+runs still need an operator. The registry retains at most 256 runs, pruning
+finished entries first. If all 256 are unfinished, stop one before starting
+another. Release removes the registry. MCP/client passthrough is a later item.
+
 ## Private PostgreSQL in a lease run
 
 Use `cm-lease-pg` inside the same lease run as the test command. It creates a
@@ -584,7 +611,7 @@ for every `cmlease` login, and the root-owned file
   as before, through the account's shell; `internal-sftp` is served by
   `/usr/lib/openssh/sftp-server`. Log mode is not perfectly transparent: the
   drop-in also turns off forwarding and `~/.ssh/rc`.
-- **enforce**: only `sudo -n /usr/local/bin/cm-lease <run|unit-start|
+- **enforce**: only `sudo -n /usr/local/bin/cm-lease <run|runs|run-stop|unit-start|
   unit-status|unit-read|unit-stop> --lease-id <id> ...` runs, as an argument
   vector with no shell on the box. Refused with exit 3 and a message:
   interactive logins, scp/rsync/sftp, any other program, other cm-lease
@@ -697,8 +724,8 @@ sudo systemctl enable --now cm-lease-reap.timer
 ```
 
 Review `deploy/cm-lease.sudoers.example`: replace the unrestricted shared-user
-entry with run-only agent access and enumerated management access for the
-dedicated executor. The deployer must create the workdir root first and set
+entry with run and per-run control access for agents and enumerated management
+access for the dedicated executor. The deployer must create the workdir root first and set
 each node's `max_slots` to its reviewed pool limit. Install the executor using
 `deploy/cm-compute-executor.system.service` and the
 [key-install runbook](compute-lease-key-install.md). Its private environment

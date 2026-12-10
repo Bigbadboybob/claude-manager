@@ -41,7 +41,7 @@ import syslog
 
 MODE_FILE = '/etc/cm-lease-tenant-ssh.mode'
 CM_LEASE = '/usr/local/bin/cm-lease'
-TENANT_ACTIONS = frozenset({'run', 'unit-start', 'unit-status', 'unit-read', 'unit-stop'})
+TENANT_ACTIONS = frozenset({'run', 'runs', 'run-stop', 'unit-start', 'unit-status', 'unit-read', 'unit-stop'})
 SHELL_OPERATOR_CHARS = frozenset('();<>|&\n')
 HOST_EXPANSION_CHARS = frozenset('*?[')
 DOC = 'doc/compute-leases.md "Lease SSH scope"'
@@ -64,7 +64,7 @@ MIRROR_FORMS = {
         ('mirror-probe', [GIT, *GIT_SAFE, '--git-dir=' + MIRROR, 'cat-file', '--batch-check']),
 }
 # Logged values are restricted to these, so the journal never carries command text.
-KNOWN_ACTIONS = frozenset({'run', 'unit-start', 'unit-status', 'unit-read', 'unit-stop', 'grant', 'extend',
+KNOWN_ACTIONS = frozenset({'run', 'runs', 'run-stop', 'unit-start', 'unit-status', 'unit-read', 'unit-stop', 'grant', 'extend',
                            'release', 'status', 'probe', 'cleanup', 'purge', 'drain-check', 'reap',
                            'unit-preflight', 'mirror-push', 'mirror-probe'})
 KNOWN_PROGS = frozenset({'sudo', 'bash', 'sh', 'dash', 'env', 'true', 'test', 'echo', 'cat', 'ls', 'stat', 'du',
@@ -72,6 +72,7 @@ KNOWN_PROGS = frozenset({'sudo', 'bash', 'sh', 'dash', 'env', 'true', 'test', 'e
                          'internal-sftp', 'git', 'git-receive-pack', 'git-upload-pack', 'python3', 'uv', 'ps',
                          'pgrep', 'journalctl', 'systemctl', 'nproc', 'free', 'uptime', 'for', 'cm-lease'})
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+RUN_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 FLAG_RE = re.compile(r'-{1,2}[A-Za-z][A-Za-z0-9-]{0,15}')
 CLIENT_RE = re.compile(r'[0-9A-Fa-f:.]{1,45}')
 
@@ -178,6 +179,18 @@ def classify(original):
     if expansion:
         info['reason'] = 'host shell expansion ($, backtick, glob or ~; quote the job command)'
         return None, info
+    if args[3] in ('runs', 'run-stop'):
+        valid = UUID_RE.fullmatch(args[5]) is not None
+        if args[3] == 'runs':
+            valid = valid and len(args) == 6
+        else:
+            valid = (valid and len(args) in (8, 10) and args[6] == '--run'
+                     and RUN_NAME_RE.fullmatch(args[7]) is not None)
+            if len(args) == 10:
+                valid = valid and args[8] == '--signal' and args[9] in ('TERM', 'KILL')
+        if not valid:
+            info['reason'] = 'invalid run-control arguments'
+            return None, info
     return ['/usr/bin/sudo', '-n', CM_LEASE, *args[3:]], info
 
 
