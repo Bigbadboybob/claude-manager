@@ -257,13 +257,18 @@ Fences are permanent node state, like the checkout-cleanup receipts; `reap`
 never deletes them. Never delete them by hand while any lease from before the
 fence could still be valid. Removing old fences is an operator decision.
 
-`reap` also stops orphan lease slices under `cmlease.slice`, including their
+`reap` also requests stops for orphan lease slices under `cmlease.slice`, including their
 job scopes (Phase 2 #49). It verifies unit names and parents, re-checks node
 state under the lock, and fences absent orphan IDs before stopping outside
 the lock; live unfenced leases are untouched. A fenced ID is an orphan even
-if an interrupted release left a record. The log records `orphan-slice-stopped`
-events, and reap JSON includes `orphans_stopped`, `orphans_failed` and
-`orphans_skipped`. A crashed grant that created a slice without a record is
+if an interrupted release left a record. Stops use `systemctl stop --no-block`,
+with at most five seconds to enqueue each request and a shared 30-second budget
+for the scan and all requests. Expiry runs first. The next pass verifies the
+inventory and re-requests previously requested slices that remain loaded,
+logging each once per pass. A locked cursor rotates through sorted lease IDs
+so a backlog cannot starve later IDs. Reap JSON reports `orphans_stop_requested`,
+`orphans_still_present`, `orphans_deferred`, `orphans_failed` and `orphans_skipped`;
+deferred targets are retried on later passes. A crashed grant that created a slice without a record is
 also fenced: the executor's retry is refused with exit 3, the API fails the
 request without quarantining the box, and the holder submits a new request.
 

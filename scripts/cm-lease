@@ -72,6 +72,8 @@ RUN_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 RUN_SCOPE_RE = re.compile(r'cmlease-job-[0-9a-f]{32}\.scope')
 LEASE_SLICE_RE = re.compile(r'cmlease-([0-9a-f]{32})\.slice')
 ORPHAN_SCAN_SECONDS = 20
+ORPHAN_SWEEP_SECONDS = 30
+ORPHAN_ENQUEUE_SECONDS = 5
 MAX_RUN_RECORDS = 256
 RUN_RECONCILE_SECONDS = 20
 RUN_LAUNCHER_STOP_SECONDS = 5
@@ -2324,12 +2326,15 @@ def probe(ident):
     return {'lease_id': ident, 'exists': False, 'unit_inactive': True}
 
 
-def orphan_unit_scan():
+def orphan_unit_scan(deadline=None):
     """One bounded inventory and show batch; no node state is trusted unlocked."""
-    deadline = time.monotonic() + ORPHAN_SCAN_SECONDS
+    started = time.monotonic()
+    deadline = min(deadline if deadline is not None else float('inf'), started + ORPHAN_SCAN_SECONDS)
+    if deadline <= started:
+        raise Refused('orphan sweep deadline exceeded before inventory')
     listing = run('/usr/bin/systemctl', 'list-units', '--all', '--type=slice,scope',
                   '--plain', '--no-legend', '--no-pager', 'cmlease-*.slice', 'cmlease-job-*.scope',
-                  timeout=ORPHAN_SCAN_SECONDS)
+                  timeout=deadline - started)
     names = {line.split()[0] for line in listing.splitlines() if line.strip()}
     valid = {name for name in names if LEASE_SLICE_RE.fullmatch(name) or RUN_SCOPE_RE.fullmatch(name)}
     skipped = len(names - valid)
@@ -2378,33 +2383,138 @@ def orphan_unit_scan():
     return leases, skipped
 
 
-def reap_orphans():
-    """Own short state locks; inventory and bounded systemd stops run unlocked."""
-    result = {'orphans_stopped': 0, 'orphans_failed': 0, 'orphans_skipped': 0}
+def load_orphan_sweep_state():
+    """Caller holds STATE/.lock. Metadata must never match the lease *.json glob."""
     try:
-        candidates, result['orphans_skipped'] = orphan_unit_scan()
+        fd = os.open(STATE / '.orphan-sweep', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return {'last_id': None, 'requested': []}
+    with os.fdopen(fd) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise Refused('orphan sweep state must be a protected node-owned regular file')
+        state = json.load(stream)
+    if (not isinstance(state, dict) or not isinstance(state.get('requested'), list)
+            or any(not isinstance(ident, str) for ident in state['requested'])
+            or (state.get('last_id') is not None and not isinstance(state['last_id'], str))):
+        raise Refused('invalid orphan sweep state')
+    try:
+        for ident in [*state['requested'], *([state['last_id']] if state.get('last_id') is not None else [])]:
+            lease_id(ident)
+    except argparse.ArgumentTypeError as exc:
+        raise Refused('invalid UUID in orphan sweep state') from exc
+    return {'last_id': state.get('last_id'), 'requested': sorted(set(state['requested']))}
+
+
+def save_orphan_sweep_state(state):
+    """Atomic advisory cursor/request intents; caller holds STATE/.lock."""
+    directory = open_directory((STATE / '.orphan-sweep').parent)
+    temporary = '.orphan-sweep-' + uuid.uuid4().hex
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=directory)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(state, stream, sort_keys=True)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o600)
+            os.fsync(stream.fileno())
+        os.replace(temporary, '.orphan-sweep', src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(directory)
+
+
+def reap_orphans():
+    """Share one deadline across inventory and asynchronous stop requests."""
+    deadline = time.monotonic() + ORPHAN_SWEEP_SECONDS
+    result = {'orphans_stop_requested': 0, 'orphans_still_present': 0, 'orphans_deferred': 0,
+              'orphans_failed': 0, 'orphans_skipped': 0}
+    try:
+        candidates, result['orphans_skipped'] = orphan_unit_scan(deadline)
     except (OSError, ValueError, Refused, subprocess.SubprocessError) as exc:
         result['orphans_failed'] = 1
         audit('orphan-scan-failed', '*', {'error': str(exc)})
         return result
-    for name, ident in sorted(candidates.items()):
+    ordered = sorted(candidates.items(), key=lambda pair: pair[1])
+    if time.monotonic() >= deadline:
+        result['orphans_deferred'] = len(ordered)
+        return result
+    try:
+        with (STATE / '.lock').open('a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state = load_orphan_sweep_state()
+            loaded = set(candidates.values())
+            requested = set(state['requested']) & loaded
+            if requested != set(state['requested']):
+                state['requested'] = sorted(requested)
+                save_orphan_sweep_state(state)
+    except BlockingIOError:
+        result['orphans_deferred'] = len(ordered)
+        return result
+    except (OSError, ValueError, Refused) as exc:
+        result['orphans_failed'] += 1
+        result['orphans_deferred'] = len(ordered)
+        audit('orphan-state-failed', '*', {'error': str(exc)})
+        return result
+    cursor = state['last_id']
+    if cursor is not None:
+        ordered = ([pair for pair in ordered if pair[1] > cursor]
+                   + [pair for pair in ordered if pair[1] <= cursor])
+    previously_requested = set(requested)
+    for index, (name, ident) in enumerate(ordered):
+        if time.monotonic() >= deadline:
+            result['orphans_deferred'] += len(ordered) - index
+            break
+        still_present = False
         try:
             with (STATE / '.lock').open('a+') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    result['orphans_deferred'] += len(ordered) - index
+                    break
+                if time.monotonic() >= deadline:
+                    result['orphans_deferred'] += len(ordered) - index
+                    break
+                state['last_id'] = ident
+                save_orphan_sweep_state(state)
                 # Re-check after the scan, immediately before reserving this
                 # orphan identity. A fence denotes a released lease even if an
                 # interrupted release left its node record behind.
                 if not lease_is_fenced(ident) and load(ident) is not None:
+                    requested.discard(ident)
+                    state['requested'] = sorted(requested)
+                    save_orphan_sweep_state(state)
                     continue
+                still_present = ident in previously_requested
+                if still_present:
+                    result['orphans_still_present'] += 1
                 # Close check/unlock/stop: a later grant cannot acquire this ID.
                 fence_lease(ident)
-            run('/usr/bin/systemctl', 'stop', name, timeout=UNIT_STOP_TIMEOUT)
+                requested.add(ident)  # An interrupted/timed-out enqueue may have reached systemd.
+                state['requested'] = sorted(requested)
+                save_orphan_sweep_state(state)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                result['orphans_deferred'] += len(ordered) - index
+                audit('orphan-slice-still-present' if still_present else 'orphan-slice-request-deferred',
+                      ident, {'unit': name, 'deferred': True})
+                break
+            run('/usr/bin/systemctl', 'stop', '--no-block', name,
+                timeout=min(ORPHAN_ENQUEUE_SECONDS, remaining))
         except (OSError, ValueError, Refused, subprocess.SubprocessError) as exc:
             result['orphans_failed'] += 1
-            audit('orphan-slice-failed', ident, {'unit': name, 'error': str(exc)})
+            audit('orphan-slice-still-present' if still_present else 'orphan-slice-request-failed',
+                  ident, {'unit': name, 'error': str(exc)})
         else:
-            result['orphans_stopped'] += 1
-            audit('orphan-slice-stopped', ident, {'unit': name})
+            result['orphans_stop_requested'] += 1
+            audit('orphan-slice-still-present' if still_present else 'orphan-slice-stop-requested',
+                  ident, {'unit': name})
     return result
 
 

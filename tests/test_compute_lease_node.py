@@ -64,7 +64,8 @@ def context(tmp_path, monkeypatch):
     # older launch tests mock the privileged filesystem step.
     monkeypatch.setattr(node, 'record_run_scope', lambda *args: None)
     monkeypatch.setattr(node, 'record_run_launcher', lambda *args: None)
-    monkeypatch.setattr(node, 'reap_orphans', lambda: {'orphans_stopped': 0, 'orphans_failed': 0, 'orphans_skipped': 0})
+    monkeypatch.setattr(node, 'reap_orphans', lambda: {'orphans_stop_requested': 0, 'orphans_still_present': 0,
+                          'orphans_deferred': 0, 'orphans_failed': 0, 'orphans_skipped': 0})
     calls = []
     monkeypatch.setattr(node, 'run', lambda *args, **kwargs: calls.append(args) or ('1 path' if '/usr/bin/du' in args else ''))
     cfg = dict(user='lucas', max_slots=4, cpus_per_slot=2, mem_gb_per_slot=16,
@@ -77,22 +78,32 @@ def context(tmp_path, monkeypatch):
 @pytest.fixture
 def orphan_control(context, monkeypatch):
     cfg, args, calls = context
-    c = SimpleNamespace(cfg=cfg, args=args, units={}, scans=[], stops=[], after_scan=None,
-                        at_stop=None, timeout=None, partial_show=False)
+    fallback = node.run
+    clock = SimpleNamespace(now=0)
+    c = SimpleNamespace(cfg=cfg, args=args, units={}, scans=[], stops=[], normal_stops=[], after_scan=None,
+                        at_stop=None, timeout=None, partial_show=False, delays={}, clock=clock, stop_options=[])
+    monkeypatch.setattr(node, 'time', SimpleNamespace(time=lambda: 1000 + clock.now, monotonic=lambda: clock.now))
     def add(name=None, parent='cmlease.slice', loaded='loaded'):
         name = name or node.unit(LEASE)
         c.units[name] = {'Id': name, 'Slice': parent, 'LoadState': loaded}
         return name
     c.add = add
     def backend(*argv, **kwargs):
+        if argv[0] != '/usr/bin/systemctl':
+            return fallback(*argv, **kwargs)
         calls.append(argv)
         assert argv[0] == '/usr/bin/systemctl'
+        def spend(stage):
+            limit = kwargs['timeout']
+            if c.timeout == stage or c.delays.get(stage, 0) > limit:
+                clock.now += limit
+                raise subprocess.TimeoutExpired(argv, limit)
+            clock.now += c.delays.get(stage, 0)
         if argv[1] in ('list-units', 'show'):
             assert_run_state_lock_is_free()
             assert 0 < kwargs['timeout'] <= node.ORPHAN_SCAN_SECONDS
             c.scans.append((argv, kwargs))
-            if c.timeout == argv[1]:
-                raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+            spend(argv[1])
             if argv[1] == 'list-units':
                 return '\n'.join(name + ' loaded active running' for name in c.units)
             names = argv[2:argv.index('--no-pager')]
@@ -105,13 +116,17 @@ def orphan_control(context, monkeypatch):
                 raise subprocess.CalledProcessError(4, argv, output=output)
             return output
         if argv[1] == 'stop':
+            if '--no-block' not in argv:
+                c.normal_stops.append((argv[-1], clock.now))
+                return ''
             assert_run_state_lock_is_free()
-            assert kwargs['timeout'] == node.UNIT_STOP_TIMEOUT
-            c.stops.append(argv[2])
+            assert argv[2] == '--no-block'
+            assert 0 < kwargs['timeout'] <= node.ORPHAN_ENQUEUE_SECONDS
+            c.stops.append(argv[-1])
+            c.stop_options.append(kwargs)
             if c.at_stop:
                 c.at_stop()
-            if c.timeout == 'stop':
-                raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+            spend('stop')
             return ''
         assert argv[1] in ('start', 'set-property')  # Real grant/release race helpers, with systemd mocked.
         return ''
@@ -120,7 +135,7 @@ def orphan_control(context, monkeypatch):
     return c
 
 
-def test_reap_stops_an_orphan_slice_and_its_scopes_without_holding_the_lock(orphan_control, monkeypatch):
+def test_reap_requests_an_orphan_slice_stop_without_holding_the_lock(orphan_control, monkeypatch):
     c = orphan_control
     parent = c.add()
     c.add('cmlease-job-' + '1' * 32 + '.scope', parent)
@@ -130,11 +145,11 @@ def test_reap_stops_an_orphan_slice_and_its_scopes_without_holding_the_lock(orph
         return fence(ident)
     monkeypatch.setattr(node, 'fence_lease', locked_fence)
     result = node.reap(c.cfg)
-    assert (result['orphans_stopped'], result['orphans_failed'], result['orphans_skipped']) == (1, 0, 0)
+    assert (result['orphans_stop_requested'], result['orphans_failed'], result['orphans_skipped']) == (1, 0, 0)
     assert c.stops == [parent] and len(c.scans) == 2
     assert node.lease_is_fenced(LEASE)
     event = json.loads(node.LOG.read_text().splitlines()[-1])
-    assert event['action'] == 'orphan-slice-stopped' and event['lease_id'] == LEASE
+    assert event['action'] == 'orphan-slice-stop-requested' and event['lease_id'] == LEASE
     assert event['detail'] == {'unit': parent}
 
 
@@ -143,7 +158,7 @@ def test_orphan_sweep_never_touches_a_live_unfenced_lease(orphan_control):
     node.grant(c.args, c.cfg)
     c.add()
     result = node.reap(c.cfg)
-    assert result['orphans_stopped'] == result['orphans_failed'] == 0 and c.stops == []
+    assert result['orphans_stop_requested'] == result['orphans_failed'] == 0 and c.stops == []
     assert node.load(LEASE)['configured'] and not node.lease_is_fenced(LEASE)
 
 
@@ -156,7 +171,7 @@ def test_orphan_sweep_rechecks_a_grant_landed_between_scan_and_stop(orphan_contr
             node.grant(c.args, c.cfg)
     c.after_scan = grant_between
     result = node.reap(c.cfg)
-    assert result['orphans_stopped'] == result['orphans_failed'] == 0 and not c.stops
+    assert result['orphans_stop_requested'] == result['orphans_failed'] == 0 and not c.stops
     assert node.load(LEASE)['configured'] and not node.lease_is_fenced(LEASE)
 
 
@@ -171,7 +186,7 @@ def test_orphan_sweep_fences_a_crashed_grant_before_stopping_so_its_retry_refuse
             assert 'box capacity exceeded' not in str(refused.value)
     c.at_stop = late_retry
     result = node.reap(c.cfg)
-    assert result['orphans_stopped'] == 1 and result['orphans_failed'] == 0
+    assert result['orphans_stop_requested'] == 1 and result['orphans_failed'] == 0
     assert node.load(LEASE) is None and not (node.Path(c.cfg['workdir_root']) / LEASE).exists()
 
 
@@ -183,7 +198,7 @@ def test_fenced_id_late_slice_is_an_orphan_even_with_a_leftover_record(orphan_co
     node.fence_lease(LEASE)
     parent = c.add()
     result = node.reap(c.cfg)
-    assert result['orphans_stopped'] == 1 and result['orphans_failed'] == 0
+    assert result['orphans_stop_requested'] == 1 and result['orphans_failed'] == 0
     assert c.stops == [parent]
 
 
@@ -198,7 +213,7 @@ def test_orphan_sweep_skips_malformed_or_foreign_units(orphan_control, name, par
     c = orphan_control
     c.add(name, parent)
     result = node.reap(c.cfg)
-    assert (result['orphans_stopped'], result['orphans_failed'], result['orphans_skipped']) == (0, 0, 1)
+    assert (result['orphans_stop_requested'], result['orphans_failed'], result['orphans_skipped']) == (0, 0, 1)
     assert c.stops == [] and not node.lease_is_fenced(LEASE)
 
 
@@ -208,9 +223,9 @@ def test_orphan_sweep_bounds_and_counts_systemd_timeouts(orphan_control, stage):
     c.add()
     c.timeout = stage
     result = node.reap(c.cfg)
-    assert result['orphans_failed'] == 1 and result['orphans_stopped'] == 0
+    assert result['orphans_failed'] == 1 and result['orphans_stop_requested'] == 0
     event = json.loads(node.LOG.read_text().splitlines()[-1])
-    assert event['action'] == ('orphan-slice-failed' if stage == 'stop' else 'orphan-scan-failed')
+    assert event['action'] == ('orphan-slice-request-failed' if stage == 'stop' else 'orphan-scan-failed')
     assert 'timed out' in event['detail']['error']
 
 
@@ -220,7 +235,7 @@ def test_orphan_sweep_uses_complete_units_from_a_nonzero_show_batch(orphan_contr
     c.add('cmlease-job-' + '1' * 32 + '.scope', parent, loaded='not-found')
     c.partial_show = True
     result = node.reap(c.cfg)
-    assert (result['orphans_stopped'], result['orphans_failed'], result['orphans_skipped']) == (1, 0, 1)
+    assert (result['orphans_stop_requested'], result['orphans_failed'], result['orphans_skipped']) == (1, 0, 1)
     assert c.stops == [parent]
 
 
@@ -231,7 +246,7 @@ def test_orphan_stop_is_not_sent_when_its_fence_cannot_be_published(orphan_contr
         raise OSError('fence sync failed')
     monkeypatch.setattr(node, 'fence_lease', fail)
     result = node.reap(c.cfg)
-    assert result['orphans_failed'] == 1 and result['orphans_stopped'] == 0 and c.stops == []
+    assert result['orphans_failed'] == 1 and result['orphans_stop_requested'] == 0 and c.stops == []
 
 
 def test_orphan_inventory_uses_one_batch_under_one_deadline(orphan_control, monkeypatch):
@@ -265,8 +280,104 @@ def test_main_reap_drops_its_outer_lock_before_running_the_sweep(orphan_control,
     monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'reap'])
     node.main()
     result = json.loads(capsys.readouterr().out)
-    assert result['orphans_stopped'] == result['orphans_failed'] == result['orphans_skipped'] == 0
+    assert result['orphans_stop_requested'] == result['orphans_failed'] == result['orphans_skipped'] == 0
     assert len(c.scans) == 1
+
+
+def add_orphan_backlog(control, count):
+    identifiers = [f'00000000-0000-4000-8000-{index:012x}' for index in range(1, count + 1)]
+    for ident in reversed(identifiers):  # Inventory order must not determine sweep fairness.
+        control.add(node.unit(ident))
+    return identifiers
+
+
+def test_orphan_stop_is_re_requested_once_per_pass_until_the_unit_disappears(orphan_control):
+    c = orphan_control
+    parent = c.add()
+    first = node.reap(c.cfg)
+    assert first['orphans_stop_requested'] == 1 and first['orphans_still_present'] == 0
+    before = len(node.LOG.read_text().splitlines())
+    second = node.reap(c.cfg)
+    assert second['orphans_stop_requested'] == second['orphans_still_present'] == 1
+    events = [json.loads(line) for line in node.LOG.read_text().splitlines()[before:]]
+    events = [event for event in events if event['lease_id'] == LEASE]
+    assert len(events) == 1 and events[0]['action'] == 'orphan-slice-still-present'
+    assert c.stops == [parent, parent]
+    c.units.clear()
+    third = node.reap(c.cfg)
+    assert third['orphans_stop_requested'] == third['orphans_still_present'] == 0
+    assert json.loads((node.STATE / '.orphan-sweep').read_text())['requested'] == []
+
+
+def test_orphan_sweep_shares_its_deadline_between_scan_and_enqueue_and_defers_the_rest(orphan_control):
+    c = orphan_control
+    identifiers = add_orphan_backlog(c, 20)
+    c.delays.update({'list-units': 13, 'show': 6, 'stop': 5})
+    result = node.reap(c.cfg)
+    assert c.clock.now == node.ORPHAN_SWEEP_SECONDS
+    assert result['orphans_stop_requested'] == 2 and result['orphans_failed'] == 1
+    assert result['orphans_deferred'] == 17
+    assert c.stops == [node.unit(ident) for ident in identifiers[:3]]
+    assert [options['timeout'] for options in c.stop_options] == [5, 5, 1]
+
+
+def test_orphan_cursor_rotates_the_backlog_after_the_last_id_reached(orphan_control, monkeypatch):
+    c = orphan_control
+    identifiers = add_orphan_backlog(c, 8)
+    c.delays['stop'] = 5
+    save = node.save_orphan_sweep_state
+    def locked_state(state):
+        assert_run_state_lock_is_held()
+        return save(state)
+    monkeypatch.setattr(node, 'save_orphan_sweep_state', locked_state)
+    first = node.reap(c.cfg)
+    assert first['orphans_stop_requested'] == 6 and first['orphans_deferred'] == 2
+    state_path = node.STATE / '.orphan-sweep'
+    assert json.loads(state_path.read_text())['last_id'] == identifiers[5]
+    assert state_path.stat().st_uid == os.geteuid() and not state_path.stat().st_mode & 0o022
+    second = node.reap(c.cfg)
+    expected = identifiers[6:] + identifiers[:4]
+    assert c.stops[6:] == [node.unit(ident) for ident in expected]
+    assert second['orphans_stop_requested'] == 6 and second['orphans_still_present'] == 4
+    assert second['orphans_deferred'] == 2
+    assert json.loads(state_path.read_text())['last_id'] == identifiers[3]
+
+
+def test_busy_state_lock_defers_the_sweep_without_waiting(orphan_control, monkeypatch):
+    c = orphan_control
+    parent = c.add()
+    monkeypatch.setattr(node, 'orphan_unit_scan', lambda deadline: ({parent: LEASE}, 0))
+    real_flock = node.fcntl.flock
+    def nonblocking(fd, operation):
+        assert operation & node.fcntl.LOCK_NB  # A mutation must fail instead of hanging this test.
+        return real_flock(fd, operation)
+    with (node.STATE / '.lock').open('a+') as lock:
+        real_flock(lock, node.fcntl.LOCK_EX)
+        monkeypatch.setattr(node.fcntl, 'flock', nonblocking)
+        result = node.reap_orphans()
+    assert result['orphans_deferred'] == 1 and result['orphans_stop_requested'] == result['orphans_failed'] == 0
+    assert c.clock.now == 0 and not c.stops
+
+
+def test_many_slow_orphans_do_not_delay_the_next_expiry_pass(orphan_control):
+    c = orphan_control
+    c.args.expires_epoch = 1002
+    node.grant(c.args, c.cfg)
+    add_orphan_backlog(c, 20)
+    c.timeout = 'stop'
+    first = node.reap(c.cfg)
+    assert c.clock.now == node.ORPHAN_SWEEP_SECONDS
+    assert not first['released'] and node.load(LEASE) is not None
+    assert first['orphans_failed'] == 6 and first['orphans_deferred'] == 14
+    def expiry_already_ran():
+        assert node.load(LEASE) is None
+    c.at_stop = expiry_already_ran
+    before = c.clock.now
+    second = node.reap(c.cfg)
+    assert c.clock.now - before == node.ORPHAN_SWEEP_SECONDS
+    assert second['released'][0]['lease_id'] == LEASE and second['released'][0]['released']
+    assert c.normal_stops == [(node.unit(LEASE), before)]
+    assert second['failed'] == [] and second['orphans_failed'] == 6
 
 
 def test_release_absent_fences_a_delayed_grant_before_any_node_work(context):
