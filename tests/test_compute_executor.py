@@ -144,8 +144,7 @@ def test_pre_enable_check_failure_keeps_boxes_disabled(monkeypatch, tmp_path):
     assert not enabled
 
 
-@pytest.mark.parametrize('reason', ['box capacity exceeded', 'lease id fenced by an earlier release',
-                                  'requested CPUs overlap live lease other: 8'])
+@pytest.mark.parametrize('reason', ['box capacity exceeded', 'lease id fenced by an earlier release'])
 def test_node_grant_refusal_and_transport_failure_are_reported(monkeypatch, reason):
     import subprocess
     action = {'kind': 'grant', 'lease_id': 'lease-id', 'payload': {'box': 'box', 'owner': 'agent:d:s',

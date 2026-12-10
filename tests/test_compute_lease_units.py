@@ -47,6 +47,7 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(node, 'UNIT_STATE', tmp_path / 'unit-state')
     monkeypatch.setattr(node, 'READER_STATE', tmp_path / 'reader-state')
     monkeypatch.setattr(node, 'CLEANUP_STATE', tmp_path / 'cleanup')
+    monkeypatch.setattr(node, 'FENCE_STATE', tmp_path / 'fences')
     monkeypatch.setattr(node, 'LINGER_ROOT', tmp_path / 'linger')
     monkeypatch.setattr(node, 'USER_RUNTIME_ROOT', tmp_path / 'runtime')
     monkeypatch.setattr(node, 'LOG', tmp_path / 'audit.log')

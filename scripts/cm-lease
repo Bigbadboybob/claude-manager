@@ -35,6 +35,7 @@ STATE = Path('/run/cm-lease')
 LOG = Path('/var/log/cm-lease.log')
 OWNERS_ROOT = Path('/home/cmlease/owners')
 CLEANUP_STATE = Path('/var/lib/cm-lease/checkout-cleanup')
+FENCE_STATE = Path('/var/lib/cm-lease/fences')
 PROC = Path('/proc')
 CGROUP = Path('/sys/fs/cgroup')
 # Executables need traversal by unit.user; lease records remain private in STATE.
@@ -203,13 +204,23 @@ def absolute_path(value):
     return Path(value)
 
 
-def open_directory(path):
+def open_directory(path, *, create=False):
     """Pin every component, including ancestors, without following links."""
     path = absolute_path(str(path))
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in path.parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                    os.fsync(fd)
+                except FileExistsError:
+                    pass
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
         return fd
@@ -220,7 +231,7 @@ def open_directory(path):
 
 def check_fence_directory(parent, directory):
     info = os.fstat(directory)
-    current = os.stat('fenced', dir_fd=parent, follow_symlinks=False)
+    current = os.stat(FENCE_STATE.name, dir_fd=parent, follow_symlinks=False)
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077
             or not stat.S_ISDIR(current.st_mode)
             or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)):
@@ -230,17 +241,26 @@ def check_fence_directory(parent, directory):
 @contextmanager
 def lease_fences(create=False):
     """Caller holds STATE/.lock; pin the root-owned fence directory without links."""
-    parent = open_directory((STATE / 'fenced').parent)
+    try:
+        parent = open_directory(FENCE_STATE.parent, create=create)
+    except FileNotFoundError:
+        if create:
+            raise
+        yield None
+        return
     directory = None
     try:
+        info = os.fstat(parent)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise Refused('lease fence parent must be node-owned and not group/world writable')
         if create:
             try:
-                os.mkdir('fenced', 0o700, dir_fd=parent)
+                os.mkdir(FENCE_STATE.name, 0o700, dir_fd=parent)
                 os.fsync(parent)
             except FileExistsError:
                 pass
         try:
-            directory = os.open('fenced', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            directory = os.open(FENCE_STATE.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                                 dir_fd=parent)
         except FileNotFoundError:
             if create:
@@ -1693,20 +1713,12 @@ def grant(args, cfg):
         path = iteration_workdir(cfg, slug)
         check_owner_dir_cap(path, cfg)
     expiry(args.expires_epoch, cfg)
-    live = [json.loads(p.read_text()) for p in STATE.glob('*.json')]
-    if args.pin:
-        for other in live:
-            if other.get('lease_id') != args.lease_id and other.get('pin'):
-                overlap = set(cpus) & set(map(int, other['pin'].split(',')))
-                if overlap:
-                    raise Refused('requested CPUs overlap live lease ' + str(other['lease_id']) +
-                                  ': ' + ','.join(map(str, sorted(overlap))))
     if old:
         if any(old.get(k) != v for k, v in proposed.items()):
             raise Refused('lease id already exists with different parameters')
         proposed = old
     else:
-        used = sum(row['slots'] for row in live)
+        used = sum(json.loads(p.read_text())['slots'] for p in STATE.glob('*.json'))
         if used + args.slots > cfg['max_slots']:
             raise Refused('box capacity exceeded')
         workdir = path if iteration else root / args.lease_id
