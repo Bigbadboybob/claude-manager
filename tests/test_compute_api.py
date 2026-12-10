@@ -2361,6 +2361,83 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', waiting['lease_id']), 'granting')
 
+    async def _refuse_for_disk(self, lease_id):
+        action = (await api.executor_poll(self.request))['action']
+        self.assertEqual(action['kind'], 'grant')
+        await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+            'lease_id': str(lease_id), 'refused': True,
+            'error': 'insufficient free space on /home/cmlease/lease: 1 bytes available; minimum 2'}), self.request)
+        release = (await api.executor_poll(self.request))['action']
+        self.assertEqual(release['kind'], 'release')
+        return release
+
+    async def _lapse_disk_low(self, box='d6'):
+        async with self.pool.acquire() as conn:
+            await conn.execute("""UPDATE compute_boxes SET evidence=jsonb_set(evidence::jsonb, '{disk_low_until}',
+                to_jsonb('2000-01-01T00:00:00+00:00'::text)) WHERE name=$1""", box)
+            async with conn.transaction():
+                await api._lock(conn)
+                p, boxes = api.settings()
+                await api._schedule(conn, p, boxes)
+
+    async def test_a_disk_floor_refusal_requeues_and_skips_the_box_for_a_while(self):
+        """Phase 2 #28 / #38: 12-09 d6 under its floor failed four grants outright."""
+        owner = self.body('one')
+        refused = await api.request_lease(owner, self.request)
+        release = await self._refuse_for_disk(refused['lease_id'])
+        async with self.pool.acquire() as conn:
+            push = await conn.fetchval("SELECT text FROM item_pushes WHERE pid=$1 AND dedupe LIKE 'compute-lease-grant-refused:%'",
+                                       owner.actor.pid)
+        self.assertIn('goes back to the queue', push)
+        # The slot stays held until the node confirms the release.
+        waiting = await api.request_lease(self.body('two'), self.request)
+        self.assertEqual(waiting['status'], 'queued')
+        await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+            'lease_id': str(refused['lease_id']), 'released': True, 'already_absent': True}), self.request)
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow('SELECT status,box,slot_ids,expires_at,released_at FROM compute_leases WHERE id=$1',
+                                      refused['lease_id'])
+        self.assertEqual((row['status'], row['box'], row['slot_ids'], row['expires_at'], row['released_at']),
+                         ('queued', None, None, None, None))
+        status = await api.status(api.StatusRequest(actor=owner.actor), self.request)
+        d6 = next(b for b in status['pool'] if b['box'] == 'd6')
+        self.assertIn('insufficient free space', d6['disk_low_reason'])
+        self.assertIn('disk_low_until', d6)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', waiting['lease_id']), 'queued')
+        # When the mark lapses, the requeued request goes first, in its old place.
+        await self._lapse_disk_low()
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', refused['lease_id']), 'granting')
+        status = await api.status(api.StatusRequest(actor=owner.actor), self.request)
+        self.assertNotIn('disk_low_until', next(b for b in status['pool'] if b['box'] == 'd6'))
+
+    async def test_a_disk_refused_grant_stays_released_when_its_holder_releases_it(self):
+        owner = self.body('one')
+        refused = await api.request_lease(owner, self.request)
+        release = await self._refuse_for_disk(refused['lease_id'])
+        self.assertEqual((await api.release(api.LeaseChange(actor=owner.actor, lease_id=refused['lease_id']),
+                                            self.request))['status'], 'releasing')
+        await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+            'lease_id': str(refused['lease_id']), 'released': True, 'already_absent': True}), self.request)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', refused['lease_id']), 'failed')
+
+    async def test_disk_refusals_stop_requeueing_after_the_limit(self):
+        owner = self.body('one')
+        refused = await api.request_lease(owner, self.request)
+        for attempt in range(api.MAX_GRANT_REQUEUES):
+            release = await self._refuse_for_disk(refused['lease_id'])
+            await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+                'lease_id': str(refused['lease_id']), 'released': True, 'already_absent': True}), self.request)
+            async with self.pool.acquire() as conn:
+                status = await conn.fetchval('SELECT status FROM compute_leases WHERE id=$1', refused['lease_id'])
+            if attempt < api.MAX_GRANT_REQUEUES - 1:
+                self.assertEqual(status, 'queued')
+                await self._lapse_disk_low()
+            else:
+                self.assertEqual(status, 'failed')
+
     async def test_capacity_refusal_quarantines_box_until_explicit_clear(self):
         owner = self.body('one')
         granted = await api.request_lease(owner, self.request)

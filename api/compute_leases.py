@@ -373,6 +373,38 @@ async def _owner_push(conn, row, text, dedupe):
         pieces[1], pieces[2], row['owner'], text, dedupe)
 
 
+# Phase 2 #28 / #38: a node refusing a grant for its free-space floor means the
+# box's disk is low, not that the request is bad. Skip the box for a while and
+# put the request back in the queue instead of failing it.
+DISK_LOW_SECONDS = 600
+MAX_GRANT_REQUEUES = 3
+
+
+def _disk_refusal(reason):
+    return isinstance(reason, str) and reason.startswith('insufficient free space')
+
+
+def _disk_low_until(evidence, now):
+    """The time a disk-low mark on a box lapses, or None when there is none."""
+    raw = (evidence or {}).get('disk_low_until')
+    try:
+        until = datetime.fromisoformat(raw) if isinstance(raw, str) else None
+    except ValueError:
+        return None
+    return until if until and until > now else None
+
+
+async def _mark_disk_low(conn, box, reason):
+    row = await conn.fetchrow('SELECT evidence FROM compute_boxes WHERE name=$1', box)
+    if row is None:
+        return
+    evidence = _json_object(row['evidence']) or {}
+    evidence['disk_low_until'] = (datetime.now(timezone.utc) + timedelta(seconds=DISK_LOW_SECONDS)).isoformat()
+    evidence['disk_low_reason'] = reason[:500]
+    await conn.execute('UPDATE compute_boxes SET evidence=$2::jsonb WHERE name=$1', box, evidence)
+    logger.warning('compute box %s marked disk-low for %ds: %s', box, DISK_LOW_SECONDS, reason)
+
+
 async def _quarantine_box(conn, box, reason, lease, policy, *, transport=False):
     # The caller holds the scheduling advisory lock. Older writes may have
     # encoded JSON twice, so inspect the decoded object rather than SQL ->>.
@@ -479,8 +511,12 @@ async def _notice_action(conn, row, kind, extra=None):
 
 async def _schedule(conn, policy_data, boxes):
     policy = scheduling_policy(Policy(**{k: policy_data[k] for k in Policy.__dataclass_fields__}), boxes)
-    enabled = {r['name'] for r in await conn.fetch('SELECT name FROM compute_boxes WHERE enabled')}
-    boxes = [box for box in boxes if box.configured_enabled and box.name in enabled]
+    box_rows = await conn.fetch('SELECT name, evidence FROM compute_boxes WHERE enabled')
+    enabled = {r['name'] for r in box_rows}
+    # A disk-low box (a recent free-space refusal) takes no new grants until the mark lapses.
+    marked_at = datetime.now(timezone.utc)
+    disk_low = {r['name'] for r in box_rows if _disk_low_until(_json_object(r['evidence']), marked_at)}
+    boxes = [box for box in boxes if box.configured_enabled and box.name in enabled and box.name not in disk_low]
     rows = await _rows(conn)
     held_boxes = set()
     deferred_boxes = {}
@@ -953,7 +989,11 @@ async def status(body: StatusRequest, request: Request):
                               'occupied_slots': sum(len(set(r['slot_ids'] or []) - b.reserved_slots) for r in live),
                               **({'config_error': b.config_error} if b.config_error else {}),
                               'quarantined': bool(reason), 'quarantine_reason': reason,
-                              'quarantine_reasons': (evidence or {}).get('quarantine_reasons', [reason] if reason else [])})
+                              'quarantine_reasons': (evidence or {}).get('quarantine_reasons', [reason] if reason else []),
+                              # Phase 2 #38: no new grants here until this time (a recent free-space refusal).
+                              **({'disk_low_until': _disk_low_until(evidence, datetime.now(timezone.utc)).isoformat(),
+                                  'disk_low_reason': (evidence or {}).get('disk_low_reason')}
+                                 if _disk_low_until(evidence, datetime.now(timezone.utc)) else {})})
         now = datetime.now(timezone.utc)
         summary = _safe_queue_summary(rows, policy, enabled_boxes, now, p['affinity_wait_max_seconds'])
         if 'unavailable' not in summary:
@@ -1062,6 +1102,9 @@ async def release(body: LeaseChange, request: Request):
             await conn.execute("UPDATE compute_leases SET status='releasing', last_activity_at=now() WHERE id=$1", body.lease_id)
             await _action(conn, body.lease_id, 'release', {'box': row['box']})
             return {'lease_id': body.lease_id, 'status': 'releasing'}
+        if row['status'] == 'releasing' and not row['release_requested']:
+            # A refused grant on its way back to the queue (#28) must stay released.
+            await conn.execute('UPDATE compute_leases SET release_requested=true WHERE id=$1', body.lease_id)
         # released / releasing / failed and any other settled state: report it,
         # don't ask the holder to retry a release that has nothing left to do
         # (Phase 2 #33; RL-Speed-Boot 5d8bfe16 got a 409 for a failed row).
@@ -1450,11 +1493,23 @@ async def executor_complete(body: ActionReceipt, request: Request):
                 if reason == 'box capacity exceeded':
                     quarantine = 'node refused grant: box capacity exceeded'
                     await _quarantine_box(conn, lease['box'], quarantine, lease, p)
+                requeue = False
+                if _disk_refusal(reason):
+                    await _mark_disk_low(conn, lease['box'], reason)
+                    earlier = await conn.fetchval("""SELECT count(*) FROM compute_lease_actions
+                        WHERE lease_id=$1 AND kind='grant' AND id<>$2 AND result->>'refused'='true'""",
+                        lease['id'], action['id'])
+                    # Iteration rows keep today's behaviour until their affinity is restored too (#30).
+                    requeue = (not lease['iteration'] and not lease['release_requested']
+                               and earlier < MAX_GRANT_REQUEUES - 1)
                 # A refusal may follow a partial node operation. Keep the slot
                 # until release confirms that the node is no longer using it.
-                await _action(conn, lease['id'], 'release', {'box': lease['box'], 'failed_grant': True})
+                await _action(conn, lease['id'], 'release', {'box': lease['box'], 'failed_grant': True,
+                                                             **({'requeue': True} if requeue else {})})
                 detail = (f"; box {lease['box']} quarantined; manual review required"
-                          if reason == 'box capacity exceeded' else '')
+                          if reason == 'box capacity exceeded' else
+                          f"; box {lease['box']} skipped for {DISK_LOW_SECONDS // 60} min; "
+                          "the request goes back to the queue in its place" if requeue else '')
                 await _owner_push(conn, lease, f"[cm-lease] lease {lease['id']} grant refused: {reason}{detail}",
                                   f"compute-lease-grant-refused:{action['id']}")
             elif body.result.get('expired') is True and body.result.get('released') is True:
@@ -1554,8 +1609,16 @@ async def executor_complete(body: ActionReceipt, request: Request):
             payload = action['payload']
             if isinstance(payload, str):
                 payload = json.loads(payload)
-            terminal = 'failed' if payload.get('failed_grant') is True else 'released'
-            await conn.execute('UPDATE compute_leases SET status=$2, released_at=now() WHERE id=$1', lease['id'], terminal)
+            if payload.get('requeue') is True and not lease['release_requested']:
+                # Phase 2 #28: the refused grant never reached a workdir; the node
+                # has confirmed the slot is free. Back to the queue, same place
+                # (created_at is kept), without a box.
+                await conn.execute("""UPDATE compute_leases SET status='queued', box=NULL, cpuset=NULL,
+                    slot_ids=NULL, expires_at=NULL, ssh_target=NULL, pinned=false, granted_at=NULL,
+                    last_activity_at=now() WHERE id=$1""", lease['id'])
+            else:
+                terminal = 'failed' if payload.get('failed_grant') is True else 'released'
+                await conn.execute('UPDATE compute_leases SET status=$2, released_at=now() WHERE id=$1', lease['id'], terminal)
             await conn.execute('DELETE FROM compute_lease_samples WHERE lease_id=$1', lease['id'])
             await conn.execute('DELETE FROM compute_lease_sampling_epochs WHERE lease_id=$1', lease['id'])
         else:
