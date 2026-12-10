@@ -405,14 +405,14 @@ def test_retained_inactive_orphan_settles_and_drops_its_request_intent(orphan_co
     assert '--property=ActiveState' in c.scans[1][0] and '--property=SubState' in c.scans[1][0]
 
 
-def test_first_seen_inactive_orphan_is_fenced_without_using_a_cursor_slot(orphan_control):
+def test_first_seen_inactive_orphan_is_fenced_and_records_its_cursor(orphan_control):
     c = orphan_control
     c.add(active='inactive', substate='dead')
     result = node.reap(c.cfg)
     assert result['orphans_settled'] == 1 and result['orphans_stop_requested'] == result['orphans_failed'] == 0
     assert not c.stops and node.lease_is_fenced(LEASE)
     state = json.loads((node.STATE / '.orphan-sweep').read_text())
-    assert state == {'last_id': None, 'requested': [], 'durable_fences': [LEASE]}
+    assert state == {'last_id': LEASE, 'requested': [], 'durable_fences': [LEASE]}
 
 
 def test_settled_orphan_that_reactivates_gets_a_new_stop_request(orphan_control, monkeypatch):
@@ -456,7 +456,7 @@ def test_unknown_child_parent_keeps_an_inactive_orphan_eligible_for_stop(orphan_
     assert c.stops == [parent]
 
 
-def test_settled_retained_slices_do_not_consume_stop_budget_or_cursor_slots(orphan_control):
+def test_active_stop_requests_use_the_budget_before_settled_fencing(orphan_control):
     c = orphan_control
     identifiers = add_orphan_backlog(c, 20)
     for ident in identifiers[8:]:
@@ -464,12 +464,71 @@ def test_settled_retained_slices_do_not_consume_stop_budget_or_cursor_slots(orph
     c.delays['stop'] = 5
     result = node.reap(c.cfg)
     assert c.clock.now == node.ORPHAN_SWEEP_SECONDS
-    assert result['orphans_settled'] == 12 and result['orphans_stop_requested'] == 6
-    assert result['orphans_deferred'] == 2 and result['orphans_failed'] == 0
+    assert result['orphans_settled'] == 0 and result['orphans_stop_requested'] == 6
+    assert result['orphans_deferred'] == 14 and result['orphans_failed'] == 0
     assert c.stops == [node.unit(ident) for ident in identifiers[:6]]
     state = json.loads((node.STATE / '.orphan-sweep').read_text())
     assert state['last_id'] == identifiers[5] and state['requested'] == identifiers[:6]
-    assert set(state['durable_fences']) == set(identifiers[:6] + identifiers[8:])
+    assert state['durable_fences'] == identifiers[:6]
+    assert all(not node.lease_is_fenced(ident) for ident in identifiers[8:])
+
+
+def test_settled_fence_latency_yields_to_active_stops_expiry_and_the_pass_deadline(orphan_control, monkeypatch):
+    c = orphan_control
+    c.args.expires_epoch = 1001
+    node.grant(c.args, c.cfg)
+    identifiers = add_orphan_backlog(c, 300)
+    for ident in identifiers:
+        c.units[node.unit(ident)].update(ActiveState='inactive', SubState='dead')
+    active_id = 'ffffffff-ffff-4fff-8fff-ffffffffffff'  # Sorts after the settled backlog.
+    active_unit = c.add(node.unit(active_id))
+    c.delays.update({'list-units': 0.2, 'show': 0.3})
+    fence, ensure, flock = node.fence_lease, node.ensure_orphan_fence, node.fcntl.flock
+    orphan_ids = {active_id, *identifiers}
+    fenced, checked, checkpoints, expiries = [], [], [], []
+    def slow_fence(ident):
+        assert_run_state_lock_is_held()
+        fence(ident)
+        if ident in orphan_ids:
+            if ident != active_id:
+                assert c.stops == [active_unit]  # Active stop precedes every settled fence.
+            fenced.append(ident)
+            c.clock.now = round(c.clock.now + 0.1, 6)
+    def checked_fence(ident, state):
+        checked.append(ident)
+        return ensure(ident, state)
+    def probe_between_ids(fd, operation):
+        if operation & node.fcntl.LOCK_EX and operation & node.fcntl.LOCK_NB:
+            # A genuinely independent descriptor must acquire the lock before
+            # the next ID. This also proves expiry can run in the gap.
+            with (node.STATE / '.lock').open('a+') as contender:
+                flock(contender, node.fcntl.LOCK_EX | node.fcntl.LOCK_NB)
+                checkpoints.append(len(fenced))
+                if len(fenced) == 100 and not expiries:
+                    expiries.append(node._reap_leases(c.cfg))
+        return flock(fd, operation)
+    monkeypatch.setattr(node, 'fence_lease', slow_fence)
+    monkeypatch.setattr(node, 'ensure_orphan_fence', checked_fence)
+    monkeypatch.setattr(node.fcntl, 'flock', probe_between_ids)
+    result = node.reap(c.cfg)
+    assert c.clock.now == node.ORPHAN_SWEEP_SECONDS
+    assert result['orphans_stop_requested'] == 1 and result['orphans_failed'] == 0
+    assert result['orphans_settled'] == 294 and result['orphans_deferred'] == 6
+    assert fenced == [active_id, *identifiers[:294]]
+    assert set(range(1, len(fenced))) <= set(checkpoints)
+    assert not result['released'] and expiries[0]['released'][0]['lease_id'] == LEASE
+    assert expiries[0]['failed'] == [] and node.load(LEASE) is None
+    assert c.normal_stops == [(node.unit(LEASE), 10.5)]
+    state = json.loads((node.STATE / '.orphan-sweep').read_text())
+    assert state['last_id'] == identifiers[293] and set(state['durable_fences']) == set(fenced)
+    assert all(not node.lease_is_fenced(ident) for ident in identifiers[294:])
+    before = len(checked)
+    c.stops.clear()
+    again = node.reap(c.cfg)
+    assert again['orphans_stop_requested'] == again['orphans_still_present'] == 1
+    assert again['orphans_settled'] == 300 and again['orphans_deferred'] == again['orphans_failed'] == 0
+    assert checked[before:before + 2] == [active_id, identifiers[294]]
+    assert fenced == [active_id, *identifiers]
 
 
 def test_orphan_sweep_shares_its_deadline_between_scan_and_enqueue_and_defers_the_rest(orphan_control):

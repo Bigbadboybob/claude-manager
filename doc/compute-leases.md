@@ -263,18 +263,24 @@ state under the lock, and fences absent orphan IDs before stopping outside
 the lock; live unfenced leases are untouched. A fenced ID is an orphan even
 if an interrupted release left a record. Stops use `systemctl stop --no-block`,
 with at most five seconds to enqueue each request and a shared 30-second budget
-for systemd inventory and enqueue calls. State/fence durability still follows
-the node's existing fsync-under-lock design; storage stalls are tracked as #50.
+for the scan, active stop requests, then settled fencing. The deadline is checked
+between IDs, and the node takes the lock separately for each ID so grants,
+releases and expiry can run between them. State/fence durability still follows
+the node's existing fsync-under-lock design; an individual storage stall cannot
+be interrupted by the deadline and is tracked as #50.
 The sweep records its own successful fence syncs in `.orphan-sweep`, reusing that
 proof on later passes only while the fence still exists. A pre-existing release
 fence gets one sweep sync before it is recorded as durable. Expiry runs first.
 The next pass verifies the inventory and re-requests active, activating,
 deactivating or unknown orphan slices, logging each once per pass. A retained
 inactive/dead slice with no running or uncertain child scope is settled: its
-request intent is dropped, its fence is kept, and it uses no stop budget or
-cursor slot. If it becomes active again, the next pass requests a stop again.
-A locked cursor rotates through sorted lease IDs so a backlog cannot starve
-later IDs. Reap JSON reports `orphans_stop_requested`, `orphans_still_present`,
+request intent is dropped and its fence is kept once reached. Active orphans
+are processed first; unreached settled IDs count as deferred, and newly found
+unfenced IDs get no durability proof until a later pass fences them. If a settled
+slice becomes active again, the next pass requests a stop again. Both groups
+rotate through sorted lease IDs from the cursor captured at pass start; the
+locked cursor records the last ID reached. Reap JSON reports
+`orphans_stop_requested`, `orphans_still_present`,
 `orphans_settled`, `orphans_deferred`, `orphans_failed` and `orphans_skipped`;
 deferred targets are retried on later passes. A crashed grant that created a slice without a record is
 also fenced: the executor's retry is refused with exit 3, the API fails the
