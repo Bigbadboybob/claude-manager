@@ -312,11 +312,12 @@ def run_control(context, monkeypatch):
     row = node.grant(args, cfg)
     uid, gid = os.getuid(), os.getgid()
     monkeypatch.setattr(node.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_uid=uid, pw_gid=gid, pw_dir=row['workdir']))
-    monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
     original_fstat = os.fstat
     def root_files(fd):
         info = original_fstat(fd)
-        if node.stat.S_ISREG(info.st_mode):
+        # Only the protected scope pointer simulates root ownership. Persistent
+        # fences and cleanup state remain owned by the actual test service UID.
+        if node.stat.S_ISREG(info.st_mode) and os.readlink(f'/proc/self/fd/{fd}').endswith('/scope'):
             fields = list(info)
             fields[4] = 0
             return os.stat_result(fields)
@@ -387,6 +388,7 @@ def run_control_cli(run_control, monkeypatch):
         def __truediv__(self, name): return state / name
         def glob(self, pattern): return state.glob(pattern)
     monkeypatch.setattr(node, 'STATE', RootOwnedState())
+    monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
     monkeypatch.setattr(node, 'config', lambda **kwargs: run_control.cfg)
     return run_control
 
@@ -448,68 +450,89 @@ def test_not_found_reconciliation_keeps_a_live_launcher_and_accepts_pid_reuse(ru
             c.register('run-B')
 
 
-@pytest.mark.parametrize('survives', [False, True])
-def test_release_kills_a_verified_launcher_and_keeps_capacity_if_it_survives(run_control, launcher_proc,
-                                                                         monkeypatch, survives):
-    c = run_control
-    write_launcher_stat(launcher_proc, 12345, '10')
-    row = node.load(LEASE)
-    row['run_scopes']['run-A']['launcher'] = {'pid': 12345, 'starttime': '10', 'reaped': False}
-    node.save(LEASE, row)
-    read_fd, write_fd = os.pipe()
-    opened, killed, waits = [], [], []
-    def pidfd(pid):
-        opened.append(pid)
-        return os.dup(read_fd)
-    def kill(fd, sig):
-        killed.append((fd, sig))
-        assert sig == node.signal.SIGKILL
-    def wait(readers, writers, errors, timeout):
-        waits.append(timeout)
-        assert 0 < timeout <= node.RUN_LAUNCHER_STOP_SECONDS
-        return ([], [], []) if survives else (readers, [], [])
-    monkeypatch.setattr(node.os, 'pidfd_open', pidfd)
-    monkeypatch.setattr(node.signal, 'pidfd_send_signal', kill)
-    monkeypatch.setattr(node.select, 'select', wait)
-    try:
-        if survives:
-            with pytest.raises(node.Refused, match='launcher 12345 still alive after kill'):
-                node.release(LEASE, c.cfg)
-            assert node.load(LEASE) is not None and node.load_cleanup(LEASE) is None
-        else:
-            assert node.release(LEASE, c.cfg)['released']
-            assert node.load(LEASE) is None
-        assert opened == [12345] and len(killed) == len(waits) == 1
-    finally:
-        os.close(read_fd)
-        os.close(write_fd)
-
-
-def test_release_never_signals_a_reused_launcher_pid(run_control, launcher_proc, monkeypatch):
-    c = run_control
-    write_launcher_stat(launcher_proc, 12345, '11')
-    row = node.load(LEASE)
-    row['run_scopes']['run-A']['launcher'] = {'pid': 12345, 'starttime': '10', 'reaped': False}
-    node.save(LEASE, row)
-    def wrong_process(*args, **kwargs):
-        pytest.fail('release tried to signal a reused PID')
-    monkeypatch.setattr(node.os, 'pidfd_open', wrong_process)
-    assert node.release(LEASE, c.cfg)['released']
-
-
-def test_release_does_not_confirm_an_unrecorded_pending_launcher(run_control):
+def test_release_drops_the_registry_after_a_crash_before_popen(run_control):
     c = run_control
     row = node.load(LEASE)
     entry = row['run_scopes']['run-A']
     entry.pop('launcher')
     entry['launch_pending'] = True
     node.save(LEASE, row)
-    with pytest.raises(node.Refused, match='launcher identity is pending'):
-        node.release(LEASE, c.cfg)
-    assert node.load(LEASE) is not None
+    del c.states[c.scope]
+    assert node.release(LEASE, c.cfg)['released']
+    assert node.load(LEASE) is None
+    assert 'run_scopes' not in node.load_cleanup(LEASE)['row']
 
 
-@pytest.mark.parametrize('late_scope', [False, True, 'release', 'stuck'])
+def test_missing_runs_with_no_registry_lists_nothing_and_refuses_an_unregistered_stop(run_control):
+    c = run_control
+    row = node.load(LEASE)
+    row.pop('run_scopes')
+    node.save(LEASE, row)
+    (c.path / 'runs').rename(c.path / 'saved-runs')
+    assert node.lease_runs(LEASE, c.cfg) == {'lease_id': LEASE, 'runs': []}
+    with pytest.raises(node.Refused, match='run is not recorded for this lease'):
+        node.stop_run(LEASE, c.cfg, 'run-A')
+
+
+def test_pending_entry_without_a_launcher_is_uncertain_and_never_pruned(run_control, monkeypatch):
+    c = run_control
+    monkeypatch.setattr(node, 'MAX_RUN_RECORDS', 1)
+    row = node.load(LEASE)
+    entry = row['run_scopes']['run-A']
+    entry.pop('launcher')
+    entry.update(launch_pending=True, finished=True)
+    node.save(LEASE, row)
+    c.states[c.scope].update(active=False, state='failed')
+    with pytest.raises(node.Refused, match='too many unfinished runs'):
+        c.register('run-B')
+    entry = node.load(LEASE)['run_scopes']['run-A']
+    assert not entry['finished'] and entry['uncertain'] and entry['launch_pending']
+
+
+@pytest.mark.parametrize('supervisor_rc', [-9, 137])
+def test_killed_supervisor_keeps_an_active_scope_findable_and_stoppable(run_control_cli, launcher_proc,
+                                                                    monkeypatch, supervisor_rc):
+    c = run_control_cli
+    monkeypatch.setattr(node, 'isolated_run_command', lambda *args, **kwargs: ['/bin/true'])
+    launched = []
+    class Process:
+        pid = 12345
+        code = None
+        def poll(self): return self.code
+    def launch(argv, **kwargs):
+        scope = next(arg.removeprefix('--unit=') for arg in argv if arg.startswith('--unit='))
+        c.states[scope] = {'slice': node.unit(LEASE), 'active': True}
+        write_launcher_stat(launcher_proc, Process.pid, '10')
+        launched.append(scope)
+        return Process()
+    def killed(process, scope, lock):
+        process.code = supervisor_rc
+        (launcher_proc / str(process.pid) / 'stat').unlink()
+        node.fcntl.flock(lock, node.fcntl.LOCK_UN)
+        return supervisor_rc
+    query = node.subprocess.run
+    def unlocked_query(argv, **kwargs):
+        assert_run_state_lock_is_free()
+        return query(argv, **kwargs)
+    monkeypatch.setattr(node.subprocess, 'Popen', launch)
+    monkeypatch.setattr(node.subprocess, 'run', unlocked_query)
+    monkeypatch.setattr(node, 'wait_for_scope', killed)
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
+    with pytest.raises(SystemExit) as exited:
+        node.main()
+    assert exited.value.code == supervisor_rc
+    records = node.load(LEASE)['run_scopes']
+    name = next(name for name, entry in records.items() if entry['scope'] == launched[0])
+    entry = records[name]
+    assert not entry['finished'] and entry['uncertain'] and entry['launcher']['reaped']
+    assert 'supervisor exited abnormally' in entry['error']
+    assert node.stop_run(LEASE, c.cfg, name)['stopped']
+    entry = node.load(LEASE)['run_scopes'][name]
+    assert entry['finished'] and not entry.get('uncertain') and entry['stopped_by'] == 'holder'
+    assert c.states[c.scope]['active'] and node.load(LEASE)['configured']
+
+
+@pytest.mark.parametrize('late_scope', [False, True, 'stuck'])
 def test_launch_query_failure_kills_and_reaps_before_absence_can_be_terminal(run_control_cli, launcher_proc,
                                                                          monkeypatch, late_scope):
     c = run_control_cli
@@ -550,10 +573,6 @@ def test_launch_query_failure_kills_and_reaps_before_absence_can_be_terminal(run
             raise OSError('first activation query failed')
         assert_run_state_lock_is_free()
         assert events[-1] == 'reap'
-        if late_scope == 'release' and argv[1] == 'show':
-            with (node.STATE / '.lock').open('a+') as lock:
-                node.fcntl.flock(lock, node.fcntl.LOCK_EX)
-                node.release(LEASE, c.cfg)
         return query(argv, **kwargs)
     monkeypatch.setattr(node.subprocess, 'Popen', launch)
     monkeypatch.setattr(node.subprocess, 'run', delayed_query)
@@ -561,14 +580,11 @@ def test_launch_query_failure_kills_and_reaps_before_absence_can_be_terminal(run
     with pytest.raises(OSError, match='first activation query failed'):
         node.main()
     assert events == ['query-error', 'kill', 'reap']
-    if late_scope == 'release':
-        assert node.load(LEASE) is None
-    else:
-        entry = node.load(LEASE)['run_scopes'][launched[0][0]]
-        assert entry['launcher']['pid'] == 12345 and entry['launcher']['starttime'] == '10'
-        assert entry['launcher']['reaped'] is (late_scope != 'stuck')
-        assert entry['finished'] is (late_scope is False)
-        assert bool(entry.get('uncertain')) is (late_scope is True or late_scope == 'stuck')
+    entry = node.load(LEASE)['run_scopes'][launched[0][0]]
+    assert entry['launcher']['pid'] == 12345 and entry['launcher']['starttime'] == '10'
+    assert entry['launcher']['reaped'] is (late_scope != 'stuck')
+    assert entry['finished'] is (late_scope is False)
+    assert bool(entry.get('uncertain')) is (late_scope is True or late_scope == 'stuck')
 
 
 @pytest.mark.parametrize('action', ['runs', 'run-stop'])
@@ -663,7 +679,7 @@ def test_stop_result_is_not_written_into_a_replaced_registry_entry(run_control, 
 
 
 @pytest.mark.parametrize('requested_signal', ['TERM', 'KILL'])
-def test_holder_stops_one_live_run_and_keeps_the_lease_and_other_runs(run_control, requested_signal):
+def test_holder_stops_one_live_run_and_keeps_the_lease_and_other_runs(run_control, monkeypatch, requested_signal):
     c = run_control
     other = c.register('run-B')
     # A holder-written success rc must never veto stopping a live scope.
@@ -688,7 +704,9 @@ def test_holder_stops_one_live_run_and_keeps_the_lease_and_other_runs(run_contro
     assert entry['rc'] == 143 and entry['stopped_by'] == 'holder'
     log = json.loads(node.LOG.read_text().splitlines()[-1])
     assert log['action'] == 'run-ended' and log['detail']['stopped_by'] == 'holder'
-    detail = REAL_LAST_RUN_DETAIL(c.path, c.row['user'], LEASE)['last_run']
+    with monkeypatch.context() as scoped:
+        scoped.setattr(node.os, 'geteuid', lambda: 0)
+        detail = REAL_LAST_RUN_DETAIL(c.path, c.row['user'], LEASE)['last_run']
     assert detail['stopped_by'] == 'holder' and detail['stopped_at'] == 1000
 
 
@@ -1476,6 +1494,7 @@ def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatc
         return process
     monkeypatch.setattr(node.subprocess, 'Popen', launch)
     monkeypatch.setattr(node, 'wait_for_scope', lambda p, scope, lock: 247 if p is process else -1)
+    monkeypatch.setattr(node, 'run_scope_state', lambda *args, **kwargs: {'active': False, 'finished': True})
     with pytest.raises(SystemExit) as exc:
         node.main()
     assert exc.value.code == 247
@@ -3048,6 +3067,7 @@ def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch,
         (run_dir / 'stdout.log').write_text('oom\n')
         return 247
     monkeypatch.setattr(node, 'wait_for_scope', killed)
+    monkeypatch.setattr(node, 'run_scope_state', lambda *args, **kwargs: {'active': False, 'finished': True})
     def run(*argv, **kwargs):
         if argv[0] == '/usr/sbin/runuser':
             with monkeypatch.context() as scoped:
@@ -3099,6 +3119,7 @@ def test_run_receipt_names_an_oom_in_the_lease_slice(context, monkeypatch, capsy
         (run_dir / 'stdout.log').write_text('...\n')
         return 143
     monkeypatch.setattr(node, 'wait_for_scope', oom)
+    monkeypatch.setattr(node, 'run_scope_state', lambda *args, **kwargs: {'active': False, 'finished': True})
     def run(*argv, **kwargs):
         if argv[0] == '/usr/sbin/runuser':
             with monkeypatch.context() as scoped:

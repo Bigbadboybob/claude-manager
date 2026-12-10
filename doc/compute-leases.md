@@ -418,9 +418,11 @@ has outcome `unconfirmed`. A supervisor error with no proof of scope exit is
 recorded as `uncertain`, so the run keeps its registry slot.
 The root registry records each launcher's PID and `/proc` start time. A missing
 scope counts as finished only after that launcher is proven gone; uncertain
-launch cleanup kills and reaps the child before accepting absence. Release
-kills verified remaining launchers using pidfds and shares a five-second wait.
-A survivor keeps release unconfirmed with `launcher <pid> still alive after kill`.
+launch cleanup kills and reaps the child before accepting absence. An abnormal
+supervisor exit also needs scope-exit confirmation; an active scope stays
+uncertain and remains available to `run-stop`. A `launch_pending` entry with
+no launcher identity stays uncertain and cannot be pruned. The registry is
+advisory: these entries do not block release, which drops the registry.
 
 Only runs started with scope recording can be stopped this way; pre-upgrade
 runs still need an operator. The registry retains at most 256 runs, pruning

@@ -229,6 +229,10 @@ def test_main_recovery_and_job_actions_smoke_without_unit_config(context, monkey
     monkeypatch.setattr(node.subprocess, 'Popen', lambda *args, **kwargs: Process())
     monkeypatch.setattr(node, 'wait_for_scope', lambda *args: 0)
     monkeypatch.setattr(node, 'run', lambda *args, **kwargs: '')
+    # This smoke test stubs runuser instead of creating capture directories;
+    # protected scope publication and launcher identity have separate node tests.
+    monkeypatch.setattr(node, 'record_run_scope', lambda *args, **kwargs: None)
+    monkeypatch.setattr(node, 'record_run_launcher', lambda *args, **kwargs: None)
     monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
     with pytest.raises(SystemExit) as exited:
         node.main()

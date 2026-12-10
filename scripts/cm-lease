@@ -1754,7 +1754,6 @@ def release(ident, cfg):
         return {'lease_id': ident, 'released': True, 'already_absent': True}
     # systemd stops the slice and all child units with their normal TERM grace;
     # TimeoutStopSec is configured on the lease's run scope.
-    stop_release_launchers(row)
     run('/usr/bin/systemctl', 'stop', unit(ident))
     fence_lease(ident)
     reset_recorded_units(ident, row)
@@ -2728,7 +2727,7 @@ def run_launcher_starttime(pid):
 def run_launcher_gone(launcher):
     if not isinstance(launcher, dict):
         return False
-    if launcher.get('reaped') is True or launcher.get('exited') is True:
+    if launcher.get('reaped') is True:
         return True
     pid, start = launcher.get('pid'), launcher.get('starttime')
     if (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
@@ -2753,58 +2752,6 @@ def record_run_launcher(ident, name, scope, process):
     if launcher['starttime'] is None and not launcher['reaped']:
         raise Refused('run launcher identity is unavailable')
     return launcher
-
-
-def stop_release_launchers(row):
-    """Under STATE/.lock, signal verified pidfds and share one bounded exit wait."""
-    pending = {}
-    try:
-        for entry in row.get('run_scopes', {}).values():
-            if entry.get('launch_pending'):
-                raise Refused('run launcher identity is pending; lease release remains unconfirmed')
-            launcher = entry.get('launcher')
-            if not launcher or run_launcher_gone(launcher):
-                continue
-            pid = launcher.get('pid')
-            if (not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal')
-                    or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
-                    or not isinstance(launcher.get('starttime'), str) or not launcher['starttime'].isdigit()):
-                raise Refused(f'cannot safely identify launcher {pid}; lease release remains unconfirmed')
-            try:
-                descriptor = os.pidfd_open(pid)
-            except ProcessLookupError:
-                continue
-            try:
-                # Check after pinning the PID, so reuse cannot redirect SIGKILL.
-                if run_launcher_starttime(pid) != launcher['starttime']:
-                    continue
-                try:
-                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-                except ProcessLookupError:
-                    launcher['exited'] = True
-                    continue
-                pending[descriptor] = launcher
-                descriptor = None
-            finally:
-                if descriptor is not None:
-                    os.close(descriptor)
-        deadline = time.monotonic() + RUN_LAUNCHER_STOP_SECONDS
-        while pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            ready, _, _ = select.select(list(pending), [], [], remaining)
-            if not ready:
-                break
-            for descriptor in ready:
-                pending.pop(descriptor)['exited'] = True  # pidfd readability proves exit, including a zombie.
-                os.close(descriptor)
-        if pending:
-            pid = next(iter(pending.values()))['pid']
-            raise Refused(f'launcher {pid} still alive after kill; lease release remains unconfirmed')
-    finally:
-        for descriptor in pending:
-            os.close(descriptor)
 
 
 def stop_run_launcher(process, launcher):
@@ -2834,14 +2781,18 @@ def matching_run(ident, previous, name, expected):
     return row, entry
 
 
+def run_unsettled(entry):
+    return (not entry.get('finished') or entry.get('uncertain')
+            or (entry.get('launch_pending') and not entry.get('launcher')))
+
+
 def reconcile_run_scopes(ident, lock):
     """Entered and returned with the lock; only query systemd without it."""
     previous = run_lease(ident)
     records = previous.get('run_scopes', {})
     if len(records) < MAX_RUN_RECORDS:
         return previous
-    candidates = {name: entry for name, entry in records.items()
-                  if not entry.get('finished') or entry.get('uncertain')}
+    candidates = {name: entry for name, entry in records.items() if run_unsettled(entry)}
     deadline = time.monotonic() + RUN_RECONCILE_SECONDS
     states = {}
     fcntl.flock(lock, fcntl.LOCK_UN)
@@ -2861,10 +2812,12 @@ def reconcile_run_scopes(ident, lock):
     changed = False
     for name, expected in candidates.items():
         entry = row.get('run_scopes', {}).get(name)
-        if (entry and (not entry.get('finished') or entry.get('uncertain'))
+        if (entry and run_unsettled(entry)
                 and run_scope_identity(entry) == run_scope_identity(expected)):
             state = states.get(entry['scope'])
-            if state == 'terminal' or (state == 'absent' and run_launcher_gone(entry.get('launcher'))):
+            if entry.get('launch_pending') and not entry.get('launcher'):
+                entry.update(finished=False, uncertain=True)
+            elif state in ('terminal', 'absent') and run_launcher_gone(entry.get('launcher')):
                 entry.update(finished=True, rc=entry.get('rc'), reconciled=True, ended=int(time.time()))
                 entry.pop('uncertain', None)
                 if entry.get('stop_requested') and entry['stop_requested'].get('outcome') != 'confirmed':
@@ -2963,7 +2916,7 @@ def record_run_scope(ident, cfg, name, scope, lock):
     for old in sorted(records, key=lambda key: (records[key]['started'], key)):
         if len(records) < MAX_RUN_RECORDS:
             break
-        if records[old].get('finished') and not records[old].get('uncertain'):
+        if not run_unsettled(records[old]):
             del records[old]
     if len(records) >= MAX_RUN_RECORDS:
         raise Refused('lease has too many unfinished runs (including uncertain entries); '
@@ -3598,7 +3551,9 @@ def main():
                     launcher = record_run_launcher(args.lease_id, run_name, scope, process)
                     memory_before = slice_memory(row['slice'])
                     exit_code = wait_for_scope(process, scope, lock)
-                    terminal = True
+                    terminal = 0 <= exit_code < 128
+                    if not terminal:
+                        launch_error = f'run supervisor exited abnormally with status {exit_code}'
                 except BaseException as exc:
                     launch_error = str(exc) or type(exc).__name__
                     raise
@@ -3609,10 +3564,16 @@ def main():
                     elif not terminal:
                         # A delayed systemd-run must not outlive this failure path
                         # and register a scope after release has won the lock.
-                        launcher = stop_run_launcher(process, launcher)
+                        if exit_code is not None:
+                            # wait_for_scope returned our child's status, including a signal death.
+                            launcher = dict(launcher or {'pid': getattr(process, 'pid', None), 'starttime': None})
+                            launcher['reaped'] = True
+                        else:
+                            launcher = stop_run_launcher(process, launcher)
                         fcntl.flock(lock, fcntl.LOCK_UN)
                         try:
-                            terminal = run_scope_state(scope, row['slice'], launcher)['finished']
+                            state = run_scope_state(scope, row['slice'], launcher)
+                            terminal = launcher.get('reaped') is True and state['finished']
                         except (OSError, subprocess.SubprocessError, Refused):
                             pass  # A supervisor error alone cannot prove that its scope ended.
                     elif launcher is not None:
