@@ -14,6 +14,9 @@ tenant = importlib.util.module_from_spec(spec)
 loader.exec_module(tenant)
 
 PREFIX = 'sudo -n /usr/local/bin/cm-lease run --lease-id 0123-abcd'
+REFUSAL_USAGE = ('; the lease key runs only sudo -n /usr/local/bin/cm-lease '
+                 '{run,runs,run-stop,unit-*} --lease-id <id> ...; see doc/compute-leases.md "Lease SSH scope"')
+RUNNER_UPDATE = "; update to main's scripts/bash/lease_run_sheet.sh (v14)"
 
 
 class Exec(Exception):
@@ -107,7 +110,8 @@ def test_enforce_refuses_everything_else(harness, capsys, original, reason, code
     assert 'reason_code=' + code in harness.logged[-1]
     captured = capsys.readouterr()
     assert captured.out == ''
-    assert captured.err == f'cm-lease-tenant-ssh: REFUSED {code}\n'
+    update = RUNNER_UPDATE if code == 'pre-v13-runner-probe' else ''
+    assert captured.err == f'cm-lease-tenant-ssh: REFUSED {code}{REFUSAL_USAGE}{update}\n'
 
 
 @pytest.mark.parametrize('original', [
@@ -120,7 +124,7 @@ def test_old_runner_probe_is_refused_with_specific_code_without_the_path(harness
     assert harness.invoke(original) == ('exit', 3)
     captured = capsys.readouterr()
     assert captured.out == ''
-    assert captured.err == 'cm-lease-tenant-ssh: REFUSED pre-v13-runner-probe\n'
+    assert captured.err == f'cm-lease-tenant-ssh: REFUSED pre-v13-runner-probe{REFUSAL_USAGE}{RUNNER_UPDATE}\n'
     assert 's3cr3t' not in harness.logged[-1] and '/private' not in harness.logged[-1]
 
 
@@ -134,7 +138,7 @@ def test_old_runner_probe_is_refused_with_specific_code_without_the_path(harness
 def test_other_shell_commands_do_not_get_the_old_probe_code(harness, capsys, original):
     harness.set_mode('enforce')
     assert harness.invoke(original) == ('exit', 3)
-    assert capsys.readouterr().err == 'cm-lease-tenant-ssh: REFUSED command-not-allowed\n'
+    assert capsys.readouterr().err == f'cm-lease-tenant-ssh: REFUSED command-not-allowed{REFUSAL_USAGE}\n'
 
 
 @pytest.mark.parametrize('original,code', [
@@ -150,7 +154,7 @@ def test_refusal_stderr_never_carries_command_text(harness, capsys, original, co
     assert harness.invoke(original) == ('exit', 3)
     captured = capsys.readouterr()
     assert captured.out == ''
-    assert captured.err == f'cm-lease-tenant-ssh: REFUSED {code}\n'
+    assert captured.err == f'cm-lease-tenant-ssh: REFUSED {code}{REFUSAL_USAGE}\n'
     assert 's3cr3t' not in captured.err and '\x1b' not in captured.err
 
 
@@ -160,7 +164,7 @@ def test_refusal_line_survives_a_journal_write_failure(harness, monkeypatch, cap
     harness.set_mode('enforce')
     monkeypatch.setattr(tenant.syslog, 'syslog', unavailable)
     assert harness.invoke('s3cr3t-token') == ('exit', 3)
-    assert capsys.readouterr().err == 'cm-lease-tenant-ssh: REFUSED command-not-allowed\n'
+    assert capsys.readouterr().err == f'cm-lease-tenant-ssh: REFUSED command-not-allowed{REFUSAL_USAGE}\n'
 
 
 @pytest.mark.parametrize('suffix', ['runs', 'run-stop --run pytest --signal TERM',
@@ -264,7 +268,7 @@ def test_enforce_refuses_a_repeated_lease_id_before_the_job(harness, capsys, ext
     harness.set_mode('enforce')
     assert harness.invoke(f'{PREFIX} {extra} -- true') == ('exit', 3)
     assert "reason='repeated --lease-id'" in harness.logged[-1]
-    assert capsys.readouterr().err == 'cm-lease-tenant-ssh: REFUSED repeated-lease-id\n'
+    assert capsys.readouterr().err == f'cm-lease-tenant-ssh: REFUSED repeated-lease-id{REFUSAL_USAGE}\n'
 
 
 @pytest.mark.parametrize('extra', ['--limit 3', '--lx', '--', '--json'])
@@ -337,7 +341,7 @@ def test_enforce_refuses_anything_near_the_mirror_forms(harness, capsys, origina
     harness.set_mode('enforce')
     assert harness.invoke(original) == ('exit', 3)
     assert 'verdict=refuse' in harness.logged[-1]
-    assert capsys.readouterr().err == 'cm-lease-tenant-ssh: REFUSED command-not-allowed\n'
+    assert capsys.readouterr().err == f'cm-lease-tenant-ssh: REFUSED command-not-allowed{REFUSAL_USAGE}\n'
 
 
 def test_enforce_drops_client_git_environment_before_exec(harness, monkeypatch):

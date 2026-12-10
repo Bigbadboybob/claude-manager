@@ -253,7 +253,12 @@ def main():
     if argv is None:
         info['reason_code'] = REFUSAL_CODES.get(info.get('reason'), 'refused')
         record(current_mode, 'refuse', info, note)
-        print('cm-lease-tenant-ssh: REFUSED ' + info['reason_code'], file=sys.stderr)
+        message = ('cm-lease-tenant-ssh: REFUSED ' + info['reason_code']
+                   + '; the lease key runs only sudo -n /usr/local/bin/cm-lease '
+                     '{run,runs,run-stop,unit-*} --lease-id <id> ...; see doc/compute-leases.md "Lease SSH scope"')
+        if info['reason_code'] == 'pre-v13-runner-probe':
+            message += "; update to main's scripts/bash/lease_run_sheet.sh (v14)"
+        print(message, file=sys.stderr)
         return 3
     record(current_mode, 'allow', info, note)
     # client-sent GIT_CONFIG_PARAMETERS / GIT_CONFIG_COUNT / GIT_EXEC_PATH would beat the -c set
