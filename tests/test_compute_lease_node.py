@@ -1997,8 +1997,9 @@ def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch,
     monkeypatch.setattr(node, 'wait_for_scope', killed)
     def run(*argv, **kwargs):
         if argv[0] == '/usr/sbin/runuser':
-            monkeypatch.setattr(node.subprocess, 'Popen', original_popen)
-            return subprocess.run(argv[4:], check=True, text=True, capture_output=True).stdout.strip()
+            with monkeypatch.context() as scoped:
+                scoped.setattr(node.subprocess, 'Popen', original_popen)
+                return subprocess.run(argv[4:], check=True, text=True, capture_output=True).stdout.strip()
         return ''
     monkeypatch.setattr(node, 'run', run)
     with pytest.raises(SystemExit) as exc:
@@ -2047,8 +2048,9 @@ def test_run_receipt_names_an_oom_in_the_lease_slice(context, monkeypatch, capsy
     monkeypatch.setattr(node, 'wait_for_scope', oom)
     def run(*argv, **kwargs):
         if argv[0] == '/usr/sbin/runuser':
-            monkeypatch.setattr(node.subprocess, 'Popen', original_popen)
-            return subprocess.run(argv[4:], check=True, text=True, capture_output=True).stdout.strip()
+            with monkeypatch.context() as scoped:
+                scoped.setattr(node.subprocess, 'Popen', original_popen)
+                return subprocess.run(argv[4:], check=True, text=True, capture_output=True).stdout.strip()
         return ''
     monkeypatch.setattr(node, 'run', run)
     with pytest.raises(SystemExit) as exc:
