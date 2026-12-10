@@ -416,6 +416,11 @@ scope stopped after that call. A pending `stop_requested` stays separate;
 if the job exits before confirmation, its normal rc is retained and the request
 has outcome `unconfirmed`. A supervisor error with no proof of scope exit is
 recorded as `uncertain`, so the run keeps its registry slot.
+The root registry records each launcher's PID and `/proc` start time. A missing
+scope counts as finished only after that launcher is proven gone; uncertain
+launch cleanup kills and reaps the child before accepting absence. Release
+kills verified remaining launchers using pidfds and shares a five-second wait.
+A survivor keeps release unconfirmed with `launcher <pid> still alive after kill`.
 
 Only runs started with scope recording can be stopped this way; pre-upgrade
 runs still need an operator. The registry retains at most 256 runs, pruning

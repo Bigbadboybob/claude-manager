@@ -72,6 +72,7 @@ RUN_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 RUN_SCOPE_RE = re.compile(r'cmlease-job-[0-9a-f]{32}\.scope')
 MAX_RUN_RECORDS = 256
 RUN_RECONCILE_SECONDS = 20
+RUN_LAUNCHER_STOP_SECONDS = 5
 
 
 class Refused(Exception):
@@ -1753,6 +1754,7 @@ def release(ident, cfg):
         return {'lease_id': ident, 'released': True, 'already_absent': True}
     # systemd stops the slice and all child units with their normal TERM grace;
     # TimeoutStopSec is configured on the lease's run scope.
+    stop_release_launchers(row)
     run('/usr/bin/systemctl', 'stop', unit(ident))
     fence_lease(ident)
     reset_recorded_units(ident, row)
@@ -2711,6 +2713,117 @@ def run_scope_identity(entry):
     return {key: entry.get(key) for key in ('scope', 'started', 'directories', 'scope_identity')}
 
 
+def run_launcher_starttime(pid):
+    try:
+        raw = (PROC / str(pid) / 'stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    # comm may contain whitespace or parentheses; field 22 follows the final ')'.
+    fields = raw.rpartition(')')[2].split()
+    if len(fields) < 20 or not fields[19].isdigit():
+        raise Refused('cannot read run launcher start time')
+    return fields[19]
+
+
+def run_launcher_gone(launcher):
+    if not isinstance(launcher, dict):
+        return False
+    if launcher.get('reaped') is True or launcher.get('exited') is True:
+        return True
+    pid, start = launcher.get('pid'), launcher.get('starttime')
+    if (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+            or not isinstance(start, str) or not start.isdigit()):
+        return False
+    try:
+        return run_launcher_starttime(pid) != start
+    except (OSError, Refused):
+        return False  # Unreadable process state is not absence proof.
+
+
+def record_run_launcher(ident, name, scope, process):
+    """Caller holds the lock continuously from scope reservation through Popen."""
+    row = load(ident)
+    entry = (row or {}).get('run_scopes', {}).get(name)
+    if not entry or entry['scope'] != scope:
+        raise Refused('run changed before launcher identity was recorded')
+    launcher = {'pid': process.pid, 'starttime': run_launcher_starttime(process.pid),
+                'reaped': process.poll() is not None}
+    entry.update(launcher=launcher, launch_pending=False)
+    save(ident, row)
+    if launcher['starttime'] is None and not launcher['reaped']:
+        raise Refused('run launcher identity is unavailable')
+    return launcher
+
+
+def stop_release_launchers(row):
+    """Under STATE/.lock, signal verified pidfds and share one bounded exit wait."""
+    pending = {}
+    try:
+        for entry in row.get('run_scopes', {}).values():
+            if entry.get('launch_pending'):
+                raise Refused('run launcher identity is pending; lease release remains unconfirmed')
+            launcher = entry.get('launcher')
+            if not launcher or run_launcher_gone(launcher):
+                continue
+            pid = launcher.get('pid')
+            if (not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal')
+                    or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+                    or not isinstance(launcher.get('starttime'), str) or not launcher['starttime'].isdigit()):
+                raise Refused(f'cannot safely identify launcher {pid}; lease release remains unconfirmed')
+            try:
+                descriptor = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            try:
+                # Check after pinning the PID, so reuse cannot redirect SIGKILL.
+                if run_launcher_starttime(pid) != launcher['starttime']:
+                    continue
+                try:
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                except ProcessLookupError:
+                    launcher['exited'] = True
+                    continue
+                pending[descriptor] = launcher
+                descriptor = None
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+        deadline = time.monotonic() + RUN_LAUNCHER_STOP_SECONDS
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select(list(pending), [], [], remaining)
+            if not ready:
+                break
+            for descriptor in ready:
+                pending.pop(descriptor)['exited'] = True  # pidfd readability proves exit, including a zombie.
+                os.close(descriptor)
+        if pending:
+            pid = next(iter(pending.values()))['pid']
+            raise Refused(f'launcher {pid} still alive after kill; lease release remains unconfirmed')
+    finally:
+        for descriptor in pending:
+            os.close(descriptor)
+
+
+def stop_run_launcher(process, launcher):
+    """Kill only our own child, under the lease lock, and bound the reap wait."""
+    launcher = dict(launcher or {'pid': process.pid, 'starttime': None})
+    launcher['reaped'] = False
+    try:
+        if process.poll() is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=RUN_LAUNCHER_STOP_SECONDS)
+        launcher['reaped'] = process.poll() is not None
+    except (OSError, subprocess.SubprocessError) as exc:
+        launcher['cleanup_error'] = str(exc)
+    return launcher
+
+
 def matching_run(ident, previous, name, expected):
     """Caller holds STATE/.lock; never restore a released or replaced record."""
     row = load(ident)
@@ -2750,12 +2863,13 @@ def reconcile_run_scopes(ident, lock):
         entry = row.get('run_scopes', {}).get(name)
         if (entry and (not entry.get('finished') or entry.get('uncertain'))
                 and run_scope_identity(entry) == run_scope_identity(expected)):
-            if states.get(entry['scope']) is True:
+            state = states.get(entry['scope'])
+            if state == 'terminal' or (state == 'absent' and run_launcher_gone(entry.get('launcher'))):
                 entry.update(finished=True, rc=entry.get('rc'), reconciled=True, ended=int(time.time()))
                 entry.pop('uncertain', None)
                 if entry.get('stop_requested') and entry['stop_requested'].get('outcome') != 'confirmed':
                     entry['stop_requested']['outcome'] = 'unconfirmed'
-            elif entry['scope'] not in states:
+            elif state != 'live':
                 entry['uncertain'] = True
             changed = True
     if changed:
@@ -2783,13 +2897,13 @@ def reconcile_scope_states(scopes, lease_slice, deadline):
             continue
         seen.add(scope)
         if values.get('LoadState') == 'not-found':
-            states[scope] = True
+            states[scope] = 'absent'
         elif values.get('LoadState') == 'loaded' and values.get('Slice') == lease_slice:
             active = values.get('ActiveState')
             if active in ('inactive', 'failed'):
-                states[scope] = True
+                states[scope] = 'terminal'
             elif active in ('active', 'activating', 'deactivating', 'reloading', 'refreshing'):
-                states[scope] = False
+                states[scope] = 'live'
     return states
 
 
@@ -2862,7 +2976,7 @@ def record_run_scope(ident, cfg, name, scope, lock):
     finally:
         os.close(directory)
     records[name] = {'scope': scope, 'started': int(time.time()), 'directories': identities,
-                     'scope_identity': scope_identity, 'finished': False}
+                     'scope_identity': scope_identity, 'finished': False, 'launch_pending': True}
     save(ident, row)
 
 
@@ -2891,13 +3005,14 @@ def recorded_run(ident, cfg, row, name):
         raise
 
 
-def run_scope_state(scope, lease_slice):
+def run_scope_state(scope, lease_slice, launcher=None):
     result = subprocess.run(['/usr/bin/systemctl', 'show', scope, '--no-pager', '--property=Slice',
                              '--property=LoadState', '--property=ActiveState'],
                             text=True, capture_output=True, timeout=UNIT_IO_TIMEOUT)
     values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     if values.get('LoadState') == 'not-found':
-        return {'active': False, 'finished': True}
+        gone = run_launcher_gone(launcher)
+        return {'active': False, 'finished': gone, 'uncertain': not gone}
     if result.returncode or values.get('Slice') != lease_slice:
         raise Refused('recorded run scope is not in this lease slice')
     active = subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', scope],
@@ -2929,7 +3044,7 @@ def lease_runs(ident, cfg, row=None):
         try:
             if not RUN_SCOPE_RE.fullmatch(entry['scope']):
                 raise Refused('invalid recorded run scope')
-            item.update(run_scope_state(entry['scope'], row['slice']))
+            item.update(run_scope_state(entry['scope'], row['slice'], entry.get('launcher')))
             directory, _ = recorded_run(ident, cfg, row, name)
             try:
                 item['capture'] = {'holder_written': True, 'rc': run_capture_rc(directory)}
@@ -2963,7 +3078,7 @@ def stop_run(ident, cfg, name, requested_signal='TERM'):
             confirmed = False
             terminal = False
             try:
-                state = run_scope_state(expected['scope'], previous['slice'])  # Final authorization gate.
+                state = run_scope_state(expected['scope'], previous['slice'], expected.get('launcher'))
                 already_finished = state['finished']
                 terminal = already_finished
                 if not already_finished:
@@ -2977,7 +3092,7 @@ def stop_run(ident, cfg, name, requested_signal='TERM'):
                     except (OSError, subprocess.SubprocessError) as exc:
                         # CollectMode can remove a scope between kill/stop.
                         try:
-                            terminal = run_scope_state(expected['scope'], previous['slice'])['finished']
+                            terminal = run_scope_state(expected['scope'], previous['slice'], expected.get('launcher'))['finished']
                         except (OSError, subprocess.SubprocessError, Refused):
                             terminal = False
                         if terminal:
@@ -3029,12 +3144,23 @@ def run_stop_metadata(intent):
     return {'stopped_by': intent['by'], 'stopped_at': intent['at'], 'signal': intent['signal']}
 
 
-def record_run_exit(ident, name, scope, rc, error=None, *, terminal=True):
+def record_run_exit(ident, name, scope, rc, error=None, *, terminal=True, expected=None, launcher=None):
     """Caller reacquires STATE/.lock; never recreate a lease released while waiting."""
-    row = load(ident)
-    entry = row.get('run_scopes', {}).get(name) if row else None
+    if expected is not None:
+        row, entry = matching_run(ident, expected[0], name, expected[1])
+    else:
+        row = load(ident)
+        entry = row.get('run_scopes', {}).get(name) if row else None
     if not entry or entry['scope'] != scope:
         return
+    if launcher is not None:
+        old = entry.get('launcher')
+        if old and any(old.get(key) != launcher.get(key) for key in ('pid', 'starttime')):
+            return
+        entry['launcher'] = launcher
+        entry['launch_pending'] = False
+    elif terminal:
+        entry['launch_pending'] = False
     if entry.get('stop_requested') and entry['stop_requested'].get('outcome') != 'confirmed':
         entry['stop_requested']['outcome'] = 'unconfirmed'
     terminal = terminal or (entry.get('finished') and not entry.get('uncertain'))
@@ -3450,8 +3576,12 @@ def main():
                 # the lease and starting a job, letting a late job recreate it.
                 scope = 'cmlease-job-' + uuid.uuid4().hex + '.scope'
                 record_run_scope(args.lease_id, cfg, run_name, scope, lock)
+                launch_row = load(args.lease_id)
+                launch_entry = (launch_row or {}).get('run_scopes', {}).get(run_name)
+                expected_run = (launch_row, launch_entry) if launch_entry else None
                 exit_code, launch_error = None, None
                 launched, terminal = False, False
+                launcher = None
                 try:
                     audit('run', args.lease_id, {'network': network, 'network_reason': network_reason,
                                                  **({'delegate_memory': True} if args.delegate_memory else {})})
@@ -3465,6 +3595,7 @@ def main():
                     except OSError:
                         exit_code = 127
                         raise
+                    launcher = record_run_launcher(args.lease_id, run_name, scope, process)
                     memory_before = slice_memory(row['slice'])
                     exit_code = wait_for_scope(process, scope, lock)
                     terminal = True
@@ -3472,17 +3603,24 @@ def main():
                     launch_error = str(exc) or type(exc).__name__
                     raise
                 finally:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
                     if not launched:
                         terminal = True
                     elif not terminal:
+                        # A delayed systemd-run must not outlive this failure path
+                        # and register a scope after release has won the lock.
+                        launcher = stop_run_launcher(process, launcher)
                         fcntl.flock(lock, fcntl.LOCK_UN)
                         try:
-                            terminal = run_scope_state(scope, row['slice'])['finished']
+                            terminal = run_scope_state(scope, row['slice'], launcher)['finished']
                         except (OSError, subprocess.SubprocessError, Refused):
                             pass  # A supervisor error alone cannot prove that its scope ended.
+                    elif launcher is not None:
+                        launcher['reaped'] = True  # wait_for_scope returned our child's status.
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     try:
-                        record_run_exit(args.lease_id, run_name, scope, exit_code, launch_error, terminal=terminal)
+                        record_run_exit(args.lease_id, run_name, scope, exit_code, launch_error,
+                                        terminal=terminal, expected=expected_run, launcher=launcher)
                     finally:
                         fcntl.flock(lock, fcntl.LOCK_UN)
                 memory = run_memory_record(memory_before, slice_memory(row['slice']))
