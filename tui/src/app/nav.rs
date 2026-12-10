@@ -259,14 +259,14 @@ fn peek_task_lines(task: &TaskEntry, parent_name: Option<&str>) -> Vec<PeekLine>
 }
 
 /// Peek fallback when no task is bound: the workspace's identity plus its
-/// session roster. `sessions` rows are `(label, type, status)`.
+/// session roster. `sessions` rows are `(label, type, status, host)`.
 fn peek_workspace_lines(
     name: &str,
     worktree_path: Option<&str>,
     main_repo_path: Option<&str>,
     repo_url: Option<&str>,
     host: &str,
-    sessions: &[(String, String, String)],
+    sessions: &[(String, String, String, String)],
 ) -> Vec<PeekLine> {
     let mut out = vec![PeekLine::Title(name.to_string())];
     if let Some(p) = worktree_path {
@@ -284,8 +284,8 @@ fn peek_workspace_lines(
     if sessions.is_empty() {
         out.push(PeekLine::Text("(none)".into()));
     } else {
-        for (label, stype, status) in sessions {
-            out.push(PeekLine::Text(format!("{} ({}) \u{2014} {}", label, super::symbols::engine_with_name(stype), status)));
+        for (label, stype, status, host) in sessions {
+            out.push(PeekLine::Text(format!("{} ({}) \u{2014} {} \u{2014} Host: {}", label, super::symbols::engine_with_name(stype), status, host)));
         }
     }
     out
@@ -297,6 +297,7 @@ fn peek_session_lines(
     label: &str,
     session_type: &str,
     uid: &str,
+    host: &str,
     seeded_from: Option<&str>,
     last_delivery: Option<&str>,
 ) -> Vec<PeekLine> {
@@ -306,6 +307,7 @@ fn peek_session_lines(
             value: format!("{} ({})", label, super::symbols::engine_with_name(session_type)),
         },
         PeekLine::Field { label: "Uid".into(), value: uid.to_string() },
+        PeekLine::Field { label: "Host".into(), value: host.to_string() },
     ];
     if session_type == "bash" { return out; }
     if let Some(s) = seeded_from {
@@ -315,6 +317,22 @@ fn peek_session_lines(
         out.push(PeekLine::Field { label: "Last prompt".into(), value: d.to_string() });
     }
     out
+}
+
+/// Describe the tracked host without substituting the workspace or default host.
+fn peek_host(hosts: &crate::hosts::HostsConfig, id: &crate::hosts::HostId) -> String {
+    if id.as_str().is_empty() {
+        return "unknown".into();
+    }
+    match hosts.find(id) {
+        Some(host) => match &host.transport {
+            crate::hosts::HostTransport::SshUnix { ssh_host, .. } if !ssh_host.is_empty() => {
+                format!("{} ({})", id, ssh_host)
+            }
+            _ => id.to_string(),
+        },
+        None => format!("{} (unknown host; not in hosts.toml)", id),
+    }
 }
 
 /// One division header row: the division (initiative id) and the section it
@@ -1922,7 +1940,7 @@ impl App {
     fn workspace_peek_lines(&self, ws: &Workspace) -> Vec<PeekLine> {
         let wt = ws.worktree_path.as_ref().map(|p| p.display().to_string());
         let main = ws.main_repo_path.as_ref().map(|p| p.display().to_string());
-        let sessions: Vec<(String, String, String)> = ws
+        let sessions: Vec<(String, String, String, String)> = ws
             .sessions
             .iter()
             .map(|ts| {
@@ -1936,7 +1954,7 @@ impl App {
                         SessionStatus::Idle => "idle".to_string(),
                     }
                 };
-                (ts.label.clone(), ts.session_type.clone(), status)
+                (ts.label.clone(), ts.session_type.clone(), status, peek_host(&self.hosts, &ts.host_id))
             })
             .collect();
         peek_workspace_lines(
@@ -1944,7 +1962,7 @@ impl App {
             wt.as_deref(),
             main.as_deref(),
             ws.repo_url.as_deref(),
-            ws.host_id.as_str(),
+            &peek_host(&self.hosts, &ws.host_id),
             &sessions,
         )
     }
@@ -1990,6 +2008,7 @@ impl App {
                     &ts.label,
                     &ts.session_type,
                     &ts.uid,
+                    &peek_host(&self.hosts, &ts.host_id),
                     ts.seeded_from_snapshot.as_deref(),
                     ts.last_delivery.as_ref().map(|(s, _)| s.as_str()),
                 ));
@@ -2065,6 +2084,7 @@ impl App {
                         let at = lines.iter().position(|l| *l == PeekLine::Blank).unwrap_or(lines.len());
                         use cm_daemon::models::Setting;
                         let mut fields = vec![
+                            PeekLine::Field { label: "Host".into(), value: peek_host(&self.hosts, &ws.host_id) },
                             PeekLine::Field { label: "Models".into(), value: self.task_models_summary(task_id, Setting::Model) },
                             PeekLine::Field { label: "Efforts".into(), value: self.task_models_summary(task_id, Setting::Effort) },
                         ];
@@ -2100,8 +2120,9 @@ impl App {
                             .get(&self.workspaces[wi].id)
                             .is_some();
                         out.push(PeekLine::Text(format!(
-                            "  {}{}",
+                            "  {} \u{2014} Host: {}{}",
                             self.workspaces[wi].name,
+                            peek_host(&self.hosts, &self.workspaces[wi].host_id),
                             if explicit { "" } else { "  (inherited)" }
                         )));
                     }
@@ -2677,8 +2698,8 @@ mod nav_quickswitch_tests {
     #[test]
     fn peek_workspace_lines_lists_identity_and_sessions() {
         let sessions = vec![
-            ("worker".to_string(), "claude".to_string(), "running".to_string()),
-            ("shell".to_string(), "bash".to_string(), "idle".to_string()),
+            ("worker".to_string(), "claude".to_string(), "running".to_string(), "sessions (cm-sessions)".to_string()),
+            ("shell".to_string(), "bash".to_string(), "idle".to_string(), "local".to_string()),
         ];
         let lines = peek_workspace_lines(
             "my-ws",
@@ -2694,8 +2715,8 @@ mod nav_quickswitch_tests {
             value: "/tmp/wt".into()
         }));
         assert!(lines.contains(&PeekLine::Field { label: "Host".into(), value: "local".into() }));
-        assert!(lines.contains(&PeekLine::Text("worker (\u{273b} claude) \u{2014} running".into())));
-        assert!(lines.contains(&PeekLine::Text("shell ($ shell) \u{2014} idle".into())));
+        assert!(lines.contains(&PeekLine::Text("worker (\u{273b} claude) \u{2014} running \u{2014} Host: sessions (cm-sessions)".into())));
+        assert!(lines.contains(&PeekLine::Text("shell ($ shell) \u{2014} idle \u{2014} Host: local".into())));
         // Empty roster shows the placeholder.
         let empty = peek_workspace_lines("ws", None, None, None, "local", &[]);
         assert!(empty.contains(&PeekLine::Text("(none)".into())));
@@ -2703,10 +2724,11 @@ mod nav_quickswitch_tests {
 
     #[test]
     fn shell_peek_labels_the_terminal_and_omits_agent_prompt_provenance() {
-        let lines = peek_session_lines("terminal", "bash", "uid-shell", Some("old-snapshot"), Some("agent instructions"));
+        let lines = peek_session_lines("terminal", "bash", "uid-shell", "local", Some("old-snapshot"), Some("agent instructions"));
         assert_eq!(lines, vec![
             PeekLine::Field { label: "Shell".into(), value: "terminal ($ shell)".into() },
             PeekLine::Field { label: "Uid".into(), value: "uid-shell".into() },
+            PeekLine::Field { label: "Host".into(), value: "local".into() },
         ]);
     }
 
@@ -2716,6 +2738,7 @@ mod nav_quickswitch_tests {
             "worker",
             "claude",
             "uid-1",
+            "sessions (cm-sessions)",
             Some("snap-a"),
             Some("do the thing"),
         );
@@ -2732,8 +2755,31 @@ mod nav_quickswitch_tests {
             value: "do the thing".into()
         }));
         // Absent provenance → the fields are omitted entirely.
-        let bare = peek_session_lines("worker", "claude", "uid-1", None, None);
-        assert_eq!(bare.len(), 2);
+        let bare = peek_session_lines("worker", "claude", "uid-1", "unknown", None, None);
+        assert_eq!(bare.len(), 3);
+    }
+
+    #[test]
+    fn peek_host_renders_configured_and_unknown_hosts() {
+        use crate::hosts::{HostConfig, HostId, HostsConfig, HostTransport};
+        let mut hosts = HostsConfig::synthesized_local_default();
+        hosts.hosts.push(HostConfig {
+            id: HostId::new("sessions"),
+            transport: HostTransport::SshUnix {
+                ssh_host: "cm-sessions".into(), ssh_user: None, remote_socket: "/tmp/daemon.sock".into(),
+            },
+            default: false, operator_token: None, operator_token_file: None,
+        });
+        for (id, expected) in [
+            ("local", "local"),
+            ("sessions", "sessions (cm-sessions)"),
+            ("", "unknown"),
+            ("gone", "gone (unknown host; not in hosts.toml)"),
+        ] {
+            let host = peek_host(&hosts, &HostId::new(id));
+            let lines = peek_session_lines("worker", "claude", "uid-1", &host, None, None);
+            assert_eq!(lines[2], PeekLine::Field { label: "Host".into(), value: expected.into() });
+        }
     }
 
     // ── handle_session_palette ────────────────────────────────────
