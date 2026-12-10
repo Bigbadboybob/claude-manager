@@ -2305,9 +2305,9 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             leases = {lease['id']: lease for lease in result['leases']}
             self.assertEqual(set(leases), {release, grant, extension, idle, missing})
             self.assertEqual(leases[release]['pending_action'],
-                             {'kind': 'release', 'state': 'ready', 'age_seconds': 40, 'position': 3})
+                             {'kind': 'release', 'state': 'ready', 'age_seconds': 40, 'position': 1})
             self.assertEqual(leases[grant]['pending_action'],
-                             {'kind': 'grant', 'state': 'ready', 'age_seconds': 40, 'position': 4})
+                             {'kind': 'grant', 'state': 'ready', 'age_seconds': 40, 'position': 2})
             self.assertEqual(leases[extension]['pending_action'],
                              {'kind': 'extend', 'state': 'ready', 'age_seconds': 20, 'position': 1})
             self.assertEqual(leases[extension]['status'], 'active')
@@ -2318,56 +2318,80 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(private, encoded)
             exact = await api.status(api.StatusRequest(actor=owner, lease_id=release), self.request)
             self.assertEqual([lease['id'] for lease in exact['leases']], [release])
-            self.assertEqual(exact['leases'][0]['pending_action']['position'], 3)
+            self.assertEqual(exact['leases'][0]['pending_action']['position'], 1)
             other_result = await api.status(api.StatusRequest(actor=other), self.request)
             other_leases = {lease['id']: lease for lease in other_result['leases']}
-            self.assertEqual(other_leases[foreign]['pending_action']['position'], 2)
-            self.assertEqual(other_leases[future]['pending_action']['position'], 6)
+            self.assertIsNone(other_leases[foreign]['pending_action']['position'])
+            self.assertEqual(other_leases[foreign]['pending_action']['state'], 'claimed')
+            self.assertEqual(other_leases[foreign]['pending_action']['last_result'], 'none')
+            self.assertEqual(other_leases[foreign]['pending_action']['claimed_until'], at - timedelta(seconds=1))
+            self.assertNotIn('claim_age_seconds', other_leases[foreign]['pending_action'])
+            self.assertIsNone(other_leases[future]['pending_action']['position'])
             self.assertEqual(other_leases[future]['pending_action']['state'], 'delayed')
+            self.assertEqual(other_leases[future]['pending_action']['eligible_at'], at + timedelta(hours=1))
             self.assertNotIn(release, other_leases)
+            async with self.pool.acquire() as conn:
+                await conn.execute("""UPDATE compute_lease_actions SET status='claimed', claimed_until=$2,
+                    result=$3::jsonb WHERE id=$1""", uuid.UUID(int=103), at + timedelta(minutes=4),
+                                   {'error': 'private-diagnostic'})
+            claimed = await api.status(api.StatusRequest(actor=owner, lease_id=grant), self.request)
+            self.assertEqual(claimed['leases'][0]['pending_action']['last_result'], 'error')
+            self.assertIsNone(claimed['leases'][0]['pending_action']['position'])
+            self.assertNotIn('private-diagnostic', json.dumps(api.jsonable_encoder(claimed)))
             with self.assertRaises(api.HTTPException) as exc:
                 await api.status(api.StatusRequest(actor=owner, lease_id=foreign), self.request)
             self.assertEqual(exc.exception.status_code, 404)
 
-    async def test_acknowledged_retry_backoff_ranks_after_the_action_next_poll_returns(self):
-        boxes = [{'name': 'd6', 'ssh_target': 'd6', 'enabled': True, 'slots': ['0,8', '1,9']}]
+    async def test_stale_receipt_for_attempt_a_cannot_classify_reclaimed_attempt_b_or_change_ready_ranks(self):
+        boxes = [{'name': 'd6', 'ssh_target': 'd6', 'enabled': True, 'slots': ['0,8', '1,9', '2,10']}]
         with self.override_config(boxes):
-            owner, other = self.body('backoff'), self.body('ready')
+            owner, other, another = self.body('claimed'), self.body('ready-one'), self.body('ready-two')
             first = await api.request_lease(owner, self.request)
             granted = (await api.executor_poll(self.request))['action']
             await api.executor_complete(api.ActionReceipt(action_id=granted['action_id'], result={
                 'lease_id': str(first['lease_id']), 'configured': True, 'workdir': '/work/first'}), self.request)
             await api.release(api.LeaseChange(actor=owner.actor, lease_id=first['lease_id']), self.request)
-            release = (await api.executor_poll(self.request))['action']
-            ack = await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
-                'lease_id': str(first['lease_id']), 'retryable': True,
-                'transport_error': True, 'error': 'SSH timeout'}), self.request)
-            self.assertTrue(ack['retryable'])
+            attempt_a = (await api.executor_poll(self.request))['action']
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_lease_actions SET claimed_until=now()-interval '1 second' WHERE id=$1",
+                                   attempt_a['action_id'])
+            attempt_b = (await api.executor_poll(self.request))['action']
+            self.assertEqual(attempt_b['action_id'], attempt_a['action_id'])
+            async with self.pool.acquire() as conn:
+                claimed_until = await conn.fetchval('SELECT claimed_until FROM compute_lease_actions WHERE id=$1',
+                                                     attempt_b['action_id'])
             second = await api.request_lease(other, self.request)
-            status = await api.status(api.StatusRequest(actor=owner.actor, lease_id=first['lease_id']), self.request)
-            self.assertEqual(status['leases'][0]['pending_action']['state'], 'retry_backoff')
-            self.assertEqual(status['leases'][0]['pending_action']['position'], 2)
+            third = await api.request_lease(another, self.request)
+            before = await api.status(api.StatusRequest(actor=owner.actor, lease_id=first['lease_id']), self.request)
+            self.assertEqual(before['leases'][0]['pending_action']['last_result'], 'none')
+            late_receipt = api.ActionReceipt(action_id=attempt_a['action_id'], result={
+                'lease_id': str(first['lease_id']), 'retryable': True,
+                'transport_error': True, 'error': 'old attempt A SSH timeout'})
+            for _ in range(2):  # A late receipt and its duplicate both arrive after B was claimed.
+                self.assertTrue((await api.executor_complete(late_receipt, self.request))['retryable'])
+                status = await api.status(api.StatusRequest(actor=owner.actor, lease_id=first['lease_id']), self.request)
+                pending = status['leases'][0]['pending_action']
+                self.assertEqual(pending['state'], 'claimed')
+                self.assertIsNone(pending['position'])
+                self.assertEqual(pending['claimed_until'], claimed_until)
+                self.assertEqual(pending['last_result'], 'retryable')
+                self.assertNotIn('claim_age_seconds', pending)
             ready = await api.status(api.StatusRequest(actor=other.actor, lease_id=second['lease_id']), self.request)
             self.assertEqual(ready['leases'][0]['pending_action']['state'], 'ready')
             self.assertEqual(ready['leases'][0]['pending_action']['position'], 1)
+            later = await api.status(api.StatusRequest(actor=another.actor, lease_id=third['lease_id']), self.request)
+            self.assertEqual(later['leases'][0]['pending_action']['position'], 2)
             next_action = (await api.executor_poll(self.request))['action']
             self.assertEqual(next_action['lease_id'], second['lease_id'])
-            active = await api.status(api.StatusRequest(actor=other.actor, lease_id=second['lease_id']), self.request)
-            self.assertEqual(active['leases'][0]['pending_action']['state'], 'in_flight')
-            self.assertEqual(active['leases'][0]['pending_action']['position'], 1)
-            await api.executor_complete(api.ActionReceipt(action_id=next_action['action_id'], result={
-                'lease_id': str(second['lease_id']), 'configured': True, 'workdir': '/work/second'}), self.request)
+            claimed = await api.status(api.StatusRequest(actor=other.actor, lease_id=second['lease_id']), self.request)
+            self.assertEqual(claimed['leases'][0]['pending_action']['state'], 'claimed')
+            self.assertIsNone(claimed['leases'][0]['pending_action']['position'])
+            later = await api.status(api.StatusRequest(actor=another.actor, lease_id=third['lease_id']), self.request)
+            self.assertEqual(later['leases'][0]['pending_action']['position'], 1)
+            self.assertEqual((await api.executor_poll(self.request))['action']['lease_id'], third['lease_id'])
             async with self.pool.acquire() as conn:
-                await conn.execute("UPDATE compute_lease_actions SET claimed_until=now()-interval '1 second' WHERE id=$1",
-                                   release['action_id'])
-            reclaimed = (await api.executor_poll(self.request))['action']
-            self.assertEqual(reclaimed['action_id'], release['action_id'])
-            status = await api.status(api.StatusRequest(actor=owner.actor, lease_id=first['lease_id']), self.request)
-            self.assertEqual(status['leases'][0]['pending_action']['state'], 'in_flight')
-            self.assertEqual(status['leases'][0]['pending_action']['position'], 1)
-            async with self.pool.acquire() as conn:
-                result = await conn.fetchval('SELECT result FROM compute_lease_actions WHERE id=$1', release['action_id'])
-                self.assertEqual(result['error'], 'SSH timeout')
+                result = await conn.fetchval('SELECT result FROM compute_lease_actions WHERE id=$1', attempt_b['action_id'])
+                self.assertEqual(result['error'], 'old attempt A SSH timeout')
                 self.assertNotIn('_attempt_finished', result)
 
     async def test_status_caps_ranks_and_skips_other_boxes_history_and_idle_leases(self):

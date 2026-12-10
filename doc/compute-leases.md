@@ -239,7 +239,9 @@ the kernel and the rest of its scope is stopped, so it exits 137 or 143; with
 limit` line on stderr. Request more `mem_gb` or run fewer workers.
 Reservations remain occupied until release is confirmed.
 Status includes each box's unfinished executor `pending_actions` count and the caller's `pending_action` kind, age and box queue position (including pending extensions).
-Its state is `in_flight`, `ready`, `retry_backoff` or `delayed`; ranks are limited to the first 50 per box, with `position=null` and `position_limit=50` beyond that prefix.
+Only eligible unclaimed `ready` actions get positions (first 50 per box; beyond that, `position=null, position_limit=50`).
+`claimed` actions have `position=null`, `claimed_until` and a diagnostic-only `last_result` (`retryable`, `error` or `none`); `delayed` actions have `position=null` and `eligible_at`.
+A claim does not prove a worker is still executing, and a late receipt never proves that the current attempt finished.
 The executor journal logs action starts and ends with identifiers, return code, elapsed seconds and outcome; payloads and command output are omitted.
 An explicit node grant refusal is reported to the owner; except for the low-space
 retry below, its lease becomes failed after the node confirms release, so a
