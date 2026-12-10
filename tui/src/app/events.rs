@@ -4141,6 +4141,29 @@ mod apply_manifest_diff_tests {
         assert!(text.contains("revive failed") && text.contains('\u{2717}'), "{text}");
     }
 
+    #[test]
+    fn session_peek_renders_the_session_host_not_the_workspace_host() {
+        use crate::hosts::{HostConfig, HostId, HostTransport};
+        let mut app = build_app_with_session("ts-host");
+        app.hosts.hosts.push(HostConfig {
+            id: HostId::new("sessions"),
+            transport: HostTransport::SshUnix {
+                ssh_host: "cm-sessions".into(), ssh_user: None, remote_socket: "/tmp/daemon.sock".into(),
+            },
+            default: false, operator_token: None, operator_token_file: None,
+        });
+        app.workspaces[0].sessions[0].host_id = HostId::new("sessions");
+        app.cursor = Cursor::Session(0, 0);
+        let lines = app.build_peek_lines();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| { app.draw_task_peek(f, f.area(), &lines, 0); }).unwrap();
+        let buf = terminal.backend().buffer();
+        let text = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Host: sessions (cm-sessions)"), "{text}");
+    }
+
     /// 2026-10-12: a worker the terminal-task sweep closed looked like a
     /// crash. Its row, the A-i peek and the A-O picker now say why.
     #[test]
