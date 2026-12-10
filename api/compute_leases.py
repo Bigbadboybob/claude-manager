@@ -1189,7 +1189,8 @@ async def _operator_cancel_queued(conn, lease_id, operator, p, boxes, reason=Non
     if row['status'] == 'releasing' and not row['release_requested']:
         await conn.execute('UPDATE compute_leases SET release_requested=true WHERE id=$1', lease_id)
         await _owner_push(conn, row,
-            f'[cm-lease] operator {operator} cancelled lease {lease_id} while releasing; it will not requeue',
+            f'[cm-lease] operator {operator} cancelled lease {lease_id} while releasing; '
+            'it will not be requeued if a requeue was pending',
             f'compute-lease-operator-cancel:{lease_id}')
     if row['status'] != 'queued':
         # released / releasing / any terminal state: report it, never invite a retry loop
