@@ -143,10 +143,9 @@ paths write to the workdir's filesystem, while short socket paths fit within
 Linux's 108-byte limit. The bind uses an open directory descriptor validated
 for ownership, private permissions and no symlink components. The mounts
 vanish with the run's namespace. Each run has a unique leaf, including runs
-within one lease. Leaves stay until release stops the slice and removes
-`.tmp` through the guarded cleanup path; `reap` retries leftovers. Iteration
-workspaces retain their source and evidence, while `.tmp` is discarded there
-too. If the bind is unavailable, the run warns and continues
+within one lease. Temp leaves remain in the workdir until purged, like other
+run output. Iteration leaves persist across leases; automatic deferred
+cleanup is tracked as #36d. If the bind is unavailable, the run warns and continues
 with the host's temporary directories. The enforce-mode SSH
 guard refuses the unquoted form (see "Lease SSH scope").
 
@@ -730,7 +729,7 @@ Node slices use `cmlease-<32 hex digits>.slice` under `cmlease.slice`. Job
 scopes use `CollectMode=inactive-or-failed`, and after a job exits the node
 also resets any failed job scope. After `checkout_cleanup_grace_hours`
 (default zero), one-off release removes the real directories `<workdir>/repo`,
-`<workdir>/.cache`, `<workdir>/.tmp`, and `<workdir>/<child>/repo` at exactly depth two. It does
+`<workdir>/.cache`, and `<workdir>/<child>/repo` at exactly depth two. It does
 not search deeper (`a/b/repo` stays). The workdir, child directories and their
 other files, `OWNER.md`, `runs/`, logs and evidence remain. Iteration workspaces
 remain for reuse. No cleanup directory may cross a filesystem boundary;
