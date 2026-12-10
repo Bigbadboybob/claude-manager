@@ -54,7 +54,7 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(node, 'refresh_retained_owner', lambda *args: None)
     monkeypatch.setattr(node, 'last_run_detail', lambda *args: {})
     calls = []
-    monkeypatch.setattr(node, 'run', lambda *args: calls.append(args) or ('1 path' if '/usr/bin/du' in args else ''))
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: calls.append(args) or ('1 path' if '/usr/bin/du' in args else ''))
     cfg = dict(user='lucas', max_slots=4, cpus_per_slot=2, mem_gb_per_slot=16,
                max_duration_seconds=3600, workdir_root=str(work))
     args = SimpleNamespace(lease_id=LEASE, owner='agent:daemon:session', slots=1,
@@ -123,13 +123,13 @@ def test_grant_is_idempotent_and_loose_limits_memory_only(context):
 
 def test_interrupted_grant_remains_reserved_and_is_reconfigured(context, monkeypatch):
     cfg, args, calls = context
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError('lost reply')
     monkeypatch.setattr(node, 'run', fail)
     with pytest.raises(OSError):
         node.grant(args, cfg)
     assert not node.load(LEASE).get('configured')
-    monkeypatch.setattr(node, 'run', lambda *args: calls.append(args))
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: calls.append(args))
     assert node.grant(args, cfg)['configured']
     assert any('set-property' in call for call in calls)
 
@@ -171,7 +171,7 @@ def test_expired_grant_retry_releases_the_node_reservation(context, monkeypatch)
 
 def test_workdir_creation_drops_privileges_before_touching_user_path(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(node, 'run', lambda *args: calls.append(args) or '{"device": 1, "inode": 2, "sha256": "x"}')
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: calls.append(args) or '{"device": 1, "inode": 2, "sha256": "x"}')
     marker = node.create_workdir(tmp_path / LEASE, 'agent:daemon:owner', LEASE, 2000, 'lucas')
     assert calls[0][:5] == ('/usr/sbin/runuser', '-u', 'lucas', '--', '/usr/bin/python3')
     assert marker['inode'] == 2
@@ -181,7 +181,7 @@ def test_workdir_creation_drops_privileges_before_touching_user_path(monkeypatch
 def _use_local_workdir_commands(monkeypatch):
     """Execute the runuser payload as this test user, within pytest's tmpdir."""
     calls = []
-    def run(*args):
+    def run(*args, **kwargs):
         calls.append(args)
         if args[0] == '/usr/sbin/runuser':
             completed = subprocess.run(args[4:], check=True, text=True, capture_output=True)
@@ -446,6 +446,7 @@ def test_run_scope_requests_collection_on_success_or_failure(context, monkeypatc
     if effective == 'none':
         assert argv.index('/usr/bin/unshare') < argv.index(node.NETWORK_INIT) < argv.index('/usr/bin/setpriv')
     capture = argv.index(node.CAPTURE_RUN)
+    assert argv[argv.index(node.MOUNT_TMP) + 1] == row['workdir'] + '/.tmp/' + argv[capture + 3]
     assert argv[capture + 5:capture + 7] == [effective, reason]
     entry = json.loads(node.LOG.read_text().splitlines()[-1])
     assert entry['action'] == 'run'
@@ -641,34 +642,215 @@ def test_network_none_sets_loopback_up_before_privilege_drop(monkeypatch, setup_
 
 @pytest.mark.parametrize('network', ['host', 'none'])
 @pytest.mark.parametrize('pin', [None, '0,8'])
-def test_run_cache_environment_is_set_after_reset(context, monkeypatch, tmp_path, network, pin):
+@pytest.mark.parametrize('delegate', [None, 'cmlease-test.slice'])
+def test_run_cache_environment_is_set_after_reset(context, monkeypatch, tmp_path, network, pin, delegate):
     cfg, _, _ = context
     account_home = tmp_path / 'account-home'
     workdir = tmp_path / 'leg'
     monkeypatch.setattr(node.os, 'access', lambda *args: True)
     monkeypatch.setattr(node.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_uid=1, pw_gid=1,
                                                                       pw_dir=str(account_home)))
-    argv = node.isolated_run_command(cfg, 'lucas', workdir, ['/bin/true'], pin, network)
+    argv = node.isolated_run_command(cfg, 'lucas', workdir, ['/bin/true'], pin, network,
+                                     delegate_slice=delegate, run_name='run-A')
     env = argv.index('/usr/bin/env')
     assert argv.index('--reset-env') < env
     assert argv[env + 1:env + 4] == ['--chdir=' + str(workdir),
                                     'XDG_CACHE_HOME=' + str(workdir / '.cache'),
                                     'UV_CACHE_DIR=' + str(account_home / '.cache' / 'uv')]
-    assert argv[env + 4] == 'TMPDIR=' + str(workdir / '.tmp')
+    assert argv[env + 4] == 'TMPDIR=/tmp'
+    mount = argv.index(node.MOUNT_TMP)
+    assert argv.index('/usr/bin/unshare') < mount < argv.index('/usr/bin/setpriv') < env
+    assert argv[mount + 1:mount + 4] == [str(workdir / '.tmp' / 'run-A'), '1', '--']
+    if network == 'none':
+        assert mount < argv.index(node.NETWORK_INIT) < argv.index('/usr/bin/setpriv')
+    if delegate:
+        assert argv.index(node.DELEGATE_INIT) < argv.index('/usr/bin/unshare')
     assert 'UV_CACHE_DIR=' + str(workdir / '.cache' / 'uv') not in argv
     assert not workdir.exists() and not account_home.exists()
 
 
-def test_pid_init_creates_the_run_tmpdir_as_the_job_user(tmp_path):
-    """Phase 2 #36: TMPDIR=<workdir>/.tmp exists, mode 0700, before the command starts."""
-    tmp = tmp_path / 'leg' / '.tmp'
-    (tmp_path / 'leg').mkdir()
-    env = {'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)}
-    probe = 'import os, stat, sys; s = os.stat(os.environ["TMPDIR"]); sys.exit(0 if stat.S_IMODE(s.st_mode) == 0o700 else 3)'
-    result = subprocess.run([sys.executable, '-I', '-c', node.PID_INIT, sys.executable, '-I', '-c', probe],
-                            env=env, capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stderr
-    assert tmp.is_dir()
+@pytest.fixture
+def mount_tmp_helper():
+    helper = {'__name__': 'cm_lease_mount_tmp_test'}
+    exec(node.MOUNT_TMP, helper)  # Fixed helper; its entrypoint does not run on import.
+    return helper
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_run_tmp_is_prepared_as_the_lease_user_with_private_mode(tmp_path, monkeypatch, existing):
+    workdir = tmp_path / 'work'
+    workdir.mkdir()
+    tmp = workdir / '.tmp'
+    if existing:
+        tmp.mkdir(mode=0o755)
+    calls = []
+    def as_user(*argv, timeout):
+        calls.append(argv)
+        assert argv[:7] == ('/usr/sbin/runuser', '-u', 'cmlease', '--', '/usr/bin/python3', '-I', '-c')
+        assert argv[7:] == (node.RUN_TMP_SETUP, str(workdir), 'run-A')
+        assert timeout == 10
+        # Exercise the as-user payload under this test's own unprivileged UID.
+        with monkeypatch.context() as scoped:
+            scoped.setattr(sys, 'argv', ['-c', str(workdir), 'run-A'])
+            exec(argv[7], {'__name__': 'cm_lease_run_tmp_test'})
+    monkeypatch.setattr(node, 'run', as_user)
+    node.prepare_run_tmp(workdir, 'cmlease', 'run-A')
+    assert len(calls) == 1
+    assert tmp.is_dir() and not tmp.is_symlink()
+    assert tmp.stat().st_uid == os.geteuid()
+    assert tmp.stat().st_mode & 0o777 == 0o700
+    leaf = tmp / 'run-A'
+    assert leaf.is_dir() and leaf.stat().st_mode & 0o777 == 0o700
+    assert leaf.stat().st_uid == os.geteuid()
+
+
+def test_runs_in_one_lease_bind_distinct_temp_leaves(context, monkeypatch, tmp_path):
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    sources = []
+    for run_name in ('run-A', 'run-B'):
+        argv = node.isolated_run_command(context[0], 'lucas', tmp_path, ['/bin/true'], run_name=run_name)
+        sources.append(argv[argv.index(node.MOUNT_TMP) + 1])
+    assert sources == [str(tmp_path / '.tmp' / name) for name in ('run-A', 'run-B')]
+
+
+@pytest.mark.parametrize('name', ['', '..', '../other', '/tmp/other', 'a/b'])
+def test_temp_leaf_refuses_invalid_run_names(context, monkeypatch, name):
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    with pytest.raises(node.Refused, match='invalid run name'):
+        node.isolated_run_command(context[0], 'lucas', '/work', ['/bin/true'], run_name=name)
+
+
+def test_run_tmp_preparation_failure_warns_and_still_builds_the_run(context, monkeypatch, capsys):
+    cfg, _, _ = context
+    def fail(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, args)
+    monkeypatch.setattr(node, 'run', fail)
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    argv = node.isolated_run_command(cfg, 'lucas', '/work', ['/bin/true'])
+    assert argv[-1] == '/bin/true' and node.MOUNT_TMP in argv
+    assert 'cannot prepare run .tmp' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('bad', ['symlink', 'parent-symlink', 'owner', 'group-mode', 'other-mode', 'file'])
+def test_mount_tmp_validation_refuses_unsafe_sources(tmp_path, monkeypatch, mount_tmp_helper, bad):
+    workdir = tmp_path / 'work'
+    workdir.mkdir()
+    tmp = workdir / '.tmp'
+    tmp.mkdir(mode=0o700)
+    uid = os.geteuid()
+    if bad == 'symlink':
+        saved = workdir / 'saved'
+        tmp.rename(saved)
+        tmp.symlink_to(saved, target_is_directory=True)
+    elif bad == 'parent-symlink':
+        alias = tmp_path / 'alias'
+        alias.symlink_to(workdir, target_is_directory=True)
+        tmp = alias / '.tmp'
+    elif bad == 'owner':
+        uid += 1
+    elif bad == 'group-mode':
+        tmp.chmod(0o710)
+    elif bad == 'other-mode':
+        tmp.chmod(0o701)
+    elif bad == 'file':
+        tmp.rmdir()
+        tmp.write_text('not a directory')
+    mounts = []
+    monkeypatch.setitem(mount_tmp_helper, 'mount_bind', lambda *args: mounts.append(args))
+    with pytest.raises((OSError, ValueError)):
+        mount_tmp_helper['mount_tmp'](str(tmp), uid)
+    assert not mounts
+
+
+def test_mount_tmp_binds_the_validated_descriptor_to_both_temp_directories(tmp_path, monkeypatch, mount_tmp_helper):
+    tmp = tmp_path / '.tmp'
+    tmp.mkdir(mode=0o700)
+    expected = tmp.stat()
+    mounted = []
+    def mount(source, target):
+        assert source.startswith('/proc/self/fd/')
+        fd = int(source.rsplit('/', 1)[1])
+        info = os.fstat(fd)
+        assert (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino)
+        mounted.append((fd, target))
+        if target == '/tmp':
+            # A shared-UID job swapping the pathname cannot redirect the next
+            # bind: both mount calls use the original pinned directory.
+            tmp.rename(tmp_path / 'saved')
+            tmp.symlink_to(tmp_path / 'saved', target_is_directory=True)
+    monkeypatch.setitem(mount_tmp_helper, 'mount_bind', mount)
+    mount_tmp_helper['mount_tmp'](str(tmp), os.geteuid())
+    assert [target for _, target in mounted] == ['/tmp', '/var/tmp']
+    assert mounted[0][0] == mounted[1][0]
+    with pytest.raises(OSError):
+        os.fstat(mounted[0][0])
+
+
+@pytest.mark.parametrize('fail_target', ['/tmp', '/var/tmp'])
+def test_mount_tmp_failure_warns_rolls_back_and_executes_the_rest(tmp_path, monkeypatch, capsys,
+                                                              mount_tmp_helper, fail_target):
+    tmp = tmp_path / '.tmp'
+    tmp.mkdir(mode=0o700)
+    mounts, unmounts, executed = [], [], []
+    def mount(source, target):
+        mounts.append(target)
+        if target == fail_target:
+            raise PermissionError('injected mount failure')
+    monkeypatch.setitem(mount_tmp_helper, 'mount_bind', mount)
+    monkeypatch.setitem(mount_tmp_helper, 'unmount', unmounts.append)
+    monkeypatch.setattr(os, 'execv', lambda path, argv: executed.append((path, argv)))
+    mount_tmp_helper['main'](['-c', str(tmp), str(os.geteuid()), '--', '/bin/true', 'argument'])
+    assert mounts == (['/tmp'] if fail_target == '/tmp' else ['/tmp', '/var/tmp'])
+    assert unmounts == ([] if fail_target == '/tmp' else ['/tmp'])
+    assert executed == [('/bin/true', ['/bin/true', 'argument'])]
+    warning = capsys.readouterr().err
+    assert 'injected mount failure' in warning and 'continuing without the bind' in warning
+
+
+def test_mount_tmp_validation_failure_still_executes_the_rest(tmp_path, monkeypatch, capsys, mount_tmp_helper):
+    tmp = tmp_path / '.tmp'
+    tmp.mkdir(mode=0o700)
+    mounts, executed = [], []
+    monkeypatch.setitem(mount_tmp_helper, 'mount_bind', lambda *args: mounts.append(args))
+    monkeypatch.setattr(os, 'execv', lambda path, argv: executed.append((path, argv)))
+    mount_tmp_helper['main'](['-c', str(tmp), str(os.geteuid() + 1), '--', '/bin/true'])
+    assert not mounts and executed == [('/bin/true', ['/bin/true'])]
+    assert 'continuing without the bind' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('cache_exists', [False, True])
+def test_run_go_offline_defaults_depend_on_the_prefilled_module_cache(context, monkeypatch, tmp_path, cache_exists):
+    cfg, _, _ = context
+    cache = '/opt/cm-toolchains/gomodcache/current'
+    checked = []
+    def is_dir(path):
+        checked.append(str(path))
+        assert str(path) == cache
+        return cache_exists
+    monkeypatch.setattr(node.Path, 'is_dir', is_dir)
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    overrides = ['GOMODCACHE=/custom/modules', 'GOPROXY=file:///custom/proxy', 'GOSUMDB=custom',
+                 'GOFLAGS=-mod=vendor', 'GOTOOLCHAIN=custom']
+    command = ['/usr/bin/env', *overrides, '/bin/true']
+    argv = node.isolated_run_command(cfg, 'lucas', tmp_path, command)
+    defaults = ['GOMODCACHE=' + cache, 'GOPROXY=off', 'GOSUMDB=off',
+                'GOFLAGS=-mod=mod', 'GOTOOLCHAIN=local']
+    env = argv.index('/usr/bin/env')
+    init = argv.index(node.PID_INIT)
+    assert checked == [cache]
+    assert argv.index('--reset-env') < env < init
+    assert argv[init + 1:] == command
+    for assignment in defaults:
+        assert (assignment in argv[env:init]) is cache_exists
+    assert not any(arg.startswith('GOCACHE=') for arg in argv[env:init])
+    if cache_exists:
+        # Execute just the resulting env/command section to prove explicit job
+        # assignments win; private TMPDIR setup is covered above.
+        probe = 'import json, os; print(json.dumps({k: os.environ[k] for k in ' + repr([s.split('=')[0] for s in overrides]) + '}))'
+        job = ['/usr/bin/env', *overrides, sys.executable, '-I', '-c', probe]
+        result = subprocess.run([*argv[env:init - 3], *job], capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == dict(assignment.split('=', 1) for assignment in overrides)
 
 
 def test_pid_isolation_refuses_unsafe_config_root_user_and_missing_utilities(context, monkeypatch):
@@ -724,10 +906,10 @@ def test_extend_preserves_slice_and_release_stops_that_slice(context, monkeypatc
 
 def test_probe_requires_missing_record_and_inactive_empty_slice(context, monkeypatch):
     cfg, args, calls = context
-    monkeypatch.setattr(node, 'run', lambda *a: calls.append(a) or 'LoadState=loaded\nActiveState=inactive\nControlGroup=')
+    monkeypatch.setattr(node, 'run', lambda *a, **k: calls.append(a) or 'LoadState=loaded\nActiveState=inactive\nControlGroup=')
     assert node.probe(LEASE) == {'lease_id': LEASE, 'exists': False, 'unit_inactive': True}
     assert node.unit(LEASE) in calls[-1]
-    monkeypatch.setattr(node, 'run', lambda *a: 'LoadState=loaded\nActiveState=active\nControlGroup=/active')
+    monkeypatch.setattr(node, 'run', lambda *a, **k: 'LoadState=loaded\nActiveState=active\nControlGroup=/active')
     with pytest.raises(node.Refused):
         node.probe(LEASE)
     node.save(LEASE, {'lease_id': LEASE})
@@ -899,7 +1081,7 @@ def test_failed_slice_stop_keeps_record_even_when_root_is_invalid(context, tmp_p
     cfg, args, calls = context
     node.grant(args, cfg)
     cfg['workdir_root'] = str(tmp_path / 'missing')
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError('systemctl failed')
     monkeypatch.setattr(node, 'run', fail)
     with pytest.raises(OSError, match='systemctl failed'):
@@ -910,7 +1092,7 @@ def test_failed_slice_stop_keeps_record_even_when_root_is_invalid(context, tmp_p
 def test_cleanup_failure_does_not_reverse_confirmed_release(context, monkeypatch):
     cfg, args, calls = context
     node.grant(args, cfg)
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError('du failed')
     monkeypatch.setattr(node, 'inspect_checkout', fail)
     result = node.release(LEASE, cfg)
@@ -1337,7 +1519,7 @@ def test_status_works_with_bad_workdir_root(context, tmp_path, monkeypatch, caps
     monkeypatch.setattr(node, 'STATE', RootOwnedState())
     monkeypatch.setattr(node, 'Path', lambda value: tmp_path / 'cgroup' if value == '/sys/fs/cgroup' else real_path(value))
     monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
-    monkeypatch.setattr(node, 'run', lambda *args: calls.append(args) or '/lease')
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: calls.append(args) or '/lease')
     monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'status', '--lease-id', LEASE])
     node.main()
     result = json.loads(capsys.readouterr().out)
@@ -1486,7 +1668,7 @@ def test_captured_run_records_the_delegated_scope(tmp_path, monkeypatch, delegat
     assert receipt.exists() is bool(delegated)
     if delegated:
         assert receipt.read_text() == delegated + '\n' and receipt.stat().st_mode & 0o777 == 0o600
-    monkeypatch.setattr(node, 'run', lambda *args: subprocess.run(args[4:], check=True, text=True,
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: subprocess.run(args[4:], check=True, text=True,
                                                                capture_output=True).stdout.strip())
     detail = node.last_run_detail(tmp_path, 'anyone', LEASE)['last_run']
     assert detail.get('delegate_cgroup', '') == delegated
@@ -1503,7 +1685,7 @@ def test_captured_run_records_network_and_last_run_detail(tmp_path, monkeypatch,
     network_file = tmp_path / 'runs' / name / 'network'
     assert network_file.read_text() == network + '\n' + (reason + '\n' if reason else '')
     assert network_file.stat().st_mode & 0o777 == 0o600
-    monkeypatch.setattr(node, 'run', lambda *args: subprocess.run(args[4:], check=True, text=True,
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: subprocess.run(args[4:], check=True, text=True,
                                                                capture_output=True).stdout.strip())
     detail = node.last_run_detail(tmp_path, 'anyone', LEASE)['last_run']
     assert detail['rc'] == 0 and detail['tail'] == 'done\n'
@@ -1684,7 +1866,7 @@ def test_iteration_cap_refuses_oversized_workdir(context, tmp_path, monkeypatch)
     path = owners / args.owner_slug
     path.mkdir()
     cfg['owner_dir_cap_gb'] = 1
-    monkeypatch.setattr(node, 'run', lambda *args: str(2 * 1024 ** 3) + ' x')
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: str(2 * 1024 ** 3) + ' x')
     with pytest.raises(node.Refused, match='owner workdir') as exc:
         node.grant(args, cfg)
     assert str(path) in str(exc.value)
@@ -1717,7 +1899,7 @@ def test_capture_prunes_only_completed_runs_and_reports_last_40_lines(tmp_path, 
     (different / 'lease_id').write_text('another-lease')
     (different / 'rc').write_text('1')
     (different / 'stdout.log').write_text('not this lease')
-    monkeypatch.setattr(node, 'run', lambda *args: subprocess.run(args[4:], check=True, text=True, capture_output=True).stdout.strip())
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: subprocess.run(args[4:], check=True, text=True, capture_output=True).stdout.strip())
     detail = node.last_run_detail(tmp_path, 'anyone', LEASE)['last_run']
     assert detail['rc'] == 0
     lines = detail['tail'].splitlines()
@@ -1813,10 +1995,11 @@ def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch,
         (run_dir / 'stdout.log').write_text('oom\n')
         return 247
     monkeypatch.setattr(node, 'wait_for_scope', killed)
-    def run(*argv):
+    def run(*argv, **kwargs):
         if argv[0] == '/usr/sbin/runuser':
-            monkeypatch.setattr(node.subprocess, 'Popen', original_popen)
-            return subprocess.run(argv[4:], check=True, text=True, capture_output=True).stdout.strip()
+            with monkeypatch.context() as scoped:
+                scoped.setattr(node.subprocess, 'Popen', original_popen)
+                return subprocess.run(argv[4:], check=True, text=True, capture_output=True).stdout.strip()
         return ''
     monkeypatch.setattr(node, 'run', run)
     with pytest.raises(SystemExit) as exc:
@@ -1863,10 +2046,11 @@ def test_run_receipt_names_an_oom_in_the_lease_slice(context, monkeypatch, capsy
         (run_dir / 'stdout.log').write_text('...\n')
         return 143
     monkeypatch.setattr(node, 'wait_for_scope', oom)
-    def run(*argv):
+    def run(*argv, **kwargs):
         if argv[0] == '/usr/sbin/runuser':
-            monkeypatch.setattr(node.subprocess, 'Popen', original_popen)
-            return subprocess.run(argv[4:], check=True, text=True, capture_output=True).stdout.strip()
+            with monkeypatch.context() as scoped:
+                scoped.setattr(node.subprocess, 'Popen', original_popen)
+                return subprocess.run(argv[4:], check=True, text=True, capture_output=True).stdout.strip()
         return ''
     monkeypatch.setattr(node, 'run', run)
     with pytest.raises(SystemExit) as exc:
@@ -1899,7 +2083,7 @@ def test_run_parser_accepts_network_and_reason_before_command_separator():
 def test_invalid_free_floor_does_not_block_existing_owner_directory_check(context, tmp_path, monkeypatch):
     cfg, _, _ = context
     cfg['min_free_gb'] = False
-    monkeypatch.setattr(node, 'run', lambda *args: '100 directory')
+    monkeypatch.setattr(node, 'run', lambda *args, **kwargs: '100 directory')
     node.check_owner_dir_cap(tmp_path, cfg)
 
 

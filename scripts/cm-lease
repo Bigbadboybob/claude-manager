@@ -2316,6 +2316,103 @@ def write_bounded(data):
             raise Refused('unit-read output failed') from exc
 
 
+# Like create_workdir, all writes to the workdir happen after dropping to the
+# lease user. Mount setup later validates and pins the resulting directory.
+RUN_TMP_SETUP = r"""import os, sys
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+work = os.open(sys.argv[1], flags)
+try:
+    try: os.mkdir('.tmp', mode=0o700, dir_fd=work)
+    except FileExistsError: pass
+    tmp = os.open('.tmp', flags, dir_fd=work)
+    try:
+        os.fchmod(tmp, 0o700)
+        os.mkdir(sys.argv[2], mode=0o700, dir_fd=tmp)
+        leaf = os.open(sys.argv[2], flags, dir_fd=tmp)
+        try: os.fchmod(leaf, 0o700)
+        finally: os.close(leaf)
+    finally: os.close(tmp)
+finally:
+    os.close(work)
+"""
+
+
+def prepare_run_tmp(workdir, user, run_name):
+    try:
+        run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/python3', '-I', '-c',
+            RUN_TMP_SETUP, str(workdir), run_name, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'cm-lease: cannot prepare run .tmp: {exc}; temporary directory bind may be unavailable',
+              file=sys.stderr)
+
+
+# First root step inside unshare's private mount namespace. Walk every path
+# component without following symlinks, then bind the validated descriptor,
+# never a user-controlled pathname that could change after the checks.
+MOUNT_TMP = r"""import ctypes, os, stat, sys
+def open_tmp(path, uid):
+    parts = path.split('/')
+    if parts[0] != '' or any(part in ('', '.', '..') for part in parts[1:]):
+        raise ValueError('run .tmp must be an absolute path without dot components')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open('/', flags)
+    try:
+        for part in parts[1:]:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+            raise ValueError('run .tmp must be a lease-owned directory with no group/other permissions')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+def mount_bind(source, target):
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mount.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p)
+    libc.mount.restype = ctypes.c_int
+    if libc.mount(os.fsencode(source), os.fsencode(target), None, 4096, None) != 0:  # MS_BIND
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
+
+def unmount(target):
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.umount2.argtypes = (ctypes.c_char_p, ctypes.c_int)
+    libc.umount2.restype = ctypes.c_int
+    if libc.umount2(os.fsencode(target), 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
+
+def mount_tmp(path, uid):
+    fd = open_tmp(path, uid)
+    mounted = []
+    try:
+        for target in ('/tmp', '/var/tmp'):
+            mount_bind('/proc/self/fd/' + str(fd), target)
+            mounted.append(target)
+    except OSError:
+        for target in reversed(mounted):
+            try: unmount(target)
+            except OSError as exc:
+                print('cm-lease: cannot undo temporary directory bind: %s' % exc, file=sys.stderr)
+        raise
+    finally:
+        os.close(fd)
+
+def main(argv):
+    try: mount_tmp(argv[1], int(argv[2]))
+    except (OSError, ValueError) as exc:
+        print('cm-lease: cannot bind run .tmp over /tmp and /var/tmp: %s; continuing without the bind' % exc,
+              file=sys.stderr)
+    os.execv(argv[4], argv[4:])
+
+if __name__ == '__main__':
+    main(sys.argv)
+"""
+
+
 # This wrapper runs as the lease user, inside the lease scope. The job's
 # combined output is streamed to the caller while also being retained.
 PID_INIT = r"""import os, signal, subprocess, sys
@@ -2330,12 +2427,6 @@ def forward(signum, frame):
     except ProcessLookupError: pass
 for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(signum, forward)
-# The run's TMPDIR lives in its workdir (Phase 2 #36); create it as the lease
-# user, never as root, so a planted symlink can only point the job at itself.
-tmp = os.environ.get('TMPDIR')
-if tmp:
-    try: os.makedirs(tmp, mode=0o700, exist_ok=True)
-    except OSError as exc: print('cm-lease: cannot create TMPDIR %s: %s' % (tmp, exc), file=sys.stderr)
 try:
     child = subprocess.Popen(sys.argv[1:], start_new_session=True)
 except OSError as exc:
@@ -2408,7 +2499,7 @@ os.execv(argv[0], argv)
 """
 
 
-def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', delegate_slice=None):
+def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', delegate_slice=None, run_name=None):
     # Do not let a bad isolation setting prevent operator release/status.
     if cfg.get('process_isolation', 'pid') != 'pid':
         raise Refused('process_isolation must be pid; host process execution is disabled')
@@ -2418,12 +2509,19 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', 
     account = pwd.getpwnam(user)
     if account.pw_uid == 0:
         raise Refused('PID isolation requires a non-root lease user')
+    run_name = uuid.uuid4().hex if run_name is None else run_name
+    if not isinstance(run_name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', run_name):
+        raise Refused('invalid run name for temporary directory')
+    prepare_run_tmp(workdir, user, run_name)
+    go_cache = '/opt/cm-toolchains/gomodcache/current'
+    go_env = (['GOMODCACHE=' + go_cache, 'GOPROXY=off', 'GOSUMDB=off',
+               'GOFLAGS=-mod=mod', 'GOTOOLCHAIN=local'] if Path(go_cache).is_dir() else [])
     job = ['/usr/bin/env', '--chdir=' + str(workdir),
            'XDG_CACHE_HOME=' + str(Path(workdir) / '.cache'),
            'UV_CACHE_DIR=' + str(Path(account.pw_dir) / '.cache' / 'uv'),
-           # Temp files land on the workdir's filesystem and go with it at
-           # release, not on the box's shared /tmp (Phase 2 #36, regen2b 12-09).
-           'TMPDIR=' + str(Path(workdir) / '.tmp'),
+           # MOUNT_TMP binds this run's private leaf inside its namespace.
+           'TMPDIR=/tmp',
+           *go_env,
            *([DELEGATE_MARKER] if delegate_slice else []),
            '/usr/bin/python3', '-I', '-c',
            PID_INIT, *command]
@@ -2441,6 +2539,8 @@ def isolated_run_command(cfg, user, workdir, command, pin=None, network='host', 
         job = ['/usr/bin/python3', '-I', '-c', NETWORK_INIT, ip, *job]
     elif network != 'host':
         raise Refused('network must be "none" or "host"')
+    job = ['/usr/bin/python3', '-I', '-c', MOUNT_TMP,
+           str(Path(workdir) / '.tmp' / run_name), str(account.pw_uid), '--', *job]
     isolated = ['/usr/bin/unshare', '--pid', '--fork', '--mount', '--mount-proc',
                 '--propagation', 'private', '--kill-child=KILL', *network_flags, '--', *job]
     if delegate_slice:
@@ -2826,7 +2926,7 @@ def main():
                            ['/usr/bin/python3', '-I', '-c', CAPTURE_RUN, str(workdir),
                             args.junit, run_name, args.lease_id, network, network_reason, *command],
                            row['pin'], network=network,
-                           delegate_slice=row['slice'] if args.delegate_memory else None)
+                           delegate_slice=row['slice'] if args.delegate_memory else None, run_name=run_name)
                 # Serialize starting the scope with release. Unlock only once
                 # systemd has made the scope active (or the process exited).
                 # Otherwise release could tear down the slice between checking

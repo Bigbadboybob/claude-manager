@@ -133,12 +133,21 @@ tenant's own shell, outside the cpuset, cgroup and network namespace. Put the
 commands in a script and give the run either the script on stdin
 (`run_prefix bash -s < job.sh`) or one script path as its argument, after
 shipping it into the workdir through stdin (`run_prefix bash runs/job.sh`).
-`cm-lease run` sets `TMPDIR=<workdir>/.tmp` and creates it (mode 0700) as
-the lease user before the command starts, so `tempfile`, pytest's `tmp_path`
-and most tools write temp files on the workdir's filesystem, and those files go
-when the workdir does. A job that hardcodes `/tmp/...` still writes to the
-box's shared `/tmp`; pass pytest `--basetemp` inside the workdir and avoid
-literal `/tmp` paths. The enforce-mode SSH
+`cm-lease run` creates `<workdir>/.tmp/<run_name>` (mode 0700, with a private
+0700 `.tmp` parent) as the lease user before
+the command starts. Inside the run's private mount namespace, that directory
+is bound over both `/tmp` and `/var/tmp` before dropping privileges, and the
+child gets `TMPDIR=/tmp`. Those mounts are private to the run; the host and
+other runs keep their own `/tmp` views. Even tools with literal `/tmp/...`
+paths write to the workdir's filesystem, while short socket paths fit within
+Linux's 108-byte limit. The bind uses an open directory descriptor validated
+for ownership, private permissions and no symlink components. The mounts
+vanish with the run's namespace. Each run has a unique leaf, including runs
+within one lease. Ordinary-lease temp leaves go with the workdir when an
+operator purges it. Iteration leaves persist across leases until manually
+cleaned or until the deferred cleanup tracked as #36d; `cm-lease purge`
+refuses reusable iteration workdirs. If the bind is unavailable, the run warns and continues
+with the host's temporary directories. The enforce-mode SSH
 guard refuses the unquoted form (see "Lease SSH scope").
 
 **Run tests with the checkout's own `.venv`**, built offline in the lease by
@@ -480,8 +489,14 @@ Go is on every pool box without a PATH change: `/usr/local/bin/go` and
 at its next pool start). They default `GOTOOLCHAIN` to `local`, so a `go.mod`
 `toolchain` line never downloads another Go into the lease. A leg that sets
 `GOTOOLCHAIN` itself or puts another toolchain first on `PATH` still wins.
-Go's build and module caches are shared by every lease on a box (`~cmlease`).
-That is fine for our own agents, but don't treat them as isolated.
+When `/opt/cm-toolchains/gomodcache/current` is a directory, `cm-lease run`
+sets `GOMODCACHE=/opt/cm-toolchains/gomodcache/current`, `GOPROXY=off`,
+`GOSUMDB=off`, `GOFLAGS=-mod=mod` and `GOTOOLCHAIN=local`. These defaults use
+the box's prefilled module cache without network or toolchain downloads;
+explicit assignments in the job command override them. They are omitted when
+that module cache is absent. Go's build cache stays under
+`XDG_CACHE_HOME=<workdir>/.cache` (normally `.cache/go-build`), while the
+prefilled module cache is shared by leases on the box.
 
 Node is installed the same way: `/usr/local/bin/{node,npm,npx}` wrap
 `/opt/cm-toolchains/node-v22.22.1` (node v22.22.1 and npm 10.9.4, matching the
