@@ -36,6 +36,7 @@ MIGRATIONS = (
     '046_compute_schedule_outbox.sql', '047_compute_checkout_cleanup.sql',
     '056_compute_affinity_fallback.sql', '057_compute_start_after.sql',
     '058_compute_request_boxes.sql', '059_compute_grant_refusals.sql',
+    '060_compute_lease_amend.sql',
 )
 
 

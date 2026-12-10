@@ -30,6 +30,18 @@ RECENT_LEASE_LIMIT = 50
 STATUS_MAX_BYTES = 1024 * 1024
 STATUS_DETAIL_BYTES = 16 * 1024
 PENDING_ACTION_POSITION_LIMIT = 50
+AMENDMENT_LIMIT = 20
+# Ordinary lease reads, including the scheduler, never fetch the audit array.
+# Keep this projection aligned with compute_leases, excluding amendments.
+LEASE_COLUMNS_SQL = ', '.join('l.' + column for column in '''
+    id owner team purpose priority class cpus mem_gb duration_seconds pinned
+    status release_requested box cpuset slot_ids ssh_target workdir created_at
+    granted_at expires_at released_at last_activity_at error justification
+    iteration iteration_slug previous_iteration_box previous_iteration_workdir
+    holder_name checkout_bytes_freed checkout_logical_bytes checkout_cleanup
+    pin_strict affinity_fallback start_after boxes grant_refusals replaced_by
+    iteration_placement_snapshot
+'''.split())
 # Shared by poll and status. A claim is reclaimable at its exact deadline.
 ACTION_READY_SQL = """a.not_before <= {now} AND
     (a.status='pending' OR (a.status='claimed' AND a.claimed_until <= {now}))"""
@@ -294,7 +306,7 @@ async def _lock(conn):
 
 async def _rows(conn):
     return [dict(row) for row in await conn.fetch(
-        """SELECT l.*, a.box AS iteration_affinity_box FROM compute_leases l
+        f"""SELECT {LEASE_COLUMNS_SQL}, a.box AS iteration_affinity_box FROM compute_leases l
            LEFT JOIN compute_iteration_affinity a ON a.owner=l.owner AND l.iteration
            WHERE l.status IN ('queued','granting','active','releasing')""")]
 
@@ -306,7 +318,7 @@ async def _resolve_lease(conn, ident, owner=None):
         if ident in seen:
             raise HTTPException(409, 'lease replacement chain contains a cycle')
         seen.add(ident)
-        row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1 AND ($2::text IS NULL OR owner=$2)', ident, owner)
+        row = await conn.fetchrow(f'SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l WHERE id=$1 AND ($2::text IS NULL OR owner=$2)', ident, owner)
         if row is None:
             if len(seen) == 1:
                 return None
@@ -490,7 +502,7 @@ async def _restore_unsent_iteration(conn, row, snapshot):
 async def _cancel_unsent_disk_grants(conn, box):
     # Poll and completion hold the same advisory lock. claimed_until survives
     # claim expiry/retry: a pending action alone does not prove it was unsent.
-    rows = await conn.fetch("""SELECT l.*, a.id AS action_id FROM compute_leases l
+    rows = await conn.fetch(f"""SELECT {LEASE_COLUMNS_SQL}, a.id AS action_id FROM compute_leases l
         JOIN compute_lease_actions a ON a.lease_id=l.id
         WHERE l.box=$1 AND l.status='granting' AND a.kind='grant'
           AND a.status='pending' AND a.claimed_until IS NULL AND a.result IS NULL
@@ -887,6 +899,11 @@ def _safe_queue_summary(rows, policy, boxes, now, wait_max=0, *, disk_low=None):
 def _public(row, boxes):
     result = dict(row)
     result.pop('holder_name', None)  # Schedule-only metadata; preserve compute_status wire shape.
+    amendments = result.pop('amendments', None)
+    if amendments is not None:
+        result.update(amendments_count=len(amendments), last_amendment=amendments[-1] if amendments else None)
+    result.setdefault('amendments_count', 0)
+    result.setdefault('last_amendment', None)
     if row['status'] == 'active':
         if row['ssh_target'] and row['workdir']:
             box = next((b for b in boxes if b.name == row['box']), None)
@@ -1026,6 +1043,10 @@ async def amend(body: LeaseAmend, request: Request):
             raise HTTPException(404, 'lease not found')
         if row['status'] != 'queued':
             raise HTTPException(409, f"lease is {row['status']}; only queued requests can be amended")
+        amendments = await conn.fetchval('SELECT amendments FROM compute_leases WHERE id=$1', row['id'])
+        changes = {field: value for field, value in changes.items() if row[field] != value}
+        if len(amendments) + len(changes) > AMENDMENT_LIMIT:
+            raise HTTPException(409, f'amendment limit ({AMENDMENT_LIMIT}) reached; release and refile')
         requested = dict(row)
         requested.update(changes)
         targets = [box for box in boxes if not row['boxes'] or box.name in row['boxes']]
@@ -1040,14 +1061,15 @@ async def amend(body: LeaseAmend, request: Request):
                 raise HTTPException(409, 'no enabled box fits this request')
         at = datetime.now(timezone.utc).isoformat()
         entries = [{'at': at, 'field': field, 'old': row[field], 'new': value}
-                   for field, value in changes.items() if row[field] != value]
+                   for field, value in changes.items()]
         await conn.execute("""UPDATE compute_leases SET duration_seconds=$2,mem_gb=$3,cpus=$4,
             amendments=amendments || $5::jsonb WHERE id=$1""", row['id'],
                            requested['duration_seconds'], requested['mem_gb'], requested['cpus'], entries)
         await _schedule(conn, p, boxes)
         rows = await _rows(conn)
         updated = next(lease for lease in rows if lease['id'] == row['id'])
-        return {**_public(updated, boxes), **_request_result(updated, rows, datetime.now(timezone.utc))}
+        return {**_public({**updated, 'amendments': amendments + entries}, boxes),
+                **_request_result(updated, rows, datetime.now(timezone.utc))}
 
 
 async def _pending_action_visibility(conn, leases, now):
@@ -1175,7 +1197,7 @@ async def status(body: StatusRequest, request: Request):
                     AND COALESCE(released_at, created_at)=$3)""", cursor_id, owner, cursor_at)
                 if not valid:
                     raise HTTPException(422, 'invalid history cursor for caller')
-            recent = await conn.fetch("""SELECT * FROM compute_leases
+            recent = await conn.fetch(f"""SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l
                 WHERE owner=$1 AND status IN ('released','failed')
                 AND ($3::timestamptz IS NULL OR (COALESCE(released_at, created_at),id)<($3,$4::uuid))
                 ORDER BY COALESCE(released_at, created_at) DESC, id DESC LIMIT $2""",
@@ -1184,6 +1206,15 @@ async def status(body: StatusRequest, request: Request):
                 next_cursor = _history_cursor(recent[body.limit - 1])
             mine.extend(_public(dict(r), boxes) for r in recent[:body.limit])
         if mine:
+            # Read only compact audit summaries for this caller's result rows;
+            # neither pool-wide scheduling reads nor public responses get arrays.
+            summaries = await conn.fetch("""SELECT id, jsonb_array_length(amendments) AS amendments_count,
+                amendments -> -1 AS last_amendment FROM compute_leases
+                WHERE id=ANY($1::uuid[]) AND owner=$2""", [lease['id'] for lease in mine], owner)
+            summaries = {summary['id']: summary for summary in summaries}
+            for lease in mine:
+                summary = summaries[lease['id']]
+                lease.update(amendments_count=summary['amendments_count'], last_amendment=summary['last_amendment'])
             details = await conn.fetch('SELECT lease_id,detail FROM compute_lease_run_details WHERE lease_id=ANY($1::uuid[])',
                                        [lease['id'] for lease in mine])
             by_id = {entry['lease_id']: _json_object(entry['detail']) for entry in details}
@@ -1665,7 +1696,7 @@ async def executor_poll(request: Request, body: PollRequest | None = None):
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
         await _reconcile_notices(conn, p, boxes)
-        due = await conn.fetch("""SELECT * FROM compute_leases WHERE status='active'
+        due = await conn.fetch(f"""SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l WHERE status='active'
             AND expires_at > now() AND expires_at <= now() + make_interval(secs => $1)""",
             float(p['expiry_warning_seconds']))
         for row in due:
@@ -1679,7 +1710,7 @@ async def executor_poll(request: Request, body: PollRequest | None = None):
                 await _notice_action(conn, row, 'expiry_notice', {'expires_epoch': epoch})
         # Do not free a reservation merely because its clock elapsed. The
         # node release must be confirmed first, even across API restarts.
-        expired = await conn.fetch("SELECT * FROM compute_leases WHERE status='active' AND expires_at <= now()")
+        expired = await conn.fetch(f"SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l WHERE status='active' AND expires_at <= now()")
         for row in expired:
             if await conn.fetchval("SELECT EXISTS(SELECT 1 FROM compute_lease_actions WHERE lease_id=$1 AND kind IN ('grant','extend','release') AND status <> 'done')", row['id']):
                 continue
@@ -1726,7 +1757,7 @@ async def executor_complete(body: ActionReceipt, request: Request):
             return {'ok': True, 'already_done': True}
         if body.result.get('lease_id') != str(action['lease_id']):
             raise HTTPException(422, 'node result lease ID mismatch')
-        lease = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', action['lease_id'])
+        lease = await conn.fetchrow(f'SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l WHERE id=$1', action['lease_id'])
         if action['kind'] == 'cleanup':
             if lease['status'] not in ('released','failed'):
                 raise HTTPException(409, 'checkout cleanup requires a terminal lease')
@@ -1992,7 +2023,7 @@ async def sample(body: SampleReceipt, request: Request):
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
         # Node telemetry describes this exact lease; never credit a replacement.
-        row = await conn.fetchrow("SELECT * FROM compute_leases WHERE id=$1 AND status='active'", body.lease_id)
+        row = await conn.fetchrow(f"SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l WHERE id=$1 AND status='active'", body.lease_id)
         if not row:
             return {'accepted': False}
         if body.last_run is not None:

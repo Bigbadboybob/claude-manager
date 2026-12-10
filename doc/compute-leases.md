@@ -72,8 +72,12 @@ otherwise the API returns 409 with its current status.
 The row keeps its id and original queue time. Class, priority, boxes,
 `pin_strict`, iteration settings and other request fields are immutable. The
 API revalidates limits and box fit, appends `{at, field, old, new}` to the
-`amendments` audit array, then schedules under the same lock. Its response
-contains the updated lease row and queue position; an amendment that now fits
+`amendments` audit array, then schedules under the same lock. Each request is
+limited to 20 changed fields in total: changing two fields consumes two entries.
+Exceeding the limit returns 409 `amendment limit (20) reached; release and refile`.
+Responses expose only `amendments_count` and `last_amendment`; scheduling does
+not read the audit array. The response contains the updated lease row and queue
+position; an amendment that now fits
 may return `granting`. Client/MCP support requires the later daemon proxy
 update; this endpoint is API-only initially.
 

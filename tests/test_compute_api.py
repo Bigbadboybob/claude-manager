@@ -595,22 +595,112 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                          (waiting['lease_id'], 'queued', waiting['queue_position']))
         self.assertEqual(changed['created_at'], before['created_at'])
         self.assertEqual((changed['duration_seconds'], changed['mem_gb'], changed['cpus']), (5400, 16, 2))
-        self.assertEqual([(entry['field'], entry['old'], entry['new']) for entry in changed['amendments']],
-                         [('duration_seconds', 90, 5400), ('mem_gb', 8, 16), ('cpus', 1, 2)])
-        for entry in changed['amendments']:
-            self.assertIsNotNone(api.datetime.fromisoformat(entry['at']).tzinfo)
+        self.assertNotIn('amendments', changed)
+        self.assertEqual(changed['amendments_count'], 3)
+        self.assertEqual({key: changed['last_amendment'][key] for key in ('field', 'old', 'new')},
+                         {'field': 'cpus', 'old': 1, 'new': 2})
         async with self.pool.acquire() as conn:
             after = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', waiting['lease_id'])
             self.assertEqual([row['id'] for row in api.queue_order(await api._rows(conn))], order)
             self.assertEqual(order, [waiting['lease_id'], later['lease_id']])
+        self.assertEqual([(entry['field'], entry['old'], entry['new']) for entry in after['amendments']],
+                         [('duration_seconds', 90, 5400), ('mem_gb', 8, 16), ('cpus', 1, 2)])
+        for entry in after['amendments']:
+            self.assertIsNotNone(api.datetime.fromisoformat(entry['at']).tzinfo)
         for field in before:
             if field not in ('duration_seconds', 'mem_gb', 'cpus', 'amendments'):
                 self.assertEqual(after[field], before[field], field)
         again = await api.amend(api.LeaseAmend(actor=owner.actor, lease_id=waiting['lease_id'], duration_seconds=6000), self.request)
-        self.assertEqual(again['amendments'][:3], changed['amendments'])
-        self.assertEqual({key: again['amendments'][3][key] for key in ('field', 'old', 'new')},
+        self.assertNotIn('amendments', again)
+        self.assertEqual(again['amendments_count'], 4)
+        self.assertEqual({key: again['last_amendment'][key] for key in ('field', 'old', 'new')},
                          {'field': 'duration_seconds', 'old': 5400, 'new': 6000})
         self.assertEqual(again['created_at'], before['created_at'])
+        async with self.pool.acquire() as conn:
+            audit = await conn.fetchval('SELECT amendments FROM compute_leases WHERE id=$1', waiting['lease_id'])
+        self.assertEqual(audit[:3], after['amendments'])
+        self.assertEqual(audit[-1], again['last_amendment'])
+
+    async def test_amend_limit_counts_changed_fields_and_refuses_the_twenty_first_entry(self):
+        await api.request_lease(self.body('busy'), self.request)
+        owner = self.body('amender')
+        waiting = await api.request_lease(owner, self.request)
+        at = api.datetime.now(api.timezone.utc).isoformat()
+        audit = [{'at': at, 'field': 'duration_seconds', 'old': 300 if index % 2 == 0 else 600,
+                  'new': 600 if index % 2 == 0 else 300} for index in range(19)]
+        async with self.pool.acquire() as conn:
+            await conn.execute('UPDATE compute_leases SET duration_seconds=600,amendments=$2::jsonb WHERE id=$1', waiting['lease_id'], audit)
+        with self.assertRaises(api.HTTPException) as exc:
+            await api.amend(api.LeaseAmend(actor=owner.actor, lease_id=waiting['lease_id'], duration_seconds=900, mem_gb=8), self.request)
+        self.assertEqual((exc.exception.status_code, exc.exception.detail),
+                         (409, 'amendment limit (20) reached; release and refile'))
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow('SELECT duration_seconds,mem_gb,amendments FROM compute_leases WHERE id=$1', waiting['lease_id'])
+        self.assertEqual((row['duration_seconds'], row['mem_gb'], row['amendments']), (600, 16, audit))
+        amended = await api.amend(api.LeaseAmend(actor=owner.actor, lease_id=waiting['lease_id'], duration_seconds=900), self.request)
+        self.assertEqual(amended['amendments_count'], 20)
+        self.assertNotIn('amendments', amended)
+        with self.assertRaises(api.HTTPException) as exc:
+            await api.amend(api.LeaseAmend(actor=owner.actor, lease_id=waiting['lease_id'], mem_gb=8), self.request)
+        self.assertEqual((exc.exception.status_code, exc.exception.detail),
+                         (409, 'amendment limit (20) reached; release and refile'))
+        unchanged = await api.amend(api.LeaseAmend(actor=owner.actor, lease_id=waiting['lease_id'], duration_seconds=900), self.request)
+        self.assertEqual(unchanged['amendments_count'], 20)  # No-op fields consume no entries.
+        self.assertEqual(unchanged['last_amendment'], amended['last_amendment'])
+        async with self.pool.acquire() as conn:
+            saved = await conn.fetchrow('SELECT duration_seconds,mem_gb,amendments FROM compute_leases WHERE id=$1', waiting['lease_id'])
+        self.assertEqual((saved['duration_seconds'], saved['mem_gb'], len(saved['amendments'])), (900, 16, 20))
+        self.assertEqual(saved['amendments'][:19], audit)
+
+    async def test_capped_audit_is_summarized_in_status_and_never_read_by_the_scheduler(self):
+        busy_owner = self.body('busy')
+        busy = await api.request_lease(busy_owner, self.request)
+        action = (await api.executor_poll(self.request))['action']
+        await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+            'lease_id': str(busy['lease_id']), 'configured': True, 'workdir': '/work/busy'}), self.request)
+        owner = self.body('amender')
+        waiting = await api.request_lease(owner, self.request)
+        audit = [{'at': api.datetime.now(api.timezone.utc).isoformat(), 'field': 'duration_seconds',
+                  'old': 300 if index % 2 == 0 else 600, 'new': 600 if index % 2 == 0 else 300}
+                 for index in range(20)]
+        async with self.pool.acquire() as conn:
+            await conn.execute('UPDATE compute_leases SET amendments=$2::jsonb WHERE id=$1', waiting['lease_id'], audit)
+            schema = {row['column_name'] for row in await conn.fetch("""SELECT column_name FROM information_schema.columns
+                WHERE table_schema='public' AND table_name='compute_leases'""")}
+        original_rows, queries = api._rows, []
+        class ObservedConnection:
+            def __init__(self, conn): self.conn = conn
+            async def fetch(self, sql, *args):
+                queries.append(sql)
+                rows = await self.conn.fetch(sql, *args)
+                for row in rows:
+                    self_keys = set(row.keys())
+                    assert 'amendments' not in self_keys
+                    assert self_keys - {'iteration_affinity_box'} == schema - {'amendments'}
+                return rows
+        async def observed(conn):
+            return await original_rows(ObservedConnection(conn))
+        def check_response(result, state):
+            lease = result['leases'][0]
+            self.assertEqual((lease['id'], lease['status']), (waiting['lease_id'], state))
+            self.assertNotIn('amendments', lease)
+            self.assertEqual((lease['amendments_count'], lease['last_amendment']), (20, audit[-1]))
+            self.assertNotIn('"amendments":', json.dumps(api.jsonable_encoder(result)))
+            self.assertLess(len(json.dumps(api.jsonable_encoder(result))), api.STATUS_MAX_BYTES)
+        with patch.object(api, '_rows', observed):
+            check_response(await api.status(api.StatusRequest(actor=owner.actor), self.request), 'queued')
+            check_response(await api.status(api.StatusRequest(actor=owner.actor, lease_id=waiting['lease_id']), self.request), 'queued')
+            await api.release(api.LeaseChange(actor=busy_owner.actor, lease_id=busy['lease_id']), self.request)
+            release = (await api.executor_poll(self.request))['action']
+            self.assertEqual(release['kind'], 'release')
+            await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+                'lease_id': str(busy['lease_id']), 'released': True}), self.request)
+            check_response(await api.status(api.StatusRequest(actor=owner.actor), self.request), 'granting')
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET status='released',released_at=now() WHERE id=$1", waiting['lease_id'])
+            check_response(await api.status(api.StatusRequest(actor=owner.actor, history=True), self.request), 'released')
+        self.assertGreater(len(queries), 3)
+        self.assertTrue(all('amendments' not in sql and 'l.*' not in sql for sql in queries))
 
     async def test_queued_amend_revalidates_class_cpu_memory_and_box_limits(self):
         await api.request_lease(self.body('busy'), self.request)
@@ -700,7 +790,9 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         amended = await api.amend(api.LeaseAmend(actor=owner.actor, lease_id=lease['lease_id'], duration_seconds=600), self.request)
         self.assertEqual((amended['lease_id'], amended['status']), (old['replaced_by'], 'queued'))
         self.assertEqual(amended['created_at'], old['created_at'])
-        self.assertEqual((amended['duration_seconds'], amended['amendments'][0]['old'], amended['amendments'][0]['new']), (600, 300, 600))
+        self.assertNotIn('amendments', amended)
+        self.assertEqual((amended['duration_seconds'], amended['amendments_count'],
+                          amended['last_amendment']['old'], amended['last_amendment']['new']), (600, 1, 300, 600))
         async with self.pool.acquire() as conn:
             self.assertEqual(await conn.fetchval('SELECT duration_seconds FROM compute_leases WHERE id=$1', lease['lease_id']), 300)
             foreign = self.body('stranger')
