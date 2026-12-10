@@ -2781,6 +2781,53 @@ class LendCopyTests(HubHarness):
                     candidates = accounts.pool_candidates(h, "borrower", h.reports(), time.time())
                     self.assertEqual([c[1] for c in candidates], expected)
 
+    def drop_bob_from_manager_report(self, h):
+        """The copy becomes bob's only login: no report lists bob."""
+        report = h.reports()["cm-manager"]
+        del report["export"]["accounts"]["bob-uuid-0000"]
+        report["export"]["active"] = None
+        accounts.atomic_write(h.dir / "reports/cm-manager.json", report)
+
+    def cache_bob_week(self, h, week):
+        accounts.atomic_write(h.dir / "readings.json", {"bob-uuid-0000": {"at": int(time.time()),
+            "limits": accounts.parse_limits(usage(("weekly_all", None, week, 86400, True)))}})
+
+    def test_idle_copy_with_no_reporting_host_is_still_listed(self):
+        # 12-10 00:40Z: bender192801@outlook.com's copy, back in the pool after an
+        # eviction, was its only login; the usage panel dropped the account.
+        self.import_copy()
+        with accounts.Hub(self.hub_paths) as h:
+            self.drop_bob_from_manager_report(h)
+            self.assertNotIn("bob-uuid-0000", accounts.hub_emails(h.reports()))
+            for week, room in ((56, True), (99, False)):
+                with self.subTest(week=week):
+                    self.cache_bob_week(h, week)
+                    bob = accounts.hub_status_view(h, time.time())["accounts"]["bob-uuid-0000"]
+                    self.assertEqual(bob["email"], "bob@example.com")
+                    self.assertEqual(bob["room"], room)
+                    self.assertEqual(bob["reading"]["limits"][0]["percent"], week)
+                    self.assertTrue(bob["lend_copy"]["available"])
+                    self.assertIn("bob@example.com", [a["email"] for a in
+                                  accounts.usage_snapshot_accounts(h, time.time())
+                                  if a["engine"] == "claude"])
+            h.copy_path("bob-uuid-0000").unlink()
+            self.assertNotIn("bob-uuid-0000", accounts.hub_status_view(h, time.time())["accounts"])
+        self.hub_files_have_no_tokens_except_copy()
+
+    def test_low_room_alert_counts_an_idle_copy(self):
+        self.hub("policy", "notify_command", str(self.notifier))
+        self.import_copy()
+        with accounts.Hub(self.hub_paths) as h:
+            self.drop_bob_from_manager_report(h)
+            self.cache_bob_week(h, 20)
+            h.desired["policy"]["low_room_accounts"] = 50  # alert whatever the other test accounts hold
+            h.desired["low_alert"] = {}  # setUp's check-ins already alerted once
+            h.save()
+            accounts.hub_check_low(h, h.reports(), time.time())
+        low = [a for a in self.alerts() if "running low" in a]
+        self.assertEqual(len(low), 1, self.alerts())
+        self.assertRegex(low[0], r"have room \([^)]*bob@example\.com")
+
     def test_caps_switch_and_return_to_copy_slot(self):
         for week, session in ((80, 30), (20, 60)):
             with self.subTest(week=week, session=session):

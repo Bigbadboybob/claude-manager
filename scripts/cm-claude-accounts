@@ -3925,15 +3925,36 @@ def room_by_account(reports: dict[str, dict], policy: dict, now: float) -> dict[
     An account never read counts as having room ("not read yet")."""
     readings = hub_readings(reports)
     emails = hub_emails(reports)
+    return {uuid: account_room(readings.get(uuid), policy, uuid, emails, now) for uuid in emails}
+
+
+def account_room(reading, policy: dict, uuid: str, emails: dict[str, str],
+                 now: float) -> tuple[bool, str]:
+    """(has room, why) for one account from one reading; no reading counts as room."""
+    if not isinstance(reading, dict) or not isinstance(reading.get("limits"), list):
+        return (True, "not read yet")
+    config = hub_account_config(policy, uuid, emails)
+    over = over_threshold(reading["limits"], config, now, for_switch=True)
+    return (not over, ", ".join(f"{limit_name(l)} {l['percent']:.0f}%" for l in over) or "room")
+
+
+def idle_copy_accounts(hub: "Hub", known) -> dict[str, str]:
+    """Lend copies in the pool whose account no report lists, with their emails.
+    The copy is then the account's only login, so views built from reports
+    must add it themselves (12-10 00:40Z: bender192801@outlook.com, back in
+    the pool since its 21:59Z eviction, vanished from the usage panel and the
+    low-room count while it had the most week left)."""
     out = {}
-    for uuid in emails:
-        reading = readings.get(uuid)
-        if not reading:
-            out[uuid] = (True, "not read yet")
+    for uuid in sorted(hub.copies()):
+        path = hub.copy_path(uuid)
+        if uuid in known or not path.is_file():
             continue
-        config = hub_account_config(policy, uuid, emails)
-        over = over_threshold(reading["limits"], config, now, for_switch=True)
-        out[uuid] = (not over, ", ".join(f"{limit_name(l)} {l['percent']:.0f}%" for l in over) or "room")
+        try:
+            account = load_json(path).get("oauthAccount")
+        except (AccountError, ValueError, OSError):
+            continue
+        if isinstance(account, dict) and account.get("accountUuid") == uuid:
+            out[uuid] = account.get("emailAddress") or uuid[:8]
     return out
 
 
@@ -3941,6 +3962,13 @@ def hub_check_low(hub: Hub, reports: dict[str, dict], now: float) -> None:
     """Tell Owner when few accounts have room left (Owner's only routine alert)."""
     policy = hub.desired["policy"]
     room = room_by_account(reports, policy, now)
+    emails = hub_emails(reports)
+    idle = idle_copy_accounts(hub, emails)
+    if idle:
+        cache = load_json(hub.dir / "readings.json")
+        emails.update(idle)
+        for uuid in idle:
+            room[uuid] = account_room(cache.get(uuid), policy, uuid, emails, now)
     if not room:
         return
     with_room = sorted(u for u, (ok, _) in room.items() if ok)
@@ -3954,7 +3982,6 @@ def hub_check_low(hub: Hub, reports: dict[str, dict], now: float) -> None:
     if state.get("count") is not None and len(with_room) >= state["count"] \
             and now - state.get("at", 0) < 6 * 3600:
         return
-    emails = hub_emails(reports)
     full = "; ".join(f"{emails.get(u, u[:8])} {why}" for u, (ok, why) in sorted(room.items()) if not ok)
     message = (f"Claude accounts running low: {len(with_room)} of {len(room)} have room"
                + (f" ({', '.join(emails.get(u, u[:8]) for u in with_room)})" if with_room else "")
@@ -4558,6 +4585,13 @@ def hub_status_view(hub: Hub, now: float) -> dict:
             emails[uuid] = rec["oauthAccount"].get("emailAddress") or uuid[:8]
             cache = load_json(hub.dir / "readings.json") if cache is None else cache
             readings.setdefault(uuid, cache.get(uuid))
+    for uuid, email in idle_copy_accounts(hub, emails).items():
+        emails[uuid] = email
+        cache = load_json(hub.dir / "readings.json") if cache is None else cache
+        readings.setdefault(uuid, cache.get(uuid))
+    for uuid in emails:  # listed above without a report: rate their cached reading
+        if uuid not in room:
+            room[uuid] = account_room(readings.get(uuid), d["policy"], uuid, emails, now)
     hosts = {}
     for host in sorted((set(reports) | set(d["hosts"])) - {POOL}):
         rep = reports.get(host) or {}
