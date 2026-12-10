@@ -60,6 +60,27 @@ left out of `waiting_for`. So jd (2 slots of 7 GB) takes only requests with
 burst waits for d6/d7/d8 only (CM 12-09). Ask for the memory you need, not a
 round number: 14 GB fits jd, 16 GB does not.
 
+### Amend a queued request
+
+`POST /compute/amend` accepts the authenticated `actor`, `lease_id` and one or
+more of `duration_seconds`, `mem_gb` and `cpus` (positive integers). Duration is
+the new total in **seconds**, so 90 minutes is `duration_seconds=5400`; it must
+fit the request's existing class. Only the owner may amend, and an old lease id
+follows its owner-scoped replacement chain. A request must still be `queued`;
+otherwise the API returns 409 with its current status.
+
+The row keeps its id and original queue time. Class, priority, boxes,
+`pin_strict`, iteration settings and other request fields are immutable. The
+API revalidates limits and box fit, appends `{at, field, old, new}` to the
+`amendments` audit array, then schedules under the same lock. Each request is
+limited to 20 changed fields in total: changing two fields consumes two entries.
+Exceeding the limit returns 409 `amendment limit (20) reached; release and refile`.
+Responses expose only `amendments_count` and `last_amendment`; scheduling does
+not read the audit array. The response contains the updated lease row and queue
+position; an amendment that now fits
+may return `granting`. Client/MCP support requires the later daemon proxy
+update; this endpoint is API-only initially.
+
 **Big windows are leases** (EP-LANE-GRANT-IDENTITY-1209.x1). A window of
 more than 4 slots (for example 10 CPUs / 64 GiB for 2 h) is an ordinary
 request with a justification, not a lane grant:
@@ -238,6 +259,11 @@ the kernel and the rest of its scope is stopped, so it exits 137 or 143; with
 `oom_kill > 0` the run also prints a `cm-lease: this run hit the lease memory
 limit` line on stderr. Request more `mem_gb` or run fewer workers.
 Reservations remain occupied until release is confirmed.
+Status includes each box's unfinished executor `pending_actions` count and the caller's `pending_action` kind, age and box queue position (including pending extensions).
+Only eligible `ready` actions get positions in poll order (first 50 per box; beyond that, `position=null, position_limit=50`). An expired claim (`claimed_until <= now`) with due `not_before` is ready again and exposes `prior_claim_until`; a future `not_before` stays delayed.
+`claimed` actions have `position=null`, `claimed_until` and a diagnostic-only `last_result` (`retryable`, `error` or `none`); `delayed` actions have `position=null` and `eligible_at`.
+A claim does not prove a worker is still executing, and a late receipt never proves that the current attempt finished.
+The executor journal logs action starts and ends with identifiers, return code, elapsed seconds and outcome; payloads and command output are omitted.
 An explicit node grant refusal is reported to the owner; except for the low-space
 retry below, its lease becomes failed after the node confirms release, so a
 transport error never frees capacity.

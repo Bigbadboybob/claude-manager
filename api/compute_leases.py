@@ -16,7 +16,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from api.auth import verify_token
 from dispatch.compute_scheduler import Box, Policy, box_admits, duration_exceeded, earliest_fit_box, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
@@ -29,6 +29,22 @@ LOCK_KEY = 746392015
 RECENT_LEASE_LIMIT = 50
 STATUS_MAX_BYTES = 1024 * 1024
 STATUS_DETAIL_BYTES = 16 * 1024
+PENDING_ACTION_POSITION_LIMIT = 50
+AMENDMENT_LIMIT = 20
+# Ordinary lease reads, including the scheduler, never fetch the audit array.
+# Keep this projection aligned with compute_leases, excluding amendments.
+LEASE_COLUMNS_SQL = ', '.join('l.' + column for column in '''
+    id owner team purpose priority class cpus mem_gb duration_seconds pinned
+    status release_requested box cpuset slot_ids ssh_target workdir created_at
+    granted_at expires_at released_at last_activity_at error justification
+    iteration iteration_slug previous_iteration_box previous_iteration_workdir
+    holder_name checkout_bytes_freed checkout_logical_bytes checkout_cleanup
+    pin_strict affinity_fallback start_after boxes grant_refusals replaced_by
+    iteration_placement_snapshot
+'''.split())
+# Shared by poll and status. A claim is reclaimable at its exact deadline.
+ACTION_READY_SQL = """a.not_before <= {now} AND
+    (a.status='pending' OR (a.status='claimed' AND a.claimed_until <= {now}))"""
 
 
 class Actor(BaseModel):
@@ -71,6 +87,22 @@ class LeaseChange(BaseModel):
     duration: int | None = Field(default=None, gt=0, strict=True)
     # An operator releasing another holder's granted lease must say why (Phase 2 #17).
     reason: str | None = Field(default=None, max_length=500)
+
+
+class LeaseAmend(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    actor: Actor
+    lease_id: uuid.UUID
+    duration_seconds: int | None = Field(default=None, gt=0, strict=True)
+    mem_gb: int | None = Field(default=None, gt=0, strict=True)
+    cpus: int | None = Field(default=None, gt=0, strict=True)
+
+    @model_validator(mode='after')
+    def has_changes(self):
+        changes = self.model_dump(exclude_unset=True, exclude={'actor', 'lease_id'})
+        if not changes or any(value is None for value in changes.values()):
+            raise ValueError('provide duration_seconds, mem_gb or cpus as positive integers')
+        return self
 
 
 class StatusRequest(BaseModel):
@@ -274,7 +306,7 @@ async def _lock(conn):
 
 async def _rows(conn):
     return [dict(row) for row in await conn.fetch(
-        """SELECT l.*, a.box AS iteration_affinity_box FROM compute_leases l
+        f"""SELECT {LEASE_COLUMNS_SQL}, a.box AS iteration_affinity_box FROM compute_leases l
            LEFT JOIN compute_iteration_affinity a ON a.owner=l.owner AND l.iteration
            WHERE l.status IN ('queued','granting','active','releasing')""")]
 
@@ -286,7 +318,7 @@ async def _resolve_lease(conn, ident, owner=None):
         if ident in seen:
             raise HTTPException(409, 'lease replacement chain contains a cycle')
         seen.add(ident)
-        row = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1 AND ($2::text IS NULL OR owner=$2)', ident, owner)
+        row = await conn.fetchrow(f'SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l WHERE id=$1 AND ($2::text IS NULL OR owner=$2)', ident, owner)
         if row is None:
             if len(seen) == 1:
                 return None
@@ -315,9 +347,9 @@ def _duration_refusal(requested, policies):
     return detail
 
 
-def _check_admission(body, requested, policy, boxes):
+def _check_admission(requested, policy, boxes):
     policies = [effective_policy(policy, b) for b in boxes] or [policy]
-    if not body.purpose.strip():
+    if not requested['purpose'].strip():
         raise HTTPException(422, 'purpose must not be blank')
     candidates = [candidate for candidate in policies if not duration_exceeded(requested, candidate)]
     if not candidates:
@@ -435,11 +467,11 @@ async def _requeue_refused_grant(conn, lease):
         (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,
          justification,status,created_at,iteration,iteration_slug,
          previous_iteration_box,previous_iteration_workdir,holder_name,
-         pin_strict,start_after,boxes,grant_refusals)
+         pin_strict,start_after,boxes,grant_refusals,amendments)
         SELECT $2,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,
                justification,'queued',created_at,iteration,iteration_slug,
                previous_iteration_box,previous_iteration_workdir,holder_name,
-               pin_strict,start_after,boxes,grant_refusals
+               pin_strict,start_after,boxes,grant_refusals,amendments
         FROM compute_leases WHERE id=$1""", lease['id'], ident)
     await conn.execute("""UPDATE compute_leases SET status='failed', released_at=now(),
         error=$2, replaced_by=$3 WHERE id=$1""", lease['id'], f"{lease['error']}; requeued as {ident}", ident)
@@ -470,7 +502,7 @@ async def _restore_unsent_iteration(conn, row, snapshot):
 async def _cancel_unsent_disk_grants(conn, box):
     # Poll and completion hold the same advisory lock. claimed_until survives
     # claim expiry/retry: a pending action alone does not prove it was unsent.
-    rows = await conn.fetch("""SELECT l.*, a.id AS action_id FROM compute_leases l
+    rows = await conn.fetch(f"""SELECT {LEASE_COLUMNS_SQL}, a.id AS action_id FROM compute_leases l
         JOIN compute_lease_actions a ON a.lease_id=l.id
         WHERE l.box=$1 AND l.status='granting' AND a.kind='grant'
           AND a.status='pending' AND a.claimed_until IS NULL AND a.result IS NULL
@@ -867,6 +899,11 @@ def _safe_queue_summary(rows, policy, boxes, now, wait_max=0, *, disk_low=None):
 def _public(row, boxes):
     result = dict(row)
     result.pop('holder_name', None)  # Schedule-only metadata; preserve compute_status wire shape.
+    amendments = result.pop('amendments', None)
+    if amendments is not None:
+        result.update(amendments_count=len(amendments), last_amendment=amendments[-1] if amendments else None)
+    result.setdefault('amendments_count', 0)
+    result.setdefault('last_amendment', None)
     if row['status'] == 'active':
         if row['ssh_target'] and row['workdir']:
             box = next((b for b in boxes if b.name == row['box']), None)
@@ -892,7 +929,7 @@ async def request_lease(body: LeaseRequest, request: Request):
         raise HTTPException(422, 'invalid priority or class; priority must be v221-gate, normal, or low; class must be burst or long')
     policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
     requested = body.model_dump()
-    _check_admission(body, requested, policy, boxes)
+    _check_admission(requested, policy, boxes)
     if body.fresh and not body.iteration:
         raise HTTPException(422, 'fresh requires iteration=true')
     if body.pin_strict and (not body.iteration or body.fresh):
@@ -922,7 +959,7 @@ async def request_lease(body: LeaseRequest, request: Request):
         preexisting = await conn.fetchrow('SELECT * FROM compute_iteration_affinity WHERE owner=$1', owner) if body.iteration and not body.fresh else None
         if preexisting and preexisting['box']:
             requested['iteration_affinity_box'] = preexisting['box']
-            _check_admission(body, requested, policy, [b for b in boxes if b.name == preexisting['box']])
+            _check_admission(requested, policy, [b for b in boxes if b.name == preexisting['box']])
         if named_boxes:
             if not _fits_any_box(requested, policy, [b for b in boxes if b.name in named_boxes]):
                 raise HTTPException(409, 'none of the named boxes can ever fit this request')
@@ -970,16 +1007,7 @@ async def request_lease(body: LeaseRequest, request: Request):
         await _schedule(conn, p, boxes)
         rows = await _rows(conn)
         row = next(x for x in rows if x['id'] == ident)
-        if row['status'] == 'queued':
-            ordered = queue_order(rows)
-            result = {'lease_id': ident, 'status': 'queued', 'queue_position': 1 + ordered.index(row),
-                      'eta': queue_eta(rows, datetime.now(timezone.utc)),
-                      'eta_basis': 'earliest_capacity_change_not_guaranteed_start'}
-            if start_after:
-                result.update(start_after=start_after, eta=start_after, eta_basis='start_after')
-        else:
-            result = {'lease_id': ident, 'status': row['status'], 'queue_position': 0,
-                      'eta': None}
+        result = _request_result(row, rows, datetime.now(timezone.utc))
     if body.iteration:
         result['iteration_slug'] = iteration_slug
         result['iteration_workdir'] = '/home/cmlease/owners/' + iteration_slug
@@ -990,6 +1018,116 @@ async def request_lease(body: LeaseRequest, request: Request):
         logger.info('v221-gate request lease=%s owner=%r team=%r purpose=%r time=%s',
                     ident, owner, team, body.purpose, row['created_at'].isoformat())
     return result
+
+
+def _request_result(row, rows, now):
+    if row['status'] != 'queued':
+        return {'lease_id': row['id'], 'status': row['status'], 'queue_position': 0, 'eta': None}
+    result = {'lease_id': row['id'], 'status': 'queued', 'queue_position': 1 + queue_order(rows).index(row),
+              'eta': queue_eta(rows, now), 'eta_basis': 'earliest_capacity_change_not_guaranteed_start'}
+    if row['start_after']:
+        result.update(start_after=row['start_after'], eta=row['start_after'], eta_basis='start_after')
+    return result
+
+
+@router.post('/amend')
+async def amend(body: LeaseAmend, request: Request):
+    owner = body.actor.checked()
+    p, boxes = settings()
+    policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
+    changes = body.model_dump(exclude_unset=True, exclude={'actor', 'lease_id'})
+    async with _pool(request).acquire() as conn, conn.transaction():
+        await _lock(conn)
+        row = await _resolve_lease(conn, body.lease_id, owner)
+        if not row:
+            raise HTTPException(404, 'lease not found')
+        if row['status'] != 'queued':
+            raise HTTPException(409, f"lease is {row['status']}; only queued requests can be amended")
+        amendments = await conn.fetchval('SELECT amendments FROM compute_leases WHERE id=$1', row['id'])
+        changes = {field: value for field, value in changes.items() if row[field] != value}
+        if len(amendments) + len(changes) > AMENDMENT_LIMIT:
+            raise HTTPException(409, f'amendment limit ({AMENDMENT_LIMIT}) reached; release and refile')
+        requested = dict(row)
+        requested.update(changes)
+        targets = [box for box in boxes if not row['boxes'] or box.name in row['boxes']]
+        affinity = await conn.fetchrow('SELECT box FROM compute_iteration_affinity WHERE owner=$1', owner) if row['iteration'] else None
+        if affinity and affinity['box']:
+            requested['iteration_affinity_box'] = affinity['box']
+            targets = [box for box in targets if box.name == affinity['box']]
+        _check_admission(requested, policy, targets)
+        if not row['boxes'] and not (affinity and affinity['box']):
+            enabled = {r['name'] for r in await conn.fetch('SELECT name FROM compute_boxes WHERE enabled')}
+            if not _fits_any_box(requested, policy, [box for box in targets if box.configured_enabled and box.name in enabled]):
+                raise HTTPException(409, 'no enabled box fits this request')
+        at = datetime.now(timezone.utc).isoformat()
+        entries = [{'at': at, 'field': field, 'old': row[field], 'new': value}
+                   for field, value in changes.items()]
+        await conn.execute("""UPDATE compute_leases SET duration_seconds=$2,mem_gb=$3,cpus=$4,
+            amendments=amendments || $5::jsonb WHERE id=$1""", row['id'],
+                           requested['duration_seconds'], requested['mem_gb'], requested['cpus'], entries)
+        await _schedule(conn, p, boxes)
+        rows = await _rows(conn)
+        updated = next(lease for lease in rows if lease['id'] == row['id'])
+        return {**_public({**updated, 'amendments': amendments + entries}, boxes),
+                **_request_result(updated, rows, datetime.now(timezone.utc))}
+
+
+async def _pending_action_visibility(conn, leases, now):
+    """Caller holds the status lock; aggregate globally, rank only relevant boxes."""
+    ids = [lease['id'] for lease in leases if lease['status'] in ('granting', 'releasing', 'extending', 'active')]
+    counts = await conn.fetch("""SELECT l.box, count(*) AS pending_actions,
+        bool_or(a.lease_id=ANY($1::uuid[]) AND
+            (l.status IN ('granting','releasing','extending') OR (l.status='active' AND a.kind='extend'))) AS detail_needed
+        FROM compute_lease_actions a JOIN compute_leases l ON l.id=a.lease_id
+        WHERE a.status <> 'done' AND a.kind IN ('grant','extend','release','cleanup')
+        GROUP BY l.box""", ids)
+    action_counts = {row['box']: row['pending_actions'] for row in counts}
+    boxes = [row['box'] for row in counts if row['detail_needed'] and row['box'] is not None]
+    if not boxes:
+        return action_counts, {}
+    # Both reads can use the partial unfinished-action index. Filter boxes,
+    # take a bounded prefix before WindowAgg, and transfer only own metadata.
+    actions = await conn.fetch(f"""WITH scoped AS MATERIALIZED (
+        SELECT a.id, a.lease_id, a.kind, a.created_at, a.claimed_until, l.box, l.status AS lease_status,
+            CASE WHEN a.not_before > $3 THEN 'delayed'
+                 WHEN {ACTION_READY_SQL.format(now='$3')} THEN 'ready'
+                 ELSE 'claimed' END AS state,
+            a.not_before AS eligible_at,
+            CASE WHEN a.result->>'retryable'='true' THEN 'retryable'
+                 WHEN NULLIF(trim(a.result->>'error'),'') IS NOT NULL THEN 'error'
+                 ELSE 'none' END AS last_result
+        FROM compute_lease_actions a JOIN compute_leases l ON l.id=a.lease_id
+        WHERE a.status <> 'done' AND a.kind IN ('grant','extend','release','cleanup')
+              AND l.box=ANY($2::text[])
+    ), ordered AS (
+        SELECT *, CASE state WHEN 'claimed' THEN 0 WHEN 'ready' THEN 1 ELSE 2 END AS phase,
+            CASE WHEN state='delayed' THEN eligible_at END AS waiting_until
+        FROM scoped
+    ), ranked AS (
+        SELECT id, row_number() OVER (PARTITION BY box ORDER BY (kind='cleanup'), created_at, id) AS position
+        FROM unnest($2::text[]) AS wanted(box_name) CROSS JOIN LATERAL (
+            SELECT o.* FROM ordered o WHERE o.box=wanted.box_name AND o.state='ready'
+            ORDER BY (o.kind='cleanup'), o.created_at, o.id LIMIT $4
+        ) prefix
+    ) SELECT DISTINCT ON (o.lease_id) o.lease_id, o.kind, o.created_at, o.state, o.last_result,
+        o.claimed_until, o.eligible_at, r.position
+      FROM ordered o LEFT JOIN ranked r ON r.id=o.id
+      WHERE o.lease_id=ANY($1::uuid[]) AND (o.lease_status <> 'active' OR o.kind='extend')
+      ORDER BY o.lease_id, o.phase, o.waiting_until, (o.kind='cleanup'), o.created_at, o.id""",
+                               ids, boxes, now, PENDING_ACTION_POSITION_LIMIT)
+    details = {action['lease_id']: {
+        'kind': action['kind'], 'state': action['state'],
+        'age_seconds': max(0, int((now - action['created_at']).total_seconds())),
+        'position': action['position'],
+        **({'position_limit': PENDING_ACTION_POSITION_LIMIT}
+           if action['state'] == 'ready' and action['position'] is None else {}),
+        **({'claimed_until': action['claimed_until'], 'last_result': action['last_result']}
+           if action['state'] == 'claimed' else {}),
+        **({'prior_claim_until': action['claimed_until']}
+           if action['state'] == 'ready' and action['claimed_until'] is not None else {}),
+        **({'eligible_at': action['eligible_at']} if action['state'] == 'delayed' else {}),
+    } for action in actions}
+    return action_counts, details
 
 
 @router.post('/status')
@@ -1059,7 +1197,7 @@ async def status(body: StatusRequest, request: Request):
                     AND COALESCE(released_at, created_at)=$3)""", cursor_id, owner, cursor_at)
                 if not valid:
                     raise HTTPException(422, 'invalid history cursor for caller')
-            recent = await conn.fetch("""SELECT * FROM compute_leases
+            recent = await conn.fetch(f"""SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l
                 WHERE owner=$1 AND status IN ('released','failed')
                 AND ($3::timestamptz IS NULL OR (COALESCE(released_at, created_at),id)<($3,$4::uuid))
                 ORDER BY COALESCE(released_at, created_at) DESC, id DESC LIMIT $2""",
@@ -1068,12 +1206,27 @@ async def status(body: StatusRequest, request: Request):
                 next_cursor = _history_cursor(recent[body.limit - 1])
             mine.extend(_public(dict(r), boxes) for r in recent[:body.limit])
         if mine:
+            # Read only compact audit summaries for this caller's result rows;
+            # neither pool-wide scheduling reads nor public responses get arrays.
+            summaries = await conn.fetch("""SELECT id, jsonb_array_length(amendments) AS amendments_count,
+                amendments -> -1 AS last_amendment FROM compute_leases
+                WHERE id=ANY($1::uuid[]) AND owner=$2""", [lease['id'] for lease in mine], owner)
+            summaries = {summary['id']: summary for summary in summaries}
+            for lease in mine:
+                summary = summaries[lease['id']]
+                lease.update(amendments_count=summary['amendments_count'], last_amendment=summary['last_amendment'])
             details = await conn.fetch('SELECT lease_id,detail FROM compute_lease_run_details WHERE lease_id=ANY($1::uuid[])',
                                        [lease['id'] for lease in mine])
             by_id = {entry['lease_id']: _json_object(entry['detail']) for entry in details}
             for lease in mine:
                 if lease['id'] in by_id:
                     lease['last_run'] = by_id[lease['id']]
+        action_counts, action_details = await _pending_action_visibility(conn, mine, now)
+        for lease in mine:
+            if lease['id'] in action_details:
+                lease['pending_action'] = action_details[lease['id']]
+            elif lease['status'] in ('granting', 'releasing', 'extending'):
+                lease['pending_action'] = None
         released = {lease['id']: lease for lease in mine
                     if lease['status'] == 'released' or (lease['status'] == 'failed' and lease['released_at'])}
         if released:
@@ -1134,6 +1287,7 @@ async def status(body: StatusRequest, request: Request):
                     for r in live if set(r['slot_ids'] or []) & b.reserved_slots],
             } if b.reserved_slots else {}
             occupancy.append({'box': b.name, 'enabled': b.configured_enabled and b.name in enabled,
+                              'pending_actions': action_counts.get(b.name, 0),
                               'total_slots': len(b.grantable_slots), **reserved,
                               # Grantable pairs only, so free = total - occupied; leases
                               # still on a reserved pair show in reserved_pending_drain.
@@ -1542,7 +1696,7 @@ async def executor_poll(request: Request, body: PollRequest | None = None):
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
         await _reconcile_notices(conn, p, boxes)
-        due = await conn.fetch("""SELECT * FROM compute_leases WHERE status='active'
+        due = await conn.fetch(f"""SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l WHERE status='active'
             AND expires_at > now() AND expires_at <= now() + make_interval(secs => $1)""",
             float(p['expiry_warning_seconds']))
         for row in due:
@@ -1556,7 +1710,7 @@ async def executor_poll(request: Request, body: PollRequest | None = None):
                 await _notice_action(conn, row, 'expiry_notice', {'expires_epoch': epoch})
         # Do not free a reservation merely because its clock elapsed. The
         # node release must be confirmed first, even across API restarts.
-        expired = await conn.fetch("SELECT * FROM compute_leases WHERE status='active' AND expires_at <= now()")
+        expired = await conn.fetch(f"SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l WHERE status='active' AND expires_at <= now()")
         for row in expired:
             if await conn.fetchval("SELECT EXISTS(SELECT 1 FROM compute_lease_actions WHERE lease_id=$1 AND kind IN ('grant','extend','release') AND status <> 'done')", row['id']):
                 continue
@@ -1568,15 +1722,15 @@ async def executor_poll(request: Request, body: PollRequest | None = None):
             await conn.execute("UPDATE compute_leases SET status='releasing' WHERE id=$1", row['id'])
             await _action(conn, row['id'], 'release', {'box': row['box']})
         await _schedule(conn, p, boxes)
-        action = await conn.fetchrow("""SELECT a.* FROM compute_lease_actions a
+        action = await conn.fetchrow(f"""SELECT a.* FROM compute_lease_actions a
             JOIN compute_leases l ON l.id=a.lease_id
-            WHERE a.kind IN ('grant','extend','release','cleanup') AND a.not_before <= now()
-                  AND NOT (l.box=ANY($1::text[])) AND
-                  (a.status='pending' OR (a.status='claimed' AND a.claimed_until < now()))
+            WHERE a.kind IN ('grant','extend','release','cleanup')
+                  AND NOT (l.box=ANY($1::text[])) AND {ACTION_READY_SQL.format(now='now()')}
             ORDER BY (a.kind='cleanup'), a.created_at, a.id LIMIT 1 FOR UPDATE OF a""", body.exclude_boxes if body else [])
         if not action:
             return {'action': None}
-        await conn.execute("UPDATE compute_lease_actions SET status='claimed', claimed_until=now() + make_interval(secs => $2) WHERE id=$1", action['id'], float(p['action_claim_seconds']))
+        await conn.execute("UPDATE compute_lease_actions SET status='claimed', claimed_until=now() + make_interval(secs => $2) WHERE id=$1",
+                           action['id'], float(p['action_claim_seconds']))
         payload = action['payload']
         if isinstance(payload, str):
             payload = json.loads(payload)
@@ -1603,7 +1757,7 @@ async def executor_complete(body: ActionReceipt, request: Request):
             return {'ok': True, 'already_done': True}
         if body.result.get('lease_id') != str(action['lease_id']):
             raise HTTPException(422, 'node result lease ID mismatch')
-        lease = await conn.fetchrow('SELECT * FROM compute_leases WHERE id=$1', action['lease_id'])
+        lease = await conn.fetchrow(f'SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l WHERE id=$1', action['lease_id'])
         if action['kind'] == 'cleanup':
             if lease['status'] not in ('released','failed'):
                 raise HTTPException(409, 'checkout cleanup requires a terminal lease')
@@ -1620,6 +1774,11 @@ async def executor_complete(body: ActionReceipt, request: Request):
             await conn.execute("UPDATE compute_lease_actions SET status='done',result=$2::jsonb WHERE id=$1", action['id'], body.result)
             return {'ok': True}
         recorded_result = body.result
+        if body.result.get('retryable') is True:
+            # Retain the last diagnostic only. A late receipt may belong to an
+            # earlier attempt, so it never identifies the current claim's state.
+            await conn.execute('UPDATE compute_lease_actions SET result=$2::jsonb WHERE id=$1',
+                               action['id'], body.result)
         if body.result.get('transport_error') is True and body.result.get('retryable') is True:
             await _record_transport_failure(conn, lease, p, action)
         elif body.result.get('retryable') is not True or body.result.get('transport_error') is False:
@@ -1864,7 +2023,7 @@ async def sample(body: SampleReceipt, request: Request):
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
         # Node telemetry describes this exact lease; never credit a replacement.
-        row = await conn.fetchrow("SELECT * FROM compute_leases WHERE id=$1 AND status='active'", body.lease_id)
+        row = await conn.fetchrow(f"SELECT {LEASE_COLUMNS_SQL} FROM compute_leases l WHERE id=$1 AND status='active'", body.lease_id)
         if not row:
             return {'accepted': False}
         if body.last_run is not None:

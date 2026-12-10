@@ -77,13 +77,15 @@ def remote_command(route, command):
             '-l', user, '--', host, command]
 
 
-def _execute(action, routes):
+def _execute(action, routes, observation=None):
     route = routes[action['payload']['box']]
     # Routes are configured locally, not supplied by an agent or the API.
     command = remote_command(route, command_for(action))
     try:
         completed = subprocess.run(command, check=True, text=True, capture_output=True, timeout=90)
     except subprocess.CalledProcessError as exc:
+        if observation is not None:
+            observation['rc'] = exc.returncode
         if action['kind'] in ('grant', 'extend') and exc.returncode == 3:
             for line in reversed((exc.stderr or '').splitlines()):
                 try:
@@ -111,6 +113,8 @@ def _execute(action, routes):
                 evidence.get('exists') is not False or evidence.get('unit_inactive') is not True):
             raise ValueError('node did not confirm lease absence')
         return {'lease_id': str(action['lease_id']), 'absent': True, 'unit_inactive': True}
+    if observation is not None:
+        observation['rc'] = 0
     result = json.loads(completed.stdout)
     if not isinstance(result, dict) or result.get('lease_id') != str(action['lease_id']):
         raise ValueError('node result does not match lease')
@@ -121,10 +125,17 @@ def _execute(action, routes):
     return result
 
 
-def execute(action, routes):
+def execute(action, routes, *, observation=None):
+    outcome = 'error'
     try:
-        return _execute(action, routes)
+        result = _execute(action, routes, observation)
+        outcome = ('failed_absent' if result.get('absent') else 'refused' if result.get('refused')
+                   else 'error' if result.get('retryable') else 'ok')
+        return result
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        outcome = 'timeout' if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else 'error'
+        if observation is not None and isinstance(exc, (TimeoutError, subprocess.SubprocessError)):
+            observation['rc'] = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else None
         if action['kind'] not in ('grant', 'extend', 'release', 'cleanup'):
             raise
         # A node or transport failure proves neither success nor absence.
@@ -143,6 +154,9 @@ def execute(action, routes):
                         transport_error = False
                     break
         return {'lease_id': str(action['lease_id']), 'retryable': True, 'transport_error': transport_error, 'error': reason or type(exc).__name__}
+    finally:
+        if observation is not None:
+            observation['outcome'] = outcome
 
 
 def local_drained(box, directory):
@@ -239,8 +253,22 @@ def sample_leases(cfg):
 
 
 def run_action(action, routes):
-    result = execute(action, routes)
-    api('/compute/executor/complete', {'action_id': action['action_id'], 'result': result})
+    started = time.monotonic()
+    identity = (action['kind'], str(action['lease_id'])[:8], action['payload']['box'], action['action_id'])
+    observation = {'rc': None, 'outcome': 'error'}
+    LOG.info('action=%s lease=%s box=%s id=%s phase=start', *identity)
+    try:
+        result = execute(action, routes, observation=observation)
+        api('/compute/executor/complete', {'action_id': action['action_id'], 'result': result})
+    except Exception as exc:
+        observation['outcome'] = ('timeout' if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+                                  or isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+                                  else 'error')
+        raise
+    finally:
+        LOG.info('action=%s lease=%s box=%s id=%s rc=%s secs=%.3f outcome=%s phase=end',
+                 *identity, observation['rc'] if observation['rc'] is not None else '-',
+                 time.monotonic() - started, observation['outcome'])
 
 
 def dispatch_once(cfg, pool, inflight):
