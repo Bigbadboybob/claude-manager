@@ -575,6 +575,7 @@ fn changes_model(plan: &Plan, current: Option<&str>) -> bool {
 /// boundary. Effort changes, engine switches and rotations still wait safely.
 fn admission(state: &DaemonState, uid: &str, req: &Request, plan: &Plan) -> Result<(), String> {
     let session = state.sessions.get(uid).ok_or("session is no longer live")?;
+    if crate::rotation::has_inflight_marker(state, uid) { return Err("previous rotation or handoff cleanup is pending".into()); }
     if session.workflow_run_id.is_some() { return Err("workflow participants are driven by their run".into()); }
     if session.continuous_task_id.is_some() { return Err("continuous sessions are scheduler-owned".into()); }
     if let Some(why) = crate::codex_recovery::busy_message(state, uid) { return Err(why); }
@@ -1262,6 +1263,29 @@ mod tests {
             now: false,
             requested_by: None,
         }
+    }
+
+    #[test]
+    fn handoff_waits_for_resolved_rotation_alert_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = DaemonState::new();
+        st.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        let uid = "handoff-pending-alert";
+        let mut sp = crate::session::SpawnParams::new(uid, "model switch", "/bin/sleep");
+        sp.args = vec!["30".into()];
+        sp.session_type = "codex".into();
+        sp.model = Some("gpt-6-astra".into());
+        st.sessions.insert(uid.into(), crate::session::DaemonSession::spawn(sp).unwrap());
+        let marker = json!({"handoff-pending-alert": {"rotation_started":123.0,"alert_cap":true,"alert_resolved":true}});
+        std::fs::write(dir.path().join("rotations-inflight.json"), marker.to_string()).unwrap();
+        let request = req(None, Some("gpt-6.1-sol"), None);
+        let plan = plan("codex", Some("gpt-6-astra"), None, &request).unwrap();
+        assert!(admission(&st, uid, &request, &plan).unwrap_err().contains("cleanup"));
+        std::fs::write(dir.path().join("rotations-inflight.json"), b"invalid json").unwrap();
+        assert!(admission(&st, uid, &request, &plan).is_err(), "an unreadable marker store must fail closed");
+        std::fs::remove_file(dir.path().join("rotations-inflight.json")).unwrap();
+        assert!(admission(&st, uid, &request, &plan).is_ok());
+        if let Some(mut session) = st.sessions.remove(uid) { let _ = session.kill(); }
     }
 
     #[test]

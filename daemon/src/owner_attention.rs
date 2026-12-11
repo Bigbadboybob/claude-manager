@@ -225,12 +225,18 @@ fn deliver(
 
 /// The shared escalation interface (stall alarm, outbox alarm, board).
 pub fn escalate(state: &DaemonState, e: Escalation) -> Result<GateOutcome, String> {
+    escalate_with_id(state, e, uuid::Uuid::new_v4().to_string())
+}
+
+/// For a level-triggered condition, the same stable ID is reused after an
+/// acknowledgement or a brain restart.
+pub(crate) fn escalate_with_id(state: &DaemonState, e: Escalation, id: String) -> Result<GateOutcome, String> {
     let (label, task_id, continuous_task_id) = match &e.session_uid {
         Some(uid) => session_context(state, uid),
         None => (e.source.clone(), None, None),
     };
     let alert = Alert {
-        id: uuid::Uuid::new_v4().to_string(),
+        id,
         session_uid: e.session_uid.clone().unwrap_or_else(|| e.dedupe_key.clone()),
         label,
         message: truncate(&e.summary),

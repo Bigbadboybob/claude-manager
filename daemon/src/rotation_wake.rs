@@ -1,153 +1,61 @@
-//! Durable, per-rotation alert when queued wakes have no verified new turn.
+//! Rotation wake alarms. Forced alerts are derived from the durable marker.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}};
 use crate::state::DaemonState;
 
 const ALERT_AFTER: f64 = 15.0 * 60.0;
 
+// This watch is only for the ordinary 15-minute unobserved-wake alarm. It is
+// not a source of truth for the cap or scan alarms.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Watch {
     uid: String,
     from_id: String,
-    #[serde(default)]
-    fork_id: Option<String>,
+    #[serde(default)] fork_id: Option<String>,
     started_at: f64,
     manager: Option<String>,
     source_pid: i32,
     source_incarnation: Option<u64>,
-    #[serde(default)]
-    active: bool,
+    #[serde(default)] active: bool,
     owner_alert_id: Option<String>,
     manager_sent: bool,
-    #[serde(default)]
-    unobserved: BTreeMap<String, f64>,
-    #[serde(default)]
-    force_reason: Option<String>,
-    #[serde(default)]
-    reconciled: bool,
-    #[serde(default)]
-    scan_owner_alert_id: Option<String>,
-    #[serde(default)]
-    scan_owner_sent: bool,
-    #[serde(default)]
-    scan_manager_sent: bool,
+    #[serde(default)] unobserved: BTreeMap<String, f64>,
 }
-
 fn lock() -> &'static Mutex<()> {
     static LOCK: Mutex<()> = Mutex::new(());
     &LOCK
 }
 fn path(root: &Path) -> PathBuf { root.join("rotation-wake-watches.json") }
-fn fallback_path(root: &Path) -> PathBuf { root.join("rotation-wake-fallback-watches.json") }
 fn load(root: &Path) -> io::Result<BTreeMap<String, Watch>> {
-    load_at(&path(root))
-}
-fn load_at(path: &Path) -> io::Result<BTreeMap<String, Watch>> {
-    match fs::read(path) {
+    match fs::read(path(root)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(e) => Err(e),
     }
 }
 fn save(root: &Path, watches: &BTreeMap<String, Watch>) -> io::Result<()> {
-    save_at(&path(root), watches)
+    fs::create_dir_all(root)?;
+    crate::state::write_json_atomic(&path(root), &serde_json::to_string(watches)?, true)
 }
-fn save_at(path: &Path, watches: &BTreeMap<String, Watch>) -> io::Result<()> {
-    fs::create_dir_all(path.parent().unwrap())?;
-    crate::state::write_json_atomic(path, &serde_json::to_string(watches)?, true)
-}
-
-/// Called outside the daemon state lock, after a rotation is admitted and
-/// before its process is stopped. A unique ID survives a daemon restart.
 pub(crate) fn begin(root: &Path, uid: &str, from_id: &str, started_at: f64, manager: Option<String>, source_pid: i32, source_incarnation: Option<u64>) -> io::Result<()> {
     let _guard = lock().lock().unwrap_or_else(|p| p.into_inner());
     let mut watches = load(root)?;
     watches.retain(|_, watch| watch.uid != uid || watch.active);
-    watches.insert(uuid::Uuid::new_v4().to_string(), Watch { uid: uid.into(), from_id: from_id.into(), fork_id: None, started_at, manager, source_pid, source_incarnation, active: false, owner_alert_id: None, manager_sent: false, unobserved: BTreeMap::new(), force_reason: None, reconciled: false, scan_owner_alert_id: None, scan_owner_sent: false, scan_manager_sent: false });
+    watches.insert(uuid::Uuid::new_v4().to_string(), Watch { uid: uid.into(), from_id: from_id.into(), fork_id: None, started_at, manager, source_pid, source_incarnation, active: false, owner_alert_id: None, manager_sent: false, unobserved: BTreeMap::new() });
     save(root, &watches)
 }
-
 pub(crate) fn activate(root: &Path, uid: &str) -> io::Result<()> {
     let _guard = lock().lock().unwrap_or_else(|p| p.into_inner());
     let mut watches = load(root)?;
-    if let Some((_, watch)) = watches.iter_mut().filter(|(_, watch)| watch.uid == uid)
-        .max_by(|(_, a), (_, b)| a.started_at.total_cmp(&b.started_at)) {
-        watch.active = true;
-        save(root, &watches)?;
-    }
+    if let Some((_, w)) = watches.iter_mut().filter(|(_, w)| w.uid == uid).max_by(|(_, a), (_, b)| a.started_at.total_cmp(&b.started_at)) { w.active = true; save(root, &watches)?; }
     Ok(())
 }
-
 pub(crate) fn pin_fork(root: &Path, uid: &str, fork_id: &str) -> io::Result<()> {
     let _guard = lock().lock().unwrap_or_else(|p| p.into_inner());
     let mut watches = load(root)?;
-    if let Some((_, watch)) = watches.iter_mut().filter(|(_, watch)| watch.uid == uid)
-        .max_by(|(_, a), (_, b)| a.started_at.total_cmp(&b.started_at)) {
-        watch.fork_id = Some(fork_id.to_string());
-        save(root, &watches)?;
-    }
+    if let Some((_, w)) = watches.iter_mut().filter(|(_, w)| w.uid == uid).max_by(|(_, a), (_, b)| a.started_at.total_cmp(&b.started_at)) { w.fork_id = Some(fork_id.into()); save(root, &watches)?; }
     Ok(())
-}
-
-/// Request the same deduplicated Owner/manager alert immediately, including
-/// when no notice is pending. The durable flag survives a brain restart.
-pub(crate) fn force_alert(state: &Arc<Mutex<DaemonState>>, root: &Path, uid: &str, reason: &str) -> io::Result<()> {
-    {
-        let _guard = lock().lock().unwrap_or_else(|p| p.into_inner());
-        let mut watches = load(root)?;
-        if let Some((_, watch)) = watches.iter_mut().filter(|(_, watch)| watch.uid == uid)
-            .max_by(|(_, a), (_, b)| a.started_at.total_cmp(&b.started_at)) {
-            watch.active = true;
-            watch.force_reason = Some(reason.to_string());
-            watch.reconciled = false;
-            save(root, &watches)?;
-        } else {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "rotation alert watch is missing"));
-        }
-    }
-    pass_at(state, root, &path(root), crate::control::methods::now_unix_f64())
-}
-
-/// A corrupt or unavailable primary watch must not prevent a durable retry.
-/// This separate store uses the same delivery and reconciliation machinery.
-pub(crate) fn force_fallback(state: &Arc<Mutex<DaemonState>>, root: &Path, uid: &str, from_id: &str, started_at: f64, manager: Option<String>, source_pid: i32, source_incarnation: Option<u64>, reason: &str) -> io::Result<()> {
-    let fallback = fallback_path(root);
-    {
-        let _guard = lock().lock().unwrap_or_else(|p| p.into_inner());
-        let mut watches = load_at(&fallback)?;
-        if let Some((_, watch)) = watches.iter_mut().filter(|(_, w)| w.uid == uid).max_by(|(_, a), (_, b)| a.started_at.total_cmp(&b.started_at)) {
-            watch.active = true;
-            watch.force_reason = Some(reason.to_string());
-            watch.reconciled = false;
-        } else {
-            watches.insert(uuid::Uuid::new_v4().to_string(), Watch { uid: uid.into(), from_id: from_id.into(), fork_id: None, started_at, manager, source_pid, source_incarnation, active: true, owner_alert_id: None, manager_sent: false, unobserved: BTreeMap::new(), force_reason: Some(reason.into()), reconciled: false, scan_owner_alert_id: None, scan_owner_sent: false, scan_manager_sent: false });
-        }
-        save_at(&fallback, &watches)?;
-    }
-    pass_at(state, root, &fallback, crate::control::methods::now_unix_f64())
-}
-
-/// Called only after a fork or its source has been durably rebound. Keep the
-/// watch until the alarm pass has withdrawn any forced Owner alerts.
-pub(crate) fn reconciled(state: &Arc<Mutex<DaemonState>>, root: &Path, uid: &str) -> io::Result<()> {
-    let result = {
-        let _guard = lock().lock().unwrap_or_else(|p| p.into_inner());
-        let mut result = Ok(());
-        for store in [path(root), fallback_path(root)] {
-            let update = (|| {
-                let mut watches = load_at(&store)?;
-                for watch in watches.values_mut().filter(|w| w.uid == uid && w.force_reason.is_some()) {
-                    watch.reconciled = true;
-                }
-                save_at(&store, &watches)
-            })();
-            if let Err(e) = update { result = Err(e); }
-        }
-        result
-    };
-    let passed = pass(state, root, crate::control::methods::now_unix_f64());
-    result.and(passed)
 }
 
 #[cfg(test)]
@@ -156,165 +64,175 @@ fn pending(events: &[Value]) -> (usize, f64) {
         .filter_map(|e| e["created_at"].as_f64().filter(|t| t.is_finite() && *t > 0.0)).collect();
     (times.len(), times.into_iter().fold(f64::INFINITY, f64::min))
 }
-
 fn reconcile_receipts(watch: &mut Watch, events: &[Value]) -> (usize, f64) {
     for event in events {
         let Some(id) = event["id"].as_str().filter(|id| !id.is_empty()) else { continue };
         let status = event["status"].as_str().unwrap_or("");
         let retired_unobserved = status == "cancelled" && matches!(event["retired"].as_str(), Some("marker_missing" | "stale_receipt"));
         if matches!(status, "pending" | "submitting" | "submitted" | "uncertain") || retired_unobserved {
-            if let Some(at) = event["created_at"].as_f64().filter(|t| t.is_finite() && *t > 0.0) {
-                watch.unobserved.entry(id.to_string()).or_insert(at);
-            }
-        } else if status == "observed" || (status == "cancelled" && !retired_unobserved) {
-            watch.unobserved.remove(id);
-        }
+            if let Some(at) = event["created_at"].as_f64().filter(|t| t.is_finite() && *t > 0.0) { watch.unobserved.entry(id.into()).or_insert(at); }
+        } else if status == "observed" || (status == "cancelled" && !retired_unobserved) { watch.unobserved.remove(id); }
     }
     (watch.unobserved.len(), watch.unobserved.values().copied().fold(f64::INFINITY, f64::min))
 }
-
 fn should_alert(started: f64, now: f64, verified_turn: bool, pending_count: usize) -> bool {
     !verified_turn && pending_count > 0 && now - started >= ALERT_AFTER
 }
 
-/// Invoked by the independent 30-second notification alarm, including for
-/// sessions absent from the live registry. A channel write is not a turn.
-pub(crate) fn pass(state: &Arc<Mutex<DaemonState>>, root: &Path, now: f64) -> io::Result<()> {
-    let primary = pass_at(state, root, &path(root), now);
-    let fallback = pass_at(state, root, &fallback_path(root), now);
-    primary.and(fallback)
+/// A single opportunistic pass, also called on a separate thread at a cap or
+/// scan transition. The atomic guard never waits for another pass. It prevents
+/// an old snapshot publishing after a resolved marker has been removed.
+struct PassCoalescer { running: AtomicBool, generation: AtomicU64 }
+impl PassCoalescer {
+    const fn new() -> Self { Self { running: AtomicBool::new(false), generation: AtomicU64::new(0) } }
+    fn run(&self, mut pass: impl FnMut()) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if self.running.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { return; }
+        struct Guard<'a>(&'a AtomicBool);
+        impl Drop for Guard<'_> { fn drop(&mut self) { self.0.store(false, Ordering::Release); } }
+        loop {
+            let generation = self.generation.load(Ordering::Acquire);
+            { let _guard = Guard(&self.running); pass(); }
+            if self.generation.load(Ordering::Acquire) == generation { return; }
+            if self.running.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { return; }
+        }
+    }
+}
+pub(crate) fn forced_pass(state: &Arc<Mutex<DaemonState>>) {
+    static COALESCER: PassCoalescer = PassCoalescer::new();
+    COALESCER.run(|| { if let Err(e) = forced_pass_inner(state) { eprintln!("cm rotation forced alert pass: {e}"); } });
 }
 
-fn pass_at(state: &Arc<Mutex<DaemonState>>, root: &Path, store: &Path, now: f64) -> io::Result<()> {
-    let _guard = lock().lock().unwrap_or_else(|p| p.into_inner());
-    let mut watches = load_at(store)?;
-    let ids: Vec<_> = watches.keys().cloned().collect();
-    for id in ids {
-        let Some(mut watch) = watches.get(&id).cloned() else { continue };
-        if !watch.active { continue; }
-        // Forced alerts do not depend on the wake census being readable.
-        let (count, oldest) = if watch.force_reason.is_some() {
-            (watch.unobserved.len(), watch.unobserved.values().copied().fold(f64::INFINITY, f64::min))
-        } else {
-            let (events, _) = match crate::notifications::snapshot_unretired_nonblocking(root, &watch.uid) {
-                Ok(snapshot) => snapshot,
-                Err(e) => { eprintln!("cm rotation wake alarm: {}: {e}", watch.uid); continue; }
-            };
-            reconcile_receipts(&mut watch, &events)
+fn forced_pass_inner(state: &Arc<Mutex<DaemonState>>) -> io::Result<()> {
+    let (root, markers, managers) = {
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        let root = st.messaging_root.clone();
+        let markers = crate::rotation::alert_markers(&st, crate::control::methods::now_unix_f64())?;
+        let managers: BTreeMap<String, Option<String>> = markers.keys().map(|uid| {
+            (uid.clone(), st.sessions.get(uid).map(|s| s.managed_by_uid.clone()).unwrap_or_else(|| markers[uid]["alert_manager"].as_str().map(str::to_owned)))
+        }).collect();
+        (root, markers, managers)
+    };
+    let mut desired = BTreeSet::new();
+    let mut resolved = Vec::new();
+    for (uid, marker) in &markers {
+        if marker["alert_cap"] != true { continue; }
+        let Some(started) = marker["rotation_started"].as_f64().filter(|v| v.is_finite()) else { return Err(io::Error::other("rotation alert start missing")); };
+        let cap = format!("rotation-cap:{uid}:{started:.6}");
+        let scan = format!("rotation-scan:{uid}:{started:.6}");
+        if marker["alert_resolved"] == true { resolved.push((uid.clone(), started, cap, scan)); continue; }
+        desired.insert(cap.clone());
+        if marker["alert_scan"] == true { desired.insert(scan.clone()); }
+        let fork = marker["alert_fork_id"].as_str().unwrap_or("unknown");
+        let cap_text = format!("[{cap}] Rotation of {uid}, started {started:.6}, remains fenced after a loading cap or scan stop. Fork {fork}; inspect and reconcile the rotation.");
+        let scan_text = format!("[{scan}] Rotation of {uid}, started {started:.6}, remains fenced after its fork scan stopped (byte limit {}, record limit {}). Fork {fork}; inspect and reconcile the rotation.", marker["alert_scan_bytes"].as_u64().unwrap_or(0), marker["alert_scan_line"].as_u64().unwrap_or(0));
+        let owner_cap = ensure_owner(state, uid, &cap, &cap_text);
+        let manager = managers.get(uid).and_then(|m| m.as_deref()).filter(|m| *m != uid);
+        let manager_cap = match manager {
+            Some(manager) => crate::notifications::ensure_level_nonblocking(&root, manager, &cap, &cap_text, &format!("[{cap}]")).map(|_| ()),
+            None => Ok(()),
         };
+        if let Err(e) = &owner_cap { eprintln!("cm rotation cap Owner alert: {e}"); }
+        if let Err(e) = &manager_cap { eprintln!("cm rotation cap manager alert: {e}"); }
+        if manager_cap.is_ok() {
+            if let Err(e) = crate::notifications::retract_level_except_nonblocking(&root, &cap, manager) { eprintln!("cm rotation old manager cap retraction: {e}"); }
+        }
+        if marker["alert_scan"] == true && owner_cap.is_ok() && manager_cap.is_ok() {
+            if let Err(e) = ensure_owner(state, uid, &scan, &scan_text) { eprintln!("cm rotation scan Owner alert: {e}"); }
+            let manager_scan = match manager {
+                Some(manager) => crate::notifications::ensure_level_nonblocking(&root, manager, &scan, &scan_text, &format!("[{scan}]")).map(|_| ()),
+                None => Ok(()),
+            };
+            if let Err(e) = &manager_scan { eprintln!("cm rotation scan manager alert: {e}"); }
+            if manager_scan.is_ok() {
+                if let Err(e) = crate::notifications::retract_level_except_nonblocking(&root, &scan, manager) { eprintln!("cm rotation old manager scan retraction: {e}"); }
+            }
+        }
+    }
+    // Also sweep alerts whose marker disappeared, including notices addressed
+    // to an earlier manager. Queue locks are always attempted nonblocking.
+    let mut known = crate::notifications::rotation_level_ids(&root)?;
+    {
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        for key in crate::owner_attention::snapshot(&st).map_err(io::Error::other)?.keys() {
+            if key.starts_with("rotation-cap:") || key.starts_with("rotation-scan:") { known.insert(key.clone()); }
+        }
+    }
+    for (_, _, cap, scan) in &resolved { known.insert(cap.clone()); known.insert(scan.clone()); }
+    let mut failed = BTreeSet::new();
+    for id in known.difference(&desired) {
+        let owner = {
+            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            crate::owner_attention::withdraw(&st, id, id).map(|_| ()).map_err(io::Error::other)
+        };
+        let manager = crate::notifications::retract_level_nonblocking(&root, id);
+        if let Err(e) = owner.and(manager) { eprintln!("cm rotation alert retraction {id}: {e}"); failed.insert(id.clone()); }
+    }
+    for (uid, started, cap, scan) in resolved {
+        if !failed.contains(&cap) && !failed.contains(&scan) {
+            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            crate::rotation::remove_resolved_marker(&st, &uid, started)?;
+        }
+    }
+    Ok(())
+}
+fn ensure_owner(state: &Arc<Mutex<DaemonState>>, uid: &str, id: &str, text: &str) -> io::Result<()> {
+    let st = state.lock().unwrap_or_else(|p| p.into_inner());
+    crate::owner_attention::escalate_with_id(&st, crate::owner_attention::Escalation { source: id.into(), dedupe_key: id.into(), urgency: crate::owner_availability::Urgency::Blocking, summary: text.into(), session_uid: Some(uid.into()), task_id: None }, id.into()).map(|_| ()).map_err(io::Error::other)
+}
+
+/// The legacy unobserved-wake alarm remains separate. Snapshot its watch under
+/// the mutex, then do all queue I/O outside it; merge only an unchanged watch.
+pub(crate) fn pass(state: &Arc<Mutex<DaemonState>>, root: &Path, now: f64) -> io::Result<()> {
+    forced_pass(state);
+    let watches = { let _g = lock().lock().unwrap_or_else(|p| p.into_inner()); load(root)? };
+    for (id, original) in watches {
+        if !original.active { continue; }
+        let mut watch = original.clone();
+        let (events, _) = match crate::notifications::snapshot_unretired_nonblocking(root, &watch.uid) { Ok(v) => v, Err(e) => { eprintln!("cm rotation wake census: {e}"); continue; } };
+        let (count, oldest) = reconcile_receipts(&mut watch, &events);
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         if st.draining { return Ok(()); }
         let session = st.sessions.get(&watch.uid);
         let turn = session.map(|s| s.agent_state.lock().unwrap_or_else(|p| p.into_inner()).recompute(now));
-        let replaced = session.is_some_and(|s| s.pid != watch.source_pid
-            || matches!((s.holder_incarnation, watch.source_incarnation), (Some(a), Some(b)) if a != b));
-        let verified = replaced && turn.as_ref().is_some_and(|t| t.engine_turn_started_at.is_some_and(|at| at >= watch.started_at)
-            || t.last_turn.ended_at.is_some_and(|at| at >= watch.started_at));
+        let replaced = session.is_some_and(|s| s.pid != watch.source_pid || matches!((s.holder_incarnation, watch.source_incarnation), (Some(a), Some(b)) if a != b));
+        let verified = replaced && turn.as_ref().is_some_and(|t| t.engine_turn_started_at.is_some_and(|at| at >= watch.started_at) || t.last_turn.ended_at.is_some_and(|at| at >= watch.started_at));
         let key = format!("rotation-wake:{id}");
-        if watch.reconciled {
-            let mut failed = false;
-            if let Some(alert_id) = &watch.owner_alert_id {
-                if let Err(e) = crate::owner_attention::withdraw(&st, &key, alert_id) { eprintln!("cm rotation wake withdrawal: {e}"); failed = true; }
-            }
-            if let Some(alert_id) = &watch.scan_owner_alert_id {
-                if let Err(e) = crate::owner_attention::withdraw(&st, &format!("{key}:scan"), alert_id) { eprintln!("cm rotation scan withdrawal: {e}"); failed = true; }
-            }
-            if failed { continue; }
-            watch.force_reason = None;
-            watch.reconciled = false;
-            watch.owner_alert_id = None;
-            watch.scan_owner_alert_id = None;
-            watch.scan_owner_sent = false;
-            watch.scan_manager_sent = false;
-        }
-        if verified && watch.force_reason.is_none() {
-            if let Some(alert_id) = &watch.owner_alert_id {
-                if let Err(e) = crate::owner_attention::withdraw(&st, &key, alert_id) { eprintln!("cm rotation wake alarm withdrawal: {e}"); }
-            }
-            if let Some(alert_id) = &watch.scan_owner_alert_id {
-                if let Err(e) = crate::owner_attention::withdraw(&st, &format!("{key}:scan"), alert_id) { eprintln!("cm rotation scan alert withdrawal: {e}"); }
-            }
+        if verified {
+            if let Some(alert_id) = &watch.owner_alert_id { if let Err(e) = crate::owner_attention::withdraw(&st, &key, alert_id) { eprintln!("cm rotation wake withdrawal: {e}"); continue; } }
             drop(st);
-            watches.remove(&id);
-            save_at(store, &watches)?;
+            let _g = lock().lock().unwrap_or_else(|p| p.into_inner());
+            let mut current = load(root)?;
+            if current.get(&id) == Some(&original) { current.remove(&id); save(root, &current)?; }
             continue;
         }
-        if watch.force_reason.is_none() && !should_alert(watch.started_at, now, verified, count) {
+        if should_alert(watch.started_at, now, verified, count) {
+            let status = crate::rotation::status(&watch.uid);
+            let phase = status.as_ref().and_then(|v| v["phase"].as_str()).unwrap_or("recovering");
+            let fork = status.as_ref().and_then(|v| v["to_transcript_id"].as_str()).or(watch.fork_id.as_deref()).unwrap_or("unknown");
+            let binding = session.and_then(|s| s.transcript_path.as_deref()).unwrap_or("none");
+            let label = session.map(|s| s.title.as_str()).unwrap_or(&watch.uid);
+            let text = format!("Rotation of {label} ({}) has no verified new turn after 15 minutes; {count} notice(s) pending or unobserved (oldest {}s). Phase {phase}; source {}; fork {fork}; binding {binding}.", watch.uid, (now - oldest).max(0.0) as u64, watch.from_id);
+            if watch.owner_alert_id.is_none() {
+                let e = crate::owner_attention::Escalation { source: key.clone(), dedupe_key: key.clone(), urgency: crate::owner_availability::Urgency::Blocking, summary: text.clone(), session_uid: Some(watch.uid.clone()), task_id: None };
+                match crate::owner_attention::escalate(&st, e) { Ok(crate::owner_attention::GateOutcome::Delivered { alert_id } | crate::owner_attention::GateOutcome::Coalesced { alert_id }) => watch.owner_alert_id = Some(alert_id), Err(e) => eprintln!("cm rotation wake Owner alert: {e}") }
+            }
+            let manager = match session { Some(s) => s.managed_by_uid.clone(), None => watch.manager.clone() };
             drop(st);
-            if watches.get(&id) != Some(&watch) { watches.insert(id, watch); save_at(store, &watches)?; }
-            continue;
-        }
-        let status = crate::rotation::status(&watch.uid);
-        let phase = status.as_ref().and_then(|v| v["phase"].as_str()).unwrap_or("recovering");
-        let fork = status.as_ref().and_then(|v| v["to_transcript_id"].as_str()).or(watch.fork_id.as_deref()).unwrap_or("unknown");
-        let binding = session.and_then(|s| s.transcript_path.as_deref()).unwrap_or("none");
-        let label = session.map(|s| s.title.as_str()).unwrap_or(&watch.uid);
-        let text = if let Some(reason) = &watch.force_reason {
-            format!("Rotation of {label} ({}) needs attention: {reason}; {count} notice(s) pending or unobserved. Phase {phase}; source {}; fork {fork}; binding {binding}.", watch.uid, watch.from_id)
-        } else {
-            format!("Rotation of {label} ({}) has no verified new turn after 15 minutes; {count} notice(s) pending or unobserved (oldest {}s). Phase {phase}; source {}; fork {fork}; binding {binding}.", watch.uid, (now - oldest).max(0.0) as u64, watch.from_id)
-        };
-        let is_scan = watch.force_reason.as_deref().is_some_and(|reason| reason.contains("scan"));
-        let mut force_update_failed = false;
-        if watch.owner_alert_id.is_none() {
-            let escalation = crate::owner_attention::Escalation { source: key.clone(), dedupe_key: key.clone(), urgency: crate::owner_availability::Urgency::Blocking, summary: text.clone(), session_uid: Some(watch.uid.clone()), task_id: None };
-            match crate::owner_attention::escalate(&st, escalation) {
-                Ok(crate::owner_attention::GateOutcome::Delivered { alert_id } | crate::owner_attention::GateOutcome::Coalesced { alert_id }) => { watch.owner_alert_id = Some(alert_id); if is_scan { watch.scan_owner_sent = true; } },
-                Err(e) => eprintln!("cm rotation wake Owner alert: {e}"),
-            }
-        } else if watch.force_reason.is_some() {
-            if let Some(alert_id) = &watch.owner_alert_id {
-                match crate::owner_attention::update_system_message(&st, &key, alert_id, &text) {
-                    Ok(true) => { if is_scan { watch.scan_owner_sent = true; } }
-                    Ok(false) => {
-                        let alert_key = if is_scan { format!("{key}:scan") } else { key.clone() };
-                        let escalation = crate::owner_attention::Escalation { source: alert_key.clone(), dedupe_key: alert_key, urgency: crate::owner_availability::Urgency::Blocking, summary: text.clone(), session_uid: Some(watch.uid.clone()), task_id: None };
-                        match crate::owner_attention::escalate(&st, escalation) {
-                            Ok(crate::owner_attention::GateOutcome::Delivered { alert_id } | crate::owner_attention::GateOutcome::Coalesced { alert_id }) => { if is_scan { watch.scan_owner_alert_id = Some(alert_id); watch.scan_owner_sent = true; } else { watch.owner_alert_id = Some(alert_id); } }
-                            Err(e) => { eprintln!("cm rotation scan Owner alert: {e}"); force_update_failed = true; }
-                        }
-                    }
-                    Err(e) => { eprintln!("cm rotation wake Owner alert update: {e}"); force_update_failed = true; }
-                }
-            }
-        }
-        let manager = match session { Some(s) => s.managed_by_uid.clone(), None => watch.manager.clone() };
-        drop(st);
-        if !watch.manager_sent {
-            if let Some(manager) = manager.clone().filter(|m| m != &watch.uid) {
-                let marker = format!("[cm-rotation-stall {id}]");
-                match crate::notifications::publish(root, &manager, &format!("rotation-wake:{id}"), "cm", &format!("{marker} {text}"), &marker) {
-                    Ok(_) => { watch.manager = Some(manager); watch.manager_sent = true; if is_scan { watch.scan_manager_sent = true; } }
-                    Err(e) => { watch.manager = Some(manager); force_update_failed = true; eprintln!("cm rotation wake manager alert: {e}"); },
-                }
-            }
-        } else if watch.force_reason.is_some() {
-            if let Some(manager) = manager.filter(|m| m != &watch.uid) {
-                let marker = format!("[cm-rotation-stall {id}]");
-                if watch.manager.as_deref() == Some(manager.as_str()) {
-                    match crate::notifications::update_pending(root, &manager, &format!("rotation-wake:{id}"), Some(&format!("{marker} {text}"))) {
-                        Ok(Some(event)) if event["status"] == "pending" => { if is_scan { watch.scan_manager_sent = true; } }
-                        Ok(_) if is_scan && !watch.scan_manager_sent => {
-                            let scan_marker = format!("[cm-rotation-scan {id}]");
-                            match crate::notifications::publish(root, &manager, &format!("rotation-wake:{id}:scan"), "cm", &format!("{scan_marker} {text}"), &scan_marker) {
-                                Ok(_) => watch.scan_manager_sent = true,
-                                Err(e) => { eprintln!("cm rotation scan manager alert: {e}"); force_update_failed = true; }
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => { eprintln!("cm rotation wake manager alert update: {e}"); force_update_failed = true; }
-                    }
-                } else {
-                    match crate::notifications::publish(root, &manager, &format!("rotation-wake:{id}"), "cm", &format!("{marker} {text}"), &marker) {
-                        Ok(_) => { watch.manager = Some(manager); if is_scan { watch.scan_manager_sent = true; } },
-                        Err(e) => { watch.manager_sent = false; force_update_failed = true; eprintln!("cm rotation wake reassigned manager alert: {e}"); }
+            if !watch.manager_sent {
+                if let Some(manager) = manager.filter(|m| m != &watch.uid) {
+                    let marker = format!("[cm-rotation-stall {id}]");
+                    match crate::notifications::publish_nonblocking(root, &manager, &key, "cm", &format!("{marker} {text}"), &marker) {
+                        Ok(_) => { watch.manager = Some(manager); watch.manager_sent = true; }, Err(e) => eprintln!("cm rotation wake manager alert: {e}"),
                     }
                 }
             }
+        } else { drop(st); }
+        if watch != original {
+            let _g = lock().lock().unwrap_or_else(|p| p.into_inner());
+            let mut current = load(root)?;
+            if current.get(&id) == Some(&original) { current.insert(id, watch); save(root, &current)?; }
         }
-        if force_update_failed { eprintln!("cm rotation wake: forced alert update will be retried for {}", watch.uid); }
-        watches.insert(id, watch);
-        save_at(store, &watches)?;
     }
     Ok(())
 }
@@ -377,37 +295,6 @@ mod tests {
     }
 
     #[test]
-    fn scan_limit_alert_updates_or_follows_a_delivered_cap_alert_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let mut daemon = DaemonState::new();
-        daemon.daemon_sessions_path = Some(root.join("daemon-sessions.json"));
-        let state = Arc::new(Mutex::new(daemon));
-        begin(root, "worker", "source", crate::agent_state::unix_now(), Some("manager".into()), 1, None).unwrap();
-        activate(root, "worker").unwrap();
-        force_alert(&state, root, "worker", "fork is still loading at the configured cap").unwrap();
-        let alerts = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap();
-        let (key, first) = alerts.iter().next().unwrap();
-        crate::owner_attention::clear_system(&state.lock().unwrap(), key, &first.id).unwrap();
-        let queue = crate::notifications::directory(root, "manager");
-        let event_path = std::fs::read_dir(queue).unwrap().map(|e| e.unwrap().path())
-            .find(|p| p.extension().is_some_and(|e| e == "json")).unwrap();
-        let mut event: Value = serde_json::from_slice(&std::fs::read(&event_path).unwrap()).unwrap();
-        event["status"] = serde_json::json!("submitted");
-        std::fs::write(&event_path, serde_json::to_vec(&event).unwrap()).unwrap();
-        force_alert(&state, root, "worker", "fork scan stopped at its limit").unwrap();
-        let alerts = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap();
-        assert_eq!(alerts.len(), 1);
-        assert!(alerts.values().next().unwrap().message.contains("scan stopped"));
-        let events = crate::notifications::snapshot_strict(root, "manager").unwrap().0;
-        assert_eq!(events.len(), 2, "a submitted cap notice needs one distinct scan update");
-        assert!(events.iter().any(|e| e["text"].as_str().is_some_and(|s| s.contains("scan stopped"))));
-        force_alert(&state, root, "worker", "fork scan stopped at its limit").unwrap();
-        assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 1);
-        assert_eq!(crate::notifications::snapshot_strict(root, "manager").unwrap().0.len(), 2, "the scan update is deduplicated");
-    }
-
-    #[test]
     fn only_a_turn_from_the_replacement_clears_the_watch() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -446,109 +333,199 @@ mod tests {
         if let Some(mut session) = state.lock().unwrap().sessions.remove("worker") { let _ = session.kill(); };
     }
 
-    #[test]
-    fn forced_alert_survives_replacement_turn_and_ack_until_reconciled() {
+    fn forced_fixture(scan: bool) -> (tempfile::TempDir, Arc<Mutex<DaemonState>>) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
         let mut daemon = DaemonState::new();
-        daemon.daemon_sessions_path = Some(root.join("daemon-sessions.json"));
-        let mut p = crate::session::SpawnParams::new("worker", "worker", "/bin/sleep");
-        p.args = vec!["60".into()];
-        p.session_type = "claude-code".into();
-        let session = crate::session::DaemonSession::spawn(p).unwrap();
-        let pid = session.pid;
-        daemon.sessions.insert("worker".into(), session);
-        let state = Arc::new(Mutex::new(daemon));
-        let start = crate::agent_state::unix_now();
-        begin(root, "worker", "source", start, Some("manager".into()), pid - 1, None).unwrap();
-        force_alert(&state, root, "worker", "fork is still loading at the configured cap").unwrap();
-        let report = crate::agent_state::Report::Hook { event: crate::agent_state::HookEvent::UserPromptSubmit, payload: crate::agent_state::HookPayload::default() };
-        state.lock().unwrap().sessions["worker"].agent_state.lock().unwrap().apply(report, start + 1.0).unwrap();
-        pass(&state, root, start + 2.0).unwrap();
+        daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        daemon.messaging_root = dir.path().join("messaging");
+        let marker = serde_json::json!({"worker": {"rotation_started": 123.0, "alert_cap": true, "alert_scan": scan, "alert_fork_id": "fork-1", "alert_manager": "manager", "alert_scan_bytes": 268435456, "alert_scan_line": 16777216}});
+        fs::write(dir.path().join("rotations-inflight.json"), marker.to_string()).unwrap();
+        (dir, Arc::new(Mutex::new(daemon)))
+    }
+
+    #[test]
+    fn rotation_alert_resend_after_publish_before_save_is_idempotent() {
+        let (_dir, state) = forced_fixture(true);
+        forced_pass_inner(&state).unwrap();
+        let root = state.lock().unwrap().messaging_root.clone();
+        let before = crate::notifications::snapshot_strict(&root, "manager").unwrap().0;
+        assert_eq!(before.len(), 2);
+        forced_pass_inner(&state).unwrap();
+        let after = crate::notifications::snapshot_strict(&root, "manager").unwrap().0;
+        assert_eq!(before, after, "resend after a crash must use identical IDs and payloads");
+        let cap = "rotation-cap:worker:123.000000";
+        let cap_event = after.iter().find(|v| v["id"] == cap).unwrap();
+        crate::notifications::update_pending(&root, "manager", cap, None).unwrap();
+        forced_pass_inner(&state).unwrap();
+        let restored = crate::notifications::get(&root, "manager", cap).unwrap().unwrap();
+        assert_eq!(restored["status"], "pending", "an acknowledged manager notice is redelivered while fenced");
+        assert_eq!(restored["text"], cap_event["text"]);
+        assert_eq!(crate::notifications::ensure_level_nonblocking(&root, "manager", cap, "changed", "changed").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(cap_event["text"].as_str().unwrap().contains("fork-1"));
         let alerts = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap();
-        assert_eq!(alerts.len(), 1);
-        assert_eq!(load(root).unwrap().len(), 1);
-        let (key, alert) = alerts.iter().next().unwrap();
-        crate::owner_attention::clear_system(&state.lock().unwrap(), key, &alert.id).unwrap();
-        pass(&state, root, start + 3.0).unwrap();
-        assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 1, "an acknowledged forced alert is restored while fenced");
-        reconciled(&state, root, "worker").unwrap();
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[cap].id, cap);
+        crate::owner_attention::clear_system(&state.lock().unwrap(), cap, cap).unwrap();
+        forced_pass_inner(&state).unwrap();
+        assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().contains_key(cap), "an acknowledgement while fenced is re-alerted");
+    }
+
+    #[test]
+    fn rotation_alert_reconcile_retracts_owner_and_manager() {
+        let (_dir, state) = forced_fixture(true);
+        forced_pass_inner(&state).unwrap();
+        let root = state.lock().unwrap().messaging_root.clone();
+        let cap = "rotation-cap:worker:123.000000";
+        let event = crate::notifications::get(&root, "manager", cap).unwrap().unwrap();
+        crate::notifications::ensure_level_nonblocking(&root, "old-manager", cap, event["text"].as_str().unwrap(), event["marker"].as_str().unwrap()).unwrap();
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker");
+        forced_pass_inner(&state).unwrap();
         assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
-        assert!(load(root).unwrap().is_empty());
-        if let Some(mut session) = state.lock().unwrap().sessions.remove("worker") { let _ = session.kill(); };
+        for uid in ["manager", "old-manager"] {
+            assert!(crate::notifications::snapshot_strict(&root, uid).unwrap().0.iter().all(|e| e["status"] == "cancelled"));
+        }
+        assert!(!crate::rotation::inflight_path(&state.lock().unwrap()).unwrap().exists());
     }
 
     #[test]
-    fn forced_alert_retries_failed_new_manager_publication() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let mut daemon = DaemonState::new();
-        daemon.daemon_sessions_path = Some(root.join("daemon-sessions.json"));
-        let mut p = crate::session::SpawnParams::new("worker", "worker", "/bin/sleep");
-        p.args = vec!["60".into()];
-        p.session_type = "claude-code".into();
-        let session = crate::session::DaemonSession::spawn(p).unwrap();
-        let pid = session.pid;
-        daemon.sessions.insert("worker".into(), session);
-        let state = Arc::new(Mutex::new(daemon));
-        begin(root, "worker", "source", crate::agent_state::unix_now(), None, pid, None).unwrap();
-        force_alert(&state, root, "worker", "fork cap").unwrap();
-        state.lock().unwrap().sessions.get_mut("worker").unwrap().managed_by_uid = Some("manager".into());
-        let manager_dir = crate::notifications::directory(root, "manager");
-        std::fs::create_dir_all(manager_dir.parent().unwrap()).unwrap();
-        std::fs::write(&manager_dir, b"blocking file").unwrap();
-        pass(&state, root, crate::agent_state::unix_now()).unwrap();
-        let watch = load(root).unwrap().into_values().next().unwrap();
-        assert_eq!(watch.manager.as_deref(), Some("manager"));
-        assert!(!watch.manager_sent);
-        assert!(watch.force_reason.is_some());
-        std::fs::remove_file(manager_dir).unwrap();
-        pass(&state, root, crate::agent_state::unix_now()).unwrap();
-        assert_eq!(crate::notifications::snapshot_strict(root, "manager").unwrap().0.len(), 1);
-        if let Some(mut session) = state.lock().unwrap().sessions.remove("worker") { let _ = session.kill(); };
+    fn rotation_alert_crash_after_resolution_keeps_marker_until_cleanup() {
+        let (dir, state) = forced_fixture(true);
+        forced_pass_inner(&state).unwrap();
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker");
+        let marker: Value = serde_json::from_slice(&fs::read(dir.path().join("rotations-inflight.json")).unwrap()).unwrap();
+        assert_eq!(marker["worker"]["alert_resolved"], true);
+        assert!(!crate::rotation::inflight_uids(&state.lock().unwrap()).contains("worker"));
+        let mut restarted = DaemonState::new();
+        restarted.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        restarted.messaging_root = dir.path().join("messaging");
+        let restarted = Arc::new(Mutex::new(restarted));
+        forced_pass_inner(&restarted).unwrap();
+        assert!(!dir.path().join("rotations-inflight.json").exists());
+        assert!(crate::owner_attention::snapshot(&restarted.lock().unwrap()).unwrap().is_empty());
+        assert!(crate::notifications::snapshot_strict(&dir.path().join("messaging"), "manager").unwrap().0.iter().all(|e| e["status"] == "cancelled"));
     }
 
     #[test]
-    fn forced_alert_bypasses_failed_notification_census() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let mut daemon = DaemonState::new();
-        daemon.daemon_sessions_path = Some(root.join("daemon-sessions.json"));
-        let state = Arc::new(Mutex::new(daemon));
-        begin(root, "worker", "source", crate::agent_state::unix_now(), Some("manager".into()), 1, None).unwrap();
-        let worker_dir = crate::notifications::directory(root, "worker");
-        std::fs::create_dir_all(worker_dir.parent().unwrap()).unwrap();
-        std::fs::write(worker_dir, b"blocking file").unwrap();
-        force_alert(&state, root, "worker", "fork scan stopped").unwrap();
+    fn rotation_alert_corrupt_legacy_watch_does_not_strand_forced_alert() {
+        let (_dir, state) = forced_fixture(true);
+        let root = state.lock().unwrap().messaging_root.clone();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(path(&root), b"invalid json").unwrap();
+        assert!(pass(&state, &root, 999.0).is_err());
+        assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 2);
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker");
+        assert!(pass(&state, &root, 999.0).is_err());
+        assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
+        assert!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.iter().all(|e| e["status"] == "cancelled"));
+    }
+
+    #[test]
+    fn rotation_alert_overdue_loading_is_promoted_from_marker() {
+        let (dir, state) = forced_fixture(false);
+        let file = dir.path().join("rotations-inflight.json");
+        let mut marker: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        marker["worker"]["alert_cap"] = serde_json::json!(false);
+        marker["worker"]["alert_loading"] = serde_json::json!(true);
+        marker["worker"]["alert_deadline"] = serde_json::json!(1.0);
+        fs::write(&file, marker.to_string()).unwrap();
+        forced_pass_inner(&state).unwrap();
+        let marker: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(marker["worker"]["alert_cap"], true);
         assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 1);
-        assert_eq!(crate::notifications::snapshot_strict(root, "manager").unwrap().0.len(), 1);
     }
 
     #[test]
-    fn alert_uses_the_current_manager_after_reassignment() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let mut daemon = DaemonState::new();
-        daemon.daemon_sessions_path = Some(root.join("daemon-sessions.json"));
+    fn rotation_alert_cleanup_retries_a_busy_manager_queue() {
+        use std::os::fd::AsRawFd;
+        let (dir, state) = forced_fixture(true);
+        forced_pass_inner(&state).unwrap();
+        let root = state.lock().unwrap().messaging_root.clone();
+        let queue = crate::notifications::directory(&root, "manager");
+        let lock = fs::OpenOptions::new().read(true).write(true).open(queue.join("queue.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker");
+        let started = std::time::Instant::now();
+        forced_pass_inner(&state).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(dir.path().join("rotations-inflight.json").exists());
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN); }
+        forced_pass_inner(&state).unwrap();
+        assert!(!dir.path().join("rotations-inflight.json").exists());
+        assert!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.iter().all(|e| e["status"] == "cancelled"));
+    }
+
+    #[test]
+    fn rotation_alert_delivery_retries_a_busy_manager_queue() {
+        use std::os::fd::AsRawFd;
+        let (_dir, state) = forced_fixture(true);
+        let root = state.lock().unwrap().messaging_root.clone();
+        let queue = crate::notifications::directory(&root, "manager");
+        fs::create_dir_all(&queue).unwrap();
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(queue.join("queue.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let worker_state = Arc::clone(&state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || { tx.send(forced_pass_inner(&worker_state)).unwrap(); });
+        let completed = rx.recv_timeout(std::time::Duration::from_millis(750));
+        let before_unlock = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap();
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN); }
+        worker.join().unwrap();
+        assert!(completed.is_ok(), "delivery waited for the manager queue lock");
+        assert_eq!(before_unlock.len(), 1, "scan must wait until the cap reaches the manager");
+        assert!(before_unlock.contains_key("rotation-cap:worker:123.000000"));
+        forced_pass_inner(&state).unwrap();
+        assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 2);
+        assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rotation_alert_orphaned_notice_is_retracted() {
+        let (dir, state) = forced_fixture(true);
+        forced_pass_inner(&state).unwrap();
+        let root = state.lock().unwrap().messaging_root.clone();
+        assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 2);
+        assert!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.iter().all(|e| e["status"] == "pending"));
+        fs::remove_file(dir.path().join("rotations-inflight.json")).unwrap();
+        forced_pass_inner(&state).unwrap();
+        assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
+        assert!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.iter().all(|e| e["status"] == "cancelled"));
+    }
+
+    #[test]
+    fn rotation_alert_manager_reassignment_retracts_old_pending_notices() {
+        let (_dir, state) = forced_fixture(true);
+        forced_pass_inner(&state).unwrap();
+        let root = state.lock().unwrap().messaging_root.clone();
         let mut p = crate::session::SpawnParams::new("worker", "worker", "/bin/sleep");
         p.args = vec!["60".into()];
         p.session_type = "claude-code".into();
         let mut session = crate::session::DaemonSession::spawn(p).unwrap();
         session.managed_by_uid = Some("new-manager".into());
-        let source_pid = session.pid;
-        daemon.sessions.insert("worker".into(), session);
-        let state = Arc::new(Mutex::new(daemon));
-        let start = crate::agent_state::unix_now();
-        begin(root, "worker", "source", start, Some("old-manager".into()), source_pid, None).unwrap();
-        activate(root, "worker").unwrap();
-        crate::notifications::publish(root, "worker", "pending", "chat", "[notice] notice", "[notice]").unwrap();
-        pass(&state, root, start + 901.0).unwrap();
-        assert_eq!(crate::notifications::snapshot_strict(root, "new-manager").unwrap().0.len(), 1);
-        assert!(crate::notifications::snapshot_strict(root, "old-manager").unwrap().0.is_empty());
-        state.lock().unwrap().sessions.get_mut("worker").unwrap().managed_by_uid = Some("later-manager".into());
-        force_alert(&state, root, "worker", "fork scan stopped at its limit").unwrap();
-        assert_eq!(crate::notifications::snapshot_strict(root, "later-manager").unwrap().0.len(), 1);
-        assert_eq!(crate::notifications::snapshot_strict(root, "new-manager").unwrap().0.len(), 1);
+        state.lock().unwrap().sessions.insert("worker".into(), session);
+        forced_pass_inner(&state).unwrap();
+        assert!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.iter().all(|e| e["status"] == "cancelled"));
+        let notices = crate::notifications::snapshot_strict(&root, "new-manager").unwrap().0;
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().all(|e| e["status"] == "pending"));
         if let Some(mut session) = state.lock().unwrap().sessions.remove("worker") { let _ = session.kill(); };
+    }
+
+    #[test]
+    fn rotation_alert_concurrent_transition_requests_another_pass() {
+        use std::sync::atomic::AtomicUsize;
+        let coalescer = Arc::new(PassCoalescer::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let c = Arc::clone(&coalescer);
+        let n = Arc::clone(&count);
+        let worker = std::thread::spawn(move || c.run(|| {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 { started_tx.send(()).unwrap(); release_rx.recv().unwrap(); }
+        }));
+        started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        coalescer.run(|| panic!("concurrent pass must not run in parallel"));
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2, "the running pass must re-read state after a concurrent transition");
     }
 }

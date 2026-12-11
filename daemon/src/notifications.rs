@@ -49,6 +49,23 @@ fn read(path: &Path) -> io::Result<Option<Value>> {
     }
 }
 
+// Alarm scans must not block on a malformed FIFO or device masquerading as a
+// notice. Limit allocation too: valid notices are at most 64 KiB of text.
+fn read_level(path: &Path) -> io::Result<Option<Value>> {
+    use std::io::Read;
+    let file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 { return Err(io::Error::other("invalid rotation notice file")); }
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > 1024 * 1024 { return Err(io::Error::other("oversized rotation notice file")); }
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
 fn valid_census_event(value: &Value) -> bool {
     let id_ok = value["id"].as_str().is_some_and(|id| !id.trim().is_empty());
     let source_ok = value["source"].as_str().is_some_and(|source| !source.trim().is_empty());
@@ -132,6 +149,91 @@ pub fn publish(
     validate_notice(text, marker)?;
     let _guard = lock(root, uid)?;
     publish_locked(root, uid, id, source, text, marker, None)
+}
+
+pub(crate) fn publish_nonblocking(root: &Path, uid: &str, id: &str, source: &str, text: &str, marker: &str) -> io::Result<Value> {
+    validate_notice(text, marker)?;
+    let _guard = lock_with(root, uid, true)?;
+    publish_locked(root, uid, id, source, text, marker, None)
+}
+
+/// Level-triggered rotation alerts use immutable IDs and payloads. A notice
+/// acknowledged while the condition still holds is made pending again.
+/// Queue contention never blocks the alarm or the rotation worker.
+pub(crate) fn ensure_level_nonblocking(root: &Path, uid: &str, id: &str, text: &str, marker: &str) -> io::Result<Value> {
+    validate_notice(text, marker)?;
+    let _guard = lock_with(root, uid, true)?;
+    let event_path = path(root, uid, id);
+    if let Some(mut event) = read_level(&event_path)? {
+        if event["text"] != text || event["source"] != "cm" || event["marker"] != marker {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "notification ID content conflict"));
+        }
+        if matches!(event["status"].as_str(), Some("observed" | "cancelled")) {
+            event["status"] = json!("pending");
+            if let Some(obj) = event.as_object_mut() { obj.remove("retired"); obj.remove("cancel_reason"); }
+            event["updated_at"] = json!(chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
+            atomic_replace(&event_path, &event)?;
+        }
+        return Ok(event);
+    }
+    publish_locked(root, uid, id, "cm", text, marker, None)
+}
+
+/// Retract pending notices for this deterministic ID, including a former
+/// manager after reassignment. A busy queue causes a later retry.
+pub(crate) fn retract_level_nonblocking(root: &Path, id: &str) -> io::Result<()> {
+    retract_level_except_nonblocking(root, id, None)
+}
+
+pub(crate) fn retract_level_except_nonblocking(root: &Path, id: &str, keep_uid: Option<&str>) -> io::Result<()> {
+    let dirs = match fs::read_dir(root.join("notifications")) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let file = format!("{}.json", digest(id));
+    for dir in dirs {
+        let dir = dir?;
+        let event_path = dir.path().join(&file);
+        let Some(event) = read_level(&event_path)? else { continue };
+        if event["status"] != "pending" { continue; }
+        let uid = event["recipient"].as_str().ok_or_else(|| io::Error::other("rotation alert recipient missing"))?;
+        if event["id"] != id || dir.file_name() != std::ffi::OsString::from(digest(uid)) { return Err(io::Error::other("rotation alert recipient mismatch")); }
+        if keep_uid == Some(uid) { continue; }
+        let _guard = lock_with(root, uid, true)?;
+        if let Some(mut current) = read_level(&event_path)? {
+            if current["id"] != id { return Err(io::Error::other("rotation alert ID mismatch")); }
+            if current["status"] == "pending" {
+                current["status"] = json!("cancelled");
+                current["cancel_reason"] = json!("rotation_reconciled");
+                atomic_replace(&event_path, &current)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn rotation_level_ids(root: &Path) -> io::Result<std::collections::BTreeSet<String>> {
+    let mut ids = std::collections::BTreeSet::new();
+    let dirs = match fs::read_dir(root.join("notifications")) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ids),
+        Err(e) => return Err(e),
+    };
+    for dir in dirs {
+        let dir = dir?;
+        if !dir.file_type()?.is_dir() { continue; }
+        for file in fs::read_dir(dir.path())? {
+            let file = file?;
+            if file.path().extension().is_none_or(|x| x != "json") { continue; }
+            let Ok(Some(event)) = read_level(&file.path()) else { continue };
+            if event["source"] != "cm" || event["status"] != "pending" { continue; }
+            if let Some(id) = event["id"].as_str().filter(|id| id.starts_with("rotation-cap:") || id.starts_with("rotation-scan:")) {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    Ok(ids)
 }
 
 fn validate_notice(text: &str, marker: &str) -> io::Result<()> {
@@ -569,6 +671,20 @@ pub fn update_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotation_alert_scan_rejects_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let uid = "manager";
+        let id = "rotation-cap:worker:123.000000";
+        fs::create_dir_all(directory(root, uid)).unwrap();
+        let notice = path(root, uid, id);
+        let cpath = std::ffi::CString::new(notice.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        assert!(ensure_level_nonblocking(root, uid, id, "[cap] notice", "[cap]").is_err());
+        assert!(rotation_level_ids(root).unwrap().is_empty());
+    }
     #[test]
     fn codex_reconcile_is_scoped_and_stop_retracts_only_pending() {
         let d = tempfile::tempdir().unwrap(); let root = d.path(); let uid = "uid";
