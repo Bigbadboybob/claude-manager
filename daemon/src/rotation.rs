@@ -230,7 +230,7 @@ fn set_phase(uid: &str, phase: &'static str, within: Option<Duration>) {
 pub fn refuses_restamp(uid: &str, path: &str) -> bool {
     let Some(id) = crate::session::transcript_id_from_path(path) else { return false };
     registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_some_and(|r| {
-        (r.finished_at.is_none() && matches!(r.phase, "forking" | "loading" | "notifying" | "verifying") && r.from_id == id)
+        (r.finished_at.is_none() && matches!(r.phase, "forking" | "loading" | "notifying" | "verifying" | "reconciling") && r.from_id == id)
             || (r.protect_unwritten && r.to_id.as_deref() == Some(id.as_str())
                 && std::fs::metadata(path).ok().is_none_or(|m| m.len() == 0))
     })
@@ -247,6 +247,7 @@ fn phase_label(phase: &str) -> &'static str {
         "notifying" => "delivering the fork's first message",
         "verifying" => "confirming the fork's new transcript",
         "falling back" => "resuming the original transcript",
+        "reconciling" => "waiting for the fork to exit before reconciling its transcript",
         _ => "finishing",
     }
 }
@@ -262,6 +263,9 @@ fn short_secs(secs: f64) -> String {
 pub fn busy_message(uid: &str) -> Option<String> {
     let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
     let r = reg.get(uid).filter(|r| r.finished_at.is_none())?;
+    if r.phase == "reconciling" {
+        return Some(format!("{BUSY}: {}; the session cannot be restarted until the fork exits", phase_label(r.phase)));
+    }
     let t = now();
     let left = etas()
         .lock()
@@ -445,6 +449,7 @@ fn hold_worthy(why: &str) -> bool {
 }
 
 /// What a rotation needs from the live session, captured under the lock.
+#[derive(Clone)]
 pub(crate) struct Snapshot {
     pub(crate) entry: crate::manifest::ManifestEntry,
     pub(crate) workspace_id: String,
@@ -599,7 +604,8 @@ fn start_with_arm(
     // A brain restart between the stop and the respawn must not leave the
     // session dead: the marker lets the next brain resume the old transcript.
     if let Err(e) = inflight_put(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid, &snap) {
-        eprintln!("cm-daemon: rotation of {uid}: in-flight marker not written: {e}");
+        finish(uid, "failed", format!("rotation recovery marker could not be saved: {e}"));
+        return Err((ErrorCode::Internal, format!("rotation recovery marker could not be saved: {e}")));
     }
     let state = Arc::clone(state_arc);
     let uid_owned = uid.to_string();
@@ -1707,6 +1713,7 @@ fn unconfirmed_live(uid: &str) -> bool {
             s.contains("left the live fork running") || s.contains("forked process is still running")))
 }
 fn fork_unresolved(state: &Arc<Mutex<DaemonState>>, uid: &str, original: &Path) -> bool {
+    if in_progress(uid) { return true; }
     if unconfirmed_live(uid) { return true; }
     let (failed, unresolved) = registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid)
         .map(|r| (r.phase == "failed", r.outcome.as_deref().is_some_and(|s| s.contains("operator reconciliation"))))
@@ -1733,6 +1740,7 @@ impl Drop for TrimSource {
             && !message.as_deref().is_some_and(|s| s.contains("left the live fork running") || s.contains("forked process is still running"))));
         if removable {
             if let Err(e) = std::fs::remove_file(&self.path) {
+                if e.kind() == std::io::ErrorKind::NotFound { return; }
                 eprintln!("cm-daemon: could not remove rotation source {}: {e}", self.path.display());
             }
         } else {
@@ -1966,6 +1974,35 @@ fn rollback_decision(fork: Option<&Path>, stop: impl FnOnce() -> Stopped) -> Rol
     }
 }
 
+/// A process in uninterruptible shutdown cannot safely share a UID with an
+/// original-session restart. Keep the rotation busy and reconcile once the
+/// reaper confirms exit; the durable marker covers a daemon restart.
+fn watch_stuck_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, why: &str, fork: Option<&Path>) {
+    set_phase(uid, "reconciling", None);
+    update(uid, |r| r.outcome = Some("fork did not exit; waiting to reconcile its transcript".into()));
+    let trim = {
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        inflight_path(&st).and_then(|path| inflight_read(&path).get(uid).and_then(|v| recovered_trim_path(v, snap)))
+    };
+    let state = Arc::clone(state);
+    let uid = uid.to_string();
+    let snap = snap.clone();
+    let why = why.to_string();
+    let fork = fork.map(Path::to_path_buf);
+    let name = format!("cm-rotate-late-{uid}");
+    let alert_uid = uid.clone();
+    if let Err(e) = std::thread::Builder::new().name(name).spawn(move || {
+        let _trim = trim.map(|path| TrimSource { uid: uid.clone(), path, original: snap.from_path.clone(), state: Arc::clone(&state) });
+        while !wait_gone_for(&state, &uid, Duration::from_secs(60)) {}
+        resume_old(&state, &uid, &snap, &why, fork.as_deref());
+        if !fork_unresolved(&state, &uid, &snap.from_path) {
+            inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid);
+        }
+    }) {
+        eprintln!("cm-daemon: rotation of {alert_uid} needs recovery after the fork exits: {e}");
+    }
+}
+
 fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, why: &str, fork: Option<&Path>) {
     let source_bytes = std::fs::metadata(&snap.from_path).map(|m| m.len()).unwrap_or(snap.from_bytes);
     set_phase(uid, "falling back", Some(STOP_DEADLINE + verify_deadline(source_bytes) + Duration::from_secs(120)));
@@ -1975,7 +2012,7 @@ fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, w
         } else { Stopped::Yes }
     }) {
         RollbackDecision::StopStuck => {
-            fail(state_arc, uid, format!("{why}; the forked process is still running 10 min after its kill"));
+            watch_stuck_fork(state_arc, uid, snap, why, fork);
             return;
         }
         RollbackDecision::KeepFork => {
@@ -2794,6 +2831,72 @@ mod tests {
         finish(uid, "done", "resolved".into());
         drop(TrimSource { uid: uid.into(), path: path.clone(), original: PathBuf::from("old-id"), state });
         assert!(!path.exists(), "the source is disposable once the rotation resolves");
+        test_set_running(uid, false);
+    }
+
+    #[test]
+    fn stuck_fork_blocks_restart_until_exit_then_preserves_uncertain_records() {
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old-id.jsonl");
+        let fork = dir.path().join("new-id.jsonl");
+        std::fs::write(&old, "{\"type\":\"user\",\"parentUuid\":null}\n").unwrap();
+        std::fs::write(&fork, "{\"type\":\"user\"").unwrap();
+        let uid = "ts-stuck-watcher";
+        let mut daemon = DaemonState::new();
+        daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        daemon.messaging_root = dir.path().into();
+        let mut session = idle_session(uid, 0);
+        session.transcript_path = Some(old.to_string_lossy().into_owned());
+        daemon.sessions.insert(uid.into(), session);
+        let entry: crate::manifest::ManifestEntry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_id":"old-id","transcript_path":old})).unwrap();
+        let snap = Snapshot { entry, workspace_id: "ws".into(), worktree: dir.path().into(), from_path: old, from_id: "old-id".into(), from_bytes: 0 };
+        inflight_put_with(&daemon, uid, &snap, json!({"fork_path":fork})).unwrap();
+        let state = Arc::new(Mutex::new(daemon));
+        test_set_rotating(uid, "old-id", "loading");
+        watch_stuck_fork(&state, uid, &snap, "loading cap", Some(&fork));
+        assert!(in_progress(uid));
+        assert!(fork_unresolved(&state, uid, &snap.from_path), "the in-flight marker must survive while the fork is still live");
+        assert!(busy_message(uid).unwrap().contains("cannot be restarted until the fork exits"));
+        let mut session = state.lock().unwrap().sessions.remove(uid).unwrap();
+        let _ = session.kill();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while in_progress(uid) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
+        assert_eq!(status(uid).unwrap()["phase"], "failed");
+        assert!(status(uid).unwrap()["outcome"].as_str().unwrap().contains("operator reconciliation"));
+        assert!(inflight_uids(&state.lock().unwrap()).contains(uid), "the recovery marker survives");
+        assert!(fork.exists());
+        test_set_running(uid, false);
+    }
+
+    #[test]
+    fn rotation_does_not_stop_a_session_without_a_recovery_marker() {
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("not-a-directory");
+        std::fs::write(&parent, "file").unwrap();
+        let old = dir.path().join("old-id.jsonl");
+        std::fs::write(&old, "{\"type\":\"user\",\"parentUuid\":null}\n").unwrap();
+        let uid = "ts-no-rotation-marker";
+        let mut daemon = DaemonState::new();
+        daemon.daemon_sessions_path = Some(parent.join("daemon-sessions.json"));
+        daemon.messaging_root = dir.path().join("messaging");
+        let mut ws = crate::manifest::ManifestWorkspace::default();
+        ws.id = "ws-marker".into();
+        ws.worktree_path = Some(dir.path().into());
+        daemon.workspaces.insert(ws.id.clone(), ws);
+        let mut session = idle_session(uid, 0);
+        session.workspace_id = "ws-marker".into();
+        session.transcript_path = Some(old.to_string_lossy().into_owned());
+        let pid = session.pid;
+        daemon.sessions.insert(uid.into(), session);
+        let state = Arc::new(Mutex::new(daemon));
+        let checks = Checks { idle: Duration::ZERO, owner_quiet: Duration::ZERO, draft: false, at_turn_end: true, crons_block: false };
+        let error = start_with(&state, uid, "test", Origin::Operator, checks).unwrap_err();
+        assert!(error.1.contains("recovery marker could not be saved"), "{}", error.1);
+        assert_eq!(state.lock().unwrap().sessions[uid].pid, pid, "the source is still running");
+        assert!(!in_progress(uid));
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
         test_set_running(uid, false);
     }
 
