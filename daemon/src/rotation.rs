@@ -2902,9 +2902,9 @@ mod tests {
 
     #[test]
     fn fork_loading_cap_defaults_to_ten_minutes_and_is_configurable() {
-        let mut config = crate::config::TranscriptRotationConfig::default();
+        let config = crate::config::TranscriptRotationConfig::default();
         assert_eq!(config.loading_cap_secs, 600);
-        config.loading_cap_secs = 42;
+        let config: crate::config::TranscriptRotationConfig = toml::from_str("loading_cap_secs = 42").unwrap();
         let cap = Duration::from_secs(config.loading_cap_secs);
         assert_eq!(loading_decision(true, Duration::from_secs(41), cap), LoadingDecision::Wait);
         assert_eq!(loading_decision(true, Duration::from_secs(42), cap), LoadingDecision::Cap);
