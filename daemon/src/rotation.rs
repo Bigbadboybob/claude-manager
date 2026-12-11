@@ -1703,7 +1703,8 @@ pub(crate) fn rebroadcast_binding(state_arc: &Arc<Mutex<DaemonState>>, uid: &str
 struct TrimSource { uid: String, path: PathBuf, original: PathBuf, state: Arc<Mutex<DaemonState>> }
 fn unconfirmed_live(uid: &str) -> bool {
     registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid)
-        .is_some_and(|r| r.phase == "failed" && r.outcome.as_deref().is_some_and(|s| s.contains("left the live fork running")))
+        .is_some_and(|r| r.phase == "failed" && r.outcome.as_deref().is_some_and(|s|
+            s.contains("left the live fork running") || s.contains("forked process is still running")))
 }
 fn fork_unresolved(state: &Arc<Mutex<DaemonState>>, uid: &str, original: &Path) -> bool {
     if unconfirmed_live(uid) { return true; }
@@ -1729,7 +1730,7 @@ impl Drop for TrimSource {
         let restored = self.state.lock().unwrap_or_else(|p| p.into_inner()).sessions.get(&self.uid)
             .is_none_or(|s| s.transcript_path.as_deref() == self.original.to_str());
         let removable = outcome.is_some_and(|(phase, message)| phase == "done" || (phase == "failed" && restored
-            && !message.as_deref().is_some_and(|s| s.contains("left the live fork running"))));
+            && !message.as_deref().is_some_and(|s| s.contains("left the live fork running") || s.contains("forked process is still running"))));
         if removable {
             if let Err(e) = std::fs::remove_file(&self.path) {
                 eprintln!("cm-daemon: could not remove rotation source {}: {e}", self.path.display());
@@ -2775,6 +2776,25 @@ mod tests {
         assert_eq!(rollback_decision(Some(&fork), || Stopped::Stuck), RollbackDecision::StopStuck);
         std::fs::write(&fork, "{\"type\":\"user\"").unwrap();
         assert_eq!(rollback_decision(Some(&fork), || Stopped::Yes), RollbackDecision::UncertainFork, "partial records are retained for reconciliation");
+    }
+
+    #[test]
+    fn a_stuck_fork_retains_its_inflight_marker_and_trim_source() {
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trim.jsonl");
+        std::fs::write(&path, "retained").unwrap();
+        let uid = "ts-stuck-fork";
+        let state = Arc::new(Mutex::new(DaemonState::new()));
+        test_set_rotating(uid, "old-id", "loading");
+        finish(uid, "failed", "the forked process is still running 10 min after its kill".into());
+        assert!(fork_unresolved(&state, uid, Path::new("old-id")));
+        drop(TrimSource { uid: uid.into(), path: path.clone(), original: PathBuf::from("old-id"), state: Arc::clone(&state) });
+        assert!(path.exists(), "a possibly live fork may still read the trimmed source");
+        finish(uid, "done", "resolved".into());
+        drop(TrimSource { uid: uid.into(), path: path.clone(), original: PathBuf::from("old-id"), state });
+        assert!(!path.exists(), "the source is disposable once the rotation resolves");
+        test_set_running(uid, false);
     }
 
     #[test]
