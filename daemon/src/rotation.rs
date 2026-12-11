@@ -1125,6 +1125,19 @@ fn legacy_op_for(uid: &str, marker: &Value) -> Option<String> {
         .find_map(|((key, op), original)| (key == uid && original == marker).then(|| op.clone()))
 }
 
+/// Only a structurally valid record can prove that another operation replaced
+/// the pending one. A damaged entry is no stronger evidence than a bad file.
+fn valid_alert_marker(uid: &str, op_id: &str, marker: &Value) -> bool {
+    let valid_id = marker["op_id"].as_str().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        || legacy_op_for(uid, marker).as_deref() == Some(op_id);
+    let started = marker["rotation_started"].as_f64().or_else(|| marker["at"].as_f64());
+    valid_id && started.is_some_and(|t| t.is_finite() && t > 0.0)
+        && marker["workspace_id"].as_str().is_some_and(|s| !s.is_empty())
+        && marker["worktree"].as_str().is_some_and(|s| !s.is_empty())
+        && marker["from_id"].is_string()
+        && serde_json::from_value::<crate::manifest::ManifestEntry>(marker["entry"].clone()).is_ok()
+}
+
 #[cfg(test)]
 pub(crate) static FAIL_ALERT_MARKER_WRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1169,6 +1182,7 @@ fn persist_alert_condition(st: &DaemonState, uid: &str, condition: &PendingAlert
     let mut all: serde_json::Map<String, Value> = serde_json::from_slice(&std::fs::read(&path)?)?;
     let marker = all.get_mut(uid).ok_or_else(|| std::io::Error::other("rotation marker is missing"))?;
     if !owns_marker(uid, &condition.op_id, marker) { return Err(std::io::Error::other("rotation alert belongs to an older operation")); }
+    if !valid_alert_marker(uid, &condition.op_id, marker) { return Err(std::io::Error::other("rotation marker is malformed")); }
     marker["op_id"] = json!(condition.op_id);
     if marker["alert_cap"] != true {
         if !marker["alert_fork_id"].is_string() {
@@ -1245,7 +1259,10 @@ fn retry_legacy_upgrades(st: &DaemonState) {
 pub(crate) fn overlay_pending_alerts(st: &DaemonState, all: &mut serde_json::Map<String, Value>) {
     let pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).clone();
     for ((uid, _), condition) in pending {
-        if all.get(&uid).is_some_and(|m| !owns_marker(&uid, &condition.op_id, m)) { continue; }
+        if all.get(&uid).is_some_and(|m| valid_alert_marker(&uid, &condition.op_id, m) && !owns_marker(&uid, &condition.op_id, m)) { continue; }
+        if all.get(&uid).is_some_and(|m| !valid_alert_marker(&uid, &condition.op_id, m)) {
+            all.insert(uid.clone(), condition.marker.clone());
+        }
         let marker = all.entry(uid.clone()).or_insert_with(|| condition.marker.clone());
         marker["op_id"] = json!(condition.op_id);
         if !marker["alert_fork_id"].is_string() {
@@ -1271,8 +1288,12 @@ fn alert_rotation(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, s
         if let Some(path) = inflight_path(&st) {
             if let Ok(bytes) = std::fs::read(path) {
                 if let Ok(all) = serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes) {
-                    if all.get(uid).is_none_or(|m| !owns_marker(uid, &snap.op_id, m)) { return; }
-                    marker = all.get(uid).cloned();
+                    if let Some(found) = all.get(uid) {
+                        if valid_alert_marker(uid, &snap.op_id, found) {
+                            if !owns_marker(uid, &snap.op_id, found) { return; }
+                            marker = Some(found.clone());
+                        }
+                    }
                 }
             }
         }
@@ -1540,6 +1561,11 @@ pub(crate) fn alert_markers(state: &DaemonState, at: f64) -> std::io::Result<ser
                 marker["op_id"] = json!(op_id);
             }
         }
+        // A pending condition already owns the alarm. Do not derive a second
+        // one from damaged fields such as a missing or invalid operation ID.
+        let pending_op = pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).keys()
+            .find_map(|(key, op)| (key == uid).then(|| op.clone()));
+        if pending_op.as_deref().is_some_and(|op| !valid_alert_marker(uid, op, marker)) { continue; }
         if marker["alert_loading"] == true && marker["alert_cap"] != true
             && marker["alert_deadline"].as_f64().is_some_and(|deadline| deadline <= at) {
             let condition = queue_alert_condition(uid, marker["op_id"].as_str().unwrap_or_default(), false, MESSAGE_SCAN_BYTES, marker.clone());
@@ -1564,16 +1590,21 @@ pub(crate) fn record_alert_delivery(state: &Arc<Mutex<DaemonState>>, uid: &str, 
 pub(crate) fn current_alert_marker(state: &DaemonState, uid: &str, op_id: &str, started: f64) -> std::io::Result<Option<Value>> {
     let read = inflight_path(state).ok_or_else(|| std::io::Error::other("rotation marker store unavailable"))
         .and_then(std::fs::read).and_then(|bytes| serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes).map_err(Into::into));
+    if let Ok(all) = &read {
+        if let Some(marker) = all.get(uid) {
+            if valid_alert_marker(uid, op_id, marker) {
+                return Ok((owns_marker(uid, op_id, marker) && marker["rotation_started"].as_f64().or_else(|| marker["at"].as_f64()) == Some(started)).then(|| marker.clone()));
+            }
+        }
+    }
+    let pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(condition) = pending.get(&(uid.into(), op_id.into())) {
+        let marker = &condition.marker;
+        if marker["rotation_started"].as_f64().or_else(|| marker["at"].as_f64()) == Some(started) { return Ok(Some(marker.clone())); }
+    }
     match read {
         Ok(all) => Ok(all.get(uid).filter(|m| owns_marker(uid, op_id, m) && m["rotation_started"].as_f64().or_else(|| m["at"].as_f64()) == Some(started)).cloned()),
-        Err(e) => {
-            let pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(condition) = pending.get(&(uid.into(), op_id.into())) {
-                let marker = &condition.marker;
-                if marker["rotation_started"].as_f64().or_else(|| marker["at"].as_f64()) == Some(started) { return Ok(Some(marker.clone())); }
-            }
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -3448,6 +3479,104 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         retry_pending_alerts(&state);
         inflight_remove(&state.lock().unwrap(), uid, &snap.op_id);
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
+        test_set_running(uid, false);
+    }
+
+    #[test]
+    fn damaged_marker_entries_use_pending_or_cached_alert_facts() {
+        use std::sync::atomic::Ordering;
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { FAIL_ALERT_MARKER_WRITE.store(false, Ordering::SeqCst); } }
+        let _serial = test_registry_lock();
+        let _reset = Reset;
+        for case in ["empty-after", "empty-before", "missing-id", "invalid-id", "missing-time", "invalid-time", "missing-entry"] {
+            let dir = tempfile::tempdir().unwrap();
+            let uid = format!("ts-r9-{case}");
+            let old = dir.path().join("old.jsonl");
+            let fork = dir.path().join("b910079c-b751-4ebd-966c-0c87754dd251.jsonl");
+            let mut daemon = DaemonState::new();
+            daemon.messaging_root = dir.path().join("messaging");
+            daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+            let mut session = idle_session(&uid, 0);
+            session.managed_by_uid = Some("manager".into());
+            daemon.sessions.insert(uid.clone(), session);
+            let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_path":old})).unwrap();
+            let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+            test_set_rotating(&uid, "old", "reconciling");
+            inflight_put(&daemon, &uid, &snap).unwrap();
+            persist_fork_before_launch(&daemon, &uid, &snap, &fork, None).unwrap();
+            let path = dir.path().join("rotations-inflight.json");
+            let original = inflight_read(&path);
+            if case != "empty-before" { queue_alert_condition(&uid, &snap.op_id, true, 64, original[&uid].clone()); }
+            let mut damaged = original.clone();
+            match case {
+                "empty-after" | "empty-before" => damaged.insert(uid.clone(), json!({})),
+                "missing-id" => { let marker = damaged.get_mut(&uid).unwrap(); marker.as_object_mut().unwrap().remove("op_id"); marker["alert_loading"] = json!(true); marker["alert_deadline"] = json!(1.0); None },
+                "invalid-id" => { damaged.get_mut(&uid).unwrap()["op_id"] = json!("not-a-uuid"); None },
+                "missing-time" => { let fields = damaged.get_mut(&uid).unwrap().as_object_mut().unwrap(); fields.remove("at"); fields.remove("rotation_started"); None },
+                "invalid-time" => { let marker = damaged.get_mut(&uid).unwrap(); marker["at"] = json!(-1); marker["rotation_started"] = json!(-1); None },
+                "missing-entry" => { damaged.get_mut(&uid).unwrap().as_object_mut().unwrap().remove("entry"); None },
+                _ => unreachable!(),
+            };
+            std::fs::write(&path, Value::Object(damaged).to_string()).unwrap();
+            if case == "missing-id" { FAIL_ALERT_MARKER_WRITE.store(true, Ordering::SeqCst); }
+            let root = daemon.messaging_root.clone();
+            let state = Arc::new(Mutex::new(daemon));
+            if case == "empty-before" { alert_rotation(&state, &uid, &snap, true, 64); }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                crate::rotation_wake::forced_pass(&state);
+                let owner = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len();
+                let manager = crate::notifications::snapshot_strict(&root, "manager").map(|v| v.0.len()).unwrap_or(0);
+                if owner == 2 && manager == 2 { break; }
+                assert!(Instant::now() < deadline, "{case}: both recipients must receive cap and scan");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if case == "missing-id" {
+                assert!(!pending_alerts().lock().unwrap().contains_key(&(uid.clone(), String::new())), "damaged deadlines must not create an identity-less condition");
+                FAIL_ALERT_MARKER_WRITE.store(false, Ordering::SeqCst);
+            }
+            std::fs::write(&path, Value::Object(original).to_string()).unwrap();
+            inflight_remove(&state.lock().unwrap(), &uid, &snap.op_id);
+            if let Some(mut session) = state.lock().unwrap().sessions.remove(&uid) { let _ = session.kill(); }
+            test_set_running(&uid, false);
+        }
+    }
+
+    #[test]
+    fn valid_replacement_still_suppresses_an_old_pending_alert() {
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "ts-r9-replacement";
+        let old = dir.path().join("old.jsonl");
+        let mut daemon = DaemonState::new();
+        daemon.messaging_root = dir.path().join("messaging");
+        daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        let mut session = idle_session(uid, 0);
+        session.managed_by_uid = Some("manager".into());
+        daemon.sessions.insert(uid.into(), session);
+        let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_path":old})).unwrap();
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        test_set_rotating(uid, "old", "reconciling");
+        inflight_put(&daemon, uid, &snap).unwrap();
+        let path = dir.path().join("rotations-inflight.json");
+        let mut marker = inflight_read(&path);
+        queue_alert_condition(uid, &snap.op_id, true, 64, marker[uid].clone());
+        let new_id = uuid::Uuid::new_v4().to_string();
+        marker.get_mut(uid).unwrap()["op_id"] = json!(new_id);
+        std::fs::write(&path, Value::Object(marker).to_string()).unwrap();
+        let root = daemon.messaging_root.clone();
+        let state = Arc::new(Mutex::new(daemon));
+        crate::rotation_wake::forced_pass(&state);
+        assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
+        assert!(crate::notifications::snapshot_strict(&root, "manager").map(|v| v.0.is_empty()).unwrap_or(true));
+        assert!(current_alert_marker(&state.lock().unwrap(), uid, &snap.op_id, status(uid).unwrap()["started_at"].as_f64().unwrap()).unwrap().is_none());
+        // A replacement is also authoritative when it appears before the cap.
+        pending_alerts().lock().unwrap().remove(&(uid.into(), snap.op_id.clone()));
+        alert_rotation(&state, uid, &snap, true, 64);
+        assert!(!pending_alert_for_test(uid));
+        inflight_remove(&state.lock().unwrap(), uid, &new_id);
         if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
         test_set_running(uid, false);
     }

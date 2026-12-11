@@ -375,13 +375,15 @@ mod tests {
         if let Some(mut session) = state.lock().unwrap().sessions.remove("worker") { let _ = session.kill(); };
     }
 
+    const TEST_OP: &str = "cc390bb8-a9c9-4550-9164-4e8e903c0be1";
+
     fn forced_fixture(scan: bool) -> (tempfile::TempDir, Arc<Mutex<DaemonState>>) {
         alert_memories().lock().unwrap().clear();
         let dir = tempfile::tempdir().unwrap();
         let mut daemon = DaemonState::new();
         daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
         daemon.messaging_root = dir.path().join("messaging");
-        let marker = serde_json::json!({"worker": {"rotation_started": 123.0, "alert_cap": true, "alert_scan": scan, "alert_fork_id": "fork-1", "alert_manager": "manager", "alert_scan_bytes": 268435456, "alert_scan_line": 16777216}});
+        let marker = serde_json::json!({"worker": {"op_id": TEST_OP, "workspace_id":"ws", "worktree":"/tmp", "from_id":"old", "entry":{"uid":"worker","label":"worker","session_type":"claude-code"}, "rotation_started": 123.0, "alert_cap": true, "alert_scan": scan, "alert_fork_id": "fork-1", "alert_manager": "manager", "alert_scan_bytes": 268435456, "alert_scan_line": 16777216}});
         fs::write(dir.path().join("rotations-inflight.json"), marker.to_string()).unwrap();
         (dir, Arc::new(Mutex::new(daemon)))
     }
@@ -503,7 +505,7 @@ mod tests {
         forced_pass_inner(&state).unwrap();
         assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 1);
         assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 1);
-        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", "");
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", TEST_OP);
         forced_pass_inner(&state).unwrap();
         assert!(crate::rotation::inflight_uids(&state.lock().unwrap()).is_empty());
         assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0[0]["status"], "pending", "resolution never retracts manager notices");
@@ -568,7 +570,7 @@ mod tests {
         let root = state.lock().unwrap().messaging_root.clone();
         assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 1);
         assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 1);
-        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", "");
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", TEST_OP);
     }
 
     #[test]
@@ -601,7 +603,7 @@ mod tests {
         forced_pass_inner(&state).unwrap();
         let marker: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         for field in ["cap_alerted_owner", "cap_alerted_manager", "scan_alerted_owner", "scan_alerted_manager"] { assert_eq!(marker["worker"][field], true); }
-        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", "");
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", TEST_OP);
     }
 
     #[test]
@@ -664,18 +666,18 @@ mod tests {
         let _serial = crate::rotation::test_registry_lock();
         let (dir, state) = forced_fixture(true);
         forced_pass_inner(&state).unwrap();
-        let key = ("worker".to_string(), "".to_string());
+        let key = ("worker".to_string(), TEST_OP.to_string());
         let retained = alert_memories().lock().unwrap().get(&key).cloned().unwrap();
         assert!(!retained.published.lock().unwrap().is_empty());
         assert_eq!(retained.manager_pin.lock().unwrap().as_deref(), Some("manager"));
         crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", "different-operation");
         assert!(alert_memories().lock().unwrap().contains_key(&key), "a different worker cannot retire this operation");
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
-        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", "");
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", TEST_OP);
         let retained_after_error = alert_memories().lock().unwrap().contains_key(&key);
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         assert!(retained_after_error, "an unsuccessful marker removal must retain its alert receipts");
-        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", "");
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", TEST_OP);
         assert!(!alert_memories().lock().unwrap().contains_key(&key));
         note_published(&retained, "late", "manager");
         assert!(!alert_memories().lock().unwrap().contains_key(&key), "a late delivery retains only its detached Arc");
@@ -684,7 +686,11 @@ mod tests {
     #[test]
     fn legacy_alert_memory_moves_to_recovered_operation_identity() {
         let _serial = crate::rotation::test_registry_lock();
-        let (_dir, state) = forced_fixture(false);
+        let (dir, state) = forced_fixture(false);
+        let path = dir.path().join("rotations-inflight.json");
+        let mut marker: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        marker["worker"].as_object_mut().unwrap().remove("op_id");
+        fs::write(path, marker.to_string()).unwrap();
         forced_pass_inner(&state).unwrap();
         let old_key = ("worker".to_string(), "".to_string());
         let new_key = ("worker".to_string(), "recovered".to_string());
