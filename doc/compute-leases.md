@@ -933,9 +933,12 @@ Before setting `enabled: true`, run these checks as the lease user. A box that l
 - `/etc/cm-lease.json` maps the `replica_ro` and `lane_ro` credentials (`unit-preflight` lists both under `credential_names`);
 - the bare mirror `/var/lib/cm-mirror/predictionTrading.git` exists (without it the sheet runner falls back to cm-side packs and refuses uncached pins);
 - the mirror resolves `main`;
+- the mirror **accepts a push**: one runner-shaped leg on a 2c smoke lease ships a commit the mirror does not have yet and logs `MIRROR_PUSH_OK`. Reading an existing pin is not enough: on 12-11, regen3 (a clone of regen2b's boot disk) passed a read-only smoke and then refused the first new pin push, so leases fell back to cm-side packs;
 - `/home` has room for the first grants.
 
 On 12-07, regen1b was enabled without its private-PG step, and PRIVATE_PG legs failed with rc 127 for 13 minutes. Check `unit-preflight` (root) through the executor route.
+
+A box enrolled for a fixed number of hours (regen3, 12-11) needs the drain settings below from the start: `stop_at` alone refuses only extensions, so without a `long_max_seconds` override a 4 h lease granted late still runs past the VM stop.
 
 Record anything the box does differently from the d boxes, such as its OS release and its git and system-python versions. Lease owners need those facts to steer legs that depend on them.
 
