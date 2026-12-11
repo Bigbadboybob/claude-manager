@@ -2052,6 +2052,7 @@ def export_view(paths: Paths, state: dict) -> dict:
     for uuid, rec in load_accounts(paths).items():
         out[uuid] = {"email": rec["oauthAccount"].get("emailAddress"),
                      "login": login_state(rec, now),
+                     "login_expires_at": login_expires_at(rec),
                      "login_fingerprint": login_fingerprint(rec) if valid_login_record(rec) else None,
                      "reading": readings.get(uuid)}
     poll = state.get("poll") or {}
@@ -2224,8 +2225,17 @@ def cached_limits_after_poll_failure(state: dict, accounts: dict[str, dict], uui
 # the limit that caused it stay stopped. For a while after any switch, re-prompt
 # each idle Claude session whose last transcript entry is an API error, once per
 # switch, through this host's own CM daemon. Never bash shells, never sessions a
-# continuous task or workflow owns (their scheduler does), and Owner's own
-# sessions (no managing agent) only with `config sweep_owner_sessions true`.
+# continuous task or workflow owns (their scheduler does). Owner's own sessions
+# (no managing agent) are included unless `config sweep_owner_sessions false`
+# (Owner, 12-11: "re-prompt everyone after a switch").
+#
+# A session waiting on a person is never typed into: the Enter of a re-prompt would
+# confirm whatever a dialog has highlighted, and option 3 of Claude's usage-limit
+# menu spends money. The daemon closes that menu itself (one guarded Escape after a
+# 2-minute grace, claude_limit_menu.rs). Where it has not managed to, or the menu is
+# still up after the grace, the sweep presses Escape once per switch, re-prompts the
+# session only after it has left the waiting state, and tells Owner about any that
+# stay on the menu.
 
 SWEEP_WINDOW_SECONDS = 30 * 60
 SWEEP_MAX_PER_RUN = 20
@@ -2234,6 +2244,13 @@ STOPPED_ON_LIMIT_LOOKBACK_SECONDS = 12 * 3600
 OWNER_ERRORS = {"oauth_org_not_allowed", "account_on_hold"}
 REPROMPT_TEXT = "Continue where you left off (the Claude account was switched)."
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
+# The daemon's own Escape gets the first go (its grace is 120 s).
+SWEEP_MENU_GRACE_SECONDS = 180
+# How long to wait for a menu to close after the Escape before giving up on it.
+SWEEP_MENU_SETTLE_SECONDS = 15
+SWEEP_MENU_POLL_SECONDS = 2
+# agent_state.detail.waiting_for values that are Claude's usage-limit menu.
+LIMIT_MENU_WAITS = {"dialog open", "rate_limit_after_account_switch"}
 
 
 def daemon_rpc(method: str, params: dict, timeout: float = 10.0):
@@ -2308,9 +2325,64 @@ def sweep_eligible(item: dict, config: dict) -> bool:
         return False
     if item.get("continuous_task_id") or item.get("workflow_run_id") or item.get("workflow_role"):
         return False
-    if not item.get("managed_by_uid") and not config.get("sweep_owner_sessions"):
+    if not item.get("managed_by_uid") and config.get("sweep_owner_sessions") is False:
         return False
     return True
+
+
+def waiting_on_human(item: dict) -> dict | None:
+    """The session's agent state when the daemon says it waits on a person."""
+    agent = item.get("agent_state")
+    return agent if isinstance(agent, dict) and agent.get("state") == "waiting-on-human" else None
+
+
+def on_limit_menu(agent: dict, now: float) -> bool:
+    """Claude's usage-limit menu, past the daemon's own attempt to close it."""
+    detail = agent.get("detail") if isinstance(agent.get("detail"), dict) else {}
+    waiting = detail.get("waiting_for")
+    if waiting not in LIMIT_MENU_WAITS or detail.get("limit_menu") == "escape_sent":
+        return False
+    if waiting == "rate_limit_after_account_switch" or detail.get("limit_menu") == "needs_human":
+        return True
+    try:
+        since = float(agent.get("since"))
+    except (TypeError, ValueError):
+        return False
+    return now - since >= SWEEP_MENU_GRACE_SECONDS
+
+
+def close_limit_menus(menus: list[tuple[str, str]]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Press Escape once in each (uid, name) and wait for the menus to close.
+    Returns the sessions that left the waiting state and the names still stuck."""
+    try:
+        reply = daemon_rpc("send_key", {"session_uids": [uid for uid, _ in menus], "key": "escape"})
+    except AccountError as exc:
+        print(f"warning: could not press Escape on a limit menu: {exc}", file=sys.stderr)
+        return [], [name for _, name in menus]
+    results = (reply or {}).get("results") if isinstance(reply, dict) else None
+    sent = {r.get("session_uid") for r in results or [] if isinstance(r, dict) and r.get("status") == "ok"} \
+        if results is not None else {uid for uid, _ in menus}
+    pending = {uid: name for uid, name in menus if uid in sent}
+    stuck = [name for uid, name in menus if uid not in sent]
+    closed: list[tuple[str, str]] = []
+    for _ in range(max(1, SWEEP_MENU_SETTLE_SECONDS // SWEEP_MENU_POLL_SECONDS)):
+        if not pending:
+            break
+        sweep_sleep(SWEEP_MENU_POLL_SECONDS)
+        try:
+            listed = daemon_rpc("list_sessions", {})
+        except AccountError:
+            listed = None
+        items = listed.get("sessions") if isinstance(listed, dict) else listed
+        for item in items or []:
+            uid = item.get("session_uid") if isinstance(item, dict) else None
+            if uid in pending and item.get("idle") and not waiting_on_human(item):
+                closed.append((uid, pending.pop(uid)))
+    return closed, stuck + list(pending.values())
+
+
+def sweep_sleep(seconds: float) -> None:
+    time.sleep(seconds)
 
 
 def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
@@ -2323,7 +2395,7 @@ def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
     done = state.setdefault("reprompted", {})
     for key in [k for k, at in done.items() if now - at > 2 * 86400]:
         del done[key]
-    prompted, owner = [], []
+    prompted, owner, menus = [], [], []
     # Two switches can share a second; the count tells them apart. Count only that
     # second's switches: they are the newest, so trimming the history never changes it.
     switch_count = sum(1 for h in state.get("history", [])
@@ -2334,6 +2406,9 @@ def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
         if not uid or not item.get("idle") or key in done \
                 or not sweep_eligible(item, state.get("config") or {}):
             continue
+        waiting = waiting_on_human(item)
+        if waiting and not on_limit_menu(waiting, now):
+            continue  # a dialog, or a limit menu the daemon is still closing: look again later
         try:
             info = daemon_rpc("resolve_authorized_session", {"session_uid": uid})
         except AccountError:
@@ -2356,17 +2431,25 @@ def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
                            if h.get("event") == "switch" and h.get("at") == switched), None)
             state["rate_limit_signal_at"] = at
             state["rate_limit_signal_account"] = (switch or {}).get("account") or state.get("active")
-        if len(prompted) >= SWEEP_MAX_PER_RUN:
-            break
-        try:
-            daemon_rpc("send_input", {"session_uid": uid, "text": REPROMPT_TEXT, "submit": True})
-        except AccountError as exc:
-            print(f"warning: could not re-prompt {name}: {exc}", file=sys.stderr)
+        if waiting:
+            if error == "rate_limit" and len(prompted) + len(menus) < SWEEP_MAX_PER_RUN:
+                menus.append((uid, name, key, error, entry.get("timestamp")))
             continue
-        done[key] = now
-        prompted.append(f"{name} ({error or 'error'})")
-        log_alert(paths, f"sweep: re-prompted {name} [{uid}] after {error or 'an API error'} "
-                         f"at {entry.get('timestamp')}")
+        if len(prompted) + len(menus) >= SWEEP_MAX_PER_RUN:
+            break
+        if reprompt(paths, uid, name, error, entry.get("timestamp")):
+            done[key] = now
+            prompted.append(f"{name} ({error or 'error'})")
+    stuck = []
+    if menus:
+        for uid, name, key, _, _ in menus:
+            done[key] = now  # one Escape per session per switch
+        closed, stuck = close_limit_menus([(uid, name) for uid, name, *_ in menus])
+        about = {uid: (error, at) for uid, _, _, error, at in menus}
+        for uid, name in closed:
+            log_alert(paths, f"sweep: closed Claude's usage-limit menu on {name} [{uid}]")
+            if reprompt(paths, uid, name, about[uid][0], about[uid][1]):
+                prompted.append(f"{name} ({about[uid][0]}, limit menu closed)")
     me = host_name(state)
     if prompted:
         record_history(state, "sweep", reprompted=len(prompted), reason=", ".join(prompted)[:500])
@@ -2375,6 +2458,20 @@ def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
     if owner:
         alert_owner(f"{me}: sessions refused by Anthropic for a billing or account problem, not "
                     f"re-prompted: {', '.join(owner)}")
+    if stuck:
+        alert_owner(f"{me}: {len(stuck)} session(s) still on Claude's usage-limit menu after the "
+                    f"switch and an Escape, so not re-prompted: {', '.join(stuck)}. In each, press "
+                    f"Escape (never option 3, which spends usage credits), then send a message.")
+
+
+def reprompt(paths: Paths, uid: str, name: str, error: str | None, at) -> bool:
+    try:
+        daemon_rpc("send_input", {"session_uid": uid, "text": REPROMPT_TEXT, "submit": True})
+    except AccountError as exc:
+        print(f"warning: could not re-prompt {name}: {exc}", file=sys.stderr)
+        return False
+    log_alert(paths, f"sweep: re-prompted {name} [{uid}] after {error or 'an API error'} at {at}")
+    return True
 
 
 # --- hub: the coordinator's control plane -------------------------------------------
@@ -2995,6 +3092,10 @@ def hub_checkin(hub: Hub, export: dict) -> dict:
         hub_check_stall(hub, host, export, reports, now, lent=bool(reply.get("lend")))
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as exc:
         hub.event("alert", f"stall check failed on {host}: {type(exc).__name__}", host=host)
+    try:
+        hub_check_no_login(hub, host, export, reports, now, lent=bool(reply.get("lend")))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        hub.event("alert", f"no-login check failed on {host}: {type(exc).__name__}", host=host)
     return reply
 
 
@@ -3046,6 +3147,15 @@ def refresh_login(oauth: dict) -> dict:
     return new
 
 
+def reading_reset_since(reading: dict, now: float) -> bool:
+    """Has a limit in this reading reset since it was taken?"""
+    at = reading.get("at") if isinstance(reading, dict) else None
+    if not isinstance(at, (int, float)):
+        return False
+    return any(isinstance(l, dict) and isinstance(l.get("resets_at"), (int, float))
+               and at < l["resets_at"] <= now for l in reading.get("limits") or [])
+
+
 def read_pool_usage(paths: Paths, out) -> None:
     """On the hub host, keep the pool's numbers current: renew a few logins
     whose access token is about to expire, and read usage for a few whose
@@ -3080,17 +3190,21 @@ def read_pool_usage(paths: Paths, out) -> None:
             if rec.get("needs_login"):
                 continue
             expires = rec["claudeAiOauth"].get("expiresAt")
-            stale = now - (cache.get(uuid) or {}).get("at", 0) >= POOL_READ_INTERVAL_SECONDS
+            last = cache.get(uuid) or {}
+            # A limit that has reset since the last reading makes it stale at
+            # once, and it is read first: the room is there to be used.
+            reset = reading_reset_since(last, now)
+            stale = reset or now - last.get("at", 0) >= POOL_READ_INTERVAL_SECONDS
             if not isinstance(expires, (int, float)) or expires / 1000 <= now + POOL_REFRESH_BEFORE_SECONDS:
-                renew.append(((cache.get(uuid) or {}).get("at", 0), slot))
+                renew.append((not reset, last.get("at", 0), slot))
             elif stale:
-                read.append(((cache.get(uuid) or {}).get("at", 0), slot, rec))
+                read.append((not reset, last.get("at", 0), slot, rec))
         jobs = []
-        for _, slot in sorted(renew)[:POOL_REFRESHES_PER_RUN if renew_ok else 0]:
+        for _, _, slot in sorted(renew)[:POOL_REFRESHES_PER_RUN if renew_ok else 0]:
             src = hub.copy_path(slot.removesuffix("~copy")) if slot.endswith("~copy") else hub.pool_dir / f"{slot}.json"
             os.rename(src, renewing / f"{slot}.json")
             jobs.append((slot, load_json(renewing / f"{slot}.json"), True))
-        for _, slot, rec in sorted(read)[:POOL_READS_PER_RUN]:
+        for _, _, slot, rec in sorted(read, key=lambda r: r[:3])[:POOL_READS_PER_RUN]:
             jobs.append((slot, rec, False))
     readings, renewed, refused, backoff, failed = {}, {}, {}, None, None
     for slot, rec, renew_it in jobs:
@@ -3207,6 +3321,171 @@ def login_fingerprint(record: dict) -> str:
     return hashlib.sha256(token.encode()).hexdigest()[:32]
 
 
+# A login lasts about 27 days from its /login, whatever its use (12-11: a
+# wave of 11-14 logins ran out together; cm-manager lost its login at 09:19Z).
+LOGIN_EXPIRY_WARN_SECONDS = 7 * 86400
+
+
+def login_expires_at(record) -> float | None:
+    """When this login's refresh token runs out (epoch seconds), if known."""
+    expires = ((record or {}).get("claudeAiOauth") or {}).get("refreshTokenExpiresAt") \
+        if isinstance(record, dict) else None
+    return expires / 1000 if isinstance(expires, (int, float)) else None
+
+
+def login_outlasts(new: dict, old: dict, now: float) -> bool:
+    """A returned login replaces a working pool login of the same account
+    when the pool's runs out within LOGIN_EXPIRY_WARN_SECONDS and the new one
+    lasts at least a day longer."""
+    if not (valid_login_record(new) and valid_login_record(old)) or new.get("needs_login"):
+        return False
+    new_end, old_end = login_expires_at(new), login_expires_at(old)
+    return (new_end is not None and old_end is not None and new_end > now
+            and old_end - now <= LOGIN_EXPIRY_WARN_SECONDS and new_end - old_end >= 86400)
+
+
+# A host is moved off its active login this long before the login runs out:
+# the access token outlives it by only a few hours (12-11: bender5's ran out
+# at 04:41Z; cm-manager, on it, lost its login at 09:19Z).
+HOST_LOGIN_SWITCH_BEFORE_SECONDS = 12 * 3600
+LOGIN_EXPIRY_ALERT_EVERY_SECONDS = 86400
+
+
+def reported_login_end(info, now: float) -> float | None:
+    """When a host's login of an account runs out, from its export: the
+    exact time, else (older hosts) the "login valid Nd" summary, whose 0d
+    means within 12 hours."""
+    if not isinstance(info, dict):
+        return None
+    if isinstance(info.get("login_expires_at"), (int, float)):
+        return float(info["login_expires_at"])
+    text = info.get("login")
+    if text in ("login expired", "needs /login"):
+        return now
+    m = re.fullmatch(r"login valid (\d+)d", text or "")
+    if m:
+        return now + max(int(m.group(1)) * 86400, HOST_LOGIN_SWITCH_BEFORE_SECONDS - 60)
+    return None
+
+
+def hub_room_at(hub: Hub, uuid: str, email: str | None, readings: dict, now: float) -> float:
+    """When the account next has room: now, or when its full limits reset."""
+    config = hub_account_config(hub.desired["policy"], email or uuid)
+    limits = [l for l in (readings.get(uuid) or {}).get("limits") or [] if isinstance(l, dict)
+              and isinstance(l.get("percent"), (int, float)) and isinstance(l.get("kind"), str)]
+    full = over_threshold(limits, config, now, for_switch=True)
+    resets = [l["resets_at"] for l in full if isinstance(l.get("resets_at"), (int, float))]
+    return max(resets, default=now) if full else now
+
+
+def hub_login_expiry(hub: Hub, reports: dict[str, dict], now: float) -> tuple[list, list]:
+    """Logins the Owner should renew: (pool, hosts). pool holds
+    (needed_by, email, ends) for pool logins and lend copies that are dead or
+    run out within LOGIN_EXPIRY_WARN_SECONDS, unless a host holds a longer
+    login of that account; needed_by is when the account next has room, or
+    when the login runs out if later (Owner 12-11: in the order needed).
+    hosts holds (ends, host, email, mode) for fresh hosts' active logins
+    that run out within LOGIN_EXPIRY_WARN_SECONDS."""
+    readings = {**load_json(hub.dir / "readings.json"), **hub_readings(reports)}
+    emails = hub_emails(reports)
+    fresh = {h: r.get("export") or {} for h, r in reports.items()
+             if h != POOL and now - r.get("at", 0) <= HUB_REPORT_FRESH_SECONDS}
+    longest: dict[str, float] = {}
+    for exp in fresh.values():
+        for uuid, info in (exp.get("accounts") or {}).items():
+            end = reported_login_end(info, now)
+            if end is not None and (info or {}).get("login") != "needs /login":
+                longest[uuid] = max(longest.get(uuid, 0), end)
+    records = {uuid: rec for uuid, rec in hub.pool().items()}
+    for uuid, meta in hub.copies().items():
+        path = hub.copy_path(uuid)
+        if uuid not in records and not meta.get("borrower") and path.exists():
+            rec = load_json(path)
+            if valid_login_record(rec):
+                records[uuid] = rec
+    pool = []
+    for uuid, rec in records.items():
+        end = login_expires_at(rec)
+        dead = bool(rec.get("needs_login")) or (end is not None and end <= now)
+        if not dead and (end is None or end - now > LOGIN_EXPIRY_WARN_SECONDS):
+            continue
+        if longest.get(uuid, 0) - now > LOGIN_EXPIRY_WARN_SECONDS:
+            continue  # a host holds a longer login; it replaces this one when returned
+        email = rec["oauthAccount"].get("emailAddress") or emails.get(uuid) or uuid[:8]
+        room = hub_room_at(hub, uuid, email, readings, now)
+        pool.append((max(room, now if dead else end), email, None if dead else end))
+    hosts = []
+    for host, exp in fresh.items():
+        active = exp.get("active")
+        info = (exp.get("accounts") or {}).get(active) if active else None
+        end = reported_login_end(info, now)
+        if end is not None and end - now <= LOGIN_EXPIRY_WARN_SECONDS:
+            mode = (hub.desired["hosts"].get(host) or {}).get("mode") or "manual"
+            hosts.append((end, host, (info or {}).get("email") or emails.get(active) or active[:8], mode))
+    return sorted(pool), sorted(hosts)
+
+
+def hub_check_login_expiry(paths: Paths, now: float | None = None) -> None:
+    """On the hub: one Owner alert a day listing the logins to renew, in the
+    order they are needed, and one per host whose active login runs out
+    within HOST_LOGIN_SWITCH_BEFORE_SECONDS."""
+    now = time.time() if now is None else now
+    with Hub(paths) as hub:
+        policy = hub.desired["policy"]
+        if not policy.get("pool"):
+            return
+        reports = hub.reports()
+        pool, hosts = hub_login_expiry(hub, reports, now)
+        path = hub.dir / "expiry-alerts.json"
+        sent = load_json(path)
+        when = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%m-%d %H:%MZ")
+        command = policy.get("notify_command") or str(DEFAULT_NOTIFY)
+        changed = False
+        host_sent = {k: v for k, v in (sent.get("hosts") or {}).items()
+                     if isinstance(v, dict) and v.get("ends", 0) > now - 86400}
+        for end, host, email, mode in hosts:
+            key = f"{host}|{email}|{int(end) // 3600}"
+            if end - now > HOST_LOGIN_SWITCH_BEFORE_SECONDS or key in host_sent:
+                continue
+            action = ("the hub will move it to a pool account with room before then"
+                      if mode == "auto" else
+                      f"it is in {mode} mode, so move it before then: "
+                      f"`cm-claude-accounts hub move {host} ACCOUNT`")
+            message = (f"{host} is running on {email}, whose login runs out at ~{when(end)} "
+                       f"(in {max(end - now, 0) / 3600:.0f} h); the host loses its login a few hours "
+                       f"after that. {action[0].upper() + action[1:]}. Then renew {email} with "
+                       f"`cm-claude-relogin {email}` on cm-manager.")
+            delivered = notify({}, paths, message, command)
+            hub.event("owner-alert", message + ("" if delivered else " (NOT delivered)"), host=host)
+            host_sent[key] = {"at": int(now), "ends": int(end), "delivered": delivered}
+            changed = True
+        if host_sent != (sent.get("hosts") or {}):
+            sent["hosts"], changed = host_sent, True
+        due = now - sent.get("daily_at", 0) >= LOGIN_EXPIRY_ALERT_EVERY_SECONDS
+        if pool and due:
+            dead = [email for _, email, end in pool if end is None]
+            soon = [f"{email} {when(end)}" + ("" if needed <= end + 60 else
+                                                f" (needed from {when(needed)})")
+                    for needed, email, end in pool if end is not None]
+            parts = []
+            if dead:
+                parts.append("Dead now: " + ", ".join(dead))
+            if soon:
+                parts.append("Running out: " + "; ".join(soon))
+            if hosts:
+                parts.append("Hosts' own logins: " + "; ".join(
+                    f"{host} on {email} {when(end)}" for end, host, email, _ in hosts))
+            message = (f"Claude logins to renew ({len(pool)}, in the order they are needed; "
+                       f"a login lasts ~27 days from its /login). Run `cm-claude-relogin` on "
+                       f"cm-manager to go through them. " + ". ".join(parts) + ".")
+            delivered = notify({}, paths, message, command)
+            hub.event("owner-alert", message + ("" if delivered else " (NOT delivered)"))
+            sent["daily_at"] = int(now) if delivered else sent.get("daily_at", 0)
+            changed = True
+        if changed:
+            atomic_write(path, sent)
+
+
 def pool_take_returns(hub: Hub, host: str, export: dict, returning,
                       discard: list[str]) -> list[str]:
     """Store the logins a host hands back. The host deletes its copy once the
@@ -3270,11 +3549,14 @@ def pool_take_returns(hub: Hub, host: str, export: dict, returning,
                 dead = (valid_login_record(existing) and (existing.get("needs_login") or login_state(
                     existing, time.time()) in ("needs /login", "login expired")))
                 if not dead and (not valid_login_record(existing)
-                                 or login_fingerprint(existing) != login_fingerprint(rec)):
+                                 or login_fingerprint(existing) != login_fingerprint(rec)) \
+                        and not login_outlasts(rec, existing, time.time()):
                     continue  # the host keeps this distinct login
                 # A refused or expired pool login gives way to a fresh one
                 # (12-03 16:00Z: bigbadbossbob's 11-28 login, refused by
-                # Anthropic, kept the Owner's new login stuck on cm-manager).
+                # Anthropic, kept the Owner's new login stuck on cm-manager),
+                # and so does one about to expire (12-11: the Owner's new
+                # logins waited on the host while the pool's ran out).
             hub.pool_put(rec)
         hub.event("pool", f"{rec['oauthAccount'].get('emailAddress') or uuid[:8]} returned to the pool",
                   host=host)
@@ -3924,7 +4206,9 @@ def pool_lend(hub: Hub, host: str, export: dict, reports: dict[str, dict], now: 
         evicting = bool(active and (copies.get(active) or {}).get("borrower") == host
                         and (copies.get(active) or {}).get("evicting"))
         projected = projected_limits(reading, old_reading, config, now) if active else []
-        needs = not active or over or taken or copy_over or projected or suspect or evicting
+        login_end = reported_login_end(active_info, now) if active else None
+        expiring = login_end is not None and login_end - now <= HOST_LOGIN_SWITCH_BEFORE_SECONDS
+        needs = not active or over or taken or copy_over or projected or suspect or evicting or expiring
         waited = now - (export.get("last_switch_at") or 0) >= POOL_DWELL_SECONDS
         switch_at = export.get("last_switch_at") or 0
         fresh_full = bool(over and switch_at and isinstance(reading.get("at"), (int, float))
@@ -3958,7 +4242,9 @@ def pool_lend(hub: Hub, host: str, export: dict, reports: dict[str, dict], now: 
                     or ("lend-copy cap reached or reading unavailable" if copy_over else
                         ("reserved for " + ", ".join(res["for"]) if taken else
                          (", ".join(f"{limit_name(l)} {l['percent']:.0f}% (projected {p:.0f}% by next reading)"
-                                    for l, p in projected) if projected else "no login"))))
+                                    for l, p in projected) if projected else
+                          (f"login runs out at ~{datetime.fromtimestamp(login_end, timezone.utc):%m-%d %H:%MZ}"
+                           if expiring else "no login")))))
                 reason, switch = f"{what}; target {why}", True
     if target:
         item = billing_cache_load(hub).get(target.removesuffix('~copy'))
@@ -4239,6 +4525,75 @@ def next_pool_refill(hub: Hub, host: str, reports: dict[str, dict], now: float) 
     return best
 
 
+def reserve_cap(limit: dict, config: dict) -> float | None:
+    """The account's own weekly cap when it, not the policy, sets this
+    limit's threshold (an Owner reserve such as 94%), else None."""
+    cap = config.get("account_threshold")
+    if cap is None or limit.get("kind") == "session":
+        return None
+    family = {**DEFAULT_THRESHOLDS, **(config.get("thresholds") or {})}
+    policy = family.get(limit["kind"], family["weekly"])
+    return cap if cap < policy else None
+
+
+def hub_ready_accounts(hub: Hub, host: str, export: dict, reports: dict[str, dict],
+                       now: float, limit: int = 3) -> list[str]:
+    """Pool accounts the hub would lend this host in auto mode, best first,
+    as "email (why)": for a host whose mode keeps the hub from lending."""
+    held = set(export.get("accounts") or {}) | {export.get("active")}
+    pool, emails = hub.pool(), hub_emails(reports)
+    out = []
+    for order, candidate, why in pool_candidates(hub, host, reports, now):
+        if candidate.endswith("~copy") or candidate in held or order[:2] == (True, 2):
+            continue  # copies need a fallback login; (True, 2) is a too-short bridge
+        rec = pool.get(candidate) or {}
+        out.append(f"{(rec.get('oauthAccount') or {}).get('emailAddress') or emails.get(candidate) or candidate[:8]} ({why})")
+    return out[:limit]
+
+
+NO_LOGIN_ALERT_SECONDS = 10 * 60
+
+
+def hub_check_no_login(hub: Hub, host: str, export: dict, reports: dict[str, dict],
+                       now: float, lent: bool = False) -> None:
+    """Tell the Owner once when a host has had no Claude login for
+    NO_LOGIN_ALERT_SECONDS and the hub is not lending it one. 12-11:
+    cm-manager, manual on bender5, lost bender5's login at 09:19Z when it
+    ran out; nothing said so, and its sessions were down until 13:46Z."""
+    path = hub.dir / "no-login.json"
+    stored = load_json(path)
+    policy = hub.desired["policy"]
+    if export.get("active") or lent or host in set(policy.get("stall_alert_skip_hosts") or []):
+        if host in stored:
+            stored.pop(host)
+            atomic_write(path, stored)
+        return
+    seen = stored.get(host) if isinstance(stored.get(host), dict) else None
+    if not seen:
+        stored[host] = {"since": int(now)}
+        atomic_write(path, stored)
+        return
+    if seen.get("alerted") or now - seen.get("since", now) < NO_LOGIN_ALERT_SECONDS:
+        return
+    hhmm = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%H:%MZ")
+    entry = hub.desired["hosts"].get(host) or {}
+    mode = entry.get("mode") or "manual"
+    wanted = entry.get("email") or (entry.get("account") or "")[:8]
+    pool_rec = hub.pool().get(entry.get("account")) if entry.get("account") else None
+    state = login_state(pool_rec, now) if valid_login_record(pool_rec) else None
+    ready = hub_ready_accounts(hub, host, export, reports, now)
+    message = (f"{host} has had no Claude login since ~{hhmm(seen['since'])}: its Claude sessions cannot run. "
+               f"It is in {mode} mode" + (f" on {wanted}" if wanted else "")
+               + (f", whose pool login is {state}" if state else "") + ". "
+               + (f"Ready in the pool: {', '.join(ready)}; move it with "
+                  f"`cm-claude-accounts hub move {host} ACCOUNT`." if ready
+                  else "Nothing in the pool has room for it."))
+    delivered = notify({}, hub.paths, message, policy.get("notify_command") or str(DEFAULT_NOTIFY))
+    hub.event("owner-alert", message + ("" if delivered else " (NOT delivered)"), host=host)
+    seen.update(alerted=int(now), delivered=delivered)
+    atomic_write(path, stored)
+
+
 def hub_check_stall(hub: Hub, host: str, export: dict,
                     reports: dict[str, dict], now: float, lent: bool = False) -> None:
     policy = hub.desired["policy"]
@@ -4307,12 +4662,20 @@ def hub_check_stall(hub: Hub, host: str, export: dict,
         return
     hhmm = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%H:%MZ")
     parts = []
+    capped = False
     for limit, eta in fresh:
         reset = limit.get("resets_at")
         when = "now" if eta <= now + 60 else f"at ~{hhmm(eta)} (in {(eta - now) / 60:.0f} min)"
         reopens = f"reopens ~{hhmm(reset)} ({describe_reset(reset, now).removeprefix('resets in ')})" \
             if isinstance(reset, (int, float)) else "reopen time unknown"
-        parts.append(f"{limit_name(limit)} {limit['percent']:.0f}% hits its limit {when}; {reopens}")
+        if reserve_cap(limit, config) is not None:
+            # 12-11 13:55Z: "bob week 94% hits its limit now" read as a stall;
+            # 94% is the Owner's reserve cap, and sessions run on to 100%.
+            capped = True
+            parts.append(f"{limit_name(limit)} {limit['percent']:.0f}% reaches the "
+                         f"{threshold_for(limit, config):.0f}% cap set for this account {when}; {reopens}")
+        else:
+            parts.append(f"{limit_name(limit)} {limit['percent']:.0f}% hits its limit {when}; {reopens}")
     others = []
     for other, report in sorted(reports.items()):
         exp = report.get("export") or {}
@@ -4323,10 +4686,23 @@ def hub_check_stall(hub: Hub, host: str, export: dict,
                    if l.get("kind") in ("session", "weekly_all")]
         oworst = ", ".join(f"{limit_name(l)} {l['percent']:.0f}%" for l in olimits) or "no reading"
         others.append(f"{other} on {oinfo.get('email') or exp['active'][:8]} ({oworst})")
-    message = (f"{host} will stall: {email} " + "; ".join(parts)
-               + ". Nothing in the pool to switch it to"
+    mode = entry.get("mode") or "manual"
+    ready = hub_ready_accounts(hub, host, export, reports, now) if mode != "auto" else []
+    nothing = ("Nothing in the pool to switch it to"
                + (f"; next account frees ~{hhmm(refill[0])} ({refill[1]}, "
-                  f"{describe_reset(refill[0], now).removeprefix('resets ')})" if refill else "") + "."
+                  f"{describe_reset(refill[0], now).removeprefix('resets ')})" if refill else ""))
+    if mode != "auto":
+        # 12-11 12:28Z: cm-sessions, in manual mode, was told "nothing in the
+        # pool" while isaiah had reset at 10:00Z; it stalled 12:56-13:47Z.
+        how = (f"{host} is in {mode} mode, so the hub will not switch it. "
+               + (f"Ready in the pool: {', '.join(ready)}; move it with "
+                  f"`cm-claude-accounts hub move {host} ACCOUNT`" if ready else nothing))
+    else:
+        how = nothing
+    lead = (f"{host} reaches a reserve cap: {email} " if capped and len(parts) == 1
+            else f"{host} will stall: {email} ")
+    tail = (" At a reserve cap its sessions keep running, on into the reserve." if capped else "")
+    message = (lead + "; ".join(parts) + ". " + how + "." + tail
                + (f" Other hosts: {'; '.join(others)}." if others else ""))
     delivered = notify({}, hub.paths, message, policy.get("notify_command") or str(DEFAULT_NOTIFY))
     hub.event("owner-alert", message + ("" if delivered else " (NOT delivered)"), host=host)
@@ -5461,7 +5837,7 @@ CONFIG_KEYS = {
     "hub": (lambda v: v if v == "local" or PEER_NAME.match(v) else None, "none"),
     "host_name": (lambda v: v if PEER_NAME.match(v) else None, "this machine's short hostname"),
     "sweep": (lambda v: {"true": True, "false": False}.get(v), "true"),
-    "sweep_owner_sessions": (lambda v: {"true": True, "false": False}.get(v), "false"),
+    "sweep_owner_sessions": (lambda v: {"true": True, "false": False}.get(v), "true"),
     "usage_interval_minutes": (lambda v: int(v) if v.isdigit() else None, "9"),
     "usage_collect": (lambda v: {"true": True, "false": False}.get(v), "true (off on laptop)"),
     "codex_lb_store": (lambda v: v or None, "~/.local/share/cm-codex-lb/data/store.db"),
@@ -5627,10 +6003,29 @@ def cmd_install(out, timer: bool = True) -> int:
 
 def cmd_poll(paths: Paths, state: dict, out, notify_command: str) -> int:
     """Read the active account's usage, keep its saved login current, alert,
-    check in with the hub and apply its assignment.
+    check in with the hub and apply its assignment. On the hub host, then
+    keep the pool's readings current, whatever happened to this host's own
+    login (12-11: cm-manager, the hub, had no login 09:19-13:46Z, its poll
+    returned early and the pool's readings froze; isaiah's 10:00Z reset went
+    unseen while cm-sessions stalled).
 
     Never refreshes a token and never polls an inactive account's saved one.
     """
+    try:
+        return poll_host(paths, state, out, notify_command)
+    finally:
+        if (state.get("config") or {}).get("hub") == "local":
+            try:
+                read_pool_usage(paths, out)
+            except (AccountError, OSError, ValueError, KeyError) as exc:
+                print(f"pool usage read failed: {exc}", file=sys.stderr)
+            try:
+                hub_check_login_expiry(paths)
+            except (AccountError, OSError, ValueError, KeyError, TypeError) as exc:
+                print(f"login expiry check failed: {type(exc).__name__}", file=sys.stderr)
+
+
+def poll_host(paths: Paths, state: dict, out, notify_command: str) -> int:
     def alert_owner(message: str) -> bool:
         print(f"alert: {message}", file=out)
         return notify(state, paths, message, notify_command)
@@ -5670,11 +6065,6 @@ def cmd_poll(paths: Paths, state: dict, out, notify_command: str) -> int:
     reply = hub_exchange(paths, state, out)
     if reply is not None:
         apply_assignment(paths, state, load_accounts(paths), reply, out)
-    if (state.get("config") or {}).get("hub") == "local":
-        try:
-            read_pool_usage(paths, out)
-        except (AccountError, OSError, ValueError, KeyError) as exc:
-            print(f"pool usage read failed: {exc}", file=sys.stderr)
     return code
 
 

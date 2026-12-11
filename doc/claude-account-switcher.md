@@ -434,11 +434,24 @@ on the laptop):
    history, and a coordinator alert naming the sessions). Billing and
    account-hold errors (`oauth_org_not_allowed`, `account_on_hold`) are
    never re-prompted: they alert Owner.
-4. Only sessions an agent manages (`managed_by_uid` set). Never bash
-   shells, and never sessions a continuous task or workflow owns, since
-   their scheduler does. Owner's own sessions only with `config
-   sweep_owner_sessions true` (Swarm-Coord for Owner, 2026-11-10). At most
+4. Owner's own sessions too (no `managed_by_uid`; Owner, 2026-12-11:
+   "re-prompt everyone after a switch"); `config sweep_owner_sessions false`
+   turns that off on a host. Never bash shells, and never sessions a
+   continuous task or workflow owns, since their scheduler does. At most
    20 per run.
+5. Never type into a session the daemon reports as waiting on a person
+   (`agent_state.state = waiting-on-human`): the re-prompt's Enter would
+   confirm whatever a dialog has highlighted, and option 3 of Claude's
+   usage-limit menu spends usage credits. The daemon closes that menu
+   itself after a 2-minute grace
+   ([Claude usage-limit menu](SESSION_STATE.md#claude-usage-limit-menu)).
+   When it has given up (`detail.limit_menu = needs_human`), or the menu
+   (`waiting_for` "dialog open" or `rate_limit_after_account_switch`) is
+   still up 3 minutes on and the transcript ends on a `rate_limit` error,
+   the sweep presses Escape once per switch (`send_key`), waits up to 15 s,
+   and re-prompts the sessions that left the waiting state. Any still on
+   the menu go to Owner in one alert. Permission prompts and other dialogs
+   are left alone.
 
 Errors seen in cm-sessions transcripts over the last 14 days:
 `rate_limit` (429, 432 entries), `authentication_failed` ("Not logged in",

@@ -3888,9 +3888,19 @@ class SweepTests(AutoswitchHarness):
             if method == "send_input":
                 self.sent_inputs.append(params)
                 return {"ok": True}
+            if method == "send_key":
+                self.keys.append(params)
+                for s in self.sessions:
+                    if s["session_uid"] in params["session_uids"] and s["session_uid"] not in self.stuck:
+                        s["agent_state"] = {"state": "errored", "since": time.time(), "detail": {}}
+                return {"results": [{"session_uid": u, "status": "ok"} for u in params["session_uids"]],
+                        "sent": len(params["session_uids"])}
             raise AssertionError(method)
 
+        self.keys = []
+        self.stuck = set()
         self.enterContext(mock.patch.object(accounts, "daemon_rpc", side_effect=rpc))
+        self.enterContext(mock.patch.object(accounts, "sweep_sleep", lambda s: None))
 
     def session(self, uid, last=None, error="rate_limit", offset=60, idle=True, **fields):
         item = {"session_uid": uid, "label": uid, "type": "claude-code", "state": "ready", "idle": idle,
@@ -3938,16 +3948,65 @@ class SweepTests(AutoswitchHarness):
         self.poll()
         self.assertEqual(self.prompted(), [])
 
-    def test_shells_scheduler_owned_and_owner_sessions_are_never_prompted(self):
+    def test_shells_and_scheduler_owned_sessions_are_never_prompted(self):
         self.session("shell", "error", offset=5, type="bash")
         self.session("cont", "error", offset=5, continuous_task_id="bug-triage")
         self.session("wf", "error", offset=5, workflow_run_id="run-1")
+        self.poll()
+        self.assertEqual(self.prompted(), [])
+
+    def test_owner_sessions_are_prompted_unless_turned_off(self):
+        # Owner, 12-11: re-prompt everyone after a switch, their own sessions included.
         self.session("owner", "error", offset=5, managed_by_uid=None)
+        self.assertEqual(self.run_cli("config", "sweep_owner_sessions", "false")[0], 0)
         self.poll()
         self.assertEqual(self.prompted(), [])
         self.assertEqual(self.run_cli("config", "sweep_owner_sessions", "true")[0], 0)
         self.poll()
         self.assertEqual(self.prompted(), ["owner"])
+
+    def menu(self, since_ago=600, waiting_for="dialog open", limit_menu=None):
+        detail = {"waiting_for": waiting_for}
+        if limit_menu:
+            detail["limit_menu"] = limit_menu
+        return {"state": "waiting-on-human", "since": time.time() - since_ago, "source": "presence",
+                "detail": detail}
+
+    def test_a_session_waiting_on_a_person_is_never_typed_into(self):
+        self.session("perm", "error", offset=5, agent_state=self.menu(waiting_for="permission prompt"))
+        self.session("fresh", "error", offset=5, agent_state=self.menu(since_ago=30))
+        self.session("trying", "error", offset=5, agent_state=self.menu(limit_menu="escape_sent"))
+        self.session("other", "error", "authentication_failed", offset=5, agent_state=self.menu())
+        self.poll()
+        self.assertEqual(self.prompted(), [])
+        self.assertEqual(self.keys, [])
+
+    def test_limit_menu_is_closed_then_the_session_reprompted(self):
+        self.session("ownermenu", "error", offset=-1800, managed_by_uid=None, agent_state=self.menu())
+        self.session("gaveup", "error", offset=5, agent_state=self.menu(since_ago=30, limit_menu="needs_human"))
+        self.session("plain", "error", offset=5)
+        self.poll()
+        self.assertEqual([k["key"] for k in self.keys], ["escape"])
+        self.assertEqual(sorted(self.keys[0]["session_uids"]), ["gaveup", "ownermenu"])
+        self.assertEqual(sorted(self.prompted()), ["gaveup", "ownermenu", "plain"])
+        log = (self.paths.store / "alerts.log").read_text()
+        self.assertIn("closed Claude's usage-limit menu on ownermenu", log)
+        self.poll()  # once per switch: no second Escape or re-prompt
+        self.assertEqual(len(self.keys), 1)
+        self.assertEqual(len(self.prompted()), 3)
+
+    def test_a_menu_that_stays_open_goes_to_owner_once(self):
+        self.stuck = {"stuck"}
+        self.session("stuck", "error", offset=5, agent_state=self.menu(limit_menu="needs_human"))
+        self.poll()
+        self.assertEqual(len(self.keys), 1)
+        self.assertEqual(self.prompted(), [])
+        alerts = [a for a in self.alerts() if "still on Claude's usage-limit menu" in a]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("never option 3", alerts[0])
+        self.poll()
+        self.assertEqual(len(self.keys), 1)
+        self.assertEqual(len([a for a in self.alerts() if "still on Claude's usage-limit menu" in a]), 1)
 
     def test_billing_and_hold_errors_go_to_owner_not_reprompted(self):
         self.session("held", "error", "account_on_hold", offset=5)
@@ -5216,6 +5275,194 @@ class UsageDashboardTests(unittest.TestCase):
         self.assertTrue(accounts.billing_host_suspect(export(99, -60), self.now)[0])
         # Below the limit, the existing gap rule still applies.
         self.assertTrue(accounts.billing_host_suspect(export(40, 3600), self.now)[0])
+
+
+class LoginExpiryAndStallTests(HubHarness):
+    """12-11: a wave of logins ran out; cm-manager lost its own and its poll
+    stopped reading the pool; cm-sessions, in manual mode, stalled while the
+    stall alert said the pool was empty."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.hub("policy", "pool", "on")[0], 0)
+        self.hub("policy", "notify_command", str(self.notifier))
+        self.age_last_switch(31 * 60)
+
+    def pool_record(self, name):
+        with accounts.Hub(self.hub_paths) as h:
+            return h.pool()[f"{name}-uuid-0000"]
+
+    def set_login_end(self, name, seconds):
+        with accounts.Hub(self.hub_paths) as h:
+            rec = h.pool()[f"{name}-uuid-0000"]
+            rec["claudeAiOauth"]["refreshTokenExpiresAt"] = int((time.time() + seconds) * 1000)
+            h.pool_put(rec)
+
+    def test_a_fresher_returned_login_replaces_a_pool_login_about_to_run_out(self):
+        self.poll()
+        self.poll()  # bob and carol in the pool
+        self.set_login_end("bob", 20 * 86400)
+        fresh = {**self.pool_record("bob"), "claudeAiOauth": login("bob-fresh")}
+        self.tokens.update({fresh["claudeAiOauth"]["accessToken"], fresh["claudeAiOauth"]["refreshToken"]})
+        export = host_export("cm-sessions", active="dave")
+        with accounts.Hub(self.hub_paths) as h:  # 20 days left: the host keeps its own login
+            self.assertEqual(accounts.pool_take_returns(h, "cm-sessions", export, {"bob-uuid-0000": fresh}, []), [])
+        self.set_login_end("bob", 3 * 86400)
+        with accounts.Hub(self.hub_paths) as h:  # 3 days left: the 30-day login takes its place
+            self.assertEqual(accounts.pool_take_returns(h, "cm-sessions", export, {"bob-uuid-0000": fresh}, []),
+                             ["bob-uuid-0000"])
+        self.assertEqual(self.pool_record("bob")["claudeAiOauth"]["refreshToken"], "sk-ant-ort-REFRESH-bob-fresh")
+        short = {**fresh, "claudeAiOauth": login("bob-short", refresh_expires_in=2 * 86400)}
+        self.tokens.update({short["claudeAiOauth"]["accessToken"], short["claudeAiOauth"]["refreshToken"]})
+        self.set_login_end("bob", 3 * 86400 - 3600)
+        with accounts.Hub(self.hub_paths) as h:  # not a day longer: no change
+            self.assertEqual(accounts.pool_take_returns(h, "cm-sessions", export, {"bob-uuid-0000": short}, []), [])
+
+    def test_the_hub_host_reads_the_pool_without_a_login_of_its_own(self):
+        self.poll()
+        self.poll()
+        self.hub_paths.claude_dir.mkdir(parents=True, exist_ok=True)
+        self.hub_paths.claude_json.write_text("{}")
+        accounts.atomic_write(self.hub_paths.state, {"config": {"hub": "local", "host_name": "cm-manager"}})
+        self.assertEqual(sorted(self.hub_paths.accounts.glob("*.json")), [])
+        calls = []
+        with mock.patch.object(accounts, "read_pool_usage", side_effect=lambda *a: calls.append("read")), \
+                mock.patch.object(accounts, "hub_check_login_expiry", side_effect=lambda *a: calls.append("expiry")):
+            out = io.StringIO()
+            with contextlib.redirect_stderr(io.StringIO()):
+                accounts.main(["poll", "--notify-command", str(self.notifier)], paths=self.hub_paths, out=out)
+        self.assertIn("no saved accounts", out.getvalue())
+        self.assertEqual(calls, ["read", "expiry"])
+
+    def test_the_pool_reader_reads_an_account_whose_limit_reset_first(self):
+        self.poll()
+        self.poll()
+        now = time.time()
+        cache = {"bob-uuid-0000": {"at": int(now) - 600, "host": "pool",  # read 10 min ago, reset since
+                                   "limits": accounts.parse_limits(usage(("weekly_all", None, 99, -60, True)))},
+                 "carol-uuid-0000": {"at": int(now) - 3600, "host": "pool",  # due by the interval
+                                     "limits": accounts.parse_limits(usage(("weekly_all", None, 20, 86400, True)))}}
+        accounts.atomic_write(self.hub_paths.store / "hub" / "readings.json", cache)
+        self.usage["sk-ant-oat-ACCESS-bob"] = usage(("weekly_all", None, 1, 7 * 86400, True))
+        self.usage["sk-ant-oat-ACCESS-carol"] = usage(("weekly_all", None, 21, 86400, True))
+        out = io.StringIO()
+        with mock.patch.object(accounts, "POOL_READS_PER_RUN", 1):
+            accounts.read_pool_usage(self.hub_paths, out)
+        self.assertIn("pool usage bob@example.com: week 1%", out.getvalue())
+        self.assertNotIn("pool usage carol", out.getvalue())
+
+    def stalling_host(self, mode, account_cap=None):
+        self.hub("policy", "thresholds.weekly", "98")
+        self.hub("policy", "thresholds.session", "98")
+        self.set_reading("bob", ("weekly_all", None, 10, 5 * 86400, True), age=60)
+        self.set_reading("carol", ("weekly_all", None, 97, 5 * 86400, True), age=60)
+        self.poll()
+        self.poll()
+        if account_cap:
+            self.hub("policy", "account_thresholds.dave@example.com", str(account_cap))
+
+        def checkin(pct, age):
+            export = host_export("cm-sessions", active="dave",
+                                 dave=(age, ("weekly_all", None, pct, 3 * 86400, True)))
+            export["last_switch_at"] = 0
+            self.other_host(export)
+
+        checkin(60, 1800)
+        self.assertEqual(self.hub("assign", "cm-sessions", "dave@example.com", f"--{mode}")[0], 0)
+        checkin(80, 300)
+        checkin(96, 0)
+        return [a for a in self.alerts() if a.split("|", 1)[1].startswith("cm-sessions ")]
+
+    def test_a_stall_alert_in_manual_mode_names_the_ready_pool_accounts(self):
+        alerts = self.stalling_host("manual")
+        self.assertEqual(len(alerts), 1, self.alerts())
+        self.assertRegex(alerts[0], r"cm-sessions will stall: dave@example.com week 80% hits its limit at ~\d\d:\d\dZ")
+        self.assertIn("cm-sessions is in manual mode, so the hub will not switch it", alerts[0])
+        self.assertIn("Ready in the pool: bob@example.com (", alerts[0])
+        self.assertIn("`cm-claude-accounts hub move cm-sessions ACCOUNT`", alerts[0])
+        self.assertNotIn("Nothing in the pool", alerts[0])
+        self.assertNotIn("carol@example.com (", alerts[0])  # 1% left: not worth a switch
+
+    def test_a_reserve_cap_is_not_called_a_stall(self):
+        alerts = self.stalling_host("manual", account_cap=94)
+        self.assertEqual(len(alerts), 1, self.alerts())
+        self.assertRegex(alerts[0], r"cm-sessions reaches a reserve cap: dave@example.com week 80% reaches "
+                                    r"the 94% cap set for this account at ~\d\d:\d\dZ")
+        self.assertIn("its sessions keep running, on into the reserve", alerts[0])
+        self.assertNotIn("will stall", alerts[0])
+        self.assertNotIn("hits its limit", alerts[0])
+
+    def test_a_host_without_a_login_is_reported_once_after_ten_minutes(self):
+        self.set_reading("bob", ("weekly_all", None, 10, 5 * 86400, True), age=60)
+        self.poll()
+        self.poll()
+        self.other_host(host_export("cm-x"))
+        self.other_host(host_export("cm-x"))
+        self.assertEqual([a for a in self.alerts() if "cm-x" in a], [])
+        path = self.hub_paths.store / "hub" / "no-login.json"
+        seen = json.loads(path.read_text())
+        seen["cm-x"]["since"] -= 11 * 60
+        path.write_text(json.dumps(seen))
+        self.other_host(host_export("cm-x"))
+        self.other_host(host_export("cm-x"))
+        alerts = [a for a in self.alerts() if "cm-x" in a]
+        self.assertEqual(len(alerts), 1, self.alerts())
+        self.assertIn("cm-x has had no Claude login since", alerts[0])
+        self.assertIn("It is in manual mode", alerts[0])
+        self.assertIn("Ready in the pool: bob@example.com (week 10%)", alerts[0])
+        self.other_host(host_export("cm-x", active="dave"))
+        self.assertNotIn("cm-x", json.loads(path.read_text()))
+
+    def test_one_daily_alert_lists_the_logins_to_renew_in_the_order_needed(self):
+        self.set_reading("bob", ("weekly_all", None, 95, 6 * 86400, True), age=60)
+        self.set_reading("carol", ("weekly_all", None, 10, 6 * 86400, True), age=60)
+        self.poll()
+        self.poll()
+        self.set_login_end("bob", 2 * 86400)  # runs out first, but has no room until its reset
+        self.set_login_end("carol", 5 * 86400)
+        accounts.hub_check_login_expiry(self.hub_paths)
+        accounts.hub_check_login_expiry(self.hub_paths)  # once a day
+        alerts = [a for a in self.alerts() if "Claude logins to renew" in a]
+        self.assertEqual(len(alerts), 1, self.alerts())
+        self.assertIn("Claude logins to renew (2, in the order they are needed", alerts[0])
+        self.assertIn("`cm-claude-relogin`", alerts[0])
+        self.assertLess(alerts[0].index("carol@example.com"), alerts[0].index("bob@example.com"))
+        self.assertIn("(needed from ", alerts[0].split("bob@example.com", 1)[1])
+        accounts.hub_check_login_expiry(self.hub_paths, now=time.time() + 86401)
+        self.assertEqual(len([a for a in self.alerts() if "Claude logins to renew" in a]), 2)
+
+    def expiring_host(self, mode, hours=6):
+        self.set_reading("bob", ("weekly_all", None, 10, 5 * 86400, True), age=60)
+        self.poll()
+        self.poll()
+        export = host_export("cm-sessions", active="dave", dave=(60, ("weekly_all", None, 20, 3 * 86400, True)))
+        export["accounts"]["dave-uuid-0000"]["login_expires_at"] = time.time() + hours * 3600
+        export["last_switch_at"] = 0
+        self.other_host(export)
+        self.assertEqual(self.hub("assign", "cm-sessions", "dave@example.com", f"--{mode}")[0], 0)
+        return export
+
+    def test_a_manual_host_hears_before_its_active_login_runs_out(self):
+        self.expiring_host("manual")
+        accounts.hub_check_login_expiry(self.hub_paths)
+        accounts.hub_check_login_expiry(self.hub_paths)
+        alerts = [a for a in self.alerts() if "whose login runs out" in a]
+        self.assertEqual(len(alerts), 1, self.alerts())
+        self.assertIn("cm-sessions is running on dave@example.com, whose login runs out at", alerts[0])
+        self.assertIn("`cm-claude-accounts hub move cm-sessions ACCOUNT`", alerts[0])
+        self.assertIn("`cm-claude-relogin dave@example.com`", alerts[0])
+
+    def test_an_auto_host_moves_off_a_login_about_to_run_out(self):
+        export = self.expiring_host("auto")
+        with accounts.Hub(self.hub_paths) as h:
+            lend = accounts.pool_lend(h, "cm-sessions", export, h.reports(), time.time())
+        self.assertIsNotNone(lend)
+        self.assertTrue(lend["switch"])
+        self.assertEqual(lend["record"]["oauthAccount"]["accountUuid"], "bob-uuid-0000")
+        self.assertIn("login runs out at", lend["reason"])
+        export = self.expiring_host("auto", hours=48)
+        with accounts.Hub(self.hub_paths) as h:
+            self.assertIsNone(accounts.pool_lend(h, "cm-sessions", export, h.reports(), time.time()))
 
 
 if __name__ == "__main__":
