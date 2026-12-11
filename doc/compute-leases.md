@@ -621,6 +621,7 @@ up:
   An S line ships the pinned commit to `$W/repo/<sha12>` and runs
   `uv sync --frozen --extra dev` there (falling back to `--group dev`). C lines
   then run inside that checkout.
+  **Six restricted paths (EP-SIXPATH-1211, #63, predictionTrading d1c1cb90):** the runner refuses a sheet (`LEASE_REFUSE_SPARSE_SIX_MISSING`, rc 3, before anything ships) unless its `# SPARSE_EXCLUDE` header plus `LEASE_SPARSE_EXCLUDE` names all six restricted paths (`.env.template`, the four `applications/traderApp/data{,_old}/…_account.json`, `…/openrouter_metric_1122/tokens.json`). The only exception is one `# SPARSE_EXCLUDE_OPTOUT <EP-ruling-id>` sheet header; an env var never opts out. Run main's copy of the runner: private copies made before d1c1cb90 still ship a full tree.
 - **By hand:** run `/usr/local/bin/uv sync --frozen --extra dev` in the
   checkout, then `uv run --no-sync pytest ...`. The box's uv cache hardlinks
   the packages, so a first sync is quick.
