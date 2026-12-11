@@ -335,10 +335,11 @@ pub(crate) fn recover_live(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap:
     let worker_uid = uid.clone();
     let spawned = std::thread::Builder::new().name(format!("cm-handoff-recover-{uid}")).spawn(move || {
         let uid = worker_uid;
+        let op_id = snap.op_id.clone();
         let from = who(&snap.entry.session_type, snap.entry.model.as_deref());
         let to = who(&engine, None);
         confirm_takeover(&state, &uid, &snap, &file, &from, &to, &engine, "resumed after a daemon restart");
-        crate::rotation::inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid);
+        crate::rotation::inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid, &op_id);
     });
     if spawned.is_err() {
         registry().lock().unwrap_or_else(|p| p.into_inner()).running.remove(&uid);
@@ -706,22 +707,24 @@ fn tick_one(state_arc: &Arc<Mutex<DaemonState>>) -> bool {
     let spawned = std::thread::Builder::new()
         .name(format!("cm-handoff-{uid}"))
         .spawn(move || {
+            let op_id = snap.op_id.clone();
             // A brain restart mid-handoff resumes the old engine and
             // conversation (#24's in-flight marker).
-            if let Err(e) = crate::rotation::inflight_put_with(
-                &state.lock().unwrap_or_else(|p| p.into_inner()),
-                &q.uid,
-                &snap,
-                json!({"kind": "handoff"}),
-            ) {
+            let marker_result = {
+                let st = state.lock().unwrap_or_else(|p| p.into_inner());
+                crate::rotation::inflight_begin_with(&st, &q.uid, &snap, json!({"kind": "handoff"}))
+            };
+            if let Err(e) = marker_result {
                 eprintln!("cm-daemon: handoff of {}: in-flight marker not written: {e}", q.uid);
+                fail(&state, &q.uid, format!("handoff recovery marker could not be saved: {e}"));
+                return;
             }
             match q.plan.kind {
                 Kind::Repick if forced => run_model_restart(&state, &q.uid, &q.plan, snap),
                 Kind::Repick => run_repick(&state, &q.uid, &q.plan, &q.req, snap),
                 _ => run_switch(&state, &q.uid, &q.plan, &q.req, snap),
             }
-            crate::rotation::inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &q.uid);
+            crate::rotation::inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &q.uid, &op_id);
         });
     if let Err(e) = spawned {
         finish(&uid, "failed", format!("handoff worker: {e}"));
@@ -738,6 +741,7 @@ fn fresh_snapshot(state: &DaemonState, uid: &str) -> Option<crate::rotation::Sna
     entry.reported_done_at = None;
     entry.report_reason = None;
     Some(crate::rotation::Snapshot {
+        op_id: uuid::Uuid::new_v4().to_string(),
         entry,
         workspace_id: sess.workspace_id.clone(),
         worktree,
@@ -1265,6 +1269,49 @@ mod tests {
     }
 
     #[test]
+    fn handoff_is_not_blocked_by_a_stuck_rotation_alert_queue() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = DaemonState::new();
+        st.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        st.messaging_root = dir.path().join("messaging");
+        let uid = "handoff-alert-lock";
+        let mut sp = crate::session::SpawnParams::new(uid, "model switch", "/bin/sleep");
+        sp.args = vec!["30".into()];
+        sp.session_type = "codex".into();
+        sp.model = Some("gpt-6-astra".into());
+        let mut session = crate::session::DaemonSession::spawn(sp).unwrap();
+        session.managed_by_uid = Some("manager".into());
+        st.sessions.insert(uid.into(), session);
+        std::fs::write(dir.path().join("rotations-inflight.json"), json!({"handoff-alert-lock": {"rotation_started":123.0,"alert_cap":true,"alert_fork_id":"fork", "alert_manager":"manager"}}).to_string()).unwrap();
+        let queue = crate::notifications::directory(&st.messaging_root, "manager");
+        std::fs::create_dir_all(&queue).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(queue.join("queue.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let state = Arc::new(Mutex::new(st));
+        let alert_state = Arc::clone(&state);
+        let alert = std::thread::spawn(move || crate::rotation_wake::forced_pass(&alert_state));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::owner_attention::snapshot_at(&dir.path().join("owner-attention.json")).map_or(true, |a| a.is_empty()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let check_state = Arc::clone(&state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let check = std::thread::spawn(move || {
+            let request = req(None, Some("gpt-6.1-sol"), None);
+            let plan = plan("codex", Some("gpt-6-astra"), None, &request).unwrap();
+            tx.send(admission(&check_state.lock().unwrap(), uid, &request, &plan)).unwrap();
+        });
+        let completed = rx.recv_timeout(Duration::from_millis(750));
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN); }
+        check.join().unwrap();
+        alert.join().unwrap();
+        assert!(completed.unwrap().is_ok(), "handoff admission must not wait for the manager queue");
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); };
+    }
+
+    #[test]
     fn exited_model_choices_keep_revives_workflow_and_continuous_exclusions() {
         let state = Arc::new(Mutex::new(DaemonState::new()));
         for key in ["workflow_run_id", "continuous_task_id"] {
@@ -1629,6 +1676,7 @@ mod tests {
         sp.session_type = "codex".into();
         st.sessions.insert("ts-rl-0".into(), crate::session::DaemonSession::spawn(sp).unwrap());
         let snap = |engine: &str| crate::rotation::Snapshot {
+            op_id: uuid::Uuid::new_v4().to_string(),
             entry: serde_json::from_value(json!({"uid": "ts-rl-0", "label": "r", "session_type": engine})).unwrap(),
             workspace_id: "ws".into(),
             worktree: dir.path().into(),

@@ -13089,9 +13089,9 @@ pub fn restore_sessions(state_arc: &Arc<Mutex<DaemonState>>) {
     // duplicate of a living child is the R13 split-brain class).
     // Harmless in monolith mode, where the registry is empty at
     // restore time.
-    let live_uids: std::collections::HashSet<String> = {
+    let (live_uids, recovering_rotations): (std::collections::HashSet<String>, std::collections::HashSet<String>) = {
         let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        st.sessions.keys().cloned().collect()
+        (st.sessions.keys().cloned().collect(), crate::rotation::inflight_uids(&st))
     };
 
     // Collect (workspace_id, worktree, entry) for every in-scope session.
@@ -13109,6 +13109,9 @@ pub fn restore_sessions(state_arc: &Arc<Mutex<DaemonState>>) {
             continue;
         };
         for e in ws.sessions.iter().filter(|e| restore_in_scope(e)) {
+            if recovering_rotations.contains(&e.uid) {
+                continue; // rotation recovery selects the original or pinned fork
+            }
             if live_uids.contains(&e.uid) {
                 continue; // adopted live via the holder — never respawn
             }
@@ -13498,6 +13501,65 @@ pub(crate) fn restore_one_session_launch(
     task_models: Option<&TaskModelCache>,
     fork: bool,
 ) -> MethodResult {
+    restore_one_session_launch_inner(state_arc, workspace_id, worktree, e, task_models, fork, None, None)
+}
+
+/// Rotation persists this pin before launch, so restart recovery can find the
+/// fork even if the daemon dies during spawn.
+pub(crate) fn restore_rotation_fork(
+    state_arc: &Arc<Mutex<DaemonState>>, workspace_id: &str, worktree: &std::path::Path,
+    e: &crate::manifest::ManifestEntry, source: Option<&std::path::Path>, pin: &str,
+) -> MethodResult {
+    restore_one_session_launch_inner(state_arc, workspace_id, worktree, e, None, true, source, Some(pin))
+}
+
+fn pin_rotation_fork(params: &mut Value, worktree: &std::path::Path, pin: &str) -> Result<(), (ErrorCode, String)> {
+    uuid::Uuid::parse_str(pin).map_err(|_| (ErrorCode::InvalidParams, "invalid rotation fork ID".into()))?;
+    let argv = params["argv"].as_array_mut().ok_or((ErrorCode::Internal, "fork has no argv".into()))?;
+    if !argv.iter().any(|arg| arg.as_str() == Some("--fork-session")) {
+        return Err((ErrorCode::Conflict, "rotation source is unavailable for a fork".into()));
+    }
+    let index = argv.iter().position(|arg| arg.as_str() == Some("--session-id"))
+        .filter(|i| *i + 1 < argv.len()).ok_or((ErrorCode::Internal, "fork has no session ID".into()))?;
+    argv[index + 1] = json!(pin);
+    let path = crate::transcript_detect::claude_transcript_path(worktree, pin)
+        .ok_or((ErrorCode::Internal, "cannot locate fork transcript".into()))?;
+    params["transcript_path"] = json!(path);
+    Ok(())
+}
+
+fn temporary_fork_entry(
+    e: &crate::manifest::ManifestEntry,
+    worktree: &std::path::Path,
+    fork: bool,
+    source: Option<&std::path::Path>,
+) -> Result<crate::manifest::ManifestEntry, (ErrorCode, String)> {
+    let mut launch_entry = e.clone();
+    if let Some(source) = source {
+        if !fork || e.session_type != "claude-code" {
+            return Err((ErrorCode::InvalidParams, "temporary resume source requires a Claude fork".into()));
+        }
+        let id = crate::session::transcript_id_from_path(&source.to_string_lossy())
+            .ok_or((ErrorCode::InvalidParams, "temporary resume source has no transcript ID".into()))?;
+        if crate::transcript_detect::claude_transcript_path(worktree, &id).as_deref() != Some(source) || !source.is_file() {
+            return Err((ErrorCode::InvalidParams, "temporary resume source is not in the Claude project".into()));
+        }
+        launch_entry.transcript_id = Some(id);
+        launch_entry.transcript_path = Some(source.to_string_lossy().into_owned());
+    }
+    Ok(launch_entry)
+}
+
+fn restore_one_session_launch_inner(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    workspace_id: &str,
+    worktree: &std::path::Path,
+    e: &crate::manifest::ManifestEntry,
+    task_models: Option<&TaskModelCache>,
+    fork: bool,
+    fork_source: Option<&std::path::Path>,
+    fork_pin: Option<&str>,
+) -> MethodResult {
     let _agy_conversation_claim = if e.session_type == "antigravity" {
         let id = e.transcript_id.as_deref().ok_or((ErrorCode::Conflict, "antigravity resume requires a recorded conversation".into()))?;
         let (claim, record) = crate::resume_identity::resolve_and_claim(state_arc, "antigravity", id)?;
@@ -13576,9 +13638,12 @@ pub(crate) fn restore_one_session_launch(
     // removed its own worktree): re-create it from its branch first, and
     // report it, instead of spawning into a missing cwd.
     let worktree_report = ensure_ready_worktree(state_arc, workspace_id, worktree, e.task_id.as_deref())?;
-    let params = compose_restore_params_launch(state_arc, workspace_id, worktree, e, task_models, fork)?;
-    #[cfg(test)]
-    let mut params = params;
+    let launch_entry = temporary_fork_entry(e, worktree, fork, fork_source)?;
+    let mut params = compose_restore_params_launch(state_arc, workspace_id, worktree, &launch_entry, task_models, fork)?;
+    if let Some(pin) = fork_pin {
+        if !fork || e.session_type != "claude-code" { return Err((ErrorCode::InvalidParams, "rotation pin requires a Claude fork".into())); }
+        pin_rotation_fork(&mut params, worktree, pin)?;
+    }
     #[cfg(test)]
     if RECOVERY_TEST_RESTORE.with(|value| value.get()) {
         let (program, args) = fake_spawn_with_settings(
@@ -30586,6 +30651,42 @@ while True:
             let pin = &argv[at + 2];
             assert_ne!(pin, c);
             assert_eq!(forked["transcript_path"], json!(dir.join(format!("{pin}.jsonl")).to_string_lossy()));
+        });
+    }
+
+    #[test]
+    fn temporary_fork_source_drives_argv_without_changing_original_entry() {
+        with_temp_home(|| {
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+            let wt = home.join("trim-fork");
+            std::fs::create_dir_all(&wt).unwrap();
+            let dir = crate::transcript_detect::claude_transcript_dir_for(&wt).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let source_id = "11111111-1111-4111-8111-111111111111";
+            let tail_id = "22222222-2222-4222-8222-222222222222";
+            let source = dir.join(format!("{source_id}.jsonl"));
+            let tail = dir.join(format!("{tail_id}.jsonl"));
+            std::fs::write(&source, "{}\n").unwrap();
+            std::fs::write(&tail, "{}\n").unwrap();
+            let mut entry = me("ts-trim-fork", "claude-code");
+            entry.transcript_id = Some(source_id.into());
+            entry.transcript_path = Some(source.to_string_lossy().into_owned());
+            let launch = temporary_fork_entry(&entry, &wt, true, Some(&tail)).unwrap();
+            let state = make_state_arc();
+            let mut params = compose_restore_params_launch(&state, "ws-trim", &wt, &launch, None, true).unwrap();
+            let persisted_pin = "33333333-3333-4333-8333-333333333333";
+            pin_rotation_fork(&mut params, &wt, persisted_pin).unwrap();
+            let argv = params["argv"].as_array().unwrap();
+            assert!(argv.windows(2).any(|w| w[0] == "--resume" && w[1] == tail_id));
+            assert!(argv.iter().any(|v| v == "--fork-session"));
+            assert!(argv.windows(2).any(|w| w[0] == "--session-id" && w[1] == persisted_pin));
+            assert_eq!(params["transcript_path"], json!(dir.join(format!("{persisted_pin}.jsonl"))));
+            let mut fresh = json!({"argv":["claude","--session-id",persisted_pin]});
+            assert!(pin_rotation_fork(&mut fresh, &wt, persisted_pin).is_err(), "missing source must not silently start fresh");
+            assert_eq!(entry.transcript_id.as_deref(), Some(source_id));
+            assert_eq!(entry.transcript_path.as_deref(), source.to_str());
+            assert!(temporary_fork_entry(&entry, &wt, false, Some(&tail)).is_err());
+            assert!(temporary_fork_entry(&entry, &wt, true, Some(&home.join("outside.jsonl"))).is_err());
         });
     }
 

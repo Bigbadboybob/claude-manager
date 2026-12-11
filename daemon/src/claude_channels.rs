@@ -153,6 +153,15 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_real_2_1_341_consent_at_restore_size() {
+        let bytes = include_bytes!("../tests/fixtures/claude-channel-consent-2.1.341-80x24.pty");
+        let mut terminal = PtyModeTracker::with_size(80, 24);
+        terminal.feed(bytes, Instant::now());
+        let screen = terminal.visible_text();
+        assert!(is_cm_consent(&screen), "rendered screen was: {screen}");
+    }
+
+    #[test]
     fn model_switch_prompt_requires_the_complete_menu() {
         assert!(model_switch_prompt(
             "Switch model? Your next response will be slower and use more tokens…\n1. Yes, switch to Sonnet 5.5\n2. No, go back"

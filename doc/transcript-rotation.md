@@ -157,6 +157,7 @@ the lineage (old id → new id) is kept in `~/.cm/daemon-resume-identities.json`
   idle_secs = 300            # agent idle at least this long
   owner_quiet_secs = 600     # Owner has not viewed or typed in it for this long
   check_secs = 300
+  loading_cap_secs = 600      # reconcile a still-loading fork after 10 minutes
   ```
   Each pass stats the transcripts and reads only files of at least a quarter
   of `max_bytes` for compactions (when counted), on a thread at nice 19 and
@@ -164,7 +165,9 @@ the lineage (old id → new id) is kept in `~/.cm/daemon-resume-identities.json`
   pause between them; each pass starts at most one. A before-notice is
   published once per transcript, and never to a session the boundary will
   refuse anyway (a workflow participant, a continuous session mid-run).
-- **Operator:** `session.rotate_transcript {uid, force?, reason?}`, or
+- **Operator:** `rotation.cancel {uid}` (or **Alt+t** in the TUI) removes an
+  armed request and its due hold. A rotation already running continues.
+  `session.rotate_transcript {uid, force?, reason?}`, or
   `{uid, status: true}` to read the latest record. In the TUI, **Alt+T** on a
   Claude row asks first, naming the session and its transcript size. It is
   forced: it skips the idle and Owner-quiet waits, but anything in flight

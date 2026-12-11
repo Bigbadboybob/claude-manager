@@ -623,6 +623,9 @@ pub struct TranscriptRotationConfig {
     /// How often the policy checks. Default 300 s.
     #[serde(default = "default_rotation_check_secs")]
     pub check_secs: u64,
+    /// Maximum time to wait for a fork's composer. Default 600 seconds.
+    #[serde(default = "default_rotation_loading_cap_secs")]
+    pub loading_cap_secs: u64,
 }
 
 impl Default for TranscriptRotationConfig {
@@ -634,6 +637,7 @@ impl Default for TranscriptRotationConfig {
             idle_secs: default_rotation_idle_secs(),
             owner_quiet_secs: default_rotation_owner_quiet_secs(),
             check_secs: default_rotation_check_secs(),
+            loading_cap_secs: default_rotation_loading_cap_secs(),
         }
     }
 }
@@ -644,6 +648,7 @@ fn default_rotation_max_compactions() -> u64 { 0 }
 fn default_rotation_idle_secs() -> u64 { 300 }
 fn default_rotation_owner_quiet_secs() -> u64 { 600 }
 fn default_rotation_check_secs() -> u64 { 300 }
+fn default_rotation_loading_cap_secs() -> u64 { 600 }
 
 fn default_presence_idle_enabled() -> bool { true }
 fn default_chat_search_budget_bytes() -> usize { 512 * 1024 * 1024 }

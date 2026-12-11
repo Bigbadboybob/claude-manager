@@ -2518,6 +2518,14 @@ pub fn rpc_rotate_transcript(
     Ok(resp.result.unwrap_or_default())
 }
 
+pub fn rpc_cancel_rotation(daemon_socket: &Path, operator_token_id: &str, uid: &str) -> anyhow::Result<serde_json::Value> {
+    let req = Request { id: next_request_id(), caller: Caller::operator(operator_token_id),
+        method: "rotation.cancel".into(), params: serde_json::json!({ "uid": uid }) };
+    let resp = rpc_round_trip(daemon_socket, &req)?;
+    if let Some(err) = resp.error { anyhow::bail!("{}", err.message); }
+    Ok(resp.result.unwrap_or_default())
+}
+
 /// `session.handoff` (#25): another engine, model or effort at the same CM
 /// identity. `params` carries `uid`, `to_engine`, `to_model`, `to_effort`,
 /// `now`, `reason`.

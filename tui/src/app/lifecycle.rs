@@ -2732,6 +2732,31 @@ impl App {
         });
     }
 
+    /// Alt+t cancels a queued rotation without interrupting an active one.
+    pub(super) fn cancel_active_rotation(&mut self) {
+        let Cursor::Session(wi, si) = self.cursor.clone() else {
+            self.set_status_msg("Focus a session to cancel its queued rotation");
+            return;
+        };
+        let Some(ts) = self.workspaces.get(wi).and_then(|w| w.sessions.get(si)) else { return };
+        let uid = ts.uid.clone();
+        let host = ts.host_id.clone();
+        let Some(socket) = self.host_pool.for_host(&host).ok().and_then(|h| h.socket_path()) else {
+            self.set_status_msg(&format!("Host `{}` not reachable", host.as_str()));
+            return;
+        };
+        let token = self.host_pool.operator_token_for(&host);
+        self.run_in_background(Some(format!("rotation-cancel:{uid}")), move || {
+            let result = crate::client_session::rpc_cancel_rotation(&socket, &token, &uid);
+            Box::new(move |app: &mut App| match result {
+                Ok(v) if v["in_progress"] == true => app.set_status_msg("Queued rotation cancelled; the active rotation continues"),
+                Ok(v) if v["cancelled"] == true => app.set_status_msg("Queued rotation cancelled"),
+                Ok(_) => app.set_status_msg("No queued rotation"),
+                Err(e) => app.set_status_msg(&format!("Rotation cancellation failed: {e}")),
+            })
+        });
+    }
+
     pub(super) fn revive_active_session(&mut self) {
         let (wi, si) = match self.cursor.clone() {
             Cursor::Session(wi, si) => (wi, si),
