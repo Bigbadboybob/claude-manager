@@ -157,6 +157,7 @@ the lineage (old id → new id) is kept in `~/.cm/daemon-resume-identities.json`
   idle_secs = 300            # agent idle at least this long
   owner_quiet_secs = 600     # Owner has not viewed or typed in it for this long
   check_secs = 300
+  loading_cap_secs = 600      # reconcile a still-loading fork after 10 minutes
   ```
   Each pass stats the transcripts and reads only files of at least a quarter
   of `max_bytes` for compactions (when counted), on a thread at nice 19 and

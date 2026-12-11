@@ -13089,9 +13089,9 @@ pub fn restore_sessions(state_arc: &Arc<Mutex<DaemonState>>) {
     // duplicate of a living child is the R13 split-brain class).
     // Harmless in monolith mode, where the registry is empty at
     // restore time.
-    let live_uids: std::collections::HashSet<String> = {
+    let (live_uids, recovering_rotations): (std::collections::HashSet<String>, std::collections::HashSet<String>) = {
         let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        st.sessions.keys().cloned().collect()
+        (st.sessions.keys().cloned().collect(), crate::rotation::inflight_uids(&st))
     };
 
     // Collect (workspace_id, worktree, entry) for every in-scope session.
@@ -13109,6 +13109,9 @@ pub fn restore_sessions(state_arc: &Arc<Mutex<DaemonState>>) {
             continue;
         };
         for e in ws.sessions.iter().filter(|e| restore_in_scope(e)) {
+            if recovering_rotations.contains(&e.uid) {
+                continue; // rotation recovery selects the original or pinned fork
+            }
             if live_uids.contains(&e.uid) {
                 continue; // adopted live via the holder — never respawn
             }

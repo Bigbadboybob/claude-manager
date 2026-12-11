@@ -895,9 +895,9 @@ enum Delivered {
 /// a spinner) never settles. Both of EP's 2026-11-07 waits ran the full
 /// 239 s and the notice was then recorded within 5 s.
 const COMPOSER_GRACE: Duration = Duration::from_secs(10);
-/// Bound the worker even if a live client never draws a composer. The fork is
-/// left running at this cap, rather than reloading the same large source.
-const LOADING_CAP: Duration = Duration::from_secs(60 * 60);
+fn loading_cap(state: &Arc<Mutex<DaemonState>>) -> Duration {
+    Duration::from_secs(state.lock().unwrap_or_else(|p| p.into_inner()).config.transcript_rotation.loading_cap_secs.max(1))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum LoadingDecision { Wait, Vanished, Cap }
@@ -906,9 +906,9 @@ fn may_resume_after_wait(claude: bool, live: bool) -> bool {
     !claude || !live
 }
 
-fn loading_decision(live: bool, elapsed: Duration) -> LoadingDecision {
+fn loading_decision(live: bool, elapsed: Duration, cap: Duration) -> LoadingDecision {
     if !live { LoadingDecision::Vanished }
-    else if elapsed >= LOADING_CAP { LoadingDecision::Cap }
+    else if elapsed >= cap { LoadingDecision::Cap }
     else { LoadingDecision::Wait }
 }
 
@@ -955,11 +955,12 @@ fn deliver_ready(
         };
     };
     let started = Instant::now();
+    let cap = loading_cap(state_arc);
     let _ = source_bytes;
     let mut composer_at: Option<Instant> = None;
     let mut owner_typed = false;
     while !watch.ready(Duration::from_millis(1500)) {
-        let live = state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid);
+        let live = state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.get(uid).is_some_and(|s| !s.last_exit.kernel_set());
         if !live { return Delivered::Vanished; }
         if !owner_typed && operator_input_since(uid, input_since) {
             eprintln!("cm-daemon: rotation of {uid}: Owner typed; queueing the notice and continuing to wait for the composer");
@@ -984,11 +985,10 @@ fn deliver_ready(
                 break;
             }
         }
-        match loading_decision(true, started.elapsed()) {
+        match loading_decision(true, started.elapsed(), cap) {
             LoadingDecision::Wait => {},
             LoadingDecision::Cap => {
-                eprintln!("cm-daemon: rotation of {uid}: still loading after {}s; leaving the fork running", LOADING_CAP.as_secs());
-                publish_notice(state_arc, uid, key, &text, needle);
+                eprintln!("cm-daemon: rotation of {uid}: still loading after {}s; reconciling the fork", cap.as_secs());
                 return Delivered::LoadingCap;
             }
             LoadingDecision::Vanished => return Delivered::Vanished,
@@ -1324,6 +1324,12 @@ fn inflight_read(path: &Path) -> serde_json::Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// Startup restore leaves interrupted rotations to the recovery worker,
+/// which inspects the pinned fork before choosing a transcript.
+pub(crate) fn inflight_uids(state: &DaemonState) -> std::collections::HashSet<String> {
+    inflight_path(state).map(|p| inflight_read(&p).into_iter().map(|(uid, _)| uid).collect()).unwrap_or_default()
+}
+
 pub(crate) fn inflight_put(state: &DaemonState, uid: &str, snap: &Snapshot) -> std::io::Result<()> {
     inflight_put_with(state, uid, snap, json!({}))
 }
@@ -1444,7 +1450,14 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
         // A Claude fork that already holds turns is resumed, not discarded
         // (#114): the original lacks them.
         let mut entry = entry;
-        let fork = v["fork_path"].as_str().map(PathBuf::from).filter(|p| fork_written(p).is_some());
+        let fork_path = v["fork_path"].as_str().map(PathBuf::from);
+        if recovery_fork_state(fork_path.as_deref()) == ForkEvidence::Uncertain {
+            let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+            let message = format!("Rotation of {uid} has incomplete or unreadable fork records at {}; both transcripts are preserved for operator reconciliation", fork_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+            if let Err(e) = crate::owner_attention::raise_system(&st, uid, &message) { eprintln!("cm-daemon: rotation recovery alert: {e}"); }
+            continue;
+        }
+        let fork = fork_path.filter(|p| recovery_fork_state(Some(p)) == ForkEvidence::Turn);
         if let Some(fork) = &fork {
             entry.transcript_id = crate::session::transcript_id_from_path(&fork.to_string_lossy());
             entry.transcript_path = Some(fork.to_string_lossy().into_owned());
@@ -1526,7 +1539,7 @@ fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to
     if fork_written(pinned).is_some() || fork_written(to_path).is_some() {
         // It already took (its file holds messages): no notice needed to tell.
     } else if snap.entry.session_type == "claude-code" {
-        set_phase(uid, "loading", Some(LOADING_CAP));
+        set_phase(uid, "loading", Some(loading_cap(state)));
         let marker = format!("[cm-rotation {}]", nonce());
         let notice = format!("{} {marker}", after_notice(snap.from_bytes));
         match deliver_ready(state, uid, notice, &marker, snap.from_bytes, Instant::now(), &mut ready_at, Some((pinned, 0)), &format!("rotation-recover:{uid}:{marker}")) {
@@ -1535,7 +1548,7 @@ fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to
                 return;
             }
             Delivered::LoadingCap => {
-                leave_unconfirmed_live(state, uid, snap, &[pinned.to_path_buf(), to_path.to_path_buf()], "fork is still loading history after daemon restart");
+                resume_old(state, uid, snap, "fork is still loading history after daemon restart", Some(pinned));
                 return;
             }
             _ => {}
@@ -1611,7 +1624,8 @@ fn keep_reason(uid: &str, spawned: Instant, candidates: &[PathBuf]) -> Option<St
 fn keep_fork(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, fork: &Path, why: &str) {
     let live = state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid);
     let fork_id = crate::session::transcript_id_from_path(&fork.to_string_lossy()).unwrap_or_default();
-    if live && snap.entry.session_type == "claude-code" && fork_written(fork).is_none() {
+    let written = recovery_fork_state(Some(fork)) == ForkEvidence::Turn;
+    if live && snap.entry.session_type == "claude-code" && !written {
         leave_unconfirmed_live(state_arc, uid, snap, &[fork.to_path_buf()], why);
         return;
     }
@@ -1630,7 +1644,21 @@ fn keep_fork(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, fo
         rebroadcast_binding(state_arc, uid);
     }
     let bytes = std::fs::metadata(fork).map(|m| m.len()).unwrap_or(0);
-    if fork_written(fork).is_some() {
+    if written {
+        // A Stop hook may have raced the timeout and left the live row on
+        // the original. The kept fork must also be the restart binding.
+        let mut st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(session) = st.sessions.get_mut(uid) {
+            let path = fork.to_string_lossy().into_owned();
+            if session.transcript_path.as_deref() != Some(path.as_str()) {
+                session.generation = session.generation.saturating_add(1);
+                session.transcript_path = Some(path);
+                let entry = crate::control::methods::transcript_updated_entry(session);
+                st.persist_sessions_best_effort();
+                crate::control::methods::broadcast_transcript_updated(&st, uid, entry);
+            }
+        }
+        drop(st);
         succeed(state_arc, uid, snap, fork, bytes, &format!("kept the fork ({why})"));
     } else {
         update(uid, |r| r.to_id = Some(fork_id.clone()));
@@ -1669,7 +1697,10 @@ fn unconfirmed_live(uid: &str) -> bool {
 }
 fn fork_unresolved(state: &Arc<Mutex<DaemonState>>, uid: &str, original: &Path) -> bool {
     if unconfirmed_live(uid) { return true; }
-    let failed = registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_some_and(|r| r.phase == "failed");
+    let (failed, unresolved) = registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid)
+        .map(|r| (r.phase == "failed", r.outcome.as_deref().is_some_and(|s| s.contains("operator reconciliation"))))
+        .unwrap_or((false, false));
+    if unresolved { return true; }
     failed && state.lock().unwrap_or_else(|p| p.into_inner()).sessions.get(uid)
         .is_some_and(|s| s.transcript_path.as_deref() != original.to_str())
 }
@@ -1794,7 +1825,7 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     let needle = format!("[cm-rotation{marker}]");
     let requester = registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid).and_then(|r| r.requested_by.clone());
     let notice = format!("{}{cron_note}", after_notice_for(snap.from_bytes, &marker, requester.as_deref()));
-    set_phase(uid, if claude { "loading" } else { "notifying" }, if claude { Some(LOADING_CAP) } else { Some(verify_deadline(snap.from_bytes) + Duration::from_secs(120)) });
+    set_phase(uid, if claude { "loading" } else { "notifying" }, if claude { Some(loading_cap(state_arc)) } else { Some(verify_deadline(snap.from_bytes) + Duration::from_secs(120)) });
     if claude { eprintln!("cm-daemon: rotation of {uid}: loading history ({})", mb(snap.from_bytes)); }
     let mut ready_at = None;
     let delivered = if claude {
@@ -1809,7 +1840,11 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
         Delivered::Vanished
     };
     if delivered == Delivered::LoadingCap {
-        leave_unconfirmed_live(state_arc, uid, &snap, &pinned.iter().cloned().collect::<Vec<_>>(), "fork is still loading history at the loading cap");
+        if let Some(fork) = pinned.as_deref() {
+            resume_old(state_arc, uid, &snap, "fork is still loading history at the loading cap", Some(fork));
+        } else {
+            leave_unconfirmed_live(state_arc, uid, &snap, &[], "fork path is unknown at the loading cap");
+        }
         return;
     }
     if delivered == Delivered::Vanished {
@@ -1867,21 +1902,76 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
 /// The fork did not take: stop whatever runs at the uid and resume the old
 /// transcript, as it was. A Claude `fork` whose file holds messages is
 /// never discarded (#114): it is kept (and resumed if it exited) instead.
-fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, why: &str, fork: Option<&Path>) {
-    if let Some(fork) = fork.filter(|p| fork_written(p).is_some()) {
-        keep_fork(state_arc, uid, snap, fork, &format!("{why}, but the fork holds new turns"));
-        return;
+#[derive(Debug, PartialEq, Eq)]
+enum RollbackDecision { KeepFork, RestoreOriginal, StopStuck, UncertainFork }
+
+#[derive(Debug, PartialEq, Eq)]
+enum ForkEvidence { NoTurn, Turn, Uncertain }
+
+/// Recovery runs only at the deadline or on exit, so inspect the whole
+/// pinned file rather than the bounded head used by the polling verifier.
+fn recovery_fork_state(path: Option<&Path>) -> ForkEvidence {
+    use std::io::BufRead;
+    let Some(path) = path else { return ForkEvidence::NoTurn };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ForkEvidence::NoTurn,
+        Err(_) => return ForkEvidence::Uncertain,
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return ForkEvidence::NoTurn,
+            Ok(_) if line.last() != Some(&b'\n') => return ForkEvidence::Uncertain,
+            Ok(_) => {
+                let Ok(row) = serde_json::from_slice::<Value>(&line) else { return ForkEvidence::Uncertain };
+                if matches!(row["type"].as_str(), Some("user" | "assistant" | "response_item")) { return ForkEvidence::Turn; }
+            }
+            Err(_) => return ForkEvidence::Uncertain,
+        }
     }
+}
+
+fn rollback_decision(fork: Option<&Path>, stop: impl FnOnce() -> Stopped) -> RollbackDecision {
+    if recovery_fork_state(fork) == ForkEvidence::Turn { return RollbackDecision::KeepFork; }
+    if stop() == Stopped::Stuck { return RollbackDecision::StopStuck; }
+    // The process is gone, so a second read catches turns written after the
+    // first check but before shutdown completed.
+    match recovery_fork_state(fork) {
+        ForkEvidence::Turn => RollbackDecision::KeepFork,
+        ForkEvidence::NoTurn => RollbackDecision::RestoreOriginal,
+        ForkEvidence::Uncertain => RollbackDecision::UncertainFork,
+    }
+}
+
+fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, why: &str, fork: Option<&Path>) {
     let source_bytes = std::fs::metadata(&snap.from_path).map(|m| m.len()).unwrap_or(snap.from_bytes);
     set_phase(uid, "falling back", Some(STOP_DEADLINE + verify_deadline(source_bytes) + Duration::from_secs(120)));
-    let live = state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid);
-    if live {
-        if stop_tracked(state_arc, uid, ROTATION_KILLER, "transcript rotation") == Stopped::Stuck {
+    match rollback_decision(fork, || {
+        if state_arc.lock().unwrap_or_else(|p| p.into_inner()).sessions.contains_key(uid) {
+            stop_tracked(state_arc, uid, ROTATION_KILLER, "transcript rotation")
+        } else { Stopped::Yes }
+    }) {
+        RollbackDecision::StopStuck => {
             fail(state_arc, uid, format!("{why}; the forked process is still running 10 min after its kill"));
             return;
         }
+        RollbackDecision::KeepFork => {
+            if let Some(fork) = fork { keep_fork(state_arc, uid, snap, fork, &format!("{why}, but the fork holds turns")); }
+            return;
+        }
+        RollbackDecision::UncertainFork => {
+            let message = format!("{why}; the stopped fork {} has incomplete or unreadable records; preserved both transcripts for operator reconciliation", fork.map(|p| p.display().to_string()).unwrap_or_default());
+            finish(uid, "failed", message.clone());
+            let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+            announce_not_back(&st, uid, KILLED_BY_FAILED);
+            if let Err(e) = crate::owner_attention::raise_system(&st, uid, &message) { eprintln!("cm-daemon: rotation reconciliation alert: {e}"); }
+            return;
+        }
+        RollbackDecision::RestoreOriginal => {}
     }
-    let fallback_started = Instant::now();
     match crate::control::methods::restore_one_session_launch(
         state_arc,
         &snap.workspace_id,
@@ -1894,12 +1984,10 @@ fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, w
             // Viewers were told about the fork: point them back.
             rebroadcast_binding(state_arc, uid);
             if snap.entry.session_type == "claude-code" {
-                // The original transcript is the large one: same readiness,
-                // but a turn it records proves it is up (#114: this wait
-                // used to run its full 239 s a second time).
+                // Queue the notice durably; do not make restoration wait for
+                // the large original to finish loading a second time.
                 let key = format!("rotation-fallback:{uid}:{}", nonce());
-                deliver_ready(state_arc, uid, fallback_notice(why), FALLBACK_NEEDLE, snap.from_bytes, fallback_started, &mut None,
-                              Some((&snap.from_path, source_bytes)), &key);
+                publish_notice(state_arc, uid, &key, &fallback_notice(why), FALLBACK_NEEDLE);
             } else {
                 deliver(state_arc, uid, fallback_notice(why));
             }
@@ -2640,9 +2728,10 @@ mod tests {
     #[test]
     fn loading_fork_is_not_abandoned_at_the_old_deadline() {
         let old = verify_deadline(802_000_000);
-        assert_eq!(loading_decision(true, old + Duration::from_secs(1)), LoadingDecision::Wait);
-        assert_eq!(loading_decision(true, LOADING_CAP), LoadingDecision::Cap);
-        assert_eq!(loading_decision(false, old), LoadingDecision::Vanished);
+        let cap = Duration::from_secs(600);
+        assert_eq!(loading_decision(true, old + Duration::from_secs(1), cap), LoadingDecision::Wait);
+        assert_eq!(loading_decision(true, cap, cap), LoadingDecision::Cap);
+        assert_eq!(loading_decision(false, old, cap), LoadingDecision::Vanished);
         assert!(!may_resume_after_wait(true, true), "never reload the large source while Claude lives");
         assert!(may_resume_after_wait(true, false), "a dead fork still falls back");
         assert!(may_resume_after_wait(false, true), "Codex behavior is unchanged");
@@ -2651,6 +2740,32 @@ mod tests {
         update("ts-loading-status", |r| r.from_bytes = 802_000_000);
         assert_eq!(status("ts-loading-status").unwrap()["progress"], "loading history (802 MB)");
         test_set_running("ts-loading-status", false);
+    }
+
+    #[test]
+    fn fallback_rechecks_for_a_turn_written_while_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let fork = dir.path().join("fork.jsonl");
+        std::fs::write(&fork, "{\"type\":\"custom-title\"}\n").unwrap();
+        assert_eq!(rollback_decision(Some(&fork), || {
+            std::fs::write(&fork, "{\"type\":\"user\",\"parentUuid\":null}\n").unwrap();
+            Stopped::Yes
+        }), RollbackDecision::KeepFork);
+        std::fs::remove_file(&fork).unwrap();
+        assert_eq!(rollback_decision(Some(&fork), || Stopped::Yes), RollbackDecision::RestoreOriginal);
+        assert_eq!(rollback_decision(Some(&fork), || Stopped::Stuck), RollbackDecision::StopStuck);
+        std::fs::write(&fork, "{\"type\":\"user\"").unwrap();
+        assert_eq!(rollback_decision(Some(&fork), || Stopped::Yes), RollbackDecision::UncertainFork, "partial records are retained for reconciliation");
+    }
+
+    #[test]
+    fn fork_loading_cap_defaults_to_ten_minutes_and_is_configurable() {
+        let mut config = crate::config::TranscriptRotationConfig::default();
+        assert_eq!(config.loading_cap_secs, 600);
+        config.loading_cap_secs = 42;
+        let cap = Duration::from_secs(config.loading_cap_secs);
+        assert_eq!(loading_decision(true, Duration::from_secs(41), cap), LoadingDecision::Wait);
+        assert_eq!(loading_decision(true, Duration::from_secs(42), cap), LoadingDecision::Cap);
     }
 
     #[test]
@@ -3135,7 +3250,8 @@ mod tests {
         let mut state = DaemonState::new();
         state.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
         let mut sess = idle_session("ts-keep-0", 0);
-        sess.transcript_path = Some(fork.to_string_lossy().into_owned());
+        // The live fork has turns, but the row still names the old binding.
+        sess.transcript_path = Some(old.to_string_lossy().into_owned());
         let pid = sess.pid;
         state.sessions.insert("ts-keep-0".into(), sess);
         let entry: crate::manifest::ManifestEntry = serde_json::from_value(json!({
