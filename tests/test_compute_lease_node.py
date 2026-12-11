@@ -4135,3 +4135,43 @@ def test_purge_parser_accepts_only_canonical_lease_id():
     for extra in (['--path', '/tmp'], ['--lease-id', '*'], ['--lease-id', LEASE.upper()]):
         with pytest.raises(SystemExit):
             node.parser().parse_args(['purge', '--lease-id', LEASE, *extra])
+
+
+def _du_failure(returncode, stdout, stderr):
+    def fail(*args, **kwargs):
+        raise subprocess.CalledProcessError(returncode, list(args), output=stdout, stderr=stderr)
+    return fail
+
+
+def test_du_bytes_accepts_total_when_entries_vanish_mid_walk(monkeypatch, tmp_path):
+    # The holder's own checkout prune removes files while du walks the owner
+    # directory: du exits 1 yet still prints its best-effort total.
+    monkeypatch.setattr(node, 'run', _du_failure(
+        1, '4096\t/w\n', "du: cannot access '/w/repo/a.py': No such file or directory\n"))
+    assert node.du_bytes('cmlease', tmp_path) == 4096
+
+
+def test_du_bytes_refuses_total_when_a_directory_is_unreadable(monkeypatch, tmp_path):
+    # An unreadable directory also exits 1; accepting it would hide bytes from the cap.
+    monkeypatch.setattr(node, 'run', _du_failure(
+        1, '4096\t/w\n',
+        "du: cannot access '/w/a': No such file or directory\n"
+        "du: cannot read directory '/w/hidden': Permission denied\n"))
+    with pytest.raises(subprocess.CalledProcessError):
+        node.du_bytes('cmlease', tmp_path)
+
+
+def test_du_bytes_refuses_other_exit_codes(monkeypatch, tmp_path):
+    monkeypatch.setattr(node, 'run', _du_failure(
+        2, '4096\t/w\n', "du: cannot access '/w/a': No such file or directory\n"))
+    with pytest.raises(subprocess.CalledProcessError):
+        node.du_bytes('cmlease', tmp_path)
+
+
+def test_owner_dir_cap_still_refuses_a_vanished_entry_total_over_the_cap(context, monkeypatch, tmp_path):
+    cfg, _, _ = context
+    cfg['owner_dir_cap_gb'] = 1
+    monkeypatch.setattr(node, 'run', _du_failure(
+        1, f'{2 * 1024 ** 3}\t/w\n', "du: cannot access '/w/x': No such file or directory\n"))
+    with pytest.raises(node.Refused, match='cap is'):
+        node.check_owner_dir_cap(tmp_path, cfg)

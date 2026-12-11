@@ -1567,12 +1567,29 @@ def iteration_workdir(cfg, slug):
     return root.resolve() / slug
 
 
+def du_bytes(user, path):
+    """Apparent size of `path` as seen by `user`.
+
+    du exits 1 but still prints its total when an entry disappears mid-walk,
+    e.g. while the holder's own checkout prune runs. Accept that total only
+    when every complaint is a vanished entry: an unreadable directory also
+    exits 1, and accepting it would let a tenant hide bytes from the cap."""
+    try:
+        output = run('/usr/sbin/runuser', '-u', user, '--', '/usr/bin/du', '-sb', '--', str(path))
+    except subprocess.CalledProcessError as exc:
+        complaints = [line for line in (exc.stderr or '').splitlines() if line.strip()]
+        if exc.returncode != 1 or not complaints or not all(
+                line.endswith(': No such file or directory') for line in complaints):
+            raise
+        output = (exc.stdout or '').strip()
+    return int(output.split()[0])
+
+
 def check_owner_dir_cap(path, cfg):
     limit = disk_value(cfg, 'owner_dir_cap_gb', 20) * 1024 ** 3
     if not path.exists():
         return
-    output = run('/usr/sbin/runuser', '-u', cfg['user'], '--', '/usr/bin/du', '-sb', '--', str(path))
-    size = int(output.split()[0])
+    size = du_bytes(cfg['user'], path)
     if size > limit:
         raise Refused(f'owner workdir {path} uses {size} bytes; cap is {limit} bytes')
 
@@ -1773,7 +1790,7 @@ def release(ident, cfg):
             raise Refused('workdir realpath must be the lease directory directly under workdir_root')
         result.update(last_run_detail(path, row['user'], ident))
         if row.get('iteration'):
-            result['workdir_bytes'] = int(run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/du', '-sb', '--', str(path)).split()[0])
+            result['workdir_bytes'] = du_bytes(row['user'], path)
             prepare_iteration_workdir(path, row['owner'], ident, row['user'], holder=True)
             result.update(checkout_cleanup_state='retained_iteration', checkout_bytes_freed=0)
         else:
@@ -2294,7 +2311,7 @@ def cleanup_checkout(ident, cfg):
             result['cleanup_skipped'] = '; '.join(errors)
         else:
             result.pop('cleanup_skipped', None)
-        result['workdir_bytes'] = int(run('/usr/sbin/runuser', '-u', row['user'], '--', '/usr/bin/du', '-sb', '--', str(path)).split()[0])
+        result['workdir_bytes'] = du_bytes(row['user'], path)
     except (Refused, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         if job.get('running'):
             result['checkout_accounting_complete'] = False
