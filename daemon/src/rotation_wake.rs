@@ -150,7 +150,7 @@ pub(crate) fn pass(state: &Arc<Mutex<DaemonState>>, root: &Path, now: f64) -> io
                 Err(e) => eprintln!("cm rotation wake Owner alert: {e}"),
             }
         }
-        let manager = watch.manager.clone().or_else(|| session.and_then(|s| s.managed_by_uid.clone()));
+        let manager = match session { Some(s) => s.managed_by_uid.clone(), None => watch.manager.clone() };
         drop(st);
         if !watch.manager_sent {
             if let Some(manager) = manager.filter(|m| m != &watch.uid) {
@@ -260,6 +260,30 @@ mod tests {
         pass(&state, root, start + 903.0).unwrap();
         assert!(load(root).unwrap().is_empty(), "a verified replacement turn clears the watch");
         assert!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().is_empty());
+        if let Some(mut session) = state.lock().unwrap().sessions.remove("worker") { let _ = session.kill(); };
+    }
+
+    #[test]
+    fn alert_uses_the_current_manager_after_reassignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut daemon = DaemonState::new();
+        daemon.daemon_sessions_path = Some(root.join("daemon-sessions.json"));
+        let mut p = crate::session::SpawnParams::new("worker", "worker", "/bin/sleep");
+        p.args = vec!["60".into()];
+        p.session_type = "claude-code".into();
+        let mut session = crate::session::DaemonSession::spawn(p).unwrap();
+        session.managed_by_uid = Some("new-manager".into());
+        let source_pid = session.pid;
+        daemon.sessions.insert("worker".into(), session);
+        let state = Arc::new(Mutex::new(daemon));
+        let start = crate::agent_state::unix_now();
+        begin(root, "worker", "source", start, Some("old-manager".into()), source_pid, None).unwrap();
+        activate(root, "worker").unwrap();
+        crate::notifications::publish(root, "worker", "pending", "chat", "[notice] notice", "[notice]").unwrap();
+        pass(&state, root, start + 901.0).unwrap();
+        assert_eq!(crate::notifications::snapshot_strict(root, "new-manager").unwrap().0.len(), 1);
+        assert!(crate::notifications::snapshot_strict(root, "old-manager").unwrap().0.is_empty());
         if let Some(mut session) = state.lock().unwrap().sessions.remove("worker") { let _ = session.kill(); };
     }
 }
