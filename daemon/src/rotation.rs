@@ -433,6 +433,7 @@ fn hold_worthy(why: &str) -> bool {
 /// What a rotation needs from the live session, captured under the lock.
 #[derive(Clone)]
 pub(crate) struct Snapshot {
+    pub(crate) op_id: String,
     pub(crate) entry: crate::manifest::ManifestEntry,
     pub(crate) workspace_id: String,
     pub(crate) worktree: PathBuf,
@@ -458,6 +459,7 @@ pub(crate) fn snapshot(state: &DaemonState, uid: &str) -> Result<Snapshot, Strin
     entry.reported_done_at = None;
     entry.report_reason = None;
     Ok(Snapshot {
+        op_id: uuid::Uuid::new_v4().to_string(),
         from_bytes: std::fs::metadata(&from_path).map(|m| m.len()).unwrap_or(0),
         entry,
         workspace_id: sess.workspace_id.clone(),
@@ -595,9 +597,10 @@ fn start_with_arm(
     std::thread::Builder::new()
         .name(format!("cm-rotate-{uid}"))
         .spawn(move || {
+            let op_id = snap.op_id.clone();
             run(&state, &uid_owned, snap);
             if !fork_unresolved(&state, &uid_owned, &original) {
-                inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid_owned);
+                inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid_owned, &op_id);
             }
         })
         .map_err(|e| (ErrorCode::Internal, format!("rotation worker: {e}")))?;
@@ -1095,31 +1098,43 @@ fn retain_reconciliation(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, outcome
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PendingAlertCondition { scan: bool, scan_bytes: u64, token: u64 }
+#[derive(Clone, PartialEq, Eq)]
+struct PendingAlertCondition { scan: bool, scan_bytes: u64, token: u64, op_id: String }
 
-fn pending_alerts() -> &'static Mutex<HashMap<String, PendingAlertCondition>> {
-    static PENDING: std::sync::OnceLock<Mutex<HashMap<String, PendingAlertCondition>>> = std::sync::OnceLock::new();
+#[cfg(test)]
+pub(crate) static FAIL_ALERT_MARKER_WRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn write_alert_marker(path: &Path, all: &serde_json::Map<String, Value>) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_ALERT_MARKER_WRITE.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected marker write failure"));
+    }
+    crate::state::write_json_atomic(path, &Value::Object(all.clone()).to_string(), true)
+}
+
+fn pending_alerts() -> &'static Mutex<HashMap<(String, String), PendingAlertCondition>> {
+    static PENDING: std::sync::OnceLock<Mutex<HashMap<(String, String), PendingAlertCondition>>> = std::sync::OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[cfg(test)]
 pub(crate) fn pending_alert_for_test(uid: &str) -> bool {
-    pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).contains_key(uid)
+    pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).keys().any(|(key, _)| key == uid)
 }
 
-fn queue_alert_condition(uid: &str, scan: bool, scan_bytes: u64) -> PendingAlertCondition {
+fn queue_alert_condition(uid: &str, op_id: &str, scan: bool, scan_bytes: u64) -> PendingAlertCondition {
     let mut pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner());
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let entry = pending.entry(uid.into()).or_insert_with(|| PendingAlertCondition { scan: false, scan_bytes, token: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) });
+    let entry = pending.entry((uid.into(), op_id.into())).or_insert_with(|| PendingAlertCondition { scan: false, scan_bytes, token: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), op_id: op_id.into() });
     if scan && !entry.scan { entry.scan = true; entry.scan_bytes = scan_bytes; }
-    *entry
+    entry.clone()
 }
 
-fn persist_alert_condition(st: &DaemonState, uid: &str, condition: PendingAlertCondition) -> std::io::Result<()> {
+fn persist_alert_condition(st: &DaemonState, uid: &str, condition: &PendingAlertCondition) -> std::io::Result<()> {
     let path = inflight_path(st).ok_or_else(|| std::io::Error::other("rotation marker store is unavailable"))?;
     let mut all: serde_json::Map<String, Value> = serde_json::from_slice(&std::fs::read(&path)?)?;
     let marker = all.get_mut(uid).ok_or_else(|| std::io::Error::other("rotation marker is missing"))?;
+    if marker["op_id"].as_str().unwrap_or_default() != condition.op_id { return Err(std::io::Error::other("rotation alert belongs to an older operation")); }
     if marker["alert_cap"] != true {
         if !marker["alert_fork_id"].is_string() {
             let fork = marker["fork_path"].as_str().and_then(crate::session::transcript_id_from_path).unwrap_or_else(|| "unknown".into());
@@ -1136,34 +1151,62 @@ fn persist_alert_condition(st: &DaemonState, uid: &str, condition: PendingAlertC
         if marker["alert_scan"] != true { marker["alert_scan_bytes"] = json!(condition.scan_bytes); }
         marker["alert_scan"] = json!(true);
     }
-    crate::state::write_json_atomic(&path, &Value::Object(all).to_string(), true)
+    write_alert_marker(&path, &all)
 }
 
-fn clear_pending_if(uid: &str, condition: PendingAlertCondition) {
+fn clear_pending_if(uid: &str, condition: &PendingAlertCondition) {
     let mut pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner());
-    if pending.get(uid) == Some(&condition) { pending.remove(uid); }
+    let key = (uid.to_string(), condition.op_id.clone());
+    if pending.get(&key) == Some(condition) { pending.remove(&key); }
 }
 
 /// Retry a condition whose marker write failed. The mutex is never held while
 /// acquiring the daemon lock or delivering a notification.
 pub(crate) fn retry_pending_alerts(state: &Arc<Mutex<DaemonState>>) {
     let pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).clone();
-    for (uid, condition) in pending {
+    for ((uid, op_id), condition) in pending {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
-        if pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).get(&uid) != Some(&condition) { continue; }
-        match persist_alert_condition(&st, &uid, condition) {
-            Ok(()) => clear_pending_if(&uid, condition),
+        if pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).get(&(uid.clone(), op_id)) != Some(&condition) { continue; }
+        match persist_alert_condition(&st, &uid, &condition) {
+            Ok(()) => clear_pending_if(&uid, &condition),
             Err(e) => eprintln!("cm-daemon: retrying rotation alert marker for {uid}: {e}"),
         }
     }
 }
 
-fn alert_rotation(state: &Arc<Mutex<DaemonState>>, uid: &str, scan: bool, scan_bytes: u64) {
+/// Overlay conditions that could not be persisted, so a readable marker can
+/// still produce best-effort alerts while its directory is unwritable.
+pub(crate) fn overlay_pending_alerts(st: &DaemonState, all: &mut serde_json::Map<String, Value>) {
+    let pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).clone();
+    for ((uid, _), condition) in pending {
+        let Some(marker) = all.get_mut(&uid).filter(|m| m["op_id"].as_str().unwrap_or_default() == condition.op_id) else { continue };
+        if !marker["alert_fork_id"].is_string() {
+            marker["alert_fork_id"] = json!(marker["fork_path"].as_str().and_then(crate::session::transcript_id_from_path).unwrap_or_else(|| "unknown".into()));
+        }
+        if marker.get("alert_manager").is_none() { marker["alert_manager"] = json!(st.sessions.get(&uid).and_then(|s| s.managed_by_uid.clone())); }
+        if !marker["rotation_started"].is_number() { marker["rotation_started"] = marker["at"].clone(); }
+        marker["alert_cap"] = json!(true);
+        if condition.scan {
+            marker["alert_scan"] = json!(true);
+            marker["alert_scan_bytes"] = json!(condition.scan_bytes);
+        }
+        if !marker["alert_scan_line"].is_number() { marker["alert_scan_line"] = json!(16 * 1024 * 1024u64); }
+    }
+}
+
+fn alert_rotation(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, scan: bool, scan_bytes: u64) {
     {
         // Serialize the in-memory condition with marker removal, but leave
         // all disk and notification work to the independent alert pass.
-        let _st = state.lock().unwrap_or_else(|p| p.into_inner());
-        queue_alert_condition(uid, scan, scan_bytes);
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(path) = inflight_path(&st) {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(all) = serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes) {
+                    if all.get(uid).is_none_or(|m| m["op_id"].as_str().unwrap_or_default() != snap.op_id) { return; }
+                }
+            }
+        }
+        queue_alert_condition(uid, &snap.op_id, scan, scan_bytes);
     }
     // Never wait for notification locks on the cap or reconciliation path.
     let state = Arc::clone(state);
@@ -1174,7 +1217,7 @@ fn alert_rotation(state: &Arc<Mutex<DaemonState>>, uid: &str, scan: bool, scan_b
 
 fn loading_cap_reconcile(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, fork: Option<&Path>) {
     let candidates: Vec<PathBuf> = fork.into_iter().map(Path::to_path_buf).collect();
-    alert_rotation(state, uid, false, MESSAGE_SCAN_BYTES);
+    alert_rotation(state, uid, snap, false, MESSAGE_SCAN_BYTES);
     leave_unconfirmed_live(state, uid, snap, &candidates, "fork is still loading at the configured cap");
 }
 
@@ -1253,13 +1296,13 @@ fn leave_unconfirmed_with_limit(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, 
                 match scan.poll(path) {
                     ScanResult::Found(_) => {
                         keep_fork(&state, &uid, &snap, path, if live { "fork recorded its first turn" } else { "fork exited after recording its first turn" });
-                        if !fork_unresolved(&state, &uid, &snap.from_path) { inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid); }
+                        if !fork_unresolved(&state, &uid, &snap.from_path) { inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid, &snap.op_id); }
                         finished = true;
                         break;
                     }
                     ScanResult::Limit(reason) => {
                         update(&uid, |r| r.outcome = Some(format!("fork scan stopped: {reason}; reconciliation is required")));
-                        alert_rotation(&state, &uid, true, scan_limit);
+                        alert_rotation(&state, &uid, &snap, true, scan_limit);
                         finished = true;
                         break;
                     }
@@ -1273,7 +1316,7 @@ fn leave_unconfirmed_with_limit(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, 
                 else if partial { retain_reconciliation(&state, &uid, "unconfirmed fork exited with an incomplete transcript record".into()); }
                 else { resume_old(&state, &uid, &snap, "unconfirmed fork exited", candidates.first().map(PathBuf::as_path)); }
                 if !fork_unresolved(&state, &uid, &snap.from_path) {
-                    inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid);
+                    inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid, &snap.op_id);
                 }
                 break;
             }
@@ -1414,40 +1457,41 @@ pub(crate) fn alert_markers(state: &DaemonState, at: f64) -> std::io::Result<ser
     for (uid, marker) in all.iter_mut() {
         if marker["alert_loading"] == true && marker["alert_cap"] != true
             && marker["alert_deadline"].as_f64().is_some_and(|deadline| deadline <= at) {
-            let condition = queue_alert_condition(uid, false, MESSAGE_SCAN_BYTES);
+            let condition = queue_alert_condition(uid, marker["op_id"].as_str().unwrap_or_default(), false, MESSAGE_SCAN_BYTES);
             promoted.push((uid.clone(), condition));
             marker["alert_cap"] = json!(true);
             changed = true;
         }
     }
     if changed {
-        crate::state::write_json_atomic(&path, &Value::Object(all.clone()).to_string(), true)?;
-        for (uid, condition) in promoted { if !condition.scan { clear_pending_if(&uid, condition); } }
+        write_alert_marker(&path, &all)?;
+        for (uid, condition) in promoted { if !condition.scan { clear_pending_if(&uid, &condition); } }
     }
     Ok(all)
 }
 
 /// Record a successful publication only on the same still-inflight rotation.
-pub(crate) fn record_alert_delivery(state: &Arc<Mutex<DaemonState>>, uid: &str, started: f64, field: &str) -> std::io::Result<bool> {
+pub(crate) fn record_alert_delivery(state: &Arc<Mutex<DaemonState>>, uid: &str, op_id: &str, started: f64, field: &str, manager: Option<&str>) -> std::io::Result<bool> {
     let st = state.lock().unwrap_or_else(|p| p.into_inner());
-    record_alert_delivery_locked(&st, uid, started, field)
+    record_alert_delivery_locked(&st, uid, op_id, started, field, manager)
 }
 
-pub(crate) fn current_alert_marker(state: &DaemonState, uid: &str, started: f64) -> std::io::Result<Option<Value>> {
+pub(crate) fn current_alert_marker(state: &DaemonState, uid: &str, op_id: &str, started: f64) -> std::io::Result<Option<Value>> {
     let Some(path) = inflight_path(state) else { return Ok(None) };
     let bytes = match std::fs::read(path) { Ok(bytes) => bytes, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None), Err(e) => return Err(e) };
     let all: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;
-    Ok(all.get(uid).filter(|m| m["rotation_started"].as_f64() == Some(started) && m["alert_cap"] == true).cloned())
+    Ok(all.get(uid).filter(|m| m["op_id"].as_str().unwrap_or_default() == op_id && m["rotation_started"].as_f64().or_else(|| m["at"].as_f64()) == Some(started)).cloned())
 }
 
-pub(crate) fn record_alert_delivery_locked(st: &DaemonState, uid: &str, started: f64, field: &str) -> std::io::Result<bool> {
+pub(crate) fn record_alert_delivery_locked(st: &DaemonState, uid: &str, op_id: &str, started: f64, field: &str, manager: Option<&str>) -> std::io::Result<bool> {
     let Some(path) = inflight_path(st) else { return Ok(false) };
     let bytes = match std::fs::read(&path) { Ok(bytes) => bytes, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false), Err(e) => return Err(e) };
     let mut all: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;
-    let Some(marker) = all.get_mut(uid).filter(|m| m["rotation_started"].as_f64() == Some(started) && m["alert_cap"] == true) else { return Ok(false) };
+    let Some(marker) = all.get_mut(uid).filter(|m| m["op_id"].as_str().unwrap_or_default() == op_id && m["rotation_started"].as_f64().or_else(|| m["at"].as_f64()) == Some(started)) else { return Ok(false) };
     if marker[field] != true {
+        if let Some(manager) = manager { marker["alert_manager_pin"] = json!(manager); }
         marker[field] = json!(true);
-        crate::state::write_json_atomic(&path, &Value::Object(all).to_string(), true)?;
+        write_alert_marker(&path, &all)?;
     }
     Ok(true)
 }
@@ -1481,31 +1525,41 @@ pub(crate) fn inflight_uids(state: &DaemonState) -> std::collections::HashSet<St
 }
 
 pub(crate) fn inflight_put(state: &DaemonState, uid: &str, snap: &Snapshot) -> std::io::Result<()> {
-    inflight_put_with(state, uid, snap, json!({}))
+    inflight_begin_with(state, uid, snap, json!({}))
 }
 
-/// [`inflight_put`] with extra fields (#25: `kind: "handoff"` and the
-/// handoff document's `file`).
-pub(crate) fn inflight_put_with(state: &DaemonState, uid: &str, snap: &Snapshot, extra: Value) -> std::io::Result<()> {
+/// Start a new operation, explicitly superseding any older marker. Its
+/// worker can no longer update or remove this operation's marker.
+pub(crate) fn inflight_begin_with(state: &DaemonState, uid: &str, snap: &Snapshot, extra: Value) -> std::io::Result<()> {
     let Some(path) = inflight_path(state) else { return Ok(()) };
     let mut all = inflight_read(&path);
-    let previous = all.get(uid).cloned();
-    let mut marker = previous.unwrap_or_else(|| json!({}));
-    let fields = json!({
+    let mut marker = json!({
+        "op_id": snap.op_id,
         "workspace_id": snap.workspace_id,
         "worktree": snap.worktree,
         "from_id": snap.from_id,
         "entry": snap.entry,
+        "at": now(),
+        "rotation_started": status(uid).and_then(|v| v["started_at"].as_f64()).unwrap_or_else(now),
     });
-    if let (Some(m), Some(fields)) = (marker.as_object_mut(), fields.as_object()) {
-        m.extend(fields.clone());
-        m.entry("at".to_string()).or_insert_with(|| json!(now()));
-        m.entry("rotation_started".to_string()).or_insert_with(|| json!(status(uid).and_then(|v| v["started_at"].as_f64()).unwrap_or_else(now)));
-    }
     if let (Some(m), Some(x)) = (marker.as_object_mut(), extra.as_object()) {
         m.extend(x.clone());
     }
     all.insert(uid.to_string(), marker);
+    crate::state::write_json_atomic(&path, &Value::Object(all).to_string(), true)?;
+    let mut pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner());
+    pending.retain(|(key, op), _| key != uid || op == &snap.op_id);
+    Ok(())
+}
+
+/// Update only the marker owned by this operation; a late worker must not
+/// merge into or recreate a replacement marker.
+pub(crate) fn inflight_put_with(state: &DaemonState, uid: &str, snap: &Snapshot, extra: Value) -> std::io::Result<()> {
+    let Some(path) = inflight_path(state) else { return Ok(()) };
+    let mut all = inflight_read(&path);
+    let marker = all.get_mut(uid).filter(|m| m["op_id"].as_str().unwrap_or_default() == snap.op_id)
+        .ok_or_else(|| std::io::Error::other("rotation marker belongs to another operation or is missing"))?;
+    if let (Some(m), Some(x)) = (marker.as_object_mut(), extra.as_object()) { m.extend(x.clone()); }
     crate::state::write_json_atomic(&path, &Value::Object(all).to_string(), true)
 }
 
@@ -1528,10 +1582,13 @@ fn launch_with_persisted_fork(
     launch()
 }
 
-pub(crate) fn inflight_remove(state: &DaemonState, uid: &str) {
-    pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).remove(uid);
+pub(crate) fn inflight_remove(state: &DaemonState, uid: &str, op_id: &str) {
     let Some(path) = inflight_path(state) else { return };
     let mut all = inflight_read(&path);
+    if all.get(uid).is_none_or(|m| m["op_id"].as_str().unwrap_or_default() != op_id) { return; }
+    let mut pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner());
+    pending.remove(&(uid.to_string(), op_id.to_string()));
+    drop(pending);
     if all.remove(uid).is_some() {
         let _ = if all.is_empty() {
             std::fs::remove_file(&path)
@@ -1562,7 +1619,21 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
             load_failures(&p);
         }
         let Some(path) = inflight_path(&state) else { return 0 };
-        let all = inflight_read(&path);
+        let mut all = inflight_read(&path);
+        let mut upgraded = false;
+        for marker in all.values_mut() {
+            if !marker.is_object() { continue; }
+            if marker["op_id"].as_str().is_none_or(|id| id.is_empty()) {
+                marker["op_id"] = json!(uuid::Uuid::new_v4().to_string());
+                upgraded = true;
+            }
+        }
+        if upgraded {
+            if let Err(e) = crate::state::write_json_atomic(&path, &Value::Object(all.clone()).to_string(), true) {
+                eprintln!("cm-daemon: could not upgrade rotation marker identities: {e}");
+                return 0;
+            }
+        }
         (path, all)
     };
     let mut resumed = 0;
@@ -1583,6 +1654,7 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
                 // #25: the new engine is live (it came up before the
                 // restart); tell it about its handoff document if it switched.
                 let snap = Snapshot {
+                    op_id: v["op_id"].as_str().unwrap_or_default().to_string(),
                     from_path: PathBuf::from(entry.transcript_path.clone().unwrap_or_default()),
                     from_id: v["from_id"].as_str().unwrap_or_default().to_string(),
                     from_bytes: 0,
@@ -1593,11 +1665,12 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
                 // Confirms or rolls back on its own thread; that thread clears
                 // the marker when it is done.
                 if !crate::handoff::recover_live(state_arc, uid, snap, v["file"].as_str()) {
-                    inflight_remove(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid);
+                    inflight_remove(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid, v["op_id"].as_str().unwrap_or_default());
                 }
                 continue;
             }
             let snap = Snapshot {
+                op_id: v["op_id"].as_str().unwrap_or_default().to_string(),
                 from_path: PathBuf::from(entry.transcript_path.clone().unwrap_or_default()),
                 from_id: v["from_id"].as_str().unwrap_or_default().to_string(),
                 from_bytes: 0,
@@ -1617,7 +1690,7 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
                         let durable = same_process && fork_id.as_deref().is_some_and(|id| process_is_source_resume(live_pid, &snap.from_id, id))
                             && st.daemon_sessions_path.as_deref().is_some_and(|path| st.save_daemon_sessions_checked(path).is_ok());
                         if durable {
-                            inflight_remove(&st, uid);
+                            inflight_remove(&st, uid, &snap.op_id);
                             true
                         } else { false }
                     };
@@ -1657,7 +1730,7 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
             if v["fork_path"].is_string() {
                 eprintln!("cm-daemon: rotation of {uid}: retained its marker and temporary source; the live process may still be the unconfirmed fork");
             } else {
-                inflight_remove(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid);
+                inflight_remove(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid, v["op_id"].as_str().unwrap_or_default());
             }
             continue;
         }
@@ -1667,7 +1740,7 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
         let fork_path = v["fork_path"].as_str().map(PathBuf::from);
         if recovery_fork_state(fork_path.as_deref()) == ForkEvidence::Uncertain {
             if let Some(path) = fork_path.as_deref() {
-                let snap = Snapshot { from_path: PathBuf::from(entry.transcript_path.clone().unwrap_or_default()),
+                let snap = Snapshot { op_id: v["op_id"].as_str().unwrap_or_default().to_string(), from_path: PathBuf::from(entry.transcript_path.clone().unwrap_or_default()),
                     from_id: v["from_id"].as_str().unwrap_or_default().into(), from_bytes: 0,
                     workspace_id: ws.into(), worktree: wt.into(), entry: entry.clone() };
                 install_recovery_fence(uid, &snap, path, "fork evidence is unreadable");
@@ -1697,7 +1770,7 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
         };
         if !restored || !bound {
             let original = serde_json::from_value::<crate::manifest::ManifestEntry>(v["entry"].clone()).expect("validated above");
-            let snap = Snapshot { from_path: PathBuf::from(original.transcript_path.clone().unwrap_or_default()),
+            let snap = Snapshot { op_id: v["op_id"].as_str().unwrap_or_default().to_string(), from_path: PathBuf::from(original.transcript_path.clone().unwrap_or_default()),
                 from_id: v["from_id"].as_str().unwrap_or_default().into(), from_bytes: 0,
                 workspace_id: ws.into(), worktree: wt.into(), entry: original };
             let fence_path = fork.as_deref().unwrap_or(&snap.from_path);
@@ -1729,7 +1802,7 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
         }) {
             if let Err(e) = std::fs::remove_file(&trim) { eprintln!("cm-daemon: rotation temporary source cleanup failed: {e}"); }
         }
-        inflight_remove(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid);
+        inflight_remove(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid, v["op_id"].as_str().unwrap_or_default());
     }
     let _ = path;
     resumed
@@ -1772,7 +1845,7 @@ fn complete_after_restart(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: 
     let spawned = std::thread::Builder::new().name(format!("cm-rotate-recover-{uid}")).spawn(move || {
         let _trim = trim_path.map(|path| TrimSource { uid: uid.clone(), path, original: snap.from_path.clone(), state: Arc::clone(&state) });
         complete_fork(&state, &uid, &snap, &to_path, fork_path.as_deref());
-        if !fork_unresolved(&state, &uid, &snap.from_path) { inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid); }
+        if !fork_unresolved(&state, &uid, &snap.from_path) { inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid, &snap.op_id); }
     });
     if let Err(e) = spawned {
         eprintln!("cm-daemon: rotation of {log_uid}: could not start recovery worker: {e}");
@@ -1801,7 +1874,7 @@ fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to
                 return;
             }
             Delivered::ScanLimit => {
-                alert_rotation(state, uid, true, MESSAGE_SCAN_BYTES);
+                alert_rotation(state, uid, snap, true, MESSAGE_SCAN_BYTES);
                 leave_unconfirmed_with_limit(state, uid, snap, &[pinned.to_path_buf()], "fork scan reached its limit", 0);
                 return;
             }
@@ -1825,7 +1898,7 @@ fn complete_fork(state: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, to
                     return;
                 }
                 ScanResult::Limit(reason) => {
-                    alert_rotation(state, uid, true, MESSAGE_SCAN_BYTES);
+                    alert_rotation(state, uid, snap, true, MESSAGE_SCAN_BYTES);
                     leave_unconfirmed_with_limit(state, uid, snap, &[pinned.to_path_buf()], &reason, 0);
                     return;
                 }
@@ -2141,7 +2214,7 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
         return;
     }
     if delivered == Delivered::ScanLimit {
-        alert_rotation(state_arc, uid, true, MESSAGE_SCAN_BYTES);
+        alert_rotation(state_arc, uid, &snap, true, MESSAGE_SCAN_BYTES);
         leave_unconfirmed_with_limit(state_arc, uid, &snap, &pinned.iter().cloned().collect::<Vec<_>>(), "fork scan reached its limit", 0);
         return;
     }
@@ -2171,7 +2244,7 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
             let since = first_len.as_ref().filter(|(p, _)| p == to_path).map_or(0, |(_, n)| *n);
             let scanned = scans.entry(to_path.clone()).or_insert_with(|| MessageScan::new(0)).poll(to_path);
             if let ScanResult::Limit(reason) = &scanned {
-                alert_rotation(state_arc, uid, true, MESSAGE_SCAN_BYTES);
+                alert_rotation(state_arc, uid, &snap, true, MESSAGE_SCAN_BYTES);
                 leave_unconfirmed_with_limit(state_arc, uid, &snap, &candidates, reason, 0);
                 return;
             }
@@ -2234,7 +2307,7 @@ fn resume_old(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: &Snapshot, w
         ForkEvidence::Uncertain => {
             let message = format!("{why}; the stopped fork {} has incomplete or unreadable records; preserved both transcripts for operator reconciliation", fork.map(|p| p.display().to_string()).unwrap_or_default());
             retain_reconciliation(state_arc, uid, message);
-            alert_rotation(state_arc, uid, true, MESSAGE_SCAN_BYTES);
+            alert_rotation(state_arc, uid, snap, true, MESSAGE_SCAN_BYTES);
             return;
         }
         ForkEvidence::NoTurn => {}
@@ -3108,7 +3181,8 @@ mod tests {
         session.input_handle().write_and_stamp_operator(b"unsent draft").unwrap();
         daemon.sessions.insert(uid.into(), session);
         let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_id":"old-id","transcript_path":old})).unwrap();
-        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old-id".into(), from_bytes:0 };
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old-id".into(), from_bytes:0 };
+        inflight_put(&daemon, uid, &snap).unwrap();
         persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
         let root = daemon.messaging_root.clone();
         crate::rotation_wake::begin(&root, uid, "old-id", now(), Some("manager".into()), pid - 1, None).unwrap();
@@ -3155,7 +3229,8 @@ mod tests {
         session.transcript_path = Some(fork.to_string_lossy().into_owned());
         daemon.sessions.insert(uid.into(), session);
         let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_id":"old","transcript_path":old})).unwrap();
-        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        inflight_put(&daemon, uid, &snap).unwrap();
         persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
         let queue = crate::notifications::directory(&daemon.messaging_root, "manager");
         std::fs::create_dir_all(&queue).unwrap();
@@ -3197,16 +3272,25 @@ mod tests {
         session.managed_by_uid = Some("manager".into());
         daemon.sessions.insert(uid.into(), session);
         let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_path":old})).unwrap();
-        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
         test_set_rotating(uid, "old", "reconciling");
+        inflight_put(&daemon, uid, &snap).unwrap();
         persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
         let root = daemon.messaging_root.clone();
+        std::fs::create_dir_all(crate::notifications::directory(&root, "manager")).unwrap();
         let state = Arc::new(Mutex::new(daemon));
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-        alert_rotation(&state, uid, true, 64);
-        let queued = pending_alerts().lock().unwrap().contains_key(uid);
+        alert_rotation(&state, uid, &snap, true, 64);
+        let queued = pending_alert_for_test(uid);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len() < 2 && Instant::now() < deadline {
+            crate::rotation_wake::forced_pass(&state);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let delivered = crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(queued, "failed scan condition must remain in memory");
+        assert_eq!(delivered, 2, "the manager still receives cap and scan while marker writes fail");
         retry_pending_alerts(&state);
         crate::rotation_wake::forced_pass(&state);
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -3217,7 +3301,7 @@ mod tests {
         assert_eq!(marker[uid]["alert_scan"], true);
         assert_eq!(marker[uid]["alert_scan_bytes"], 64);
         assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 2);
-        inflight_remove(&state.lock().unwrap(), uid);
+        inflight_remove(&state.lock().unwrap(), uid, &snap.op_id);
         if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
         test_set_running(uid, false);
     }
@@ -3233,7 +3317,8 @@ mod tests {
         daemon.messaging_root = dir.path().join("messaging");
         daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
         let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_path":old})).unwrap();
-        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        inflight_put(&daemon, uid, &snap).unwrap();
         persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
         let path = dir.path().join("rotations-inflight.json");
         let mut marker = inflight_read(&path);
@@ -3241,7 +3326,7 @@ mod tests {
         std::fs::write(&path, Value::Object(marker).to_string()).unwrap();
         let root = daemon.messaging_root.clone();
         let state = Arc::new(Mutex::new(daemon));
-        alert_rotation(&state, uid, true, 64);
+        alert_rotation(&state, uid, &snap, true, 64);
         retry_pending_alerts(&state);
         crate::rotation_wake::forced_pass(&state);
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -3250,7 +3335,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 2);
-        inflight_remove(&state.lock().unwrap(), uid);
+        inflight_remove(&state.lock().unwrap(), uid, &snap.op_id);
     }
 
     #[test]
@@ -3328,14 +3413,15 @@ mod tests {
         let pid = session.pid;
         daemon.sessions.insert(uid.into(), session);
         let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_id":"old-id","transcript_path":old})).unwrap();
-        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old-id".into(), from_bytes:0 };
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old-id".into(), from_bytes:0 };
+        inflight_put(&daemon, uid, &snap).unwrap();
         persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
         let root = daemon.messaging_root.clone();
         crate::rotation_wake::begin(&root, uid, "old-id", now(), Some("manager".into()), pid - 1, None).unwrap();
         crate::rotation_wake::activate(&root, uid).unwrap();
         let state = Arc::new(Mutex::new(daemon));
         test_set_rotating(uid, "old-id", "verifying");
-        alert_rotation(&state, uid, false, MESSAGE_SCAN_BYTES);
+        alert_rotation(&state, uid, &snap, false, MESSAGE_SCAN_BYTES);
         leave_unconfirmed_with_limit(&state, uid, &snap, &[fork.clone()], "test", 64);
         let deadline = Instant::now() + Duration::from_secs(3);
         while status(uid).is_none_or(|r| !r["outcome"].as_str().is_some_and(|s| s.contains("scan stopped"))) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
@@ -3364,7 +3450,7 @@ mod tests {
         let old = dir.path().join("old.jsonl");
         let fork = dir.path().join("new.jsonl");
         let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_path":old})).unwrap();
-        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
         let mut daemon = DaemonState::new();
         std::fs::write(dir.path().join("blocked"), "not a directory").unwrap();
         daemon.daemon_sessions_path = Some(dir.path().join("blocked").join("sessions.json"));
@@ -3374,6 +3460,7 @@ mod tests {
         assert!(result.is_err());
         assert!(!called.get(), "an unpersisted fork must never launch");
         state.lock().unwrap().daemon_sessions_path = Some(dir.path().join("sessions.json"));
+        inflight_put(&state.lock().unwrap(), uid, &snap).unwrap();
         launch_with_persisted_fork(&state, uid, &snap, &fork, None, || {
             let marker = inflight_read(&dir.path().join("rotations-inflight.json"));
             assert_eq!(marker[uid]["fork_path"], json!(fork));
@@ -3400,9 +3487,13 @@ mod tests {
         let entry: crate::manifest::ManifestEntry = serde_json::from_value(json!({
             "uid": "ts-recover-0", "label": "r", "session_type": "claude-code",
             "transcript_id": "old-id", "transcript_path": old})).unwrap();
-        let snap = Snapshot { entry, workspace_id: "ws".into(), worktree: dir.path().into(),
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id: "ws".into(), worktree: dir.path().into(),
                               from_path: old.clone(), from_id: "old-id".into(), from_bytes: 0 };
         inflight_put(&state, "ts-recover-0", &snap).unwrap();
+        let marker_path = dir.path().join("rotations-inflight.json");
+        let mut legacy = inflight_read(&marker_path);
+        legacy.get_mut("ts-recover-0").unwrap().as_object_mut().unwrap().remove("op_id");
+        std::fs::write(&marker_path, Value::Object(legacy).to_string()).unwrap();
         let state = Arc::new(Mutex::new(state));
         assert_eq!(recover_inflight(&state), 0, "nothing resumed: the fork is live");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3443,7 +3534,8 @@ mod tests {
         assert!(process_has_fork_pin(session.pid, pin));
         state.sessions.insert(uid.into(), session);
         let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code", "transcript_id":"old-id", "transcript_path":old})).unwrap();
-        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old-id".into(), from_bytes:0 };
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old-id".into(), from_bytes:0 };
+        inflight_put(&state, uid, &snap).unwrap();
         persist_fork_before_launch(&state, uid, &snap, &fork, None).unwrap();
         let state = Arc::new(Mutex::new(state));
         recover_inflight(&state);
@@ -3484,7 +3576,8 @@ mod tests {
         let pid = session.pid;
         daemon.sessions.insert(uid.into(), session);
         let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_id":"old-id","transcript_path":old})).unwrap();
-        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old-id".into(), from_bytes:0 };
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old-id".into(), from_bytes:0 };
+        inflight_put(&daemon, uid, &snap).unwrap();
         persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
         let state = Arc::new(Mutex::new(daemon));
         test_set_rotating(uid, "old-id", "reconciling");
@@ -3495,6 +3588,7 @@ mod tests {
         assert_eq!(state.lock().unwrap().sessions[uid].pid, pid);
         std::fs::remove_file(dir.path().join("daemon-sessions.json")).unwrap();
         std::fs::create_dir(dir.path().join("daemon-sessions.json")).unwrap();
+        inflight_put(&state.lock().unwrap(), uid, &snap).unwrap();
         persist_fork_before_launch(&state.lock().unwrap(), uid, &snap, &fork, None).unwrap();
         test_set_rotating(uid, "old-id", "reconciling");
         update(uid, |r| r.to_id = crate::session::transcript_id_from_path(&fork.to_string_lossy()));
@@ -3514,10 +3608,11 @@ mod tests {
         let fork = dir.path().join("new-id.jsonl");
         std::fs::write(&fork, "{\"type\":\"user\",\"parentUuid\":null}\n").unwrap();
         let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_id":"old-id","transcript_path":old})).unwrap();
-        let snap = Snapshot { entry, workspace_id:"missing-workspace".into(), worktree:dir.path().join("missing-worktree"), from_path:old, from_id:"old-id".into(), from_bytes:0 };
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"missing-workspace".into(), worktree:dir.path().join("missing-worktree"), from_path:old, from_id:"old-id".into(), from_bytes:0 };
         let mut daemon = DaemonState::new();
         daemon.messaging_root = dir.path().join("messaging");
         daemon.daemon_sessions_path = Some(dir.path().join("sessions.json"));
+        inflight_put(&daemon, uid, &snap).unwrap();
         persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
         let state = Arc::new(Mutex::new(daemon));
         test_set_rotating(uid, "old-id", "verifying");
@@ -3537,7 +3632,7 @@ mod tests {
         let fork = dir.path().join("new-id.jsonl");
         std::fs::write(&fork, "{\"type\":\"user\",\"parentUuid\":null}\n").unwrap();
         let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_id":"old-id","transcript_path":old})).unwrap();
-        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old-id".into(), from_bytes:0 };
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old-id".into(), from_bytes:0 };
         let mut daemon = DaemonState::new();
         daemon.messaging_root = dir.path().join("messaging");
         daemon.daemon_sessions_path = Some(dir.path().join("sessions.json"));
@@ -3545,6 +3640,7 @@ mod tests {
         let mut session = idle_session(uid, 0);
         session.transcript_path = Some(snap.from_path.to_string_lossy().into_owned());
         daemon.sessions.insert(uid.into(), session);
+        inflight_put(&daemon, uid, &snap).unwrap();
         persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
         let state = Arc::new(Mutex::new(daemon));
         test_set_rotating(uid, "old-id", "verifying");
@@ -3878,7 +3974,7 @@ mod tests {
         let entry: crate::manifest::ManifestEntry =
             serde_json::from_value(json!({"uid": "ts-m-0", "label": "m", "session_type": "claude-code",
                                           "transcript_id": "old"})).unwrap();
-        let snap = Snapshot {
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(),
             entry,
             workspace_id: "ws".into(),
             worktree: dir.path().to_path_buf(),
@@ -3889,8 +3985,40 @@ mod tests {
         inflight_put(&state, "ts-m-0", &snap).unwrap();
         let all = inflight_read(&inflight_path(&state).unwrap());
         assert_eq!(all["ts-m-0"]["entry"]["transcript_id"], "old");
-        inflight_remove(&state, "ts-m-0");
+        inflight_remove(&state, "ts-m-0", &snap.op_id);
         assert!(!inflight_path(&state).unwrap().exists(), "the last marker removes the file");
+    }
+
+    #[test]
+    fn finished_rotation_cannot_delete_or_merge_a_new_handoff_marker() {
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "ts-marker-interleave";
+        let old = dir.path().join("old.jsonl");
+        let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_path":old})).unwrap();
+        let old_snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        let mut state = DaemonState::new();
+        state.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        test_set_rotating(uid, "old", "verifying");
+        inflight_put(&state, uid, &old_snap).unwrap();
+        inflight_put_with(&state, uid, &old_snap, json!({"fork_path":"old-fork"})).unwrap();
+        finish(uid, "done", "bound".into());
+        let mut new_snap = old_snap.clone();
+        new_snap.op_id = uuid::Uuid::new_v4().to_string();
+        inflight_begin_with(&state, uid, &new_snap, json!({"kind":"handoff"})).unwrap();
+        inflight_remove(&state, uid, &old_snap.op_id);
+        let all = inflight_read(&inflight_path(&state).unwrap());
+        assert_eq!(all[uid]["op_id"], new_snap.op_id);
+        assert_eq!(all[uid]["kind"], "handoff");
+        assert!(all[uid].get("fork_path").is_none(), "new operations do not merge old fork state");
+        assert!(inflight_put_with(&state, uid, &old_snap, json!({"fork_path":"late-old"})).is_err());
+        let started = all[uid]["rotation_started"].as_f64().unwrap();
+        assert!(current_alert_marker(&state, uid, &old_snap.op_id, started).unwrap().is_none());
+        assert!(!record_alert_delivery_locked(&state, uid, &old_snap.op_id, started, "cap_alerted_owner", None).unwrap());
+        inflight_put_with(&state, uid, &new_snap, json!({"file":"handoff.txt"})).unwrap();
+        inflight_remove(&state, uid, &new_snap.op_id);
+        assert!(!inflight_path(&state).unwrap().exists());
+        test_set_running(uid, false);
     }
 
     #[test]
@@ -3966,7 +4094,7 @@ mod tests {
         let entry: crate::manifest::ManifestEntry = serde_json::from_value(json!({
             "uid": "ts-keep-0", "label": "r", "session_type": "claude-code",
             "transcript_id": "old-id", "transcript_path": old})).unwrap();
-        let snap = Snapshot { entry, workspace_id: "ws".into(), worktree: dir.path().into(),
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id: "ws".into(), worktree: dir.path().into(),
                               from_path: old.clone(), from_id: "old-id".into(), from_bytes: 0 };
         let state = Arc::new(Mutex::new(state));
         test_set_rotating("ts-keep-0", "old-id", "verifying");
@@ -4031,7 +4159,7 @@ mod tests {
         let entry: crate::manifest::ManifestEntry = serde_json::from_value(json!({
             "uid": uid, "label": "r", "session_type": "claude-code",
             "transcript_id": "old-id", "transcript_path": old })).unwrap();
-        let snap = Snapshot { entry, workspace_id: "ws-unconfirmed".into(), worktree,
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id: "ws-unconfirmed".into(), worktree,
             from_path: old.clone(), from_id: "old-id".into(), from_bytes: 100 };
         let state = Arc::new(Mutex::new(state));
         let (rx, _guard) = state.lock().unwrap().manifest_watcher.subscribe();
@@ -4094,7 +4222,7 @@ mod tests {
         let entry: crate::manifest::ManifestEntry = serde_json::from_value(json!({
             "uid": uid, "label": "r", "session_type": "claude-code",
             "transcript_id": "old-id", "transcript_path": old })).unwrap();
-        let snap = Snapshot { entry, workspace_id: "ws".into(), worktree: dir.path().into(),
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id: "ws".into(), worktree: dir.path().into(),
             from_path: old, from_id: "old-id".into(), from_bytes: 100 };
         let state = Arc::new(Mutex::new(state));
         test_set_rotating(uid, "old-id", "verifying");

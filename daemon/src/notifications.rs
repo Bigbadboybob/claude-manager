@@ -34,7 +34,9 @@ fn lock_with(root: &Path, uid: &str, nonblocking: bool) -> io::Result<fs::File> 
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(dir.join("queue.lock"))?;
+    if !f.metadata()?.is_file() { return Err(io::Error::other("notification lock is not a regular file")); }
     let flags = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
     if unsafe { libc::flock(f.as_raw_fd(), flags) } != 0 {
         return Err(io::Error::last_os_error());
@@ -42,11 +44,33 @@ fn lock_with(root: &Path, uid: &str, nonblocking: bool) -> io::Result<fs::File> 
     Ok(f)
 }
 fn read(path: &Path) -> io::Result<Option<Value>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    read_for_publish(path)
+}
+
+/// Publication inspects untrusted queue entries without ever blocking on a
+/// FIFO/device or following a symlink. Oversized and non-regular files are
+/// ignored; valid JSON notices fit comfortably within this bound.
+fn read_for_publish(path: &Path) -> io::Result<Option<Value>> {
+    use std::io::Read;
+    // Avoid opening known devices and FIFOs at all. The descriptor check
+    // below remains necessary if an entry is replaced after this check.
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() || meta.len() > 1024 * 1024 => return Ok(None),
+        Ok(_) => {},
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     }
+    let file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 { return Ok(None); }
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > 1024 * 1024 { return Ok(None); }
+    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 fn valid_census_event(value: &Value) -> bool {
@@ -110,9 +134,8 @@ pub fn clear_all_holds(root: &Path) -> usize {
 
 /// Whether `uid`'s wakes are held right now.
 pub fn held(root: &Path, uid: &str, now: f64) -> bool {
-    fs::read_to_string(directory(root, uid).join("hold"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    read_for_publish(&directory(root, uid).join("hold"))
+        .ok().flatten()
         .and_then(|v| v["until"].as_f64())
         .is_some_and(|until| until > now)
 }
@@ -148,7 +171,7 @@ pub(crate) fn publish_rotation_alert_nonblocking(root: &Path, uid: &str, id: &st
     validate_notice(text, marker)?;
     let _guard = lock_with(root, uid, true)?;
     match publish_locked(root, uid, id, "cm", text, marker, None) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read(&path(root, uid, id))?.ok_or(e),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_for_publish(&path(root, uid, id))?.ok_or(e),
         result => result,
     }
 }
@@ -174,7 +197,7 @@ fn validate_notice(text: &str, marker: &str) -> io::Result<()> {
 
 fn publish_locked(root: &Path, uid: &str, id: &str, source: &str, text: &str, marker: &str, recovery_scope: Option<&Value>) -> io::Result<Value> {
     let path = path(root, uid, id);
-    if let Some(old) = read(&path)? {
+    if let Some(old) = read_for_publish(&path)? {
         if old["text"] != text || old["source"] != source || old["marker"] != marker
             || (recovery_scope.is_some() && old["version"] != 2)
             || recovery_scope.is_some_and(|scope| old["recovery_scope"] != *scope) {
@@ -191,7 +214,7 @@ fn publish_locked(root: &Path, uid: &str, id: &str, source: &str, text: &str, ma
         if entry.path().extension().is_some_and(|x| x == "json")
             && entry.file_name() != "transport.json"
         {
-            if let Some(value) = read(&entry.path())? {
+            if let Some(value) = read_for_publish(&entry.path())? {
                 events.push((entry.path(), value));
             }
         }
@@ -588,6 +611,31 @@ pub fn update_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn publish_skips_fifo_symlink_and_oversized_queue_entries() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let queue = directory(&root, "manager");
+        fs::create_dir_all(&queue).unwrap();
+        let fifo = queue.join("fifo.json");
+        let cpath = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let invalid = root.join("invalid.json");
+        fs::write(&invalid, b"not json").unwrap();
+        symlink(&invalid, queue.join("link.json")).unwrap();
+        fs::write(queue.join("oversized.json"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || tx.send(publish_rotation_alert_nonblocking(&root, "manager", "id", "[id] notice", "[id]")).unwrap());
+        let result = rx.recv_timeout(std::time::Duration::from_millis(750));
+        if result.is_err() {
+            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };
+            if fd >= 0 { unsafe { libc::write(fd, b"{}".as_ptr().cast(), 2); libc::close(fd); } }
+        }
+        worker.join().unwrap();
+        assert!(result.unwrap().is_ok(), "publication must skip unsupported queue files");
+        assert!(fifo.exists());
+    }
     #[test]
     fn codex_reconcile_is_scoped_and_stop_retracts_only_pending() {
         let d = tempfile::tempdir().unwrap(); let root = d.path(); let uid = "uid";

@@ -1,7 +1,7 @@
 //! Rotation wake alarms. Forced alerts are derived from the durable marker.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use std::{collections::{BTreeMap, HashMap, HashSet}, fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}};
 use crate::state::DaemonState;
 
 const ALERT_AFTER: f64 = 15.0 * 60.0;
@@ -86,11 +86,37 @@ pub(crate) fn forced_pass(state: &Arc<Mutex<DaemonState>>) {
     if let Err(e) = forced_pass_inner(state) { eprintln!("cm rotation forced alert pass: {e}"); }
 }
 
+fn published() -> &'static Mutex<HashSet<(String, String)>> {
+    static SET: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+fn manager_pins() -> &'static Mutex<HashMap<String, String>> {
+    static PINS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    PINS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn manager_gate(id: &str) -> Arc<Mutex<()>> {
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|p| p.into_inner()).entry(id.into()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
+fn was_published(id: &str, recipient: &str) -> bool {
+    published().lock().unwrap_or_else(|p| p.into_inner()).contains(&(id.into(), recipient.into()))
+}
+fn note_published(id: &str, recipient: &str) {
+    published().lock().unwrap_or_else(|p| p.into_inner()).insert((id.into(), recipient.into()));
+}
+
 fn forced_pass_inner(state: &Arc<Mutex<DaemonState>>) -> io::Result<()> {
     crate::rotation::retry_pending_alerts(state);
     let (root, markers, managers) = {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
-        let markers = crate::rotation::alert_markers(&st, crate::control::methods::now_unix_f64())?;
+        let mut markers = match crate::rotation::alert_markers(&st, crate::control::methods::now_unix_f64()) {
+            Ok(markers) => markers,
+            Err(e) => {
+                eprintln!("cm rotation alert marker write failed: {e}");
+                crate::rotation::inflight_path(&st).map(|p| crate::rotation::inflight_read(&p)).unwrap_or_default()
+            }
+        };
+        crate::rotation::overlay_pending_alerts(&st, &mut markers);
         let managers: BTreeMap<String, Option<String>> = markers.keys().map(|uid| {
             (uid.clone(), st.sessions.get(uid).map(|s| s.managed_by_uid.clone()).unwrap_or_else(|| markers[uid]["alert_manager"].as_str().map(str::to_owned)))
         }).collect();
@@ -99,32 +125,49 @@ fn forced_pass_inner(state: &Arc<Mutex<DaemonState>>) -> io::Result<()> {
     for (uid, marker) in &markers {
         if marker["alert_cap"] != true { continue; }
         let Some(started) = marker["rotation_started"].as_f64().filter(|v| v.is_finite()) else { eprintln!("cm rotation alert for {uid}: start missing"); continue };
+        let op_id = marker["op_id"].as_str().unwrap_or_default();
         let cap = format!("rotation-cap:{uid}:{started:.6}");
         let scan = format!("rotation-scan:{uid}:{started:.6}");
         let fork = marker["alert_fork_id"].as_str().unwrap_or("unknown");
         let cap_text = format!("[{cap}] Rotation of {uid}, started {started:.6}, remains fenced after a loading cap or scan stop. Fork {fork}; inspect and reconcile the rotation.");
         let scan_text = format!("[{scan}] Rotation of {uid}, started {started:.6}, remains fenced after its fork scan stopped (byte limit {}, record limit {}). Fork {fork}; inspect and reconcile the rotation.", marker["alert_scan_bytes"].as_u64().unwrap_or(0), marker["alert_scan_line"].as_u64().unwrap_or(0));
 
-        let owner_cap = marker["cap_alerted_owner"] == true || deliver_owner(state, uid, started, &cap, &cap_text, "cap_alerted_owner");
+        let owner_cap = marker["cap_alerted_owner"] == true || deliver_owner(state, uid, op_id, started, &cap, &cap_text, "cap_alerted_owner");
         if marker["alert_scan"] == true && marker["scan_alerted_owner"] != true && owner_cap {
-            deliver_owner(state, uid, started, &scan, &scan_text, "scan_alerted_owner");
+            deliver_owner(state, uid, op_id, started, &scan, &scan_text, "scan_alerted_owner");
         }
 
-        if let Some(manager) = managers.get(uid).and_then(|m| m.as_deref()).filter(|m| *m != uid) {
-            let manager_cap = marker["cap_alerted_manager"] == true || deliver_manager(state, &root, uid, manager, started, &cap, &cap_text, "cap_alerted_manager");
+        let gate = manager_gate(&cap);
+        let _gate = match gate.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => continue,
+        };
+        let saved_pin = marker["alert_manager_pin"].as_str().map(str::to_owned)
+            .or_else(|| manager_pins().lock().unwrap_or_else(|p| p.into_inner()).get(&cap).cloned());
+        let manager = saved_pin.or_else(|| {
+            if marker["cap_alerted_manager"] == true { marker["alert_manager"].as_str().map(str::to_owned) }
+            else { managers.get(uid).and_then(|m| m.clone()) }
+        });
+        if let Some(manager) = manager.as_deref().filter(|m| *m != uid) {
+            let manager_cap = marker["cap_alerted_manager"] == true || deliver_manager(state, &root, uid, op_id, manager, started, &cap, &cap_text, "cap_alerted_manager");
             if marker["alert_scan"] == true && marker["scan_alerted_manager"] != true && manager_cap {
-                deliver_manager(state, &root, uid, manager, started, &scan, &scan_text, "scan_alerted_manager");
+                deliver_manager(state, &root, uid, op_id, manager, started, &scan, &scan_text, "scan_alerted_manager");
             }
         }
     }
     Ok(())
 }
 
-fn deliver_owner(state: &Arc<Mutex<DaemonState>>, uid: &str, started: f64, id: &str, text: &str, field: &str) -> bool {
+fn deliver_owner(state: &Arc<Mutex<DaemonState>>, uid: &str, op_id: &str, started: f64, id: &str, text: &str, field: &str) -> bool {
     // Owner publication and its receipt are serialized with marker updates;
     // there is no notification queue flock in this critical section.
     let st = state.lock().unwrap_or_else(|p| p.into_inner());
-    match crate::rotation::current_alert_marker(&st, uid, started) {
+    if was_published(id, "owner") {
+        let _ = crate::rotation::record_alert_delivery_locked(&st, uid, op_id, started, field, None);
+        return true;
+    }
+    match crate::rotation::current_alert_marker(&st, uid, op_id, started) {
         Ok(Some(marker)) if marker[field] == true => return true,
         Ok(Some(_)) => {},
         Ok(None) => return false,
@@ -132,16 +175,22 @@ fn deliver_owner(state: &Arc<Mutex<DaemonState>>, uid: &str, started: f64, id: &
     }
     let escalation = crate::owner_attention::Escalation { source: id.into(), dedupe_key: id.into(), urgency: crate::owner_availability::Urgency::Blocking, summary: text.into(), session_uid: Some(uid.into()), task_id: None };
     if let Err(e) = crate::owner_attention::escalate_with_id(&st, escalation, id.into()) { eprintln!("cm rotation Owner alert {id}: {e}"); return false; }
-    match crate::rotation::record_alert_delivery_locked(&st, uid, started, field) {
+    note_published(id, "owner");
+    match crate::rotation::record_alert_delivery_locked(&st, uid, op_id, started, field, None) {
         Ok(recorded) => recorded,
-        Err(e) => { eprintln!("cm rotation Owner alert receipt {id}: {e}"); false }
+        Err(e) => { eprintln!("cm rotation Owner alert receipt {id}: {e}"); true }
     }
 }
 
-fn deliver_manager(state: &Arc<Mutex<DaemonState>>, root: &Path, uid: &str, manager: &str, started: f64, id: &str, text: &str, field: &str) -> bool {
+fn deliver_manager(state: &Arc<Mutex<DaemonState>>, root: &Path, uid: &str, op_id: &str, manager: &str, started: f64, id: &str, text: &str, field: &str) -> bool {
+    let pin = (field == "cap_alerted_manager").then_some(manager);
+    if was_published(id, manager) {
+        let _ = crate::rotation::record_alert_delivery(state, uid, op_id, started, field, pin);
+        return true;
+    }
     {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
-        match crate::rotation::current_alert_marker(&st, uid, started) {
+        match crate::rotation::current_alert_marker(&st, uid, op_id, started) {
             Ok(Some(marker)) if marker[field] == true => return true,
             Ok(Some(_)) => {},
             Ok(None) => return false,
@@ -149,9 +198,11 @@ fn deliver_manager(state: &Arc<Mutex<DaemonState>>, root: &Path, uid: &str, mana
         }
     }
     if let Err(e) = crate::notifications::publish_rotation_alert_nonblocking(root, manager, id, text, &format!("[{id}]")) { eprintln!("cm rotation manager alert {id}: {e}"); return false; }
-    match crate::rotation::record_alert_delivery(state, uid, started, field) {
+    note_published(id, manager);
+    if field == "cap_alerted_manager" { manager_pins().lock().unwrap_or_else(|p| p.into_inner()).insert(id.into(), manager.into()); }
+    match crate::rotation::record_alert_delivery(state, uid, op_id, started, field, pin) {
         Ok(recorded) => recorded,
-        Err(e) => { eprintln!("cm rotation manager alert receipt {id}: {e}"); false }
+        Err(e) => { eprintln!("cm rotation manager alert receipt {id}: {e}"); true }
     }
 }
 /// The legacy unobserved-wake alarm remains separate. Snapshot its watch under
@@ -307,6 +358,8 @@ mod tests {
     }
 
     fn forced_fixture(scan: bool) -> (tempfile::TempDir, Arc<Mutex<DaemonState>>) {
+        published().lock().unwrap().clear();
+        manager_pins().lock().unwrap().clear();
         let dir = tempfile::tempdir().unwrap();
         let mut daemon = DaemonState::new();
         daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
@@ -323,6 +376,7 @@ mod tests {
 
     #[test]
     fn rotation_alert_observed_notice_is_not_rewoken() {
+        let _serial = crate::rotation::test_registry_lock();
         let (dir, state) = forced_fixture(true);
         forced_pass_inner(&state).unwrap();
         let root = state.lock().unwrap().messaging_root.clone();
@@ -340,6 +394,7 @@ mod tests {
 
     #[test]
     fn rotation_alert_recorded_recipients_are_not_retried() {
+        let _serial = crate::rotation::test_registry_lock();
         let (_dir, state) = forced_fixture(true);
         forced_pass_inner(&state).unwrap();
         let root = state.lock().unwrap().messaging_root.clone();
@@ -357,6 +412,7 @@ mod tests {
     #[test]
     fn rotation_alert_recipients_retry_independently() {
         use std::os::fd::AsRawFd;
+        let _serial = crate::rotation::test_registry_lock();
         let (dir, state) = forced_fixture(true);
         let root = state.lock().unwrap().messaging_root.clone();
         let queue = crate::notifications::directory(&root, "manager");
@@ -383,6 +439,7 @@ mod tests {
 
     #[test]
     fn rotation_alert_failed_manager_queue_retries_without_realerting_owner() {
+        let _serial = crate::rotation::test_registry_lock();
         let (dir, state) = forced_fixture(true);
         let root = state.lock().unwrap().messaging_root.clone();
         let queue = crate::notifications::directory(&root, "manager");
@@ -403,6 +460,7 @@ mod tests {
 
     #[test]
     fn rotation_alert_owner_failure_does_not_block_manager_scan() {
+        let _serial = crate::rotation::test_registry_lock();
         let (dir, state) = forced_fixture(true);
         let root = state.lock().unwrap().messaging_root.clone();
         let owner_file = dir.path().join("owner-attention.json");
@@ -420,6 +478,7 @@ mod tests {
 
     #[test]
     fn rotation_alert_regular_file_in_notifications_is_harmless() {
+        let _serial = crate::rotation::test_registry_lock();
         let (_dir, state) = forced_fixture(false);
         let root = state.lock().unwrap().messaging_root.clone();
         fs::create_dir_all(root.join("notifications")).unwrap();
@@ -427,7 +486,7 @@ mod tests {
         forced_pass_inner(&state).unwrap();
         assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 1);
         assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 1);
-        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker");
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", "");
         forced_pass_inner(&state).unwrap();
         assert!(crate::rotation::inflight_uids(&state.lock().unwrap()).is_empty());
         assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0[0]["status"], "pending", "resolution never retracts manager notices");
@@ -436,6 +495,7 @@ mod tests {
 
     #[test]
     fn rotation_alert_crash_before_receipt_resends_same_id_without_requeue() {
+        let _serial = crate::rotation::test_registry_lock();
         let (dir, state) = forced_fixture(true);
         forced_pass_inner(&state).unwrap();
         let root = state.lock().unwrap().messaging_root.clone();
@@ -450,6 +510,8 @@ mod tests {
         let mut marker: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         for field in ["cap_alerted_owner", "cap_alerted_manager", "scan_alerted_owner", "scan_alerted_manager"] { marker["worker"].as_object_mut().unwrap().remove(field); }
         fs::write(&path, marker.to_string()).unwrap();
+        published().lock().unwrap().clear();
+        manager_pins().lock().unwrap().clear();
         forced_pass_inner(&state).unwrap();
         assert_eq!(crate::notifications::get(&root, "manager", cap).unwrap().unwrap(), event);
         assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 2);
@@ -459,6 +521,7 @@ mod tests {
 
     #[test]
     fn rotation_alert_corrupt_legacy_watch_does_not_block_forced_alert() {
+        let _serial = crate::rotation::test_registry_lock();
         let (_dir, state) = forced_fixture(false);
         let root = state.lock().unwrap().messaging_root.clone();
         fs::create_dir_all(&root).unwrap();
@@ -471,6 +534,7 @@ mod tests {
     #[test]
     fn rotation_alert_overdue_condition_survives_marker_write_failure() {
         use std::os::unix::fs::PermissionsExt;
+        let _serial = crate::rotation::test_registry_lock();
         let (dir, state) = forced_fixture(false);
         let path = dir.path().join("rotations-inflight.json");
         let mut marker: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -488,6 +552,93 @@ mod tests {
         let root = state.lock().unwrap().messaging_root.clone();
         assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 1);
         assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 1);
-        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker");
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", "");
+    }
+
+    #[test]
+    fn alert_from_memory_reaches_both_and_does_not_republish_after_receipt_failure() {
+        use std::sync::atomic::Ordering;
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { crate::rotation::FAIL_ALERT_MARKER_WRITE.store(false, Ordering::SeqCst); } }
+        let _serial = crate::rotation::test_registry_lock();
+        let _reset = Reset;
+        let (dir, state) = forced_fixture(true);
+        let file = dir.path().join("rotations-inflight.json");
+        let mut marker: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        marker["worker"]["alert_cap"] = serde_json::json!(false);
+        marker["worker"]["alert_loading"] = serde_json::json!(true);
+        marker["worker"]["alert_deadline"] = serde_json::json!(1.0);
+        fs::write(&file, marker.to_string()).unwrap();
+        crate::rotation::FAIL_ALERT_MARKER_WRITE.store(true, Ordering::SeqCst);
+        forced_pass_inner(&state).unwrap();
+        let root = state.lock().unwrap().messaging_root.clone();
+        let alerts = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap();
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 2);
+        let (key, alert) = alerts.iter().next().unwrap();
+        crate::owner_attention::clear_system(&state.lock().unwrap(), key, &alert.id).unwrap();
+        fs::remove_file(event_path(&root, "manager", "rotation-cap:worker:123.000000")).unwrap();
+        forced_pass_inner(&state).unwrap();
+        assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 1, "an in-process receipt failure must not republish Owner alerts");
+        assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 1, "a pruned notice is not re-published in this process");
+        crate::rotation::FAIL_ALERT_MARKER_WRITE.store(false, Ordering::SeqCst);
+        forced_pass_inner(&state).unwrap();
+        let marker: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for field in ["cap_alerted_owner", "cap_alerted_manager", "scan_alerted_owner", "scan_alerted_manager"] { assert_eq!(marker["worker"][field], true); }
+        crate::rotation::inflight_remove(&state.lock().unwrap(), "worker", "");
+    }
+
+    #[test]
+    fn scan_notice_uses_the_manager_who_received_cap() {
+        let _serial = crate::rotation::test_registry_lock();
+        let (dir, state) = forced_fixture(false);
+        forced_pass_inner(&state).unwrap();
+        let root = state.lock().unwrap().messaging_root.clone();
+        let file = dir.path().join("rotations-inflight.json");
+        let mut marker: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(marker["worker"]["alert_manager_pin"], "manager");
+        marker["worker"]["alert_scan"] = serde_json::json!(true);
+        fs::write(&file, marker.to_string()).unwrap();
+        let mut p = crate::session::SpawnParams::new("worker", "worker", "/bin/sleep");
+        p.args = vec!["60".into()];
+        p.session_type = "claude-code".into();
+        let mut session = crate::session::DaemonSession::spawn(p).unwrap();
+        session.managed_by_uid = Some("new-manager".into());
+        state.lock().unwrap().sessions.insert("worker".into(), session);
+        forced_pass_inner(&state).unwrap();
+        assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 2);
+        assert!(crate::notifications::snapshot_strict(&root, "new-manager").unwrap().0.is_empty());
+        if let Some(mut session) = state.lock().unwrap().sessions.remove("worker") { let _ = session.kill(); };
+    }
+
+    #[test]
+    fn manager_pin_survives_receipt_failure_in_process() {
+        use std::sync::atomic::Ordering;
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { crate::rotation::FAIL_ALERT_MARKER_WRITE.store(false, Ordering::SeqCst); } }
+        let _serial = crate::rotation::test_registry_lock();
+        let _reset = Reset;
+        let (dir, state) = forced_fixture(false);
+        crate::rotation::FAIL_ALERT_MARKER_WRITE.store(true, Ordering::SeqCst);
+        forced_pass_inner(&state).unwrap();
+        let file = dir.path().join("rotations-inflight.json");
+        let mut marker: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        marker["worker"]["alert_scan"] = serde_json::json!(true);
+        fs::write(&file, marker.to_string()).unwrap();
+        let mut p = crate::session::SpawnParams::new("worker", "worker", "/bin/sleep");
+        p.args = vec!["60".into()];
+        p.session_type = "claude-code".into();
+        let mut session = crate::session::DaemonSession::spawn(p).unwrap();
+        session.managed_by_uid = Some("new-manager".into());
+        state.lock().unwrap().sessions.insert("worker".into(), session);
+        forced_pass_inner(&state).unwrap();
+        let root = state.lock().unwrap().messaging_root.clone();
+        assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 2);
+        assert!(crate::notifications::snapshot_strict(&root, "new-manager").unwrap().0.is_empty());
+        crate::rotation::FAIL_ALERT_MARKER_WRITE.store(false, Ordering::SeqCst);
+        forced_pass_inner(&state).unwrap();
+        let marker: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(marker["worker"]["alert_manager_pin"], "manager");
+        if let Some(mut session) = state.lock().unwrap().sessions.remove("worker") { let _ = session.kill(); };
     }
 }
