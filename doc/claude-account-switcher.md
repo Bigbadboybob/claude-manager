@@ -418,7 +418,7 @@ classify work.
 
 ### Post-switch sweep and re-prompt
 
-For 30 minutes after any switch on a host, each check-in also runs a sweep
+For 30 minutes after any switch (or new login, item 6) on a host, each check-in also runs a sweep
 on that host, through its own CM daemon (local operator socket, so it works
 on the laptop):
 
@@ -426,10 +426,10 @@ on the laptop):
    (`resolve_authorized_session`).
 2. Re-prompt a session once if it is idle at its prompt and its last entry
    is an API error message (`isApiErrorMessage`), whether the error came
-   after the switch (the 1-in-20-30 bug) or stopped it on the limit that
-   triggered the switch (`error: rate_limit`). The prompt is "Continue where
-   you left off (the Claude account was switched)", sent the way CM's
-   `send_input` submits.
+   after the switch (the 1-in-20-30 bug) or, in the 12 hours before it,
+   stopped it on a usage limit or a failed login (`error: rate_limit` or
+   `authentication_failed`). The prompt is "Continue where you left off (the
+   Claude account was switched)", sent the way CM's `send_input` submits.
 3. Once per session per switch, and every re-prompt is logged (alerts.log,
    history, and a coordinator alert naming the sessions). Billing and
    account-hold errors (`oauth_org_not_allowed`, `account_on_hold`) are
@@ -452,6 +452,16 @@ on the laptop):
    and re-prompts the sessions that left the waiting state. Any still on
    the menu go to Owner in one alert. Permission prompts and other dialogs
    are left alone.
+6. A new login without a switch opens the same 30-minute window: someone
+   ran `/login` on the host (`external-login`), or the poll saved a login
+   it had not seen (`poll-saved-login`, which it only does after the
+   profile endpoint accepted it). Then only sessions whose last turn failed
+   on `authentication_failed` in the 12 hours before the new login are
+   re-prompted, with "Continue where you left off (this host's Claude login
+   failed and has been restored)". A failure after the new login is not
+   re-prompted, because that login is failing too. On 2026-12-11
+   Reliability-Lead sat on `authentication_failed` from 12:34Z until it was
+   nudged by hand at 14:38Z, an hour after Owner's `/login` at 13:46Z.
 
 Errors seen in cm-sessions transcripts over the last 14 days:
 `rate_limit` (429, 432 entries), `authentication_failed` ("Not logged in",

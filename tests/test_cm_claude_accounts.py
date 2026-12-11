@@ -3938,9 +3938,50 @@ class SweepTests(AutoswitchHarness):
     def test_stopped_on_the_limit_before_the_switch_counts_recently_only(self):
         self.session("recent", "error", "rate_limit", offset=-3600)
         self.session("old", "error", "rate_limit", offset=-20 * 3600)
-        self.session("other", "error", "authentication_failed", offset=-3600)
+        self.session("login", "error", "authentication_failed", offset=-3600)
+        self.session("other", "error", "overloaded_error", offset=-3600)
         self.poll()
-        self.assertEqual(self.prompted(), ["recent"])
+        self.assertEqual(sorted(self.prompted()), ["login", "recent"])
+
+    def new_login(self, ago=60, event="external-login"):
+        """A /login (or a saved refresh) here, after a switch long enough ago to be out of the window."""
+        self.age_last_switch(3 * 3600)
+        state = self.state()
+        state["history"].append({"at": int(time.time()) - ago, "event": event,
+                                 "account": "alice-uuid-0000"})
+        self.paths.state.write_text(json.dumps(state))
+
+    def test_a_new_login_reprompts_sessions_that_failed_on_the_old_one(self):
+        # 12-11: Reliability-Lead sat on authentication_failed from 12:34Z until a hand nudge
+        # at 14:38Z, an hour after Owner's /login put a working login back.
+        self.new_login()
+        self.session("authfail", "error", "authentication_failed", offset=-2 * 3600)
+        self.session("limit", "error", "rate_limit", offset=-2 * 3600)
+        self.session("after", "error", "authentication_failed", offset=5)
+        self.session("stale", "error", "authentication_failed", offset=-20 * 3600)
+        self.poll()
+        self.assertEqual(self.prompted(), ["authfail"])
+        self.assertEqual(self.sent_inputs[0]["text"], accounts.REPROMPT_LOGIN_TEXT)
+        self.poll()
+        self.assertEqual(self.prompted(), ["authfail"])  # once per login
+        self.assertIn("around the last new login: authfail (authentication_failed)",
+                      (self.paths.store / "alerts.log").read_text())
+
+    def test_a_saved_refresh_counts_and_a_later_switch_reprompts_again(self):
+        self.new_login(event="poll-saved-login")
+        self.session("authfail", "error", "authentication_failed", offset=-600)
+        self.poll()
+        self.assertEqual(self.prompted(), ["authfail"])
+        self.run_cli("switch", "bob@example.com")
+        self.poll()
+        self.assertEqual(self.prompted(), ["authfail", "authfail"])
+        self.assertEqual(self.sent_inputs[1]["text"], accounts.REPROMPT_TEXT)
+
+    def test_an_old_login_opens_no_window(self):
+        self.new_login(ago=31 * 60)
+        self.session("authfail", "error", "authentication_failed", offset=-3600)
+        self.poll()
+        self.assertEqual(self.prompted(), [])
 
     def test_busy_sessions_and_normal_endings_are_left_alone(self):
         self.session("busy", "error", offset=5, idle=False)

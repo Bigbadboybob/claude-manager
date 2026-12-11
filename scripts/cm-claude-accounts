@@ -2236,13 +2236,26 @@ def cached_limits_after_poll_failure(state: dict, accounts: dict[str, dict], uui
 # still up after the grace, the sweep presses Escape once per switch, re-prompts the
 # session only after it has left the waiting state, and tells Owner about any that
 # stay on the menu.
+#
+# A new login on this host (someone ran /login, or a refreshed login was saved) also
+# opens the window, for sessions whose last turn failed on authentication only: the
+# login they failed on has been replaced (12-11: Reliability-Lead sat on
+# authentication_failed from 12:34Z until a hand nudge at 14:38Z, an hour after the
+# Owner's /login at 13:46Z). An authentication failure after the new login is not
+# re-prompted: that login is failing too.
 
 SWEEP_WINDOW_SECONDS = 30 * 60
 SWEEP_MAX_PER_RUN = 20
-# A session that stopped on a usage limit this long before the switch still counts.
+# A session that stopped on a usage limit or a failed login this long before the
+# switch (or new login) still counts.
 STOPPED_ON_LIMIT_LOOKBACK_SECONDS = 12 * 3600
 OWNER_ERRORS = {"oauth_org_not_allowed", "account_on_hold"}
+AUTH_ERRORS = {"authentication_failed"}
+LOOKBACK_ERRORS = {"rate_limit"} | AUTH_ERRORS
+# History events that put a different login on this host without a switch.
+LOGIN_EVENTS = {"external-login", "poll-saved-login"}
 REPROMPT_TEXT = "Continue where you left off (the Claude account was switched)."
+REPROMPT_LOGIN_TEXT = "Continue where you left off (this host's Claude login failed and has been restored)."
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
 # The daemon's own Escape gets the first go (its grace is 120 s).
 SWEEP_MENU_GRACE_SECONDS = 180
@@ -2388,21 +2401,28 @@ def sweep_sleep(seconds: float) -> None:
 def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
     sessions = claude_sessions(state)
     switched = last_switch_at(state)
+    logged_in = max((h["at"] for h in state.get("history", []) if h.get("event") in LOGIN_EVENTS),
+                    default=0)
+    anchor = max(switched, logged_in)
+    by_switch = anchor == switched
     now = time.time()
-    if sessions is None or not switched or now - switched > SWEEP_WINDOW_SECONDS \
+    if sessions is None or not anchor or now - anchor > SWEEP_WINDOW_SECONDS \
             or (state.get("config") or {}).get("sweep") is False:
         return
     done = state.setdefault("reprompted", {})
     for key in [k for k, at in done.items() if now - at > 2 * 86400]:
         del done[key]
     prompted, owner, menus = [], [], []
+    text = REPROMPT_TEXT if by_switch else REPROMPT_LOGIN_TEXT
     # Two switches can share a second; the count tells them apart. Count only that
     # second's switches: they are the newest, so trimming the history never changes it.
+    events = ("switch",) if by_switch else tuple(LOGIN_EVENTS)
     switch_count = sum(1 for h in state.get("history", [])
-                       if h.get("event") == "switch" and h.get("at") == switched)
+                       if h.get("event") in events and h.get("at") == anchor)
+    tag = "" if by_switch else "L"
     for item in sessions:
         uid = item.get("session_uid")
-        key = f"{uid}@{int(switched)}#{switch_count}"
+        key = f"{uid}@{int(anchor)}#{switch_count}{tag}"
         if not uid or not item.get("idle") or key in done \
                 or not sweep_eligible(item, state.get("config") or {}):
             continue
@@ -2418,9 +2438,11 @@ def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
             continue
         at = parse_time(entry.get("timestamp"))
         error = entry.get("error")
-        if at is None or (at < switched and not (
-                error == "rate_limit" and switched - at <= STOPPED_ON_LIMIT_LOOKBACK_SECONDS)):
+        if at is None or (at < anchor and not (
+                error in LOOKBACK_ERRORS and anchor - at <= STOPPED_ON_LIMIT_LOOKBACK_SECONDS)):
             continue
+        if not by_switch and (error not in AUTH_ERRORS or at >= anchor):
+            continue  # a new login only cures a failed login, and only one before it
         name = item.get("label") or uid
         if error in OWNER_ERRORS:
             done[key] = now
@@ -2437,7 +2459,7 @@ def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
             continue
         if len(prompted) + len(menus) >= SWEEP_MAX_PER_RUN:
             break
-        if reprompt(paths, uid, name, error, entry.get("timestamp")):
+        if reprompt(paths, uid, name, error, entry.get("timestamp"), text):
             done[key] = now
             prompted.append(f"{name} ({error or 'error'})")
     stuck = []
@@ -2454,7 +2476,7 @@ def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
     if prompted:
         record_history(state, "sweep", reprompted=len(prompted), reason=", ".join(prompted)[:500])
         alert(f"{me}: re-prompted {len(prompted)} session(s) stopped by an API error around the "
-              f"last switch: {', '.join(prompted)}")
+              f"last {'switch' if by_switch else 'new login'}: {', '.join(prompted)}")
     if owner:
         alert_owner(f"{me}: sessions refused by Anthropic for a billing or account problem, not "
                     f"re-prompted: {', '.join(owner)}")
@@ -2464,9 +2486,10 @@ def sweep(paths: Paths, state: dict, out, alert, alert_owner) -> None:
                     f"Escape (never option 3, which spends usage credits), then send a message.")
 
 
-def reprompt(paths: Paths, uid: str, name: str, error: str | None, at) -> bool:
+def reprompt(paths: Paths, uid: str, name: str, error: str | None, at,
+             text: str = REPROMPT_TEXT) -> bool:
     try:
-        daemon_rpc("send_input", {"session_uid": uid, "text": REPROMPT_TEXT, "submit": True})
+        daemon_rpc("send_input", {"session_uid": uid, "text": text, "submit": True})
     except AccountError as exc:
         print(f"warning: could not re-prompt {name}: {exc}", file=sys.stderr)
         return False
