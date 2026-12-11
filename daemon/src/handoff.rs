@@ -575,7 +575,6 @@ fn changes_model(plan: &Plan, current: Option<&str>) -> bool {
 /// boundary. Effort changes, engine switches and rotations still wait safely.
 fn admission(state: &DaemonState, uid: &str, req: &Request, plan: &Plan) -> Result<(), String> {
     let session = state.sessions.get(uid).ok_or("session is no longer live")?;
-    if crate::rotation::has_inflight_marker(state, uid) { return Err("previous rotation or handoff cleanup is pending".into()); }
     if session.workflow_run_id.is_some() { return Err("workflow participants are driven by their run".into()); }
     if session.continuous_task_id.is_some() { return Err("continuous sessions are scheduler-owned".into()); }
     if let Some(why) = crate::codex_recovery::busy_message(state, uid) { return Err(why); }
@@ -1266,26 +1265,46 @@ mod tests {
     }
 
     #[test]
-    fn handoff_waits_for_resolved_rotation_alert_cleanup() {
+    fn handoff_is_not_blocked_by_a_stuck_rotation_alert_queue() {
+        use std::os::fd::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let mut st = DaemonState::new();
         st.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
-        let uid = "handoff-pending-alert";
+        st.messaging_root = dir.path().join("messaging");
+        let uid = "handoff-alert-lock";
         let mut sp = crate::session::SpawnParams::new(uid, "model switch", "/bin/sleep");
         sp.args = vec!["30".into()];
         sp.session_type = "codex".into();
         sp.model = Some("gpt-6-astra".into());
-        st.sessions.insert(uid.into(), crate::session::DaemonSession::spawn(sp).unwrap());
-        let marker = json!({"handoff-pending-alert": {"rotation_started":123.0,"alert_cap":true,"alert_resolved":true}});
-        std::fs::write(dir.path().join("rotations-inflight.json"), marker.to_string()).unwrap();
-        let request = req(None, Some("gpt-6.1-sol"), None);
-        let plan = plan("codex", Some("gpt-6-astra"), None, &request).unwrap();
-        assert!(admission(&st, uid, &request, &plan).unwrap_err().contains("cleanup"));
-        std::fs::write(dir.path().join("rotations-inflight.json"), b"invalid json").unwrap();
-        assert!(admission(&st, uid, &request, &plan).is_err(), "an unreadable marker store must fail closed");
-        std::fs::remove_file(dir.path().join("rotations-inflight.json")).unwrap();
-        assert!(admission(&st, uid, &request, &plan).is_ok());
-        if let Some(mut session) = st.sessions.remove(uid) { let _ = session.kill(); }
+        let mut session = crate::session::DaemonSession::spawn(sp).unwrap();
+        session.managed_by_uid = Some("manager".into());
+        st.sessions.insert(uid.into(), session);
+        std::fs::write(dir.path().join("rotations-inflight.json"), json!({"handoff-alert-lock": {"rotation_started":123.0,"alert_cap":true,"alert_fork_id":"fork", "alert_manager":"manager"}}).to_string()).unwrap();
+        let queue = crate::notifications::directory(&st.messaging_root, "manager");
+        std::fs::create_dir_all(&queue).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(queue.join("queue.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let state = Arc::new(Mutex::new(st));
+        let alert_state = Arc::clone(&state);
+        let alert = std::thread::spawn(move || crate::rotation_wake::forced_pass(&alert_state));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::owner_attention::snapshot_at(&dir.path().join("owner-attention.json")).map_or(true, |a| a.is_empty()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let check_state = Arc::clone(&state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let check = std::thread::spawn(move || {
+            let request = req(None, Some("gpt-6.1-sol"), None);
+            let plan = plan("codex", Some("gpt-6-astra"), None, &request).unwrap();
+            tx.send(admission(&check_state.lock().unwrap(), uid, &request, &plan)).unwrap();
+        });
+        let completed = rx.recv_timeout(Duration::from_millis(750));
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN); }
+        check.join().unwrap();
+        alert.join().unwrap();
+        assert!(completed.unwrap().is_ok(), "handoff admission must not wait for the manager queue");
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); };
     }
 
     #[test]

@@ -537,9 +537,6 @@ fn start_with_arm(
 ) -> MethodResult {
     let (snap, record, messaging_root, manager, started_at, source_pid, source_incarnation) = {
         let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        if has_inflight_marker(&state, uid) {
-            return Err((ErrorCode::Conflict, "recovery marker could not be saved or a previous rotation or handoff needs cleanup; retry shortly".into()));
-        }
         if expected_arm.is_some_and(|expected| {
             arms().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_none_or(|a| a.armed_at != expected)
         }) {
@@ -1098,31 +1095,76 @@ fn retain_reconciliation(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, outcome
     }
 }
 
-fn alert_rotation(state: &Arc<Mutex<DaemonState>>, uid: &str, scan: bool, scan_bytes: u64) {
-    let result = {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingAlertCondition { scan: bool, scan_bytes: u64, token: u64 }
+
+fn pending_alerts() -> &'static Mutex<HashMap<String, PendingAlertCondition>> {
+    static PENDING: std::sync::OnceLock<Mutex<HashMap<String, PendingAlertCondition>>> = std::sync::OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn pending_alert_for_test(uid: &str) -> bool {
+    pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).contains_key(uid)
+}
+
+fn queue_alert_condition(uid: &str, scan: bool, scan_bytes: u64) -> PendingAlertCondition {
+    let mut pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner());
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let entry = pending.entry(uid.into()).or_insert_with(|| PendingAlertCondition { scan: false, scan_bytes, token: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) });
+    if scan && !entry.scan { entry.scan = true; entry.scan_bytes = scan_bytes; }
+    *entry
+}
+
+fn persist_alert_condition(st: &DaemonState, uid: &str, condition: PendingAlertCondition) -> std::io::Result<()> {
+    let path = inflight_path(st).ok_or_else(|| std::io::Error::other("rotation marker store is unavailable"))?;
+    let mut all: serde_json::Map<String, Value> = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let marker = all.get_mut(uid).ok_or_else(|| std::io::Error::other("rotation marker is missing"))?;
+    if marker["alert_cap"] != true {
+        if !marker["alert_fork_id"].is_string() {
+            let fork = marker["fork_path"].as_str().and_then(crate::session::transcript_id_from_path).unwrap_or_else(|| "unknown".into());
+            marker["alert_fork_id"] = json!(fork);
+        }
+        if let Some(session) = st.sessions.get(uid) { marker["alert_manager"] = json!(session.managed_by_uid.clone()); }
+        else if marker.get("alert_manager").is_none() { marker["alert_manager"] = Value::Null; }
+        marker["alert_scan_bytes"] = json!(condition.scan_bytes);
+        marker["alert_scan_line"] = json!(16 * 1024 * 1024u64);
+        if !marker["rotation_started"].is_number() { marker["rotation_started"] = marker["at"].clone(); }
+    }
+    marker["alert_cap"] = json!(true);
+    if condition.scan {
+        if marker["alert_scan"] != true { marker["alert_scan_bytes"] = json!(condition.scan_bytes); }
+        marker["alert_scan"] = json!(true);
+    }
+    crate::state::write_json_atomic(&path, &Value::Object(all).to_string(), true)
+}
+
+fn clear_pending_if(uid: &str, condition: PendingAlertCondition) {
+    let mut pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner());
+    if pending.get(uid) == Some(&condition) { pending.remove(uid); }
+}
+
+/// Retry a condition whose marker write failed. The mutex is never held while
+/// acquiring the daemon lock or delivering a notification.
+pub(crate) fn retry_pending_alerts(state: &Arc<Mutex<DaemonState>>) {
+    let pending = pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).clone();
+    for (uid, condition) in pending {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
-        (|| -> std::io::Result<()> {
-            let path = inflight_path(&st).ok_or_else(|| std::io::Error::other("rotation marker store is unavailable"))?;
-            let mut all: serde_json::Map<String, Value> = serde_json::from_slice(&std::fs::read(&path)?)?;
-            let marker = all.get_mut(uid).ok_or_else(|| std::io::Error::other("rotation marker is missing"))?;
-            if marker["alert_resolved"] == true { return Ok(()); }
-            if marker["alert_cap"] != true {
-                let fork = marker["fork_path"].as_str().and_then(crate::session::transcript_id_from_path).unwrap_or_else(|| "unknown".into());
-                marker["alert_fork_id"] = json!(fork);
-                marker["alert_manager"] = json!(st.sessions.get(uid).and_then(|s| s.managed_by_uid.clone()));
-                marker["alert_scan_bytes"] = json!(scan_bytes);
-                marker["alert_scan_line"] = json!(16 * 1024 * 1024u64);
-                if !marker["rotation_started"].is_number() { marker["rotation_started"] = marker["at"].clone(); }
-            }
-            marker["alert_cap"] = json!(true);
-            if scan {
-                if marker["alert_scan"] != true { marker["alert_scan_bytes"] = json!(scan_bytes); }
-                marker["alert_scan"] = json!(true);
-            }
-            crate::state::write_json_atomic(&path, &Value::Object(all).to_string(), true)
-        })()
-    };
-    if let Err(e) = result { eprintln!("cm-daemon: could not persist rotation alert for {uid}: {e}"); return; }
+        if pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).get(&uid) != Some(&condition) { continue; }
+        match persist_alert_condition(&st, &uid, condition) {
+            Ok(()) => clear_pending_if(&uid, condition),
+            Err(e) => eprintln!("cm-daemon: retrying rotation alert marker for {uid}: {e}"),
+        }
+    }
+}
+
+fn alert_rotation(state: &Arc<Mutex<DaemonState>>, uid: &str, scan: bool, scan_bytes: u64) {
+    {
+        // Serialize the in-memory condition with marker removal, but leave
+        // all disk and notification work to the independent alert pass.
+        let _st = state.lock().unwrap_or_else(|p| p.into_inner());
+        queue_alert_condition(uid, scan, scan_bytes);
+    }
     // Never wait for notification locks on the cap or reconciliation path.
     let state = Arc::clone(state);
     if let Err(e) = std::thread::Builder::new().name("cm-rotation-alert".into()).spawn(move || {
@@ -1336,16 +1378,6 @@ pub(crate) fn inflight_read(path: &Path) -> serde_json::Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// The marker is also the durable cleanup record for forced alerts. Do not
-/// let a subsequent rotation or handoff replace it before cleanup completes.
-pub(crate) fn has_inflight_marker(state: &DaemonState, uid: &str) -> bool {
-    let Some(path) = inflight_path(state) else { return false };
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes).map_or(true, |all| all.contains_key(uid)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
-    }
-}
 
 fn update_loading_marker(state: &Arc<Mutex<DaemonState>>, uid: &str, loading: bool) -> std::io::Result<()> {
     let st = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1369,7 +1401,7 @@ fn update_loading_marker(state: &Arc<Mutex<DaemonState>>, uid: &str, loading: bo
 }
 
 /// Promote expired loading deadlines while holding the daemon lock. Persist
-/// before publishing so a crash cannot lose the condition or its cleanup.
+/// before publishing so a crash cannot lose the condition.
 pub(crate) fn alert_markers(state: &DaemonState, at: f64) -> std::io::Result<serde_json::Map<String, Value>> {
     let Some(path) = inflight_path(state) else { return Err(std::io::Error::other("rotation marker store is unavailable")) };
     let mut all: serde_json::Map<String, Value> = match std::fs::read(&path) {
@@ -1378,15 +1410,46 @@ pub(crate) fn alert_markers(state: &DaemonState, at: f64) -> std::io::Result<ser
         Err(e) => return Err(e),
     };
     let mut changed = false;
-    for marker in all.values_mut() {
-        if marker["alert_loading"] == true && marker["alert_resolved"] != true && marker["alert_cap"] != true
+    let mut promoted = Vec::new();
+    for (uid, marker) in all.iter_mut() {
+        if marker["alert_loading"] == true && marker["alert_cap"] != true
             && marker["alert_deadline"].as_f64().is_some_and(|deadline| deadline <= at) {
+            let condition = queue_alert_condition(uid, false, MESSAGE_SCAN_BYTES);
+            promoted.push((uid.clone(), condition));
             marker["alert_cap"] = json!(true);
             changed = true;
         }
     }
-    if changed { crate::state::write_json_atomic(&path, &Value::Object(all.clone()).to_string(), true)?; }
+    if changed {
+        crate::state::write_json_atomic(&path, &Value::Object(all.clone()).to_string(), true)?;
+        for (uid, condition) in promoted { if !condition.scan { clear_pending_if(&uid, condition); } }
+    }
     Ok(all)
+}
+
+/// Record a successful publication only on the same still-inflight rotation.
+pub(crate) fn record_alert_delivery(state: &Arc<Mutex<DaemonState>>, uid: &str, started: f64, field: &str) -> std::io::Result<bool> {
+    let st = state.lock().unwrap_or_else(|p| p.into_inner());
+    record_alert_delivery_locked(&st, uid, started, field)
+}
+
+pub(crate) fn current_alert_marker(state: &DaemonState, uid: &str, started: f64) -> std::io::Result<Option<Value>> {
+    let Some(path) = inflight_path(state) else { return Ok(None) };
+    let bytes = match std::fs::read(path) { Ok(bytes) => bytes, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None), Err(e) => return Err(e) };
+    let all: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;
+    Ok(all.get(uid).filter(|m| m["rotation_started"].as_f64() == Some(started) && m["alert_cap"] == true).cloned())
+}
+
+pub(crate) fn record_alert_delivery_locked(st: &DaemonState, uid: &str, started: f64, field: &str) -> std::io::Result<bool> {
+    let Some(path) = inflight_path(st) else { return Ok(false) };
+    let bytes = match std::fs::read(&path) { Ok(bytes) => bytes, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false), Err(e) => return Err(e) };
+    let mut all: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;
+    let Some(marker) = all.get_mut(uid).filter(|m| m["rotation_started"].as_f64() == Some(started) && m["alert_cap"] == true) else { return Ok(false) };
+    if marker[field] != true {
+        marker[field] = json!(true);
+        crate::state::write_json_atomic(&path, &Value::Object(all).to_string(), true)?;
+    }
+    Ok(true)
 }
 
 fn process_has_fork_pin(pid: libc::pid_t, pin: &str) -> bool {
@@ -1414,7 +1477,7 @@ fn install_recovery_fence(uid: &str, snap: &Snapshot, fork: &Path, why: &str) {
 /// Startup restore leaves interrupted rotations to the recovery worker,
 /// which inspects the pinned fork before choosing a transcript.
 pub(crate) fn inflight_uids(state: &DaemonState) -> std::collections::HashSet<String> {
-    inflight_path(state).map(|p| inflight_read(&p).into_iter().filter(|(_, m)| m["alert_resolved"] != true).map(|(uid, _)| uid).collect()).unwrap_or_default()
+    inflight_path(state).map(|p| inflight_read(&p).into_iter().map(|(uid, _)| uid).collect()).unwrap_or_default()
 }
 
 pub(crate) fn inflight_put(state: &DaemonState, uid: &str, snap: &Snapshot) -> std::io::Result<()> {
@@ -1466,15 +1529,9 @@ fn launch_with_persisted_fork(
 }
 
 pub(crate) fn inflight_remove(state: &DaemonState, uid: &str) {
+    pending_alerts().lock().unwrap_or_else(|p| p.into_inner()).remove(uid);
     let Some(path) = inflight_path(state) else { return };
     let mut all = inflight_read(&path);
-    if let Some(marker) = all.get_mut(uid) {
-        if marker["alert_cap"] == true {
-            marker["alert_resolved"] = json!(true);
-            if let Err(e) = crate::state::write_json_atomic(&path, &Value::Object(all).to_string(), true) { eprintln!("cm-daemon: could not persist rotation alert resolution for {uid}: {e}"); }
-            return;
-        }
-    }
     if all.remove(uid).is_some() {
         let _ = if all.is_empty() {
             std::fs::remove_file(&path)
@@ -1482,18 +1539,6 @@ pub(crate) fn inflight_remove(state: &DaemonState, uid: &str) {
             crate::state::write_json_atomic(&path, &Value::Object(all).to_string(), true)
         };
     }
-}
-
-/// Remove a resolved marker only after both alert destinations were retracted.
-pub(crate) fn remove_resolved_marker(state: &DaemonState, uid: &str, started: f64) -> std::io::Result<()> {
-    let Some(path) = inflight_path(state) else { return Ok(()) };
-    let mut all = inflight_read(&path);
-    if all.get(uid).is_some_and(|m| m["alert_resolved"] == true && m["rotation_started"].as_f64() == Some(started)) {
-        all.remove(uid);
-        if all.is_empty() { match std::fs::remove_file(path) { Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, result => result? } }
-        else { crate::state::write_json_atomic(&path, &Value::Object(all).to_string(), true)?; }
-    }
-    Ok(())
 }
 
 /// At brain start: a rotation the previous brain left between stopping a
@@ -1522,7 +1567,6 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
     };
     let mut resumed = 0;
     for (uid, v) in &all {
-        if v["alert_resolved"] == true { continue; }
         let root = state_arc.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
         if let Err(e) = crate::rotation_wake::activate(&root, uid) { eprintln!("cm-daemon: rotation wake watch recovery: {e}"); }
         let entry: Option<crate::manifest::ManifestEntry> = serde_json::from_value(v["entry"].clone()).ok();
@@ -3139,6 +3183,77 @@ mod tests {
     }
 
     #[test]
+    fn rotation_alert_retries_scan_condition_after_transient_marker_write_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "ts-alert-write-retry";
+        let old = dir.path().join("old.jsonl");
+        let fork = dir.path().join("fork.jsonl");
+        let mut daemon = DaemonState::new();
+        daemon.messaging_root = dir.path().join("messaging");
+        daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        let mut session = idle_session(uid, 0);
+        session.managed_by_uid = Some("manager".into());
+        daemon.sessions.insert(uid.into(), session);
+        let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_path":old})).unwrap();
+        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        test_set_rotating(uid, "old", "reconciling");
+        persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
+        let root = daemon.messaging_root.clone();
+        let state = Arc::new(Mutex::new(daemon));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        alert_rotation(&state, uid, true, 64);
+        let queued = pending_alerts().lock().unwrap().contains_key(uid);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(queued, "failed scan condition must remain in memory");
+        retry_pending_alerts(&state);
+        crate::rotation_wake::forced_pass(&state);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let marker = inflight_read(&dir.path().join("rotations-inflight.json"));
+        assert_eq!(marker[uid]["alert_scan"], true);
+        assert_eq!(marker[uid]["alert_scan_bytes"], 64);
+        assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 2);
+        inflight_remove(&state.lock().unwrap(), uid);
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
+        test_set_running(uid, false);
+    }
+
+    #[test]
+    fn rotation_alert_retains_saved_manager_after_fork_exit() {
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "ts-alert-exited";
+        let old = dir.path().join("old.jsonl");
+        let fork = dir.path().join("fork.jsonl");
+        let mut daemon = DaemonState::new();
+        daemon.messaging_root = dir.path().join("messaging");
+        daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_path":old})).unwrap();
+        let snap = Snapshot { entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
+        let path = dir.path().join("rotations-inflight.json");
+        let mut marker = inflight_read(&path);
+        marker.get_mut(uid).unwrap()["alert_manager"] = json!("manager");
+        std::fs::write(&path, Value::Object(marker).to_string()).unwrap();
+        let root = daemon.messaging_root.clone();
+        let state = Arc::new(Mutex::new(daemon));
+        alert_rotation(&state, uid, true, 64);
+        retry_pending_alerts(&state);
+        crate::rotation_wake::forced_pass(&state);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len() < 2 && Instant::now() < deadline {
+            crate::rotation_wake::forced_pass(&state);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(crate::notifications::snapshot_strict(&root, "manager").unwrap().0.len(), 2);
+        inflight_remove(&state.lock().unwrap(), uid);
+    }
+
+    #[test]
     fn message_scan_advances_once_and_bounds_partial_records() {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
@@ -3227,7 +3342,10 @@ mod tests {
         assert!(in_progress(uid));
         assert!(inflight_uids(&state.lock().unwrap()).contains(uid));
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !crate::notifications::snapshot_strict(&root, "manager").unwrap().0.iter().any(|e| e["text"].as_str().is_some_and(|t| t.contains("scan stopped"))) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
+        while !crate::notifications::snapshot_strict(&root, "manager").unwrap().0.iter().any(|e| e["text"].as_str().is_some_and(|t| t.contains("scan stopped"))) && Instant::now() < deadline {
+            crate::rotation_wake::forced_pass(&state);
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let manager_events = crate::notifications::snapshot_strict(&root, "manager").unwrap().0;
         assert_eq!(manager_events.len(), 2, "cap and scan use distinct IDs");
         assert!(manager_events.iter().any(|e| e["text"].as_str().unwrap().contains("scan stopped")));
