@@ -1113,7 +1113,36 @@ fn legacy_upgrades() -> &'static Mutex<HashMap<(String, String), Value>> {
 }
 fn cache_marker(uid: &str, marker: &Value) {
     let op_id = marker["op_id"].as_str().unwrap_or_default();
-    marker_cache().lock().unwrap_or_else(|p| p.into_inner()).insert((uid.into(), op_id.into()), marker.clone());
+    if uuid::Uuid::parse_str(op_id).is_err() { return; }
+    let candidate_valid = valid_alert_marker(uid, op_id, marker);
+    let mut cache = marker_cache().lock().unwrap_or_else(|p| p.into_inner());
+    let key = (uid.into(), op_id.into());
+    if let Some(previous) = cache.get(&key) {
+        if valid_alert_marker(uid, op_id, previous) {
+            if !candidate_valid { return; }
+            let mut updated = marker.clone();
+            restore_cached_facts(&mut updated, previous);
+            cache.insert(key, updated);
+            return;
+        }
+    }
+    if candidate_valid { cache.insert(key, marker.clone()); }
+}
+
+/// Once known, these facts define the operation and its alert IDs. A later
+/// write may add a fork identity, but may not erase or replace one.
+fn restore_cached_facts(marker: &mut Value, cached: &Value) {
+    for field in ["at", "rotation_started"] {
+        if cached[field].as_f64().is_some_and(|t| t.is_finite() && t > 0.0) { marker[field] = cached[field].clone(); }
+    }
+    if let Some(started) = cached["rotation_started"].as_f64().or_else(|| cached["at"].as_f64()).filter(|t| t.is_finite() && *t > 0.0) {
+        marker["rotation_started"] = json!(started);
+    }
+    let fork_path = cached["fork_path"].as_str().filter(|p| crate::session::transcript_id_from_path(p).is_some_and(|id| uuid::Uuid::parse_str(&id).is_ok()));
+    if let Some(path) = fork_path { marker["fork_path"] = json!(path); }
+    let fork_id = cached["alert_fork_id"].as_str().filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .map(str::to_owned).or_else(|| fork_path.and_then(crate::session::transcript_id_from_path));
+    if let Some(id) = fork_id { marker["alert_fork_id"] = json!(id); }
 }
 fn owns_marker(uid: &str, op_id: &str, marker: &Value) -> bool {
     if marker["op_id"].as_str().is_some_and(|id| !id.is_empty()) { return marker["op_id"] == op_id; }
@@ -1525,6 +1554,20 @@ fn update_loading_marker(state: &Arc<Mutex<DaemonState>>, uid: &str, loading: bo
         if let Some(op_id) = legacy_op_for(uid, marker) {
             marker["op_id"] = json!(op_id);
         }
+    }
+    let op_id = marker["op_id"].as_str().unwrap_or_default();
+    let cached = marker_cache().lock().unwrap_or_else(|p| p.into_inner()).get(&(uid.into(), op_id.into())).cloned();
+    if let Some(cached) = cached.filter(|m| valid_alert_marker(uid, op_id, m)) {
+        if !valid_alert_marker(uid, op_id, marker) {
+            let damaged = marker.clone();
+            *marker = cached.clone();
+            // Preserve delivery receipts and loading progress while restoring
+            // the operation's required facts from the validated snapshot.
+            for field in ["alert_loading", "alert_deadline", "alert_cap", "alert_scan", "alert_scan_bytes", "alert_scan_line", "alert_manager", "alert_manager_pin", "cap_alerted_owner", "cap_alerted_manager", "scan_alerted_owner", "scan_alerted_manager"] {
+                if let Some(value) = damaged.get(field) { marker[field] = value.clone(); }
+            }
+        }
+        restore_cached_facts(marker, &cached);
     }
     if loading {
         if marker["alert_loading"] != true {
@@ -3478,6 +3521,71 @@ mod tests {
         }
         std::fs::write(&path, original).unwrap();
         retry_pending_alerts(&state);
+        inflight_remove(&state.lock().unwrap(), uid, &snap.op_id);
+        if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
+        test_set_running(uid, false);
+    }
+
+    #[test]
+    fn loading_restores_and_retains_cached_facts_after_timestamp_damage() {
+        let _serial = test_registry_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "ts-loading-facts";
+        let old = dir.path().join("old.jsonl");
+        let fork_id = "b910079c-b751-4ebd-966c-0c87754dd251";
+        let fork = dir.path().join(format!("{fork_id}.jsonl"));
+        let mut daemon = DaemonState::new();
+        daemon.messaging_root = dir.path().join("messaging");
+        daemon.daemon_sessions_path = Some(dir.path().join("daemon-sessions.json"));
+        let mut session = idle_session(uid, 0);
+        session.managed_by_uid = Some("manager".into());
+        daemon.sessions.insert(uid.into(), session);
+        let entry = serde_json::from_value(json!({"uid":uid,"label":"r","session_type":"claude-code","transcript_path":old})).unwrap();
+        let snap = Snapshot { op_id: uuid::Uuid::new_v4().to_string(), entry, workspace_id:"ws".into(), worktree:dir.path().into(), from_path:old, from_id:"old".into(), from_bytes:0 };
+        test_set_rotating(uid, "old", "reconciling");
+        inflight_put(&daemon, uid, &snap).unwrap();
+        persist_fork_before_launch(&daemon, uid, &snap, &fork, None).unwrap();
+        let path = dir.path().join("rotations-inflight.json");
+        let original = inflight_read(&path);
+        let started = original[uid]["rotation_started"].as_f64().unwrap();
+        let mut poisoned = original[uid].clone();
+        let fields = poisoned.as_object_mut().unwrap();
+        fields.remove("at"); fields.remove("rotation_started"); fields.remove("fork_path");
+        cache_marker(uid, &poisoned);
+        let cached = marker_cache().lock().unwrap().get(&(uid.into(), snap.op_id.clone())).cloned().unwrap();
+        assert_eq!(cached["rotation_started"], json!(started));
+        assert_eq!(cached["fork_path"], json!(fork));
+        let mut altered = original[uid].clone();
+        altered["at"] = json!(started + 10.0);
+        altered["rotation_started"] = json!(started + 10.0);
+        altered["fork_path"] = json!(dir.path().join("b910079c-b751-4ebd-966c-0c87754dd252.jsonl"));
+        altered["alert_fork_id"] = json!("b910079c-b751-4ebd-966c-0c87754dd252");
+        cache_marker(uid, &altered);
+        let cached = marker_cache().lock().unwrap().get(&(uid.into(), snap.op_id.clone())).cloned().unwrap();
+        assert_eq!(cached["rotation_started"], json!(started));
+        assert_eq!(cached["fork_path"], json!(fork));
+        assert_eq!(cached["alert_fork_id"], fork_id);
+        let mut damaged = original.clone();
+        let fields = damaged.get_mut(uid).unwrap().as_object_mut().unwrap();
+        fields.remove("at"); fields.remove("rotation_started");
+        std::fs::write(&path, Value::Object(damaged).to_string()).unwrap();
+        let root = daemon.messaging_root.clone();
+        let state = Arc::new(Mutex::new(daemon));
+        update_loading_marker(&state, uid, true).unwrap();
+        let repaired = inflight_read(&path);
+        assert_eq!(repaired[uid]["rotation_started"], json!(started));
+        assert_eq!(repaired[uid]["fork_path"], json!(fork));
+        assert_eq!(repaired[uid]["alert_fork_id"], fork_id);
+        alert_rotation(&state, uid, &snap, false, MESSAGE_SCAN_BYTES);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            crate::rotation_wake::forced_pass(&state);
+            let owner = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len();
+            let manager = crate::notifications::snapshot_strict(&root, "manager").map(|v| v.0.len()).unwrap_or(0);
+            if owner == 1 && manager == 1 { break; }
+            assert!(Instant::now() < deadline, "the repaired loading marker must alert both recipients");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         inflight_remove(&state.lock().unwrap(), uid, &snap.op_id);
         if let Some(mut session) = state.lock().unwrap().sessions.remove(uid) { let _ = session.kill(); }
         test_set_running(uid, false);
