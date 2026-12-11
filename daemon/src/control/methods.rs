@@ -13501,19 +13501,31 @@ pub(crate) fn restore_one_session_launch(
     task_models: Option<&TaskModelCache>,
     fork: bool,
 ) -> MethodResult {
-    restore_one_session_launch_inner(state_arc, workspace_id, worktree, e, task_models, fork, None)
+    restore_one_session_launch_inner(state_arc, workspace_id, worktree, e, task_models, fork, None, None)
 }
 
-/// Fork a verified temporary resume source without archiving that temporary
-/// source as the session's identity or replacing the original lineage.
-pub(crate) fn restore_one_session_fork_from(
-    state_arc: &Arc<Mutex<DaemonState>>,
-    workspace_id: &str,
-    worktree: &std::path::Path,
-    e: &crate::manifest::ManifestEntry,
-    source: &std::path::Path,
+/// Rotation persists this pin before launch, so restart recovery can find the
+/// fork even if the daemon dies during spawn.
+pub(crate) fn restore_rotation_fork(
+    state_arc: &Arc<Mutex<DaemonState>>, workspace_id: &str, worktree: &std::path::Path,
+    e: &crate::manifest::ManifestEntry, source: Option<&std::path::Path>, pin: &str,
 ) -> MethodResult {
-    restore_one_session_launch_inner(state_arc, workspace_id, worktree, e, None, true, Some(source))
+    restore_one_session_launch_inner(state_arc, workspace_id, worktree, e, None, true, source, Some(pin))
+}
+
+fn pin_rotation_fork(params: &mut Value, worktree: &std::path::Path, pin: &str) -> Result<(), (ErrorCode, String)> {
+    uuid::Uuid::parse_str(pin).map_err(|_| (ErrorCode::InvalidParams, "invalid rotation fork ID".into()))?;
+    let argv = params["argv"].as_array_mut().ok_or((ErrorCode::Internal, "fork has no argv".into()))?;
+    if !argv.iter().any(|arg| arg.as_str() == Some("--fork-session")) {
+        return Err((ErrorCode::Conflict, "rotation source is unavailable for a fork".into()));
+    }
+    let index = argv.iter().position(|arg| arg.as_str() == Some("--session-id"))
+        .filter(|i| *i + 1 < argv.len()).ok_or((ErrorCode::Internal, "fork has no session ID".into()))?;
+    argv[index + 1] = json!(pin);
+    let path = crate::transcript_detect::claude_transcript_path(worktree, pin)
+        .ok_or((ErrorCode::Internal, "cannot locate fork transcript".into()))?;
+    params["transcript_path"] = json!(path);
+    Ok(())
 }
 
 fn temporary_fork_entry(
@@ -13546,6 +13558,7 @@ fn restore_one_session_launch_inner(
     task_models: Option<&TaskModelCache>,
     fork: bool,
     fork_source: Option<&std::path::Path>,
+    fork_pin: Option<&str>,
 ) -> MethodResult {
     let _agy_conversation_claim = if e.session_type == "antigravity" {
         let id = e.transcript_id.as_deref().ok_or((ErrorCode::Conflict, "antigravity resume requires a recorded conversation".into()))?;
@@ -13626,9 +13639,11 @@ fn restore_one_session_launch_inner(
     // report it, instead of spawning into a missing cwd.
     let worktree_report = ensure_ready_worktree(state_arc, workspace_id, worktree, e.task_id.as_deref())?;
     let launch_entry = temporary_fork_entry(e, worktree, fork, fork_source)?;
-    let params = compose_restore_params_launch(state_arc, workspace_id, worktree, &launch_entry, task_models, fork)?;
-    #[cfg(test)]
-    let mut params = params;
+    let mut params = compose_restore_params_launch(state_arc, workspace_id, worktree, &launch_entry, task_models, fork)?;
+    if let Some(pin) = fork_pin {
+        if !fork || e.session_type != "claude-code" { return Err((ErrorCode::InvalidParams, "rotation pin requires a Claude fork".into())); }
+        pin_rotation_fork(&mut params, worktree, pin)?;
+    }
     #[cfg(test)]
     if RECOVERY_TEST_RESTORE.with(|value| value.get()) {
         let (program, args) = fake_spawn_with_settings(
@@ -30658,10 +30673,16 @@ while True:
             entry.transcript_path = Some(source.to_string_lossy().into_owned());
             let launch = temporary_fork_entry(&entry, &wt, true, Some(&tail)).unwrap();
             let state = make_state_arc();
-            let params = compose_restore_params_launch(&state, "ws-trim", &wt, &launch, None, true).unwrap();
+            let mut params = compose_restore_params_launch(&state, "ws-trim", &wt, &launch, None, true).unwrap();
+            let persisted_pin = "33333333-3333-4333-8333-333333333333";
+            pin_rotation_fork(&mut params, &wt, persisted_pin).unwrap();
             let argv = params["argv"].as_array().unwrap();
             assert!(argv.windows(2).any(|w| w[0] == "--resume" && w[1] == tail_id));
             assert!(argv.iter().any(|v| v == "--fork-session"));
+            assert!(argv.windows(2).any(|w| w[0] == "--session-id" && w[1] == persisted_pin));
+            assert_eq!(params["transcript_path"], json!(dir.join(format!("{persisted_pin}.jsonl"))));
+            let mut fresh = json!({"argv":["claude","--session-id",persisted_pin]});
+            assert!(pin_rotation_fork(&mut fresh, &wt, persisted_pin).is_err(), "missing source must not silently start fresh");
             assert_eq!(entry.transcript_id.as_deref(), Some(source_id));
             assert_eq!(entry.transcript_path.as_deref(), source.to_str());
             assert!(temporary_fork_entry(&entry, &wt, false, Some(&tail)).is_err());

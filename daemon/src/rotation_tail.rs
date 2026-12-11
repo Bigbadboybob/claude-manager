@@ -2,13 +2,16 @@
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Row {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    message_id: Option<String>,
     uuid: Option<String>,
     parent_uuid: Option<String>,
     logical_parent_uuid: Option<String>,
@@ -35,20 +38,31 @@ struct Preserved {
 #[derive(Clone)]
 struct Links { parent: Option<String>, logical: Option<String> }
 
+// Refuse unusually large inputs rather than risking the daemon's memory.
+const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ROWS: u64 = 1_000_000;
+const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct Limits { line: u64, rows: u64, index: usize }
+const LIMITS: Limits = Limits { line: MAX_LINE_BYTES, rows: MAX_ROWS, index: MAX_INDEX_BYTES };
+
 /// A structural refusal is safe to fall back from; an I/O failure is not
 /// silently treated as proof of an equivalent trim.
 #[derive(Debug)]
 pub(crate) enum TrimError { NoBoundary, Malformed(String), Io(io::Error) }
 impl From<io::Error> for TrimError { fn from(e: io::Error) -> Self { Self::Io(e) } }
 
-fn visit(path: &Path, mut f: impl FnMut(u64, &[u8], Row) -> Result<(), TrimError>) -> Result<(), TrimError> {
+fn visit(path: &Path, limits: Limits, mut f: impl FnMut(u64, &[u8], Row) -> Result<(), TrimError>) -> Result<(), TrimError> {
     let mut reader = BufReader::with_capacity(256 * 1024, File::open(path)?);
     let mut line = Vec::new();
     let mut number = 0;
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 { break; }
+        if reader.by_ref().take(limits.line + 1).read_until(b'\n', &mut line)? == 0 { break; }
         number += 1;
+        if number > limits.rows { return Err(TrimError::Malformed("row limit exceeded".into())); }
+        if line.len() as u64 > limits.line { return Err(TrimError::Malformed(format!("record too large at line {number}"))); }
         if line.last() != Some(&b'\n') {
             return Err(TrimError::Malformed(format!("incomplete record at line {number}")));
         }
@@ -63,12 +77,27 @@ fn visit(path: &Path, mut f: impl FnMut(u64, &[u8], Row) -> Result<(), TrimError
 /// closure includes all available references, including older logical links;
 /// `allUuids` can name records already absent in the original transcript.
 pub(crate) fn create(source: &Path, project_dir: &Path) -> Result<PathBuf, TrimError> {
+    create_with_limits(source, project_dir, LIMITS)
+}
+
+fn create_with_limits(source: &Path, project_dir: &Path, limits: Limits) -> Result<PathBuf, TrimError> {
     let original = std::fs::metadata(source)?;
     let mut index: HashMap<String, Vec<Links>> = HashMap::new();
-    let mut rows: Vec<(u64, Links)> = Vec::new();
+    let mut rows: Vec<(u64, Option<String>, Links)> = Vec::new();
+    let mut index_bytes = 0usize;
     let (mut first_uuid, mut boundary_line, mut boundary) = (None, None, None);
-    visit(source, |n, _, row| {
-        rows.push((n, Links { parent: row.parent_uuid.clone(), logical: row.logical_parent_uuid.clone() }));
+    visit(source, limits, |n, _, row| {
+        if row.kind.as_deref() == Some("file-history-snapshot") && row.message_id.is_none() {
+            return Err(TrimError::Malformed(format!("file-history snapshot at line {n} has no messageId")));
+        }
+        // Account for both copies of indexed links, map/vector allocation and
+        // strings. The deliberately generous overhead bounds allocator use.
+        let string_bytes = row.uuid.as_ref().map_or(0, String::len)
+            + row.parent_uuid.as_ref().map_or(0, String::len)
+            + row.logical_parent_uuid.as_ref().map_or(0, String::len);
+        index_bytes = index_bytes.saturating_add(512).saturating_add(string_bytes.saturating_mul(4));
+        if index_bytes > limits.index { return Err(TrimError::Malformed("index memory limit exceeded".into())); }
+        rows.push((n, row.uuid.clone(), Links { parent: row.parent_uuid.clone(), logical: row.logical_parent_uuid.clone() }));
         if let Some(id) = row.uuid.as_ref() {
             first_uuid.get_or_insert(n);
             index.entry(id.clone()).or_default().push(Links { parent: row.parent_uuid.clone(), logical: row.logical_parent_uuid.clone() });
@@ -95,7 +124,9 @@ pub(crate) fn create(source: &Path, project_dir: &Path) -> Result<PathBuf, TrimE
     required.extend(preserved.all_uuids.into_iter().filter(|id| index.contains_key(id)));
     // Every tail record is copied; preserve each of its pre-tail references
     // too, so the leaf's chain cannot change even for an unusual branch.
-    for (_, links) in rows.iter().filter(|(n, _)| *n >= boundary_line) {
+    let tail_ids: HashSet<&str> = rows.iter().filter(|(n, _, _)| *n >= boundary_line)
+        .filter_map(|(_, id, _)| id.as_deref()).collect();
+    for (_, _, links) in rows.iter().filter(|(n, _, _)| *n >= boundary_line) {
         for id in [links.parent.as_ref(), links.logical.as_ref()].into_iter().flatten() {
             if index.contains_key(id) { required.insert(id.clone()); }
         }
@@ -114,9 +145,10 @@ pub(crate) fn create(source: &Path, project_dir: &Path) -> Result<PathBuf, TrimE
     let result = (|| -> Result<(), TrimError> {
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
         let mut seen = HashSet::new();
-        visit(source, |n, raw, row| {
+        visit(source, limits, |n, raw, row| {
             let selected = row.uuid.as_ref().is_some_and(|id| required.contains(id));
-            if n < first_uuid || n >= boundary_line || selected {
+            let dependent = row.message_id.as_deref().is_some_and(|id| required.contains(id) || tail_ids.contains(id));
+            if n < first_uuid || n >= boundary_line || selected || dependent {
                 if let Some(id) = row.uuid { if required.contains(&id) { seen.insert(id); } }
                 writer.write_all(raw)?;
             }
@@ -170,5 +202,40 @@ mod tests {
         assert!(matches!(create(&source, dir.path()), Err(TrimError::Malformed(_))));
         std::fs::write(&source, "{\"uuid\":\"u\"}\n").unwrap();
         assert!(matches!(create(&source, dir.path()), Err(TrimError::NoBoundary)));
+        std::fs::write(&source, "{\"uuid\":\"u\"}\n{\"type\":\"file-history-snapshot\"}\n{\"uuid\":\"b\",\"subtype\":\"compact_boundary\"}\n").unwrap();
+        assert!(matches!(create(&source, dir.path()), Err(TrimError::Malformed(_))));
+    }
+
+    #[test]
+    fn keeps_snapshots_for_selected_and_tail_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.jsonl");
+        std::fs::write(&source, concat!(
+            "{\"uuid\":\"root\",\"type\":\"user\"}\n",
+            "{\"type\":\"file-history-snapshot\",\"messageId\":\"root\",\"snapshot\":\"keep-root\"}\n",
+            "{\"type\":\"file-history-snapshot\",\"messageId\":\"tail\",\"snapshot\":\"keep-tail\"}\n",
+            "{\"type\":\"file-history-snapshot\",\"messageId\":\"other\",\"snapshot\":\"drop-other\"}\n",
+            "{\"uuid\":\"boundary\",\"subtype\":\"compact_boundary\",\"logicalParentUuid\":\"root\"}\n",
+            "{\"uuid\":\"tail\",\"parentUuid\":\"boundary\"}\n"
+        )).unwrap();
+        let out = std::fs::read_to_string(create(&source, dir.path()).unwrap()).unwrap();
+        assert!(out.contains("keep-root"));
+        assert!(out.contains("keep-tail"));
+        assert!(!out.contains("drop-other"));
+    }
+
+    #[test]
+    fn refuses_inputs_exceeding_any_scan_limit_without_creating_a_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.jsonl");
+        std::fs::write(&source, "{\"uuid\":\"root\"}\n{\"uuid\":\"b\",\"subtype\":\"compact_boundary\"}\n").unwrap();
+        for limits in [
+            Limits { line: 8, ..LIMITS },
+            Limits { rows: 1, ..LIMITS },
+            Limits { index: 1, ..LIMITS },
+        ] {
+            assert!(matches!(create_with_limits(&source, dir.path(), limits), Err(TrimError::Malformed(_))));
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 }
