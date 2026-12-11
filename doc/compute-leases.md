@@ -916,6 +916,8 @@ lost-completion retries report incomplete byte accounting rather than claiming
 all freed space was measured. There is no agent sudo or compute MCP purge
 surface, and release never automatically purges retained evidence.
 
+An **iteration** workspace (`/home/cmlease/owners/<slug>`) is a reusable directory, so `purge` refuses it even after release and holder sign-off. Until purge accepts one (backlog #69), the operator clears a signed-off iteration workspace by hand, under the same guards: no active lease references it, no process has its cwd inside, and the holder (or its lead) has confirmed its evidence is copied off. Remove `repo/`, `runs/`, `.tmp/` and the run logs; keep `OWNER.md` and `.cm-lease-owner`, so a later `iteration=true` request still lands on a correctly owned directory. Post the freed bytes. (First used 12-11 for EF-Replay, 1,847,830,468 B.)
+
 ### Before enabling a box
 
 Enrolling a box takes three changes, and all three are needed:
