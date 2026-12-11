@@ -1284,17 +1284,90 @@ def read_profile(paths: Paths) -> dict | None:
     return profile if isinstance(profile, dict) and profile.get("accountUuid") else None
 
 
-def write_profile(paths: Paths, profile: dict, attempts: int = 20) -> None:
-    """Replace only oauthAccount; retry if a session rewrites the file meanwhile."""
+def update_claude_json(paths: Paths, change, what: str, attempts: int = 20) -> bool:
+    """Apply change(data) to ~/.claude.json, keeping everything else; retry if a
+    session rewrites the file meanwhile. change returns False for no write."""
     for _ in range(attempts):
         before = os.stat(paths.claude_json)
         data = load_json(paths.claude_json)
-        data["oauthAccount"] = profile
+        if change(data) is False:
+            return False
         if os.stat(paths.claude_json).st_mtime_ns != before.st_mtime_ns:
             continue
         atomic_write(paths.claude_json, data, before.st_mode & 0o777, indent=2)
-        return
-    raise AccountError(f"{paths.claude_json} kept changing; profile not updated")
+        return True
+    raise AccountError(f"{paths.claude_json} kept changing; {what} not updated")
+
+
+def write_profile(paths: Paths, profile: dict, attempts: int = 20) -> None:
+    """Replace only oauthAccount; retry if a session rewrites the file meanwhile."""
+    update_claude_json(paths, lambda data: data.__setitem__("oauthAccount", profile),
+                       "profile", attempts)
+
+
+# Claude Code (2.1.339+) stops a running session at "This session belongs to
+# another account" once the login on disk changes under it, and the session
+# sends nothing until someone answers. "Continue, and don't ask again" stores
+# one entry per pair in ~/.claude.json (observed on cm-sessions, 2.1.345,
+# 2026-12-11):  approvedAccountMoves["login:<acct>:<org>>login:<acct>:<org>"] = true.
+# Every login here is Owner's, and Owner answered it that way for bob -> lucas@,
+# so a switch records the pairs into its new account before the swap.
+MOVE_APPROVALS_KEY = "approvedAccountMoves"
+KNOWN_LOGINS_LIMIT = 64
+
+
+def login_key(profile) -> str | None:
+    if not isinstance(profile, dict):
+        return None
+    account, org = profile.get("accountUuid"), profile.get("organizationUuid")
+    if isinstance(account, str) and account and isinstance(org, str) and org:
+        return f"login:{account}:{org}"
+    return None
+
+
+def approve_account_moves(paths: Paths, state: dict, accounts: dict[str, dict],
+                          target: str) -> int:
+    """Approve moves into `target` from every login this host has known: its
+    saved accounts, the logins it has had (sessions may have started under any
+    of them), the profile on disk and logins already named in an approval.
+    Returns how many entries were added; writes nothing when none are missing."""
+    if (state.get("config") or {}).get("approve_account_moves") is False:
+        return 0
+    into = login_key((accounts.get(target) or {}).get("oauthAccount"))
+    if into is None:
+        return 0
+    known = [k for k in state.get("known_logins") or [] if isinstance(k, str)]
+    known += [k for k in (login_key(r.get("oauthAccount")) for r in accounts.values()) if k]
+    added = 0
+
+    def change(data: dict):
+        nonlocal added
+        moves = data.get(MOVE_APPROVALS_KEY)
+        if moves is None:
+            moves = {}
+        elif not isinstance(moves, dict):
+            raise AccountError(f"{MOVE_APPROVALS_KEY} in {paths.claude_json} is not an object")
+        sources = set(known)
+        current = login_key(data.get("oauthAccount"))
+        if current:
+            sources.add(current)
+        for pair in moves:
+            if isinstance(pair, str) and ">" in pair:
+                sources.update(p for p in pair.split(">", 1) if p.startswith("login:"))
+        sources.discard(into)
+        missing = sorted(f"{source}>{into}" for source in sources
+                         if moves.get(f"{source}>{into}") is not True)
+        added = len(missing)
+        known[:] = sorted(sources | {into})
+        if not missing:
+            return False
+        for pair in missing:
+            moves[pair] = True
+        data[MOVE_APPROVALS_KEY] = moves
+
+    update_claude_json(paths, change, MOVE_APPROVALS_KEY)
+    state["known_logins"] = known[-KNOWN_LOGINS_LIMIT:]
+    return added
 
 
 # --- store -----------------------------------------------------------------
@@ -5297,6 +5370,10 @@ def poll_usage(paths: Paths, state: dict, accounts: dict[str, dict], out, alert,
             write_profile(paths, record["oauthAccount"])
             record_history(state, "profile-repaired", account=uuid)
             print(f"repaired the profile in {paths.claude_json}", file=out)
+        # The same rewrites can drop approvals; this also covers a login
+        # that changed before this version was installed.
+        if approve_account_moves(paths, state, accounts, uuid):
+            print(f"approved account moves into {label(record)} in {paths.claude_json}", file=out)
     except (AccountError, OSError, ValueError) as exc:
         print(f"warning: could not repair {paths.claude_json} ({exc})", file=sys.stderr)
     return 0, limits
@@ -5379,6 +5456,7 @@ CONFIG_KEYS = {
                                   str(DEFAULT_MAX_AUTO_SWITCHES_PER_DAY)),
     "auto_allow_unread": (lambda v: {"true": True, "false": False}.get(v), "false"),
     "switch_on_scoped": (lambda v: {"true": True, "false": False}.get(v), "false"),
+    "approve_account_moves": (lambda v: {"true": True, "false": False}.get(v), "true"),
     "notify_command": (lambda v: v or None, str(DEFAULT_NOTIFY)),
     "hub": (lambda v: v if v == "local" or PEER_NAME.match(v) else None, "none"),
     "host_name": (lambda v: v if PEER_NAME.match(v) else None, "this machine's short hostname"),
@@ -5629,6 +5707,14 @@ def cmd_switch(paths: Paths, state: dict, target_name: str, out) -> int:
                 save_account(paths, record)
                 raise AccountError(f"{label(record)}'s saved login has expired; "
                                    "run /login for it, then `capture`")
+            # Before the tokens change, so no running session sees the new
+            # login without its approval. A failure costs prompts, not the switch.
+            approved = 0
+            try:
+                approved = approve_account_moves(paths, state, accounts, target)
+            except (AccountError, OSError, ValueError) as exc:
+                print(f"warning: could not pre-approve the account move in {paths.claude_json} "
+                      f"({exc}); running sessions may ask before their next turn", file=sys.stderr)
             lock.touch()
             creds = load_json(paths.credentials)
             creds["claudeAiOauth"] = record["claudeAiOauth"]
@@ -5638,7 +5724,8 @@ def cmd_switch(paths: Paths, state: dict, target_name: str, out) -> int:
             set_active_account(state, target)
             state.pop("rate_limit_signal_at", None)
             state.pop("rate_limit_signal_account", None)
-            record_history(state, "switch", account=target, previous=current, identified_by=how)
+            record_history(state, "switch", account=target, previous=current, identified_by=how,
+                           **({"moves_approved": approved} if approved else {}))
         persist_state(paths, state)
         if time.monotonic() - lock.acquired_at > MAX_HOLD_SECONDS:
             print("warning: refresh lock held longer than expected", file=sys.stderr)

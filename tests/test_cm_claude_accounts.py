@@ -475,6 +475,102 @@ class PollHarness(Harness):
                     self.assertNotIn(token.encode(), data, path)
 
 
+def move(source, target):
+    return f"login:{source}-uuid-0000:{source}-org>login:{target}-uuid-0000:{target}-org"
+
+
+class AccountMoveApprovalTests(PollHarness):
+    """A switch approves Claude Code's "session belongs to another account"
+    move in ~/.claude.json, so running sessions are not stopped by the dialog."""
+
+    def moves(self):
+        return json.loads(self.paths.claude_json.read_text()).get("approvedAccountMoves")
+
+    def test_switch_approves_the_move_before_the_tokens_change(self):
+        self.capture_two()
+        seen = []
+        real = accounts.write_in_place
+
+        def spy(path, data):
+            if path == self.paths.credentials:
+                seen.append(self.moves())
+            return real(path, data)
+
+        with mock.patch.object(accounts, "write_in_place", side_effect=spy):
+            code, text = self.run_cli("switch", "alice@example.com")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(seen, [{move("bob", "alice"): True}])
+        cj = json.loads(self.paths.claude_json.read_text())
+        self.assertEqual(cj["oauthAccount"]["emailAddress"], "alice@example.com")
+        self.assertEqual((cj["numStartups"], cj["projects"]), (7, {"x": 1}))
+        self.assertEqual(stat.S_IMODE(self.paths.claude_json.stat().st_mode), 0o600)
+        self.assertEqual(self.state()["history"][-1]["moves_approved"], 1)
+
+    def test_sources_include_logins_this_host_had_and_logins_already_approved(self):
+        self.capture_two()
+        cj = json.loads(self.paths.claude_json.read_text())
+        cj["approvedAccountMoves"] = {move("carol", "bob"): True, "kept-as-is": False}
+        self.paths.claude_json.write_text(json.dumps(cj))
+        self.assertEqual(self.run_cli("switch", "alice@example.com")[0], 0)
+        self.assertEqual(self.moves(), {move("carol", "bob"): True, "kept-as-is": False,
+                                        move("bob", "alice"): True, move("carol", "alice"): True})
+        # bob's login leaves this host; sessions started under it still continue.
+        (self.paths.accounts / "bob-uuid-0000.json").unlink()
+        self.do_login("dave")
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(self.run_cli("switch", "alice@example.com")[0], 0)
+        moves = self.moves()
+        for source in ("bob", "carol", "dave"):
+            self.assertIs(moves.get(move(source, "alice")), True, source)
+        self.assertNotIn(move("alice", "alice"), moves)
+        self.assertIn("login:bob-uuid-0000:bob-org", self.state()["known_logins"])
+
+    def test_poll_restores_approvals_a_session_dropped(self):
+        self.capture_two()
+        self.assertEqual(self.run_cli("switch", "alice@example.com")[0], 0)
+        self.usage[self.live_token()] = WEEKLY_ONLY
+        cj = json.loads(self.paths.claude_json.read_text())
+        del cj["approvedAccountMoves"]  # a session wrote back its stale copy
+        self.paths.claude_json.write_text(json.dumps(cj))
+        code, text = self.poll()
+        self.assertEqual(code, 0, text)
+        self.assertIn("approved account moves into alice@example.com", text)
+        self.assertEqual(self.moves(), {move("bob", "alice"): True})
+        mtime = self.paths.claude_json.stat().st_mtime_ns
+        code, text = self.poll()
+        self.assertNotIn("approved account moves", text)
+        self.assertEqual(self.paths.claude_json.stat().st_mtime_ns, mtime)  # nothing to add, no write
+
+    def test_setting_off_writes_nothing(self):
+        self.capture_two()
+        self.assertEqual(self.run_cli("config", "approve_account_moves", "false")[0], 0)
+        self.assertEqual(self.run_cli("switch", "alice@example.com")[0], 0)
+        self.assertIsNone(self.moves())
+
+    def test_unreadable_approvals_cost_a_warning_not_the_switch(self):
+        self.capture_two()
+        cj = json.loads(self.paths.claude_json.read_text())
+        cj["approvedAccountMoves"] = ["not", "an", "object"]
+        self.paths.claude_json.write_text(json.dumps(cj))
+        code, text = self.run_cli("switch", "alice@example.com")
+        self.assertEqual(code, 0, text)
+        self.assertIn("could not pre-approve the account move", text)
+        self.assertEqual(self.live()["claudeAiOauth"]["refreshToken"], "sk-ant-ort-REFRESH-alice")
+        self.assertEqual(self.moves(), ["not", "an", "object"])
+
+    def test_a_login_without_an_organization_is_skipped(self):
+        self.do_login("alice")
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        record_path = self.paths.accounts / "alice-uuid-0000.json"
+        record = json.loads(record_path.read_text())
+        del record["oauthAccount"]["organizationUuid"]
+        record_path.write_text(json.dumps(record))
+        self.do_login("bob")
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(self.run_cli("switch", "alice@example.com")[0], 0)
+        self.assertIsNone(self.moves())
+
+
 class PollTests(PollHarness):
     """poll reads only the live login, never refreshes, and alerts once."""
 
