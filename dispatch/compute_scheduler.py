@@ -10,12 +10,11 @@ import logging
 from typing import Mapping, Sequence
 
 PRIORITIES = {"v221-gate": 0, "normal": 1, "low": 2}
-# Burst lane (#65): small, short burst-class requests. Checked from the request
-# fields only; the free-text purpose never gates anything.
+# Burst precedence (#65 part b): small, short burst-class requests. Checked from
+# the request fields only; the free-text purpose never gates anything.
 BURST_MAX_SECONDS = 900
 BURST_MAX_CPUS = 2
 BURST_MAX_MEM_GB = 4
-BURST_IDLE_OPEN_SECONDS = 1800
 OCCUPYING = frozenset({"granting", "active", "releasing"})
 logger = logging.getLogger('cm.compute.scheduler')
 _logged_quarantines: dict[str, set[str]] = {}
@@ -41,25 +40,10 @@ class Box:
     # Optional hard stop of the box's VM (pool entry "stop_at", UTC). No extension may
     # carry a lease on this box past it (EP 12-09, regen2b 23:30Z).
     stop_at: datetime | None = None
-    # Burst lane (CM c1a72c85 / d13195d4, #65): pairs only burst-eligible
-    # requests may take, unless the API marks the lane open (burst_open) because
-    # no lease has used it for BURST_IDLE_OPEN_SECONDS.
-    burst_slots: frozenset[str] = frozenset()
-    burst_open: bool = False
 
     @property
     def grantable_slots(self) -> tuple[str, ...]:
         return tuple(slot for slot in self.slots if slot not in self.reserved_slots)
-
-    def grantable_for(self, lease: Mapping) -> tuple[str, ...]:
-        """Grantable pairs for this request, burst-lane pairs first when it may use them."""
-        if not self.burst_slots:
-            return self.grantable_slots
-        lane = tuple(s for s in self.grantable_slots if s in self.burst_slots)
-        rest = tuple(s for s in self.grantable_slots if s not in self.burst_slots)
-        if burst_eligible(lease):
-            return lane + rest
-        return rest + lane if self.burst_open else rest
 
 
 @dataclass(frozen=True)
@@ -167,7 +151,7 @@ def box_admits(lease: Mapping, box: Box, policy: Policy, *, check_justification:
     count = slots_needed(lease, effective)
     return (not lease.get('iteration_affinity_box') or lease['iteration_affinity_box'] == box.name) and (
         not stop_at_blocks(lease, box) and
-        count <= len(box.grantable_for(lease)) and count <= effective.max_slots_per_session and
+        count <= len(box.grantable_slots) and count <= effective.max_slots_per_session and
         not duration_exceeded(lease, effective) and
         (not check_justification or not justification_missing(lease, effective)))
 
@@ -224,7 +208,7 @@ def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
                 seen.add(reason)
             continue
         _logged_quarantines.pop(box.name, None)
-        free = tuple(slot for slot in box.grantable_for(lease) if slot not in used)
+        free = tuple(slot for slot in box.grantable_slots if slot not in used)
         if len(free) >= count:
             return box, free[:count]
     return None
@@ -243,9 +227,7 @@ def earliest_fit_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[
         used, reason = reservation_state(box, leases, policy)
         if reason:
             continue
-        if stop_at_blocks(lease, box):
-            continue
-        grantable = set(box.grantable_for(lease))
+        grantable = set(box.grantable_slots)
         need = slots_needed(lease, effective_policy(policy, box)) - len(grantable - used)
         when = None
         if need <= 0:
@@ -260,6 +242,9 @@ def earliest_fit_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[
                     when = expires.astimezone(UTC).replace(tzinfo=None) if expires.tzinfo else expires
                     break
         if when is None:
+            continue
+        # #59: judge the stop against the projected start, not now (Review-Rotate-8).
+        if stop_at_blocks(lease, box, None if when == datetime.min else when.replace(tzinfo=UTC)):
             continue
         key = (when, box.name)
         if best is None or key < best[0]:

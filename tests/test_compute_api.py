@@ -1091,62 +1091,6 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(configured[0].configured_enabled)
             self.assertIn('reserved_slots', configured[0].config_error)
 
-    async def test_burst_slots_must_be_own_unreserved_slots(self):
-        for extra in ({'burst_slots': ['1,9']}, {'burst_slots': ['0,8'], 'reserved_slots': ['0,8']},
-                      {'burst_slots': ['0,8', '0,8']}, {'burst_slots': '0,8'}):
-            with self.subTest(extra=extra):
-                boxes = [{'name': 'bad', 'ssh_target': 'bad', 'enabled': True, 'slots': ['0,8'], **extra}]
-                with self.override_config(boxes):
-                    _, configured = api.settings()
-                    self.assertFalse(configured[0].configured_enabled)
-                    self.assertIn('burst_slots', configured[0].config_error)
-
-    async def test_burst_lane_pair_is_only_for_burst_requests(self):
-        """#65 (CM d13195d4): the lane pair goes to a burst-eligible request even
-        while a normal request waits; the normal one never takes it while closed."""
-        boxes = [{'name': 'bl', 'ssh_target': 'bl', 'enabled': True, 'slots': ['0,8', '1,9'],
-                  'burst_slots': ['1,9']}]
-        with self.override_config(boxes):
-            await self.enable_test_boxes(boxes)
-            first = await api.request_lease(self.body('n1'), self.request)
-            action = (await api.executor_poll(self.request))['action']
-            self.assertEqual(action['payload']['pin'], '0,8')
-            await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
-                'lease_id': str(first['lease_id']), 'configured': True, 'workdir': '/work/bl'}), self.request)
-            waiting = await api.request_lease(self.body('n2'), self.request)
-            self.assertEqual(waiting['status'], 'queued')
-            small = api.LeaseRequest(actor=api.Actor(pid='agent:d:b1', daemon_id='d', session_uid='b1'),
-                                     cpus=2, mem_gb=4, duration=600, priority='normal',
-                                     purpose='burst test', **{'class': 'burst'})
-            lane = await api.request_lease(small, self.request)
-            self.assertNotEqual(lane['status'], 'queued')
-            action = (await api.executor_poll(self.request))['action']
-            self.assertEqual((action['payload']['pin'], str(action['lease_id'])), ('1,9', str(lane['lease_id'])))
-            status = await api.status(api.StatusRequest(actor=small.actor), self.request)
-            pool = next(b for b in status['pool'] if b['box'] == 'bl')
-            self.assertEqual((pool['burst_slots'], pool['burst_open']), (['1,9'], False))
-
-    async def test_burst_lane_opens_after_thirty_idle_minutes(self):
-        from datetime import datetime, timezone
-        from dispatch.compute_scheduler import Box as SBox
-        now = datetime.now(timezone.utc)
-        lane = SBox('bo', 'bo', ('0,8', '1,9'), burst_slots=frozenset({'1,9'}))
-        conn = SimpleNamespace(fetchval=AsyncMock(return_value=now - timedelta(minutes=31)))
-        api._burst_lane_seen['bo'] = now - timedelta(hours=1)
-        try:
-            self.assertTrue((await api._mark_burst_lanes(conn, [lane], [], now))[0].burst_open)
-            conn.fetchval.return_value = now - timedelta(minutes=29)
-            self.assertFalse((await api._mark_burst_lanes(conn, [lane], [], now))[0].burst_open)
-            busy = [{'status': 'active', 'box': 'bo', 'slot_ids': ['1,9']}]
-            conn.fetchval.return_value = now - timedelta(hours=5)
-            self.assertFalse((await api._mark_burst_lanes(conn, [lane], busy, now))[0].burst_open)
-            # Never used: the clock starts when this API process first saw the lane.
-            conn.fetchval.return_value = None
-            api._burst_lane_seen['bo'] = now - timedelta(minutes=5)
-            self.assertFalse((await api._mark_burst_lanes(conn, [lane], [], now))[0].burst_open)
-        finally:
-            api._burst_lane_seen.pop('bo', None)
-
     async def test_a_bad_box_entry_disables_only_that_box(self):
         """12-07 22:35Z: caps left above a trimmed slot list made the whole pool invalid
         and every compute call failed for two minutes. Now only that box stops placing;
