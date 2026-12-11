@@ -75,7 +75,8 @@ def test_session_limit_takes_precedence_over_soft_team_deferral():
     assert limit_reason(lease('another', team='a'), [active, request, other], policy, [BOX]) == 'soft_team'
 
 
-def test_gate_ignores_team_soft_cap_but_obeys_session_cap():
+def test_gate_ignores_team_soft_cap_and_session_cap():
+    # EP-V221-CAP-EXEMPT-1211 (#57): v221 work is no longer held by the per-session cap.
     policy = Policy(2, 16, 8, 4, 1)
     active = lease('active', owner='same', team='a', status='active', box='lane', slot_ids=['0,8'])
     other = lease('other', team='b')
@@ -83,7 +84,9 @@ def test_gate_ignores_team_soft_cap_but_obeys_session_cap():
     assert limit_reason(gate, [active, other, gate], policy, [BOX]) is None
     active.update(cpus=10, mem_gb=80, slot_ids=[f'{i},{i+8}' for i in range(5)])
     gate['owner'] = 'same'
-    assert limit_reason(gate, [active, other, gate], policy, [BOX]) == 'session_cap'
+    assert limit_reason(gate, [active, other, gate], policy, [BOX]) is None
+    normal = dict(gate, id='normal', priority='normal')
+    assert limit_reason(normal, [active, other, normal], policy, [BOX]) == 'session_cap'
 
 
 def test_soft_cap_counts_only_waiters_that_fit_an_enabled_box():
@@ -295,3 +298,76 @@ def test_a_box_whose_every_pair_is_reserved_admits_nothing():
     assert select_box(lease("any"), [], [held], POLICY) is None
     other = Box("other", "other", BOX.slots)
     assert select_box(lease("any"), [], [held, other], POLICY) == (other, ("0,8",))
+
+
+# --- #65 burst lane (CM c1a72c85 / d13195d4), #59 stop_at placement ---
+
+from dispatch.compute_scheduler import box_admits, burst_eligible, earliest_fit_box, stop_at_blocks  # noqa: E402
+
+
+def burst(ident, **overrides):
+    return lease(ident, **{'class': 'burst', 'duration_seconds': 900, 'cpus': 2, 'mem_gb': 4, **overrides})
+
+
+def test_burst_eligible_is_class_duration_cpus_and_memory_only():
+    assert burst_eligible(burst('b'))
+    assert not burst_eligible(burst('long', **{'class': 'long'}))
+    assert not burst_eligible(burst('901s', duration_seconds=901))
+    assert not burst_eligible(burst('3cpu', cpus=3))
+    assert not burst_eligible(burst('5g', mem_gb=5))
+    assert not burst_eligible(burst('purpose', purpose='burst', mem_gb=16))  # purpose text never gates
+
+
+def test_burst_goes_first_only_within_its_priority():
+    rows = [lease('n_old', created_at=NOW - timedelta(hours=1)),
+            burst('b_new', created_at=NOW),
+            lease('gate', priority='v221-gate', created_at=NOW + timedelta(hours=1)),
+            burst('low_b', priority='low', created_at=NOW - timedelta(hours=2))]
+    assert [r['id'] for r in queue_order(rows)] == ['gate', 'b_new', 'n_old', 'low_b']
+
+
+LANE_BOX = replace(BOX, burst_slots=frozenset({'3,11'}))
+LANE_POLICY = replace(POLICY, mem_gb_per_slot=8)
+
+
+def test_burst_pair_is_closed_to_others_until_open():
+    taken = [lease(f'a{i}', status='active', box='lane', slot_ids=[s]) for i, s in enumerate(BOX.slots[:3])]
+    other = lease('other', cpus=2, mem_gb=8)
+    assert select_box(other, taken + [other], [LANE_BOX], LANE_POLICY) is None
+    assert box_admits(other, LANE_BOX, LANE_POLICY)  # three pairs remain grantable to it
+    assert select_box(other, taken + [other], [replace(LANE_BOX, burst_open=True)], LANE_POLICY) == (
+        replace(LANE_BOX, burst_open=True), ('3,11',))
+    b = burst('b')
+    assert select_box(b, taken + [b], [LANE_BOX], LANE_POLICY) == (LANE_BOX, ('3,11',))
+
+
+def test_burst_request_takes_the_lane_pair_first():
+    b = burst('b')
+    assert select_box(b, [b], [LANE_BOX], LANE_POLICY) == (LANE_BOX, ('3,11',))
+    other = lease('other', cpus=2, mem_gb=8)
+    assert select_box(other, [other], [LANE_BOX], LANE_POLICY) == (LANE_BOX, ('0,8',))
+
+
+def test_lane_never_counts_for_a_request_that_needs_every_pair():
+    whole = lease('whole', cpus=8, mem_gb=32, justification='all four')
+    assert not box_admits(whole, LANE_BOX, LANE_POLICY)
+    assert box_admits(whole, replace(LANE_BOX, burst_open=True), LANE_POLICY)
+
+
+def test_earliest_fit_ignores_the_closed_lane_for_others():
+    taken = [lease(f'a{i}', status='active', box='lane', slot_ids=[s], expires_at=NOW + timedelta(minutes=10 * (i + 1)))
+             for i, s in enumerate(BOX.slots)]
+    other = lease('other', cpus=2, mem_gb=8)
+    assert earliest_fit_box(other, taken, [LANE_BOX], LANE_POLICY) == LANE_BOX
+
+
+def test_stop_at_blocks_placement_that_would_outlive_the_box():
+    now = datetime.now(timezone.utc)
+    stopping = replace(BOX, stop_at=now + timedelta(minutes=20))
+    assert stop_at_blocks(lease('long', duration_seconds=1800), stopping, now)
+    assert not stop_at_blocks(lease('short', duration_seconds=600), stopping, now)
+    assert not stop_at_blocks(lease('any', duration_seconds=10 ** 6), BOX, now)
+    assert not box_admits(lease('long', duration_seconds=1800), stopping, POLICY)
+    assert box_admits(lease('short', duration_seconds=600), stopping, POLICY)
+    assert select_box(lease('long', duration_seconds=1800), [], [stopping], POLICY) is None
+    assert earliest_fit_box(lease('long', duration_seconds=1800), [], [stopping], POLICY) is None

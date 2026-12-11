@@ -12,6 +12,7 @@ import re
 import shlex
 import uuid
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace as dc_replace
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -19,7 +20,7 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from api.auth import verify_token
-from dispatch.compute_scheduler import Box, Policy, box_admits, duration_exceeded, earliest_fit_box, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
+from dispatch.compute_scheduler import BURST_IDLE_OPEN_SECONDS, OCCUPYING, Box, Policy, box_admits, duration_exceeded, earliest_fit_box, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
 from dispatch.compute_idle import Sample, idle_average, next_idle_action
 
 router = APIRouter(prefix='/compute', dependencies=[Depends(verify_token)])
@@ -233,6 +234,10 @@ def _box(item, policy, p):
             if not isinstance(stop_at, str) or not re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', stop_at):
                 raise ValueError('stop_at must be a UTC time like 2026-12-09T23:30:00Z')
             stop_at = datetime.fromisoformat(stop_at[:-1]).replace(tzinfo=timezone.utc)
+        burst = item.get('burst_slots', [])
+        if (not isinstance(burst, list) or any(not isinstance(s, str) for s in burst) or
+                len(set(burst)) != len(burst) or not set(burst) <= set(slots) or set(burst) & set(reserved)):
+            raise ValueError('burst_slots must be a duplicate-free list of the box\'s own, unreserved slots')
     except (KeyError, ValueError, TypeError, AttributeError) as exc:
         error = f'{type(exc).__name__}: {exc}'[:300]
         if _logged_box_errors.get(name) != error:
@@ -243,7 +248,33 @@ def _box(item, policy, p):
     _logged_box_errors.pop(name, None)
     return Box(name, item['ssh_target'], slots, item.get('enabled') is True,
                tuple(run_argv) if run_argv is not None else None, overrides,
-               reserved_slots=frozenset(reserved), reserved_note=note, stop_at=stop_at)
+               reserved_slots=frozenset(reserved), reserved_note=note, stop_at=stop_at,
+               burst_slots=frozenset(burst))
+
+
+# First time this API process saw each box's burst lane; the lane's idle clock
+# never starts before it, so enabling the lane cannot open it at once.
+_burst_lane_seen: dict[str, datetime] = {}
+
+
+async def _mark_burst_lanes(conn, boxes, rows, now):
+    """#65: open a box's burst lane to every request once no lease has used it
+    for BURST_IDLE_OPEN_SECONDS (CM d13195d4). Boxes without a lane pass through."""
+    marked = []
+    for box in boxes:
+        if not box.burst_slots:
+            marked.append(box)
+            continue
+        seen = _burst_lane_seen.setdefault(box.name, now)
+        busy = any(r['status'] in OCCUPYING and r.get('box') == box.name
+                   and set(r.get('slot_ids') or []) & box.burst_slots for r in rows)
+        last = None if busy else await conn.fetchval(
+            """SELECT max(COALESCE(released_at, expires_at)) FROM compute_leases
+               WHERE box=$1 AND slot_ids && $2::text[]""", box.name, sorted(box.burst_slots))
+        idle_since = max(t for t in (seen, last) if t is not None)
+        marked.append(dc_replace(box, burst_open=not busy and
+                                 (now - idle_since).total_seconds() >= BURST_IDLE_OPEN_SECONDS))
+    return marked
 
 
 def settings():
@@ -658,6 +689,7 @@ async def _schedule(conn, policy_data, boxes):
     box_rows = await conn.fetch('SELECT name, enabled, evidence FROM compute_boxes WHERE enabled')
     boxes, _ = _placement_boxes(boxes, box_rows, datetime.now(timezone.utc))
     rows = await _rows(conn)
+    boxes = await _mark_burst_lanes(conn, boxes, rows, datetime.now(timezone.utc))
     held_boxes = set()
     deferred_boxes = {}
     now = datetime.now(timezone.utc)
@@ -1154,6 +1186,7 @@ async def status(body: StatusRequest, request: Request):
         enabled_boxes = [b for b in boxes if b.configured_enabled and b.name in enabled]
         now = datetime.now(timezone.utc)
         placement_boxes, disk_low = _placement_boxes(boxes, box_rows, now)
+        placement_boxes = await _mark_burst_lanes(conn, placement_boxes, rows, now)
         policy = scheduling_policy(Policy(**{k: p[k] for k in Policy.__dataclass_fields__}), boxes)
         disk_waits = {r['id']: wait for r in rows if r['status'] == 'queued'
                       if (wait := _disk_low_wait(r, policy, placement_boxes, disk_low, now,
@@ -1289,6 +1322,10 @@ async def status(body: StatusRequest, request: Request):
             occupancy.append({'box': b.name, 'enabled': b.configured_enabled and b.name in enabled,
                               'pending_actions': action_counts.get(b.name, 0),
                               'total_slots': len(b.grantable_slots), **reserved,
+                              # #65 burst lane: open = idle long enough that any request may use it.
+                              **({'burst_slots': sorted(b.burst_slots),
+                                  'burst_open': next((x.burst_open for x in placement_boxes if x.name == b.name), False)}
+                                 if b.burst_slots else {}),
                               # Grantable pairs only, so free = total - occupied; leases
                               # still on a reserved pair show in reserved_pending_drain.
                               'occupied_slots': sum(len(set(r['slot_ids'] or []) - b.reserved_slots) for r in live),

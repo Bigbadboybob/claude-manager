@@ -10,6 +10,12 @@ import logging
 from typing import Mapping, Sequence
 
 PRIORITIES = {"v221-gate": 0, "normal": 1, "low": 2}
+# Burst lane (#65): small, short burst-class requests. Checked from the request
+# fields only; the free-text purpose never gates anything.
+BURST_MAX_SECONDS = 900
+BURST_MAX_CPUS = 2
+BURST_MAX_MEM_GB = 4
+BURST_IDLE_OPEN_SECONDS = 1800
 OCCUPYING = frozenset({"granting", "active", "releasing"})
 logger = logging.getLogger('cm.compute.scheduler')
 _logged_quarantines: dict[str, set[str]] = {}
@@ -35,10 +41,25 @@ class Box:
     # Optional hard stop of the box's VM (pool entry "stop_at", UTC). No extension may
     # carry a lease on this box past it (EP 12-09, regen2b 23:30Z).
     stop_at: datetime | None = None
+    # Burst lane (CM c1a72c85 / d13195d4, #65): pairs only burst-eligible
+    # requests may take, unless the API marks the lane open (burst_open) because
+    # no lease has used it for BURST_IDLE_OPEN_SECONDS.
+    burst_slots: frozenset[str] = frozenset()
+    burst_open: bool = False
 
     @property
     def grantable_slots(self) -> tuple[str, ...]:
         return tuple(slot for slot in self.slots if slot not in self.reserved_slots)
+
+    def grantable_for(self, lease: Mapping) -> tuple[str, ...]:
+        """Grantable pairs for this request, burst-lane pairs first when it may use them."""
+        if not self.burst_slots:
+            return self.grantable_slots
+        lane = tuple(s for s in self.grantable_slots if s in self.burst_slots)
+        rest = tuple(s for s in self.grantable_slots if s not in self.burst_slots)
+        if burst_eligible(lease):
+            return lane + rest
+        return rest + lane if self.burst_open else rest
 
 
 @dataclass(frozen=True)
@@ -84,12 +105,34 @@ def slots_needed(lease: Mapping, policy: Policy) -> int:
                (mem + policy.mem_gb_per_slot - 1) // policy.mem_gb_per_slot)
 
 
+def burst_eligible(lease: Mapping) -> bool:
+    """#65: burst class, at most 900 s, 2 CPUs and 4 GB."""
+    duration = lease.get('duration_seconds', lease.get('duration', 0))
+    return (lease.get('class', lease.get('lease_class')) == 'burst'
+            and isinstance(duration, int) and 0 < duration <= BURST_MAX_SECONDS
+            and isinstance(lease.get('cpus'), int) and lease['cpus'] <= BURST_MAX_CPUS
+            and isinstance(lease.get('mem_gb'), int) and lease['mem_gb'] <= BURST_MAX_MEM_GB)
+
+
 def queue_order(leases: Sequence[Mapping]) -> list[Mapping]:
+    # Burst-eligible requests go ahead of others at EQUAL priority only (#65).
     return sorted((x for x in leases if x["status"] == "queued"),
-                  key=lambda x: (PRIORITIES[x["priority"]], x["created_at"], str(x["id"])))
+                  key=lambda x: (PRIORITIES[x["priority"]], not burst_eligible(x), x["created_at"], str(x["id"])))
+
+
+def stop_at_blocks(lease: Mapping, box: Box, now: datetime | None = None) -> bool:
+    """#59: never place a lease that would outlive its box's hard stop."""
+    if box.stop_at is None:
+        return False
+    duration = lease.get('duration_seconds', lease.get('duration', 0)) or 0
+    now = now or datetime.now(UTC)
+    return now.timestamp() + duration > box.stop_at.timestamp()
 
 
 def session_cap_blocked(lease: Mapping, leases: Sequence[Mapping], policy: Policy) -> bool:
+    # EP-V221-CAP-EXEMPT-1211 (#57): gate work is not held by the per-session cap.
+    if lease.get('priority') == 'v221-gate':
+        return False
     occupied = (x for x in leases if x['status'] in OCCUPYING and x['owner'] == lease['owner'])
     return sum(_occupied_slots(x, policy) for x in occupied) + slots_needed(lease, policy) > policy.max_slots_per_session
 
@@ -123,7 +166,8 @@ def box_admits(lease: Mapping, box: Box, policy: Policy, *, check_justification:
     effective = effective_policy(policy, box)
     count = slots_needed(lease, effective)
     return (not lease.get('iteration_affinity_box') or lease['iteration_affinity_box'] == box.name) and (
-        count <= len(box.grantable_slots) and count <= effective.max_slots_per_session and
+        not stop_at_blocks(lease, box) and
+        count <= len(box.grantable_for(lease)) and count <= effective.max_slots_per_session and
         not duration_exceeded(lease, effective) and
         (not check_justification or not justification_missing(lease, effective)))
 
@@ -144,7 +188,7 @@ def limit_reason(lease: Mapping, leases: Sequence[Mapping], policy: Policy,
             not session_cap_blocked(x, leases, effective_policy(policy, candidate))
             for candidate in enabled_boxes)
         for x in leases)
-    # Gate work bypasses the team soft cap, never the session hard cap above.
+    # Gate work bypasses the team soft cap and (EP-V221-CAP-EXEMPT-1211) the session cap.
     if (lease.get('priority') != 'v221-gate' and other_waiters and
             sum(_occupied_slots(x, effective) for x in occupied if x.get("team") == team) + count > effective.max_slots_per_team):
         return 'soft_team'
@@ -180,7 +224,7 @@ def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
                 seen.add(reason)
             continue
         _logged_quarantines.pop(box.name, None)
-        free = tuple(slot for slot in box.grantable_slots if slot not in used)
+        free = tuple(slot for slot in box.grantable_for(lease) if slot not in used)
         if len(free) >= count:
             return box, free[:count]
     return None
@@ -199,7 +243,9 @@ def earliest_fit_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[
         used, reason = reservation_state(box, leases, policy)
         if reason:
             continue
-        grantable = set(box.grantable_slots)
+        if stop_at_blocks(lease, box):
+            continue
+        grantable = set(box.grantable_for(lease))
         need = slots_needed(lease, effective_policy(policy, box)) - len(grantable - used)
         when = None
         if need <= 0:
