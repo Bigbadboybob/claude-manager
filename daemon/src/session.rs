@@ -3512,7 +3512,7 @@ impl InputHandle {
     }
 
     /// As above, but report bytes actually accepted even when a later write or
-    /// flush fails. Rotation must preserve evidence of a partial human draft.
+    /// flush fails.
     pub(crate) fn write_operator_counted(&self, bytes: &[u8], written: &mut usize) -> std::io::Result<()> {
         *written = 0;
         let _permit = crate::writer_gate::write_permit_for(self.session_uid.as_deref(), "write_and_stamp_operator");

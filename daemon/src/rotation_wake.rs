@@ -22,6 +22,14 @@ struct Watch {
     manager_sent: bool,
     #[serde(default)]
     unobserved: BTreeMap<String, f64>,
+    #[serde(default)]
+    force_reason: Option<String>,
+    #[serde(default)]
+    scan_owner_alert_id: Option<String>,
+    #[serde(default)]
+    scan_owner_sent: bool,
+    #[serde(default)]
+    scan_manager_sent: bool,
 }
 
 fn lock() -> &'static Mutex<()> {
@@ -47,7 +55,7 @@ pub(crate) fn begin(root: &Path, uid: &str, from_id: &str, started_at: f64, mana
     let _guard = lock().lock().unwrap_or_else(|p| p.into_inner());
     let mut watches = load(root)?;
     watches.retain(|_, watch| watch.uid != uid || watch.active);
-    watches.insert(uuid::Uuid::new_v4().to_string(), Watch { uid: uid.into(), from_id: from_id.into(), fork_id: None, started_at, manager, source_pid, source_incarnation, active: false, owner_alert_id: None, manager_sent: false, unobserved: BTreeMap::new() });
+    watches.insert(uuid::Uuid::new_v4().to_string(), Watch { uid: uid.into(), from_id: from_id.into(), fork_id: None, started_at, manager, source_pid, source_incarnation, active: false, owner_alert_id: None, manager_sent: false, unobserved: BTreeMap::new(), force_reason: None, scan_owner_alert_id: None, scan_owner_sent: false, scan_manager_sent: false });
     save(root, &watches)
 }
 
@@ -71,6 +79,24 @@ pub(crate) fn pin_fork(root: &Path, uid: &str, fork_id: &str) -> io::Result<()> 
         save(root, &watches)?;
     }
     Ok(())
+}
+
+/// Request the same deduplicated Owner/manager alert immediately, including
+/// when no notice is pending. The durable flag survives a brain restart.
+pub(crate) fn force_alert(state: &Arc<Mutex<DaemonState>>, root: &Path, uid: &str, reason: &str) -> io::Result<()> {
+    {
+        let _guard = lock().lock().unwrap_or_else(|p| p.into_inner());
+        let mut watches = load(root)?;
+        if let Some((_, watch)) = watches.iter_mut().filter(|(_, watch)| watch.uid == uid)
+            .max_by(|(_, a), (_, b)| a.started_at.total_cmp(&b.started_at)) {
+            watch.active = true;
+            watch.force_reason = Some(reason.to_string());
+            save(root, &watches)?;
+        } else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "rotation alert watch is missing"));
+        }
+    }
+    pass(state, root, crate::control::methods::now_unix_f64())
 }
 
 #[cfg(test)]
@@ -123,16 +149,19 @@ pub(crate) fn pass(state: &Arc<Mutex<DaemonState>>, root: &Path, now: f64) -> io
         let verified = replaced && turn.as_ref().is_some_and(|t| t.engine_turn_started_at.is_some_and(|at| at >= watch.started_at)
             || t.last_turn.ended_at.is_some_and(|at| at >= watch.started_at));
         let key = format!("rotation-wake:{id}");
-        if verified {
+        if verified && watch.force_reason.is_none() {
             if let Some(alert_id) = &watch.owner_alert_id {
                 if let Err(e) = crate::owner_attention::withdraw(&st, &key, alert_id) { eprintln!("cm rotation wake alarm withdrawal: {e}"); }
+            }
+            if let Some(alert_id) = &watch.scan_owner_alert_id {
+                if let Err(e) = crate::owner_attention::withdraw(&st, &format!("{key}:scan"), alert_id) { eprintln!("cm rotation scan alert withdrawal: {e}"); }
             }
             drop(st);
             watches.remove(&id);
             save(root, &watches)?;
             continue;
         }
-        if !should_alert(watch.started_at, now, verified, count) {
+        if watch.force_reason.is_none() && !should_alert(watch.started_at, now, verified, count) {
             drop(st);
             if watches.get(&id) != Some(&watch) { watches.insert(id, watch); save(root, &watches)?; }
             continue;
@@ -142,24 +171,72 @@ pub(crate) fn pass(state: &Arc<Mutex<DaemonState>>, root: &Path, now: f64) -> io
         let fork = status.as_ref().and_then(|v| v["to_transcript_id"].as_str()).or(watch.fork_id.as_deref()).unwrap_or("unknown");
         let binding = session.and_then(|s| s.transcript_path.as_deref()).unwrap_or("none");
         let label = session.map(|s| s.title.as_str()).unwrap_or(&watch.uid);
-        let text = format!("Rotation of {label} ({}) has no verified new turn after 15 minutes; {count} notice(s) pending or unobserved (oldest {}s). Phase {phase}; source {}; fork {fork}; binding {binding}.", watch.uid, (now - oldest).max(0.0) as u64, watch.from_id);
+        let text = if let Some(reason) = &watch.force_reason {
+            format!("Rotation of {label} ({}) needs attention: {reason}; {count} notice(s) pending or unobserved. Phase {phase}; source {}; fork {fork}; binding {binding}.", watch.uid, watch.from_id)
+        } else {
+            format!("Rotation of {label} ({}) has no verified new turn after 15 minutes; {count} notice(s) pending or unobserved (oldest {}s). Phase {phase}; source {}; fork {fork}; binding {binding}.", watch.uid, (now - oldest).max(0.0) as u64, watch.from_id)
+        };
+        let is_scan = watch.force_reason.as_deref().is_some_and(|reason| reason.contains("scan"));
+        let mut force_update_failed = false;
         if watch.owner_alert_id.is_none() {
             let escalation = crate::owner_attention::Escalation { source: key.clone(), dedupe_key: key.clone(), urgency: crate::owner_availability::Urgency::Blocking, summary: text.clone(), session_uid: Some(watch.uid.clone()), task_id: None };
             match crate::owner_attention::escalate(&st, escalation) {
-                Ok(crate::owner_attention::GateOutcome::Delivered { alert_id } | crate::owner_attention::GateOutcome::Coalesced { alert_id }) => watch.owner_alert_id = Some(alert_id),
+                Ok(crate::owner_attention::GateOutcome::Delivered { alert_id } | crate::owner_attention::GateOutcome::Coalesced { alert_id }) => { watch.owner_alert_id = Some(alert_id); if is_scan { watch.scan_owner_sent = true; } },
                 Err(e) => eprintln!("cm rotation wake Owner alert: {e}"),
+            }
+        } else if watch.force_reason.is_some() {
+            if let Some(alert_id) = &watch.owner_alert_id {
+                match crate::owner_attention::update_system_message(&st, &key, alert_id, &text) {
+                    Ok(true) => { if is_scan { watch.scan_owner_sent = true; } }
+                    Ok(false) if is_scan && !watch.scan_owner_sent => {
+                        let scan_key = format!("{key}:scan");
+                        let escalation = crate::owner_attention::Escalation { source: scan_key.clone(), dedupe_key: scan_key, urgency: crate::owner_availability::Urgency::Blocking, summary: text.clone(), session_uid: Some(watch.uid.clone()), task_id: None };
+                        match crate::owner_attention::escalate(&st, escalation) {
+                            Ok(crate::owner_attention::GateOutcome::Delivered { alert_id } | crate::owner_attention::GateOutcome::Coalesced { alert_id }) => { watch.scan_owner_alert_id = Some(alert_id); watch.scan_owner_sent = true; }
+                            Err(e) => { eprintln!("cm rotation scan Owner alert: {e}"); force_update_failed = true; }
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => { eprintln!("cm rotation wake Owner alert update: {e}"); force_update_failed = true; }
+                }
             }
         }
         let manager = match session { Some(s) => s.managed_by_uid.clone(), None => watch.manager.clone() };
         drop(st);
         if !watch.manager_sent {
-            if let Some(manager) = manager.filter(|m| m != &watch.uid) {
+            if let Some(manager) = manager.clone().filter(|m| m != &watch.uid) {
                 let marker = format!("[cm-rotation-stall {id}]");
                 match crate::notifications::publish(root, &manager, &format!("rotation-wake:{id}"), "cm", &format!("{marker} {text}"), &marker) {
-                    Ok(_) => { watch.manager = Some(manager); watch.manager_sent = true; }
+                    Ok(_) => { watch.manager = Some(manager); watch.manager_sent = true; if is_scan { watch.scan_manager_sent = true; } }
                     Err(e) => eprintln!("cm rotation wake manager alert: {e}"),
                 }
             }
+        } else if watch.force_reason.is_some() {
+            if let Some(manager) = manager.filter(|m| m != &watch.uid) {
+                let marker = format!("[cm-rotation-stall {id}]");
+                if watch.manager.as_deref() == Some(manager.as_str()) {
+                    match crate::notifications::update_pending(root, &manager, &format!("rotation-wake:{id}"), Some(&format!("{marker} {text}"))) {
+                        Ok(Some(event)) if event["status"] == "pending" => { if is_scan { watch.scan_manager_sent = true; } }
+                        Ok(_) if is_scan && !watch.scan_manager_sent => {
+                            let scan_marker = format!("[cm-rotation-scan {id}]");
+                            match crate::notifications::publish(root, &manager, &format!("rotation-wake:{id}:scan"), "cm", &format!("{scan_marker} {text}"), &scan_marker) {
+                                Ok(_) => watch.scan_manager_sent = true,
+                                Err(e) => { eprintln!("cm rotation scan manager alert: {e}"); force_update_failed = true; }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => { eprintln!("cm rotation wake manager alert update: {e}"); force_update_failed = true; }
+                    }
+                } else {
+                    match crate::notifications::publish(root, &manager, &format!("rotation-wake:{id}"), "cm", &format!("{marker} {text}"), &marker) {
+                        Ok(_) => { watch.manager = Some(manager); if is_scan { watch.scan_manager_sent = true; } },
+                        Err(e) => { watch.manager_sent = false; eprintln!("cm rotation wake reassigned manager alert: {e}"); }
+                    }
+                }
+            }
+        }
+        if !force_update_failed && watch.owner_alert_id.is_some() && (watch.manager_sent || watch.manager.as_deref().is_none_or(|m| m == watch.uid)) {
+            watch.force_reason = None;
         }
         watches.insert(id, watch);
         save(root, &watches)?;
@@ -225,6 +302,37 @@ mod tests {
     }
 
     #[test]
+    fn scan_limit_alert_updates_or_follows_a_delivered_cap_alert_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut daemon = DaemonState::new();
+        daemon.daemon_sessions_path = Some(root.join("daemon-sessions.json"));
+        let state = Arc::new(Mutex::new(daemon));
+        begin(root, "worker", "source", crate::agent_state::unix_now(), Some("manager".into()), 1, None).unwrap();
+        activate(root, "worker").unwrap();
+        force_alert(&state, root, "worker", "fork is still loading at the configured cap").unwrap();
+        let alerts = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap();
+        let (key, first) = alerts.iter().next().unwrap();
+        crate::owner_attention::clear_system(&state.lock().unwrap(), key, &first.id).unwrap();
+        let queue = crate::notifications::directory(root, "manager");
+        let event_path = std::fs::read_dir(queue).unwrap().map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "json")).unwrap();
+        let mut event: Value = serde_json::from_slice(&std::fs::read(&event_path).unwrap()).unwrap();
+        event["status"] = serde_json::json!("submitted");
+        std::fs::write(&event_path, serde_json::to_vec(&event).unwrap()).unwrap();
+        force_alert(&state, root, "worker", "fork scan stopped at its limit").unwrap();
+        let alerts = crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts.values().next().unwrap().message.contains("scan stopped"));
+        let events = crate::notifications::snapshot_strict(root, "manager").unwrap().0;
+        assert_eq!(events.len(), 2, "a submitted cap notice needs one distinct scan update");
+        assert!(events.iter().any(|e| e["text"].as_str().is_some_and(|s| s.contains("scan stopped"))));
+        force_alert(&state, root, "worker", "fork scan stopped at its limit").unwrap();
+        assert_eq!(crate::owner_attention::snapshot(&state.lock().unwrap()).unwrap().len(), 1);
+        assert_eq!(crate::notifications::snapshot_strict(root, "manager").unwrap().0.len(), 2, "the scan update is deduplicated");
+    }
+
+    #[test]
     fn only_a_turn_from_the_replacement_clears_the_watch() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -284,6 +392,10 @@ mod tests {
         pass(&state, root, start + 901.0).unwrap();
         assert_eq!(crate::notifications::snapshot_strict(root, "new-manager").unwrap().0.len(), 1);
         assert!(crate::notifications::snapshot_strict(root, "old-manager").unwrap().0.is_empty());
+        state.lock().unwrap().sessions.get_mut("worker").unwrap().managed_by_uid = Some("later-manager".into());
+        force_alert(&state, root, "worker", "fork scan stopped at its limit").unwrap();
+        assert_eq!(crate::notifications::snapshot_strict(root, "later-manager").unwrap().0.len(), 1);
+        assert_eq!(crate::notifications::snapshot_strict(root, "new-manager").unwrap().0.len(), 1);
         if let Some(mut session) = state.lock().unwrap().sessions.remove("worker") { let _ = session.kill(); };
     }
 }
