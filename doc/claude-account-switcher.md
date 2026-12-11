@@ -521,6 +521,22 @@ Code reads and writes `.claude.json` and the credentials inside that
 directory ("Not logged in" there, home files unchanged). The account each
 host is on now needs no login at all: `capture` saves it.
 
+**Logging in again when saved logins expire.** A login stops working
+about 27 days after its `/login` (`refreshTokenExpiresAt`), however much it
+is used, and renewing it then fails with HTTP 400. `cm-claude-accounts
+relogin` (on the hub host, cm-manager, so the pool is covered) lists every
+saved login on this host or in the pool that has expired or expires within
+4 days (`relogin 7` for 7 days), dead ones first, then the soonest expiry.
+It then asks about each one: Enter runs the scratch `login` above, `s`
+skips and `q` stops. After each login it checks that a working login for
+that email now expires later than before; signing in as the wrong account
+counts as not saved, and you can retry or skip. `relogin EMAIL` does just
+that account, including one not saved yet. The host's own active login is
+listed but never re-logged here: run `/login` in any Claude session on that
+host and the poll saves it. The hub's daily alert names the logins expiring
+within 7 days. The poll returns new pool logins to the pool within about 2
+minutes. `cm-claude-relogin` on cm-manager is a thin wrapper for it.
+
 Accounts seen on 2026-11-10: laptop has bender0, bender7, bender192801 and
 lklein9900 saved (active bender7); cm-sessions is on bender1@kleinatc.com;
 cm-manager is on bender192802@gmail.com. Neither cloud host has anything
@@ -839,6 +855,7 @@ hosts (see Multiple hosts).
 scripts/cm-claude-accounts install    # from a checkout: ~/.local/bin + poll timer
 cm-claude-accounts capture            # right after each /login
 cm-claude-accounts login              # add an account without moving this host (scratch /login)
+cm-claude-accounts relogin [DAYS|EMAIL] # log in again every login that expired or expires soon
 cm-claude-accounts hub status         # on the hub (cm-manager): every host and account
 cm-claude-accounts status             # dashboard: every account's freshest reading
 cm-claude-accounts switch <email>     # move every session on this host

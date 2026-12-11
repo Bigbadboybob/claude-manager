@@ -4158,8 +4158,8 @@ class DaemonRpcTests(unittest.TestCase):
                 accounts.daemon_rpc("list_sessions", {})
 
 
-class LoginTests(Harness):
-    """`login` adds an account in a scratch config dir; the host's login never moves."""
+class LoginHarness(Harness):
+    """A fake `claude` that logs in as a chosen account in its scratch dir."""
 
     def setUp(self):
         super().setUp()
@@ -4170,8 +4170,8 @@ class LoginTests(Harness):
         _test_subprocess_paths.add(str(self.fake_claude))
         self.addCleanup(_test_subprocess_paths.discard, str(self.fake_claude))
 
-    def claude_that_logs_in_as(self, name):
-        oauth = login(f"scratch-{name}")
+    def claude_that_logs_in_as(self, name, refresh_expires_in=30 * 86400):
+        oauth = login(f"scratch-{name}", refresh_expires_in)
         self.tokens.update({oauth["accessToken"], oauth["refreshToken"]})
         self.anthropic[oauth["accessToken"]] = profile(name)["accountUuid"]
         creds = json.dumps({"claudeAiOauth": oauth})
@@ -4184,6 +4184,10 @@ class LoginTests(Harness):
 
     def login_cli(self):
         return self.run_cli("login", "--claude-command", str(self.fake_claude))
+
+
+class LoginTests(LoginHarness):
+    """`login` adds an account in a scratch config dir; the host's login never moves."""
 
     def test_saves_the_new_account_without_touching_the_host(self):
         before = self.paths.credentials.read_bytes(), self.paths.claude_json.read_bytes()
@@ -4307,6 +4311,96 @@ class LoginTests(Harness):
         self.assertEqual(calls[2][-1], f"{accounts.REMOTE_IMPORT} {remote}")
         self.assertFalse(folder.exists())
         self.assertEqual(self.run_cli("transfer", str(folder), "a;b")[0], 1)
+
+
+class ReloginTests(LoginHarness):
+    """`relogin` walks the saved logins that are dead or expire soon through a scratch /login each."""
+
+    def setUp(self):
+        super().setUp()
+        self.save_login("bob", 2 * 86400)     # due: expires in 2 days
+        self.save_login("carol", 20 * 86400)  # not due
+
+    def save_login(self, name, refresh_expires_in):
+        self.claude_that_logs_in_as(name, refresh_expires_in)
+        code, text = self.login_cli()
+        self.assertEqual(code, 0, text)
+
+    def saved_expiry_days(self, name):
+        rec = json.loads((self.paths.accounts / f"{name}-uuid-0000.json").read_text())
+        return (rec["claudeAiOauth"]["refreshTokenExpiresAt"] / 1000 - time.time()) / 86400
+
+    def relogin(self, *argv, answers=()):
+        with mock.patch("builtins.input", side_effect=[*answers, EOFError]) as asked:
+            code, text = self.run_cli("relogin", *argv, "--claude-command", str(self.fake_claude))
+        return code, text, asked
+
+    def test_logs_in_again_only_the_due_accounts_and_checks_each(self):
+        self.claude_that_logs_in_as("bob")
+        code, text, _ = self.relogin(answers=[""])
+        self.assertEqual(code, 0, text)
+        self.assertIn("Accounts to log in again (1), most urgent first:", text)
+        self.assertIn("bob@example.com", text)
+        self.assertNotIn("carol@example.com", text)
+        self.assertNotIn("alice@example.com", text)
+        self.assertIn("OK: bob@example.com valid until", text)
+        self.assertIn("Logged in again: 1  (bob@example.com)", text)
+        self.assertGreater(self.saved_expiry_days("bob"), 25)
+        self.assertEqual(self.state()["active"], "alice-uuid-0000")
+        self.assertFalse((self.paths.store / "login-scratch").exists())
+
+    def test_signing_in_as_the_wrong_account_is_not_counted(self):
+        self.claude_that_logs_in_as("carol")
+        code, text, _ = self.relogin(answers=["", "s"])
+        self.assertEqual(code, 1, text)
+        self.assertIn("That didn't save a fresh login for bob@example.com", text)
+        self.assertIn("Not saved: bob@example.com", text)
+        self.assertLess(self.saved_expiry_days("bob"), 3)
+
+    def test_quit_or_no_terminal_runs_nothing(self):
+        self.fake_claude.write_text("#!/bin/sh\nexit 3\n")
+        self.fake_claude.chmod(0o700)
+        for answers in (["q"], []):  # [] -> EOFError at once, as with no terminal
+            code, text, _ = self.relogin(answers=answers)
+            self.assertEqual(code, 0, text)
+            self.assertIn("Skipped: bob@example.com", text)
+            self.assertNotIn("Claude Code opens next", text)
+
+    def test_days_widen_the_list_but_never_include_this_hosts_own_login(self):
+        code, text, asked = self.relogin("31", answers=["s", "s"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("Accounts to log in again (2)", text)
+        self.assertLess(text.index("1. bob@example.com"), text.index("2. carol@example.com"))
+        self.assertIn("alice@example.com is this host's own login", text)
+        self.assertEqual(asked.call_count, 2)
+
+    def test_one_named_account_even_if_not_due_or_not_saved_yet(self):
+        self.claude_that_logs_in_as("carol")
+        code, text, _ = self.relogin("carol@example.com", answers=[""])
+        self.assertEqual(code, 0, text)
+        self.assertIn("Accounts to log in again (1)", text)
+        self.assertIn("OK: carol@example.com", text)
+        self.claude_that_logs_in_as("dave")
+        code, text, _ = self.relogin("dave@example.com", answers=[""])
+        self.assertEqual(code, 0, text)
+        self.assertIn("dave@example.com", text)
+        self.assertIn("not saved", text)
+        self.assertIn("OK: dave@example.com", text)
+        code, text, _ = self.relogin("zzz")
+        self.assertEqual(code, 1)
+        self.assertIn("matches 0 saved accounts", text)
+
+    def test_dead_pool_logins_come_first(self):
+        record = {"oauthAccount": profile("erin"), "claudeAiOauth": login("pool-erin", -86400)}
+        self.tokens.update({record["claudeAiOauth"]["accessToken"], record["claudeAiOauth"]["refreshToken"]})
+        with accounts.Hub(self.paths) as hub:
+            hub.pool_put(record)
+        code, text, _ = self.relogin(answers=["s", "s"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("Accounts to log in again (2)", text)
+        self.assertIn("1. erin@example.com", text)
+        self.assertIn("login expired", text)
+        self.assertIn("2. bob@example.com", text)
 
 
 class UsageDashboardTests(unittest.TestCase):

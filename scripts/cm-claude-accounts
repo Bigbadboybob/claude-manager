@@ -6199,6 +6199,151 @@ def cmd_login_save(paths: Paths, state: dict, scratch: Path, out) -> int:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+RELOGIN_DAYS = 4.0
+DEAD_LOGIN = ("needs /login", "login expired")
+
+
+def login_expiry(rec: dict) -> float | None:
+    exp = (rec.get("claudeAiOauth") or {}).get("refreshTokenExpiresAt")
+    return exp / 1000 if isinstance(exp, (int, float)) else None
+
+
+def best_saved_logins(paths: Paths, now: float) -> dict[str, tuple[str, dict]]:
+    """Each account's best saved login on this host or, on the hub host, in
+    the pool: a working one with the latest expiry, else any copy.
+    uuid -> (where, record)."""
+    sources = [("this host", rec) for rec in load_accounts(paths).values()]
+    if (paths.store / "hub").is_dir():
+        with Hub(paths, read_only=True) as hub:
+            sources += [("pool", rec) for rec in hub.pool().values()]
+    best: dict[str, tuple] = {}
+    for where, rec in sources:
+        if not valid_login_record(rec):
+            continue
+        uuid = rec["oauthAccount"]["accountUuid"]
+        rank = (login_state(rec, now) not in DEAD_LOGIN, login_expiry(rec) or 0)
+        if uuid not in best or rank > best[uuid][0]:
+            best[uuid] = (rank, where, rec)
+    return {uuid: (where, rec) for uuid, (_, where, rec) in best.items()}
+
+
+def login_and_save(paths: Paths, out, claude_command: str) -> bool:
+    """`login` in one step: the scratch session runs without the store lock
+    (it waits on a person); saving takes it, as every command does."""
+    try:
+        scratch = run_login_session(paths, out, claude_command)
+        fd = os.open(paths.store / "lock", os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd) as store_lock:
+            fcntl.flock(store_lock, fcntl.LOCK_EX)
+            state = load_json(paths.state)
+            try:
+                return cmd_login_save(paths, state, scratch, out) == 0
+            finally:
+                persist_state(paths, state)
+    except (AccountError, OSError, ValueError) as exc:
+        print(f"  {exc}", file=out)
+        return False
+
+
+def cmd_relogin(paths: Paths, what: str | None, out, claude_command: str = "claude",
+                ask=None) -> int:
+    """Walk through the saved logins that have expired or expire within DAYS
+    (or just the one account named), one scratch /login each, and check that
+    each left a fresh login. This host's own login and running sessions are
+    never touched; the poll returns pool logins to the pool. Prints emails
+    and expiry dates only."""
+    ask = ask or input
+    now = time.time()
+    days, target = RELOGIN_DAYS, None
+    if what:
+        try:
+            days = float(what)
+        except ValueError:
+            target = what
+    init_store(paths)
+    active = load_json(paths.state).get("active")  # replaced atomically: an unlocked read is whole
+    logins = best_saved_logins(paths, now)
+    chosen = set(logins)
+    if target:
+        try:
+            chosen = {resolve({uuid: rec for uuid, (_, rec) in logins.items()}, target)}
+        except AccountError:
+            if "@" not in target:
+                raise
+            chosen = set()  # not saved anywhere yet: log it in as a new account
+    rows = []  # (dead, expiry or 0, email, state), dead first, then soonest expiry
+    for uuid in chosen:
+        rec = logins[uuid][1]
+        state, exp = login_state(rec, now), login_expiry(rec)
+        dead = state in DEAD_LOGIN
+        if not (target or dead or (exp and exp <= now + days * 86400)):
+            continue
+        email = rec["oauthAccount"].get("emailAddress") or uuid
+        if uuid == active:
+            print(f"{email} is this host's own login ({state}): run /login in any Claude session "
+                  "here instead; the poll saves it.", file=out)
+            continue
+        rows.append((dead, exp or 0, email, state))
+    if target and not chosen:
+        rows.append((True, 0, target, "not saved"))
+    rows.sort(key=lambda r: (not r[0], r[1]))
+    if not rows:
+        print("Nothing to do." if target else
+              f"Nothing to do: no saved login has expired or expires within {days:g} days.", file=out)
+        return 0
+    when = lambda ts: time.strftime("%a %m-%d %H:%MZ", time.gmtime(ts)) if ts else "-"
+    print(f"Accounts to log in again ({len(rows)}), most urgent first:", file=out)
+    for i, (_, exp, email, state) in enumerate(rows, 1):
+        print(f"  {i:2d}. {email:<28} {state:<16} expires {when(exp)}", file=out)
+    done, skipped, failed = [], [], []
+    for i, (dead, exp, email, state) in enumerate(rows, 1):
+        print(f"\n[{i}/{len(rows)}] {email}  ({state}, expires {when(exp)})", file=out)
+        out.flush()
+        try:
+            answer = ask("  Enter = log in now, s = skip, q = quit: ").strip().lower()
+        except EOFError:
+            answer = "q"
+        if answer.startswith("q"):
+            skipped += [r[2] for r in rows[i - 1:]]
+            break
+        if answer.startswith("s"):
+            skipped.append(email)
+            continue
+        before = 0 if dead else exp
+        while True:
+            print(f"  Claude Code opens next. Type /login, sign in as  {email} , then type /exit.",
+                  file=out)
+            out.flush()
+            login_and_save(paths, out, claude_command)
+            fresh = [(login_expiry(rec) or 0, where) for where, rec in
+                     best_saved_logins(paths, time.time()).values()
+                     if (rec["oauthAccount"].get("emailAddress") or "").lower() == email.lower()
+                     and login_state(rec, time.time()) not in DEAD_LOGIN]
+            if fresh and max(fresh)[0] > before + 3600:
+                new_exp, where = max(fresh)
+                print(f"  OK: {email} valid until {when(new_exp)} "
+                      f"({(new_exp - time.time()) / 86400:.0f} d, {where})", file=out)
+                done.append(email)
+                break
+            print(f"  That didn't save a fresh login for {email}.", file=out)
+            out.flush()
+            try:
+                again = ask("  r = retry, s = skip: ")
+            except EOFError:
+                again = ""
+            if not again.strip().lower().startswith("r"):
+                failed.append(email)
+                break
+    print(f"\nLogged in again: {len(done)}" + (f"  ({' '.join(done)})" if done else ""), file=out)
+    if skipped:
+        print(f"Skipped: {' '.join(skipped)}", file=out)
+    if failed:
+        print(f"Not saved: {' '.join(failed)}", file=out)
+    if done:
+        print("The poll timer returns new logins to the pool within ~2 minutes.", file=out)
+    return 1 if failed else 0
+
+
 REMOTE_IMPORT = "python3 .local/bin/cm-claude-accounts import"
 INCOMING_PREFIX = ".config/cm-claude-accounts/incoming-"
 
@@ -6356,6 +6501,11 @@ def main(argv: list[str] | None = None, paths: Paths | None = None, out=None) ->
     login.add_argument("--claude-command", default="claude", help=argparse.SUPPRESS)
     login.add_argument("--into", metavar="FOLDER",
                        help="save into a separate folder (for `transfer` to another host), not this host's store")
+    relogin = sub.add_parser("relogin", help="log in again, one /login each, every saved login "
+                             f"that has expired or expires within DAYS (default {RELOGIN_DAYS:g}), "
+                             "or just ACCOUNT")
+    relogin.add_argument("what", nargs="?", metavar="DAYS|ACCOUNT")
+    relogin.add_argument("--claude-command", default="claude", help=argparse.SUPPRESS)
     transfer = sub.add_parser("transfer", help="move logins saved with `login --into FOLDER` to "
                               "another host, then delete FOLDER")
     transfer.add_argument("folder")
@@ -6395,6 +6545,16 @@ def main(argv: list[str] | None = None, paths: Paths | None = None, out=None) ->
             return cmd_hub(paths, args, out)
         except (AccountError, OSError, ValueError, KeyError) as exc:
             print(f"cm-claude-accounts: {exc}", file=sys.stderr)
+            return 1
+    if args.command == "relogin":
+        # Takes the store lock only to save each login: it waits on a person.
+        try:
+            return cmd_relogin(paths, args.what, out, args.claude_command)
+        except (AccountError, OSError, ValueError, KeyError) as exc:
+            print(f"cm-claude-accounts: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("\nstopped", file=out)
             return 1
     if args.command == "transfer":
         try:
