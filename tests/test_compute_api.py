@@ -1121,7 +1121,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             lane = await api.request_lease(small, self.request)
             self.assertNotEqual(lane['status'], 'queued')
             action = (await api.executor_poll(self.request))['action']
-            self.assertEqual((action['payload']['pin'], action['payload']['lease_id']), ('1,9', str(lane['lease_id'])))
+            self.assertEqual((action['payload']['pin'], str(action['lease_id'])), ('1,9', str(lane['lease_id'])))
             status = await api.status(api.StatusRequest(actor=small.actor), self.request)
             pool = next(b for b in status['pool'] if b['box'] == 'bl')
             self.assertEqual((pool['burst_slots'], pool['burst_open']), (['1,9'], False))
