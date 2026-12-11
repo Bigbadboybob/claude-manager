@@ -935,7 +935,8 @@ Before setting `enabled: true`, run these checks as the lease user. A box that l
 - the mirror resolves `main`;
 - the mirror **accepts a push**: one runner-shaped leg on a 2c smoke lease ships a commit the mirror does not have yet and logs `MIRROR_PUSH_OK`. Reading an existing pin is not enough: on 12-11, regen3 (a clone of regen2b's boot disk) passed a read-only smoke and then refused the first new pin push, so leases fell back to cm-side packs;
 - `/home` has room for the first grants;
-- `/home/cmlease/owners` exists as a real directory (owned by `cmlease`) with no symlink anywhere in its path, and one `iteration=true` smoke lease provisions its `owners/<slug>` workdir. One-off leases never touch it: on 12-11, regen3 (a fresh data disk bound at `/home/cmlease`) passed a one-off smoke and then refused the first iteration lease with `owners_root must be an existing absolute directory without symlinks`.
+- `/home/cmlease/owners` exists as a real directory (owned by `cmlease`) with no symlink anywhere in its path, and one `iteration=true` smoke lease provisions its `owners/<slug>` workdir. One-off leases never touch it: on 12-11, regen3 (a fresh data disk bound at `/home/cmlease`) passed a one-off smoke and then refused the first iteration lease with `owners_root must be an existing absolute directory without symlinks`;
+- every symlink under `/opt/cm-toolchains` and `/var/lib` resolves on the new box (`find /opt/cm-toolchains /var/lib -maxdepth 2 -xtype l` prints nothing). Targets on a separate data disk are not copied with a boot-disk clone: on 12-11, regen3's `py312-full-343a` pointed at a missing `/data/cm-toolchains-full`.
 
 On 12-07, regen1b was enabled without its private-PG step, and PRIVATE_PG legs failed with rc 127 for 13 minutes. Check `unit-preflight` (root) through the executor route.
 
