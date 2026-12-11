@@ -159,6 +159,9 @@ fn save(root: &Path, episodes: &BTreeMap<String, Episode>) -> io::Result<()> {
 /// One alarm pass over the given live native recipients. File reads run
 /// without the daemon lock; Owner-alert writes take it briefly.
 pub fn pass(state: &Arc<Mutex<DaemonState>>, root: &Path, uids: &[String], now: f64, threshold: u64) {
+    if let Err(e) = crate::rotation_wake::pass(state, root, now) {
+        eprintln!("cm notifications: rotation wake alarm unavailable: {e}");
+    }
     let mut episodes = match snapshot(root) {
         Ok(episodes) => episodes,
         Err(e) => { eprintln!("cm notifications: stall alarm state unavailable: {e}"); return; }

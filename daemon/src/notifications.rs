@@ -382,6 +382,19 @@ pub fn snapshot_strict(root: &Path, uid: &str) -> io::Result<(Vec<Value>, Option
     snapshot_impl(root, uid, true)
 }
 
+/// A complete, nonblocking census that leaves ambiguous receipts untouched.
+pub(crate) fn snapshot_unretired_nonblocking(root: &Path, uid: &str) -> io::Result<(Vec<Value>, Option<Value>)> {
+    let dir = directory(root, uid);
+    match fs::metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {},
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "notification queue is not a directory")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(e) => return Err(e),
+    }
+    let _guard = lock_with(root, uid, true)?;
+    snapshot_locked(&dir, uid, true)
+}
+
 fn snapshot_impl(root: &Path, uid: &str, strict: bool) -> io::Result<(Vec<Value>, Option<Value>)> {
     let dir = directory(root, uid);
     match fs::metadata(&dir) {

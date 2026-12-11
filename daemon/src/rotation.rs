@@ -548,7 +548,7 @@ fn start_with_arm(
     checks: Checks,
     expected_arm: Option<f64>,
 ) -> MethodResult {
-    let (snap, record) = {
+    let (snap, record, messaging_root, manager, started_at, source_pid, source_incarnation) = {
         let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         if expected_arm.is_some_and(|expected| {
             arms().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_none_or(|a| a.armed_at != expected)
@@ -582,12 +582,20 @@ fn start_with_arm(
             requested_by,
         };
         let record = rotation.to_json();
+        let started_at = rotation.started_at;
+        let manager = state.sessions.get(uid).and_then(|s| s.managed_by_uid.clone());
+        let source_pid = state.sessions.get(uid).map_or(0, |s| s.pid);
+        let source_incarnation = state.sessions.get(uid).and_then(|s| s.holder_incarnation);
         admit(&state, uid, rotation).map_err(|why| (ErrorCode::Conflict, why))?;
         // New wakes wait for the new process (lifted when this finishes).
         hold(&state, uid, HoldOwner::Rotation);
         arm_remove(uid);
-        (snap, record)
+        (snap, record, state.messaging_root.clone(), manager, started_at, source_pid, source_incarnation)
     };
+    if let Err(e) = crate::rotation_wake::begin(&messaging_root, uid, &snap.from_id, started_at, manager, source_pid, source_incarnation) {
+        finish(uid, "failed", format!("rotation wake watch could not be saved: {e}"));
+        return Err((ErrorCode::Internal, format!("rotation wake watch could not be saved: {e}")));
+    }
     // A brain restart between the stop and the respawn must not leave the
     // session dead: the marker lets the next brain resume the old transcript.
     if let Err(e) = inflight_put(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid, &snap) {
@@ -1391,6 +1399,8 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
     };
     let mut resumed = 0;
     for (uid, v) in &all {
+        let root = state_arc.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+        if let Err(e) = crate::rotation_wake::activate(&root, uid) { eprintln!("cm-daemon: rotation wake watch recovery: {e}"); }
         let entry: Option<crate::manifest::ManifestEntry> = serde_json::from_value(v["entry"].clone()).ok();
         let (Some(entry), Some(ws), Some(wt)) = (entry, v["workspace_id"].as_str(), v["worktree"].as_str()) else {
             eprintln!("cm-daemon: rotation marker for {uid} is unreadable; dropped");
@@ -1733,6 +1743,11 @@ impl Drop for TrimSource {
 fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     // Session crons die with the process: note them before the stop so the
     // after-notice can hand them back (#114).
+    let root = state_arc.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+    if let Err(e) = crate::rotation_wake::activate(&root, uid) {
+        fail(state_arc, uid, format!("rotation wake watch could not be activated: {e}"));
+        return;
+    }
     let crons = crate::session_crons::capture(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid);
     // 1. Stop the process. Viewers and monitors see killed_by
     //    `transcript-rotation`: the uid comes straight back.
@@ -1812,6 +1827,10 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
         .filter(|p| p != &snap.from_path);
     if let Some(p) = &pinned {
         update(uid, |r| r.to_id = crate::session::transcript_id_from_path(&p.to_string_lossy()));
+        if let Some(id) = crate::session::transcript_id_from_path(&p.to_string_lossy()) {
+            let root = state_arc.lock().unwrap_or_else(|p| p.into_inner()).messaging_root.clone();
+            if let Err(e) = crate::rotation_wake::pin_fork(&root, uid, &id) { eprintln!("cm-daemon: rotation wake fork pin: {e}"); }
+        }
         let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(e) = inflight_put_with(&st, uid, &snap, json!({ "fork_path": p, "trim_source": trimmed.as_ref().map(|s| &s.path) })) {
             eprintln!("cm-daemon: rotation of {uid}: in-flight marker not updated: {e}");
