@@ -595,11 +595,14 @@ fn start_with_arm(
     }
     let state = Arc::clone(state_arc);
     let uid_owned = uid.to_string();
+    let original = snap.from_path.clone();
     std::thread::Builder::new()
         .name(format!("cm-rotate-{uid}"))
         .spawn(move || {
             run(&state, &uid_owned, snap);
-            inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid_owned);
+            if !fork_unresolved(&state, &uid_owned, &original) {
+                inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid_owned);
+            }
         })
         .map_err(|e| (ErrorCode::Internal, format!("rotation worker: {e}")))?;
     Ok(json!({ "ok": true, "session_uid": uid, "rotation": record }))
@@ -1425,12 +1428,17 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
                 // marker stays until that is done).
                 Some(to_path) => {
                     let fork_path = v["fork_path"].as_str().map(PathBuf::from);
-                    if complete_after_restart(state_arc, uid, snap, to_path, fork_path) {
+                    let trim_path = recovered_trim_path(v, &snap);
+                    if complete_after_restart(state_arc, uid, snap, to_path, fork_path, trim_path) {
                         continue;
                     }
                 }
             }
-            inflight_remove(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid);
+            if v["trim_source"].is_string() && v["fork_path"].is_string() {
+                eprintln!("cm-daemon: rotation of {uid}: retained its marker and temporary source; the live process may still be the unconfirmed fork");
+            } else {
+                inflight_remove(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid);
+            }
             continue;
         }
         // A Claude fork that already holds turns is resumed, not discarded
@@ -1462,6 +1470,14 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
             }
             Err((_, e)) => eprintln!("cm-daemon: rotation of {uid} was interrupted; resuming it failed: {e}"),
         }
+        if let Some(trim) = v["trim_source"].as_str().map(PathBuf::from).filter(|p| {
+            crate::session::transcript_id_from_path(&p.to_string_lossy()).is_some_and(|id| {
+                uuid::Uuid::parse_str(&id).is_ok() && crate::transcript_detect::claude_transcript_path(Path::new(wt), &id).as_ref() == Some(p)
+                    && entry.transcript_path.as_deref() != p.to_str()
+            })
+        }) {
+            if let Err(e) = std::fs::remove_file(&trim) { eprintln!("cm-daemon: rotation temporary source cleanup failed: {e}"); }
+        }
         inflight_remove(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid);
     }
     let _ = path;
@@ -1472,7 +1488,7 @@ pub fn recover_inflight(state_arc: &Arc<Mutex<DaemonState>>) -> usize {
 /// after-notice, verify the fork records it, record the lineage; else roll
 /// back to the original transcript. Runs on its own thread, holding the
 /// host's one rotation slot.
-fn complete_after_restart(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot, to_path: PathBuf, fork_path: Option<PathBuf>) -> bool {
+fn complete_after_restart(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot, to_path: PathBuf, fork_path: Option<PathBuf>, trim_path: Option<PathBuf>) -> bool {
     let record = Rotation {
         phase: "verifying",
         origin: Origin::Policy,
@@ -1496,8 +1512,9 @@ fn complete_after_restart(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: 
     let state = Arc::clone(state_arc);
     let uid = uid.to_string();
     let spawned = std::thread::Builder::new().name(format!("cm-rotate-recover-{uid}")).spawn(move || {
+        let _trim = trim_path.map(|path| TrimSource { uid: uid.clone(), path, original: snap.from_path.clone(), state: Arc::clone(&state) });
         complete_fork(&state, &uid, &snap, &to_path, fork_path.as_deref());
-        inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid);
+        if !fork_unresolved(&state, &uid, &snap.from_path) { inflight_remove(&state.lock().unwrap_or_else(|p| p.into_inner()), &uid); }
     });
     spawned.is_ok()
 }
@@ -1643,6 +1660,45 @@ pub(crate) fn rebroadcast_binding(state_arc: &Arc<Mutex<DaemonState>>, uid: &str
     }
 }
 
+/// The source copy remains available while an unconfirmed live fork may be
+/// reading it. A finished rotation or restored source no longer needs it.
+struct TrimSource { uid: String, path: PathBuf, original: PathBuf, state: Arc<Mutex<DaemonState>> }
+fn unconfirmed_live(uid: &str) -> bool {
+    registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid)
+        .is_some_and(|r| r.phase == "failed" && r.outcome.as_deref().is_some_and(|s| s.contains("left the live fork running")))
+}
+fn fork_unresolved(state: &Arc<Mutex<DaemonState>>, uid: &str, original: &Path) -> bool {
+    if unconfirmed_live(uid) { return true; }
+    let failed = registry().lock().unwrap_or_else(|p| p.into_inner()).get(uid).is_some_and(|r| r.phase == "failed");
+    failed && state.lock().unwrap_or_else(|p| p.into_inner()).sessions.get(uid)
+        .is_some_and(|s| s.transcript_path.as_deref() != original.to_str())
+}
+
+fn recovered_trim_path(marker: &Value, snap: &Snapshot) -> Option<PathBuf> {
+    let path = PathBuf::from(marker["trim_source"].as_str()?);
+    let id = crate::session::transcript_id_from_path(&path.to_string_lossy())?;
+    (uuid::Uuid::parse_str(&id).is_ok() && path != snap.from_path
+        && crate::transcript_detect::claude_transcript_path(&snap.worktree, &id).as_ref() == Some(&path)).then_some(path)
+}
+impl Drop for TrimSource {
+    fn drop(&mut self) {
+        if std::thread::panicking() { return; }
+        let outcome = registry().lock().unwrap_or_else(|p| p.into_inner()).get(&self.uid)
+            .filter(|r| r.finished_at.is_some()).map(|r| (r.phase, r.outcome.clone()));
+        let restored = self.state.lock().unwrap_or_else(|p| p.into_inner()).sessions.get(&self.uid)
+            .is_none_or(|s| s.transcript_path.as_deref() == self.original.to_str());
+        let removable = outcome.is_some_and(|(phase, message)| phase == "done" || (phase == "failed" && restored
+            && !message.as_deref().is_some_and(|s| s.contains("left the live fork running"))));
+        if removable {
+            if let Err(e) = std::fs::remove_file(&self.path) {
+                eprintln!("cm-daemon: could not remove rotation source {}: {e}", self.path.display());
+            }
+        } else {
+            eprintln!("cm-daemon: retained rotation source {} while its fork remains unresolved", self.path.display());
+        }
+    }
+}
+
 fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     // Session crons die with the process: note them before the stop so the
     // after-notice can hand them back (#114).
@@ -1668,21 +1724,51 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
         crate::session_crons::save(&state_arc.lock().unwrap_or_else(|p| p.into_inner()), uid, "transcript rotation", &carried)
     };
     let cron_note = crate::session_crons::notice(&carried, cron_file.as_deref());
+    let claude = snap.entry.session_type == "claude-code";
+    let trimmed = if claude {
+        let Some(project) = crate::transcript_detect::claude_transcript_dir_for(&snap.worktree) else {
+            resume_old(state_arc, uid, &snap, "could not find the Claude project directory for a trimmed source", None);
+            return;
+        };
+        match crate::rotation_tail::create(&snap.from_path, &project) {
+            Ok(path) => {
+                eprintln!("cm-daemon: rotation of {uid}: prepared verified source {} ({} bytes)", path.display(), std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+                Some(TrimSource { uid: uid.to_string(), path, original: snap.from_path.clone(), state: Arc::clone(state_arc) })
+            }
+            Err(crate::rotation_tail::TrimError::NoBoundary) => {
+                eprintln!("cm-daemon: rotation of {uid}: using full source: no compact boundary");
+                None
+            }
+            Err(crate::rotation_tail::TrimError::Malformed(why)) => {
+                eprintln!("cm-daemon: rotation of {uid}: using full source: structural proof failed ({why})");
+                None
+            }
+            Err(crate::rotation_tail::TrimError::Io(e)) => {
+                resume_old(state_arc, uid, &snap, &format!("could not prepare a trimmed source: {e}"), None);
+                return;
+            }
+        }
+    } else { None };
+    if let Some(source) = &trimmed {
+        let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = inflight_put_with(&st, uid, &snap, json!({ "trim_source": source.path })) {
+            drop(st);
+            resume_old(state_arc, uid, &snap, &format!("could not persist trimmed source: {e}"), None);
+            return;
+        }
+    }
     // 2. Fork at the same uid.
     set_phase(uid, "forking", Some(Duration::from_secs(60)));
     let spawned = Instant::now();
-    if let Err((_, e)) = crate::control::methods::restore_one_session_launch(
-        state_arc,
-        &snap.workspace_id,
-        &snap.worktree,
-        &snap.entry,
-        None,
-        true,
-    ) {
+    let launch = if let Some(source) = &trimmed {
+        crate::control::methods::restore_one_session_fork_from(state_arc, &snap.workspace_id, &snap.worktree, &snap.entry, &source.path)
+    } else {
+        crate::control::methods::restore_one_session_launch(state_arc, &snap.workspace_id, &snap.worktree, &snap.entry, None, true)
+    };
+    if let Err((_, e)) = launch {
         resume_old(state_arc, uid, &snap, &format!("the fork did not start: {e}"), None);
         return;
     }
-    let claude = snap.entry.session_type == "claude-code";
     // The file a Claude fork writes is the one the daemon pinned with
     // `--session-id` and stamped at spawn: verification watches IT, whatever
     // the row's transcript_path says later.
@@ -1696,7 +1782,7 @@ fn run(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, snap: Snapshot) {
     if let Some(p) = &pinned {
         update(uid, |r| r.to_id = crate::session::transcript_id_from_path(&p.to_string_lossy()));
         let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(e) = inflight_put_with(&st, uid, &snap, json!({ "fork_path": p })) {
+        if let Err(e) = inflight_put_with(&st, uid, &snap, json!({ "fork_path": p, "trim_source": trimmed.as_ref().map(|s| &s.path) })) {
             eprintln!("cm-daemon: rotation of {uid}: in-flight marker not updated: {e}");
         }
     }

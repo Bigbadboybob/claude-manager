@@ -111,6 +111,7 @@ pub mod reader_gate;
 pub mod reap_gate;
 pub mod resume_identity;
 pub mod rotation;
+mod rotation_tail;
 pub mod session_crons;
 pub mod session_wake;
 pub mod handoff;
