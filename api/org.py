@@ -23,6 +23,7 @@ router = APIRouter(prefix="/org", dependencies=[Depends(verify_token)])
 Ref = Annotated[str, Path(min_length=1, max_length=200)]
 Short = Annotated[str, Field(max_length=200)]
 RequestId = Annotated[str, Field(min_length=1, max_length=200)]
+SuccessorPids = Annotated[list[Annotated[str, Field(min_length=1, max_length=300)]], Query(max_length=2000)]
 
 
 class _Strict(BaseModel):
@@ -177,6 +178,16 @@ class AuthorityBody(_Strict):
     session: str | None = None
 
 
+class ParticipantAuthorityBody(_Strict):
+    actor: AttributedActor
+    pid: Annotated[str, Field(min_length=1, max_length=300)]
+
+
+@router.post("/participant-authority")
+async def participant_authority(body: ParticipantAuthorityBody, request: Request):
+    return await _call(org_db.participant_authority(_pool(request), body.actor.model_dump(), body.pid))
+
+
 class AuthorityTarget(_Strict):
     member: Short
     # When supplied, the API also verifies that this pid belongs to the
@@ -290,6 +301,7 @@ class CommitBatch(_Strict):
 
 
 class DiscoveryBody(_Strict):
+    successor_pids: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(default_factory=list, max_length=2000)
     actor: Actor
     mode: Literal["who", "directory", "owner_of"] = "who"
     intent: Literal["explain", "owner", "approve"] = "explain"
@@ -386,8 +398,9 @@ async def changes(request: Request, since: int = Query(0, ge=0, le=2**63 - 1),
 @router.get("/members/by-pid")
 async def member_by_pid(request: Request,
                         pid: str = Query(..., min_length=1, max_length=300),
-                        viewer_pid: str | None = Query(None, max_length=300)):
-    return await _call(org_db.member_for_pid(_pool(request), pid, viewer_pid=viewer_pid))
+                        viewer_pid: str | None = Query(None, max_length=300),
+                        successor_pids: SuccessorPids = []):
+    return await _call(org_db.member_for_pid(_pool(request), pid, viewer_pid=viewer_pid, successor_pids=successor_pids))
 
 
 @router.post("/workspaces/reserve")
@@ -417,8 +430,9 @@ async def reconcile_workspaces(body: WorkspaceReconcileBody, request: Request):
 
 
 @router.get("/members/{ref:path}")
-async def get_member(ref: Ref, request: Request, viewer_pid: str | None = Query(None, max_length=300)):
-    return await _call(org_db.get_member(_pool(request), ref, viewer_pid=viewer_pid))
+async def get_member(ref: Ref, request: Request, viewer_pid: str | None = Query(None, max_length=300),
+                     successor_pids: SuccessorPids = []):
+    return await _call(org_db.get_member(_pool(request), ref, viewer_pid=viewer_pid, successor_pids=successor_pids))
 
 
 @router.post("/members")

@@ -20,6 +20,7 @@ const OPERATOR_AGENT_SESSION_MESSAGE: &str =
 fn operator_chat_write(req: &Request) -> bool {
     match req.method.as_str() {
         "messaging.send" | "messaging.react" | "session.set_name" => true,
+        "messaging.people" => req.params["action"] == "successor",
         "messaging.pins" => matches!(req.params["action"].as_str(), Some("set" | "remove")),
         "messaging.channels" => matches!(
             req.params["action"].as_str(),
@@ -331,6 +332,12 @@ fn execute(
     let handle = state.lock().unwrap_or_else(|p| p.into_inner()).messaging.clone();
     if super::health::messaging_store_lock(&handle).is_none() {
         return Err(super::startup::starting());
+    }
+    if req.method == "messaging.people" && req.params["action"] == "successor" {
+        if refuse_operator_chat_write(req, peer_pid) {
+            return Err(ChatError {code:"unauthorized".into(),message:OPERATOR_AGENT_SESSION_MESSAGE.into()});
+        }
+        return super::successors::set(state, req);
     }
     if req.method == "messaging.sync" {
         return execute_sync_admin(state, req);
@@ -812,7 +819,7 @@ fn execute_with_freshness(
                 }
                 items.retain(|v| {
                     v["kind"] != "shell" && v["engine"] != "bash"
-                        && (p["include_exited"] == true || v["present"] == true)
+                        && (p["include_exited"] == true || v["present"] == true || v["replaced_by"].is_object())
                         && p["query"].as_str().is_none_or(|q| {
                             v.to_string().to_lowercase().contains(&q.to_lowercase())
                         })
@@ -1081,6 +1088,7 @@ mod tests {
     #[test]
     fn operator_chat_write_guard_covers_mutations_but_not_reads() {
         let writes = [
+            ("messaging.people", json!({"action":"successor"})),
             ("messaging.send", json!({})),
             ("messaging.react", json!({})),
             ("messaging.pins", json!({"action":"set"})),
@@ -1161,6 +1169,39 @@ mod tests {
             },
             None,
         )
+    }
+    #[test]
+    fn successor_writes_require_authenticated_global_and_keep_closed_people_visible() {
+        let root = tempfile::tempdir().unwrap();
+        let state = setup(root.path());
+        {
+            let mut s = state.lock().unwrap();
+            s.config.api_url = "http://127.0.0.1:1".into();
+            s.config.api_token = "test-only".into();
+        }
+        for who in ["a","b"] {
+            call(&state,who,"send",json!({"channel":"general","body":"ready","name":format!("Agent-{who}"),"request_id":format!("name-{who}")})).unwrap();
+        }
+        let request = json!({"action":"successor","participant":"Agent-b","successor":"Agent-a","note":"replacement","request_id":"replace-b","global_perms":true});
+        assert_eq!(call(&state,"a","people",request.clone()).unwrap_err().code,"unauthorized");
+        state.lock().unwrap().tui_sessions.get_mut("a").unwrap().global_perms = true;
+        call(&state,"a","people",request.clone()).unwrap();
+        state.lock().unwrap().tui_sessions.remove("b");
+        let page = call(&state,"a","people",json!({"query":"Agent-b"})).unwrap();
+        let old = &page["items"][0];
+        assert_eq!(old["present"],false);
+        assert_eq!(old["replaced_by"]["name"],"Agent-a");
+        assert_eq!(old["final_note"]["untrusted_text"],"replacement");
+        let mut profile=json!({"member":{"id":"mem-old","main":{"pid":old["id"],"id":42}},
+            "participants":[{"pid":old["id"]}],"evidence":{"pid":old["id"],"id":"evidence"}});
+        super::super::successors::decorate_member(&state,&mut profile);
+        assert_eq!(profile["member"]["id"],"mem-old");
+        assert_eq!(profile["member"]["main"]["id"],42);
+        assert_eq!(profile["member"]["replaced_by"]["name"],"Agent-a");
+        assert_eq!(profile["participants"][0]["replaced_by"]["name"],"Agent-a");
+        assert!(profile["evidence"]["replaced_by"].is_null());
+        state.lock().unwrap().tui_sessions.get_mut("a").unwrap().global_perms = false;
+        call(&state,"a","people",request).unwrap(); // accepted retry survives authority changes
     }
     fn dispatched(state: &Arc<Mutex<DaemonState>>, caller: Caller, method: &str, p: Value) -> Value {
         let r = dispatch(state, &Request { id: "rpc-test".into(), caller, method: format!("messaging.{method}"), params: p });

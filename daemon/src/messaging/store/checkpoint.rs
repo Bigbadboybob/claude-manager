@@ -5,6 +5,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use serde::ser::SerializeSeq;
+use serde::ser::Error as _;
 
 const FILE: &str = "_replication/startup-checkpoint.bin";
 const MAGIC: &[u8; 8] = b"CMCHATCP";
@@ -16,6 +17,26 @@ const HEADER: u64 = 200;
 const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_PERIODIC_MODEL_BYTES: usize = 1024 * 1024 * 1024;
 const PERIODIC_EVENT_CHUNK: usize = 8;
+const SUCCESSOR_PROJECTION_VERSION: u8 = 1;
+
+// Keep the original frame/model layout. Only cached Name records use maps:
+// old decoders can ignore new fields and a rollback writer drops the marker.
+fn serialize_checkpoint_names<S: serde::Serializer>(
+    names: &BTreeMap<String, Name>, serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    struct CachedName<'a>(&'a Name);
+    impl Serialize for CachedName<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            let mut value = serde_json::to_value(self.0).map_err(S::Error::custom)?;
+            value["checkpoint_successor_version"] = json!(SUCCESSOR_PROJECTION_VERSION);
+            value.serialize(serializer)
+        }
+    }
+    let mut map = serializer.serialize_map(Some(names.len()))?;
+    for (id, name) in names { map.serialize_entry(id, &CachedName(name))?; }
+    map.end()
+}
 
 struct ModelBuffer(Vec<u8>);
 impl Write for ModelBuffer {
@@ -92,9 +113,9 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 // One field list keeps the borrowed writer and owned decoder in agreement.
 // Runtime state, mutable sidecars and search workers are deliberately absent.
 macro_rules! snapshot_fields {
-    ($($field:ident: $ty:ty),* $(,)?) => {
+    ($($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)?) => {
         #[derive(Serialize)]
-        struct Borrowed<'a> { $($field: &'a $ty,)* }
+        struct Borrowed<'a> { $($(#[$attr])* $field: &'a $ty,)* }
         #[derive(Deserialize)]
         struct Snapshot { $($field: $ty,)* }
         impl Store {
@@ -106,6 +127,7 @@ macro_rules! snapshot_fields {
 snapshot_fields! {
     event_index: HashMap<String, usize>,
     lookups: EventLookups,
+    #[serde(serialize_with="serialize_checkpoint_names")]
     names: BTreeMap<String, Name>,
     replication: replication::Replication,
     channels: BTreeMap<String, String>,
@@ -533,7 +555,7 @@ impl Store {
         result.map(|bytes| (bytes, captured.position)).map_err(ChatError::from)
     }
 
-    fn read_startup_checkpoint(&self) -> io::Result<(Snapshot, ContinuitySnapshot, Vec<Published>, u64)> {
+    fn read_startup_checkpoint(&self) -> io::Result<(Snapshot, ContinuitySnapshot, Vec<Published>, u64, usize)> {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -589,11 +611,15 @@ impl Store {
         if header[92..124] != digest.finalize()[..] {
             return Err(invalid("startup checkpoint digest mismatch"));
         }
-        let (snapshot, continuity, events) = decode_sections(&file, &sections, version)?;
+        let (mut snapshot, continuity, events) = decode_sections(&file, &sections, version)?;
         if snapshot.position != position || events.len() != snapshot.event_index.len() {
             return Err(invalid("startup checkpoint model shape mismatch"));
         }
         let mut previous = 0;
+        let stale_names: HashSet<String> = snapshot.names.iter()
+            .filter(|(_, name)| name.checkpoint_successor_version < SUCCESSOR_PROJECTION_VERSION)
+            .map(|(id, _)| id.clone()).collect();
+        let mut repaired_names = HashSet::new();
         for (i, event) in events.iter().enumerate() {
             if event.position <= previous
                 || event.position > position
@@ -603,18 +629,33 @@ impl Store {
                 return Err(invalid("startup checkpoint publication index mismatch"));
             }
             previous = event.position;
+            // Reuse the mandatory cached-event validation walk. No journal
+            // reads, message decoding, or membership/read-model replay.
+            if !stale_names.is_empty() && &*event.event.kind == "identity.update" {
+                event.event.with_value(|e| -> io::Result<()> {
+                    let identity = &e["data"]["identity"];
+                    let Some(id) = identity["participant_id"].as_str().filter(|id| stale_names.contains(*id)) else { return Ok(()) };
+                    let mut name: Name = serde_json::from_value(identity.clone()).map_err(|e| invalid(e.to_string()))?;
+                    if snapshot.names.get(id).is_none_or(|old| old.revision <= name.revision) {
+                        name.checkpoint_successor_version = SUCCESSOR_PROJECTION_VERSION;
+                        snapshot.names.insert(id.to_owned(), name);
+                        repaired_names.insert(id.to_owned());
+                    }
+                    Ok(())
+                })?;
+            }
         }
         let continuity = match continuity {
             Some(state) => state,
             None => ContinuitySnapshot::from_legacy(&snapshot,&events)?,
         };
-        Ok((snapshot, continuity, events, length + HEADER))
+        Ok((snapshot, continuity, events, length + HEADER, repaired_names.len()))
     }
 
     pub(super) fn restore_startup_checkpoint(&mut self) {
         let began = Instant::now();
         match self.read_startup_checkpoint() {
-            Ok((snapshot, continuity, events, bytes)) => {
+            Ok((snapshot, continuity, events, bytes, repaired_names)) => {
                 let position = snapshot.position;
                 self.install_checkpoint(snapshot);
                 self.member_routes = continuity.member_routes;
@@ -625,7 +666,7 @@ impl Store {
                 self.attestations = AttestationIndex::rebuild(&self.events, &self.event_index);
                 self.checkpoint_prefix = Some(position);
                 self.open_report = format!(
-                    "checkpoint=hit prefix={position} bytes={bytes} load={:.3}s",
+                    "checkpoint=hit prefix={position} bytes={bytes} identity_rebuilt={repaired_names} load={:.3}s",
                     began.elapsed().as_secs_f64()
                 );
             }

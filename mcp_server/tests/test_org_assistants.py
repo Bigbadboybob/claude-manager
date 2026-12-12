@@ -120,6 +120,36 @@ class AssistantsDb(unittest.IsolatedAsyncioTestCase):
         r = await self.http.get("/org/members/by-pid", params={"pid": pid(self.orch) + "-x"})
         self.assertIsNone(r.json()["member"])
 
+    async def test_successor_authority_for_closed_assistant_survives_fact_expiry(self):
+        await self.members()
+        async def check(actor, status):
+            response = await self.http.post("/org/participant-authority", json={"actor": {"pid": actor}, "pid": pid(self.helper)})
+            self.assertEqual(response.status_code, status, response.text)
+        await check(pid(self.lane), 200)
+        await check(pid(self.coord), 200)
+        await check(pid(self.rev), 403)
+        await self.close(pid(self.lane), pid(self.helper))
+        await check(pid(self.coord), 200)
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM org_session_facts WHERE pid=$1", pid(self.helper))
+            await conn.execute("DELETE FROM incarnations WHERE pid=$1", pid(self.helper))
+        await check(pid(self.lane), 200)
+        await check(pid(self.rev), 403)
+        await check("owner", 200)
+        response = await self.http.post("/org/discovery", json={"actor": OWNER, "mode": "directory", "scope": "org", "successor_pids": [pid(self.helper)]})
+        self.assertEqual(response.status_code, 200, response.text)
+        row = next(m for m in response.json()["members"] if m["member"] == self.ids["org"])
+        self.assertIn({"pid": pid(self.helper)}, row["participants"])
+        profile = await self.http.get("/org/members/org", params={"successor_pids": pid(self.helper)})
+        self.assertEqual(profile.status_code, 200, profile.text)
+        self.assertIn({"pid": pid(self.helper)}, profile.json()["participants"])
+        retired = await self.http.post("/org/members/org/retire", json={"actor": OWNER, "reason": "replaced", "request_id": "retire-successor-test"})
+        self.assertEqual(retired.status_code, 200, retired.text)
+        response = await self.http.post("/org/discovery", json={"actor": OWNER, "mode": "directory", "scope": "org", "successor_pids": [pid(self.helper)]})
+        self.assertEqual(response.status_code, 200, response.text)
+        row = next(m for m in response.json()["members"] if m["member"] == self.ids["org"])
+        self.assertEqual(row["status"], "retired")
+
     async def test_snapshot_lists_live_assistant_and_worker_facts_by_member(self):
         await self.members()
         worker = uid_at(0.1, 19)

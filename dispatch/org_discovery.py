@@ -28,7 +28,7 @@ def why(type_, title, **ref):
     return {"type": type_, **ref, "title": (title or "")[:80]}
 
 
-async def candidates(pool, actor, *, mode="who", intent="explain", scope="team", team=None, project=None, repo=None):
+async def candidates(pool, actor, *, mode="who", intent="explain", scope="team", team=None, project=None, repo=None, successor_pids=()):
     if mode not in ("who", "directory", "owner_of") or intent not in ("explain", "owner", "approve") or scope not in ("team", "org"):
         raise org_db._err(422, "invalid_discovery", "invalid discovery mode, intent or scope")
     async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
@@ -57,15 +57,20 @@ async def candidates(pool, actor, *, mode="who", intent="explain", scope="team",
                         "coverage": {"truncated": False, "private_reports": "excluded", "rulings_available": False},
                         "commit_cap_per_repo_ref": org_profiles.COMMIT_REF_CAP}
         team_filter = {selected_team} if selected_team else caller_teams
+        successor_members = await org_db.participant_members(conn, successor_pids) if successor_pids else {}
         member_where = "WHERE m.status IN ('active','vacant')"
         member_args = []
         next_arg = 1
+        if successor_members:
+            member_where = "WHERE (m.status IN ('active','vacant') OR m.id=ANY($1::text[]))"
+            member_args.append(sorted(set(successor_members.values())))
+            next_arg += 1
         if team_filter:
             member_where += f" AND (m.primary_team_id = ANY(${next_arg}::uuid[]) OR EXISTS (SELECT 1 FROM team_memberships tm WHERE tm.member_id=m.id AND tm.team_id=ANY(${next_arg}::uuid[]) AND tm.until IS NULL) OR EXISTS (SELECT 1 FROM initiatives ti WHERE ti.id=ANY(${next_arg}::uuid[]) AND ti.lead_member_id=m.id))"
             member_args.append(list(team_filter))
             next_arg += 1
         if project:
-            team_project = (f" OR EXISTS (SELECT 1 FROM initiatives ti WHERE ti.id=ANY($1::uuid[]) AND ti.coordinator_project=${next_arg} AND (ti.lead_member_id=m.id OR EXISTS (SELECT 1 FROM team_memberships tpm WHERE tpm.team_id=ti.id AND tpm.member_id=m.id AND tpm.until IS NULL)))" if team_filter else "")
+            team_project = (f" OR EXISTS (SELECT 1 FROM initiatives ti WHERE ti.id=ANY(${next_arg - 1}::uuid[]) AND ti.coordinator_project=${next_arg} AND (ti.lead_member_id=m.id OR EXISTS (SELECT 1 FROM team_memberships tpm WHERE tpm.team_id=ti.id AND tpm.member_id=m.id AND tpm.until IS NULL)))" if team_filter else "")
             member_where += f" AND (EXISTS (SELECT 1 FROM member_workspaces mw WHERE mw.member_id=m.id AND mw.project=${next_arg} AND mw.state='ready') OR EXISTS (SELECT 1 FROM item_holders ph JOIN items pi ON pi.id=ph.item_id WHERE (ph.member_id=m.id OR ph.attribution->>'member_id'=m.id OR ph.pid IN (SELECT ii.pid FROM incarnations ii WHERE ii.member_id=m.id AND ii.ended_at IS NULL) OR ph.pid IN (SELECT ff.pid FROM org_session_facts ff WHERE ff.member_id=m.id)) AND (coalesce(pi.job,'') ILIKE '%'||${next_arg}||'%' OR pi.links::text ILIKE '%'||${next_arg}||'%')) OR EXISTS (SELECT 1 FROM initiatives ti WHERE ti.id=m.primary_team_id AND ti.coordinator_project=${next_arg}){team_project})"
             member_args.append(project)
         members = await org_db._members(conn, member_where, *member_args, limit=MEMBER_SCAN_LIMIT)
@@ -150,6 +155,7 @@ async def candidates(pool, actor, *, mode="who", intent="explain", scope="team",
             elif availability not in ("idle", "awaiting_input", "working", "reported") and m.get("manager_member_id"):
                 deputy, deputy_source = m["manager_member_id"], "manager"
             rows.append({"member": mid, "handle": m["handle"], "title": m["title"], "mandate": m["mandate"],
+                         "participants": [{"pid": p} for p, member in successor_members.items() if member == mid],
                          "team": ({k: team_map[m["primary_team_id"]][k] for k in ("id", "slug", "name")} if m["primary_team_id"] in team_map else None),
                          "team_ids": sorted(membership[mid]), "main": main, "status": m["status"],
                          "availability": {"state": availability, "seen": live["seen"], "source": "api_heartbeat"},

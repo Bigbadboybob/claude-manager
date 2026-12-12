@@ -1928,6 +1928,9 @@ impl App {
                         aliases: vec![],
                         session_uid: uid.clone(),
                         released: false,
+                        successor: None,
+                        final_note: None,
+                        checkpoint_successor_version: 0,
                     },
                 )
             })

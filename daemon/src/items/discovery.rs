@@ -36,9 +36,25 @@ pub(crate) fn call(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, method: &str, raw
     if mode == "owner_of" && p.path.is_none() && p.component.is_none() && p.repo.is_none() {
         return Err(bad("owner_of needs path, component or repo"));
     }
-    let body = json!({"actor": ctx.actor(), "mode":mode, "intent":intent, "scope":scope,
+    let mut body = json!({"actor": ctx.actor(), "mode":mode, "intent":intent, "scope":scope,
         "team":p.team, "project":p.project, "repo":p.repo});
-    let input = super::org::api(ctx.api.post("/org/discovery", &body))?;
+    let pids: Vec<&str> = ctx.people.iter().filter(|p|p["replaced_by"].is_object()).filter_map(|p|p["id"].as_str()).collect();
+    if !pids.is_empty() { body["successor_pids"] = json!(pids); }
+    let mut input = super::org::api(ctx.api.post("/org/discovery", &body))?;
+    crate::messaging::successors::decorate_member(state, &mut input);
+    if mode == "directory" {
+        let mut names = Vec::new();
+        for member in input["members"].as_array().into_iter().flatten() {
+            for participant in member["participants"].as_array().into_iter().flatten() {
+                if let Some(person) = ctx.people.iter().find(|p|p["id"]==participant["pid"]) {
+                    names.push(json!({"member":member["member"],"text":format!("{} {}",person["name"].as_str().unwrap_or_default(),person["aliases"]),
+                        "weight":0,"ref":{"type":"profile","member":member["member"],"title":person["name"]},
+                        "bucket":format!("profile:{}",member["member"]),"source":"evidence","verified":true}));
+                }
+            }
+        }
+        if let Some(documents) = input["documents"].as_array_mut() { documents.extend(names); }
+    }
     rank(Some((state, ctx.daemon_id.as_str())), mode, intent, scope, &p, limit, input)
 }
 

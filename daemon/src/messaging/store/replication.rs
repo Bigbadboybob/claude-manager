@@ -1144,6 +1144,7 @@ impl Store {
         }
         self.replication.operation_origin = Some(host.into());
         let result = (|| match method {
+            "sync.participant_successor" => self.set_successor_for(actor, &p["request"], &people, &required(p,"participant")?),
             "messaging.send" => self.send(
                 actor,
                 uid,
@@ -1875,6 +1876,30 @@ mod tests {
         };
         catch_up(&mut pair);
         pair
+    }
+    #[test]
+    fn successor_identity_sync_and_offline_mention_keep_legacy_audience_contract() {
+        let mut p = pair();
+        let host = p.replica.daemon_id.clone();
+        let old = p.people[0].id.clone();
+        let new = p.people[1].id.clone();
+        let change = json!({"participant":old,"successor":new,"note":"replacement","request_id":"successor"});
+        // This internal verb is only emitted after home-daemon authorization.
+        let envelope = json!({"participant":old,"request":change});
+        p.hub.coordinate(&host,"owner","sync.participant_successor",&envelope).unwrap();
+        assert_eq!(p.hub.coordinate(&host,&old,"messaging.people",&change).unwrap_err().code,"unsupported_feature");
+        assert_eq!(p.hub.coordinate(&host,"agent:other:forged","sync.participant_successor",&change).unwrap_err().code,"unauthorized");
+        catch_up(&mut p);
+        assert_eq!(p.replica.names[&old].successor.as_deref(),Some(new.as_str()));
+        let sent = p.replica.send(&new,"b","agent",&json!({"channel":"general","body":"@Scout-a work","request_id":"offline-successor"}),&p.people).unwrap();
+        assert!(sent["event"]["data"]["mentions"].as_array().unwrap().contains(&json!(new)));
+        let wire = p.replica.wire_event(sent["event_id"].as_str().unwrap()).unwrap();
+        p.hub.accept_upload(&host,&wire).unwrap();
+        let root = p._tmp.path().join("replica");
+        drop(p.replica);
+        let replica = Store::open(&root).unwrap();
+        assert!(replica.degraded.is_none(),"{:?}",replica.degraded);
+        assert_eq!(replica.names[&old].successor.as_deref(),Some(new.as_str()));
     }
     /// The indexed answers equal the full scans they replaced, for every key
     /// the history mentions plus misses, across DMs, channel updates and an
@@ -2886,7 +2911,8 @@ impl Store {
                     || actor != "owner" && !self.names.contains_key(actor)
                     || !self.enrolled.contains(actor)
                     || self
-                        .resolve(actor, p, people, true)
+                        .successor_dm(actor, p, people)
+                        .and_then(|(routed,_)|self.resolve(actor, &routed, people, true))
                         .map(|(_, new)| new.is_some())
                         .unwrap_or(true)
             }
