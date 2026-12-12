@@ -1398,8 +1398,8 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         || capacity_window_counted_failures.len() >= CAPACITY_FAILURES_FOR_DOWNGRADE);
     let model_phase = if cause != Reason::Capacity { "not_capacity" } else if requested_model.is_some() { "claimed" } else if target.owner_locked { "owner_locked" }
         else if current_cause != Reason::Capacity { "not_capacity_failure" }
-        else if target.model.as_deref().is_none_or(|m| !crate::models::CODEX_CAPACITY_LADDER.contains(&m))
-            || target.starting_model.as_deref().is_none_or(|m| !crate::models::CODEX_CAPACITY_LADDER.contains(&m)) { "unknown_model" }
+        else if target.model.as_deref().is_none_or(|m| crate::models::capacity_tier(m).is_none())
+            || target.starting_model.as_deref().is_none_or(|m| crate::models::capacity_tier(m).is_none()) { "unknown_model" }
         else if candidate.is_some() { "same_model_window" }
         else { "unchanged_floor" };
     let cancelled = previous.as_ref().filter(|r| same_failure(&target, r));
@@ -2495,7 +2495,7 @@ mod tests {
     fn restart_preserves_verified_window_and_measures_age_from_failure_not_retry_time() {
         let d=tempfile::tempdir().unwrap();
         let (mut target,_)=capacity_fixture(d.path(),"window-restart");
-        target.model=Some("gpt-6.1-sol".into()); target.starting_model=target.model.clone();
+        target.model=Some("gpt-6.3-astra".into()); target.starting_model=target.model.clone();
         let failure=target.agent.last_turn.ended_at.unwrap();
         seed_capacity_window(d.path(),failure,&[1799.0,1798.0]);
         let persisted=load(&d.path().join("receipt.json")).unwrap().unwrap();
@@ -2503,7 +2503,7 @@ mod tests {
         assert!(persisted.capacity_failures.iter().all(|entry|entry.same_model_fork_verified));
         step_at(target,failure+CAPACITY_FAILURE_WINDOW_SECS+100.0).unwrap();
         let receipt=submitted(d.path());
-        assert_eq!(receipt.requested_model.as_deref(),Some("gpt-6.1-terra"));
+        assert_eq!(receipt.requested_model.as_deref(),Some("gpt-6.1-sol"));
         assert_eq!(receipt.capacity_window_counted_failures.len(),2);
         assert!(!receipt.capacity_window_reset,"unavailable override is not a downgrade");
     }
@@ -2542,6 +2542,7 @@ mod tests {
     fn a_qualifying_window_never_bypasses_floor_unknown_model_or_manual_lock() {
         for (index,(current,starting,locked,phase)) in [
             ("gpt-6.1-sol","gpt-6-astra",false,"unchanged_floor"),
+            ("gpt-6.1-sol","gpt-6.3-astra",false,"unchanged_floor"),
             ("gpt-6.1-terra","gpt-6.1-sol",false,"unchanged_floor"),
             ("gpt-6-luna","gpt-6-astra",false,"unchanged_floor"),
             ("gpt-6.1-sol","gpt-6.1-sol",true,"owner_locked"),

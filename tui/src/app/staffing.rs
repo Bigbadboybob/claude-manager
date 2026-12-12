@@ -31,7 +31,7 @@ const MODEL_GUIDANCE: &[(&str, &str)] = &[
         "Use as the remaining balanced Codex choice when Terra or Luna is not the fit.",
     ),
     (
-        "Codex Astra (gpt-6-astra)",
+        "Codex Astra (gpt-6.3-astra)",
         "Use as the remaining high-capability Codex choice for work that needs more depth.",
     ),
 ];

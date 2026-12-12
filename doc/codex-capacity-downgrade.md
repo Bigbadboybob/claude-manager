@@ -21,7 +21,9 @@ not a capability ranking. Staffing supplies selection precedence and work-kind
 rules; it defines no tier order. The explicit recovery ladder added there uses
 the existing exact identifiers:
 
-`gpt-6-astra > gpt-6.1-sol > gpt-6.1-terra > gpt-6-luna`.
+`gpt-6.3-astra > gpt-6.1-sol > gpt-6.1-terra > gpt-6-luna`.
+The older `gpt-6-astra` and `gpt-6.2-astra` IDs are recognized at the
+same top tier for existing sessions.
 
 Use increasing integer ranks from Luna upward. For current models above Terra:
 

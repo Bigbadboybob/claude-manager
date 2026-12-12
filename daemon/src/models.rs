@@ -35,15 +35,22 @@ pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.1-terra";
 
 /// Recovery tiers, lowest first. Preset display order is not a ranking.
 pub const CODEX_CAPACITY_LADDER: [&str; 4] = [
-    "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra",
+    "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6.3-astra",
 ];
+
+pub(crate) fn capacity_tier(model: &str) -> Option<usize> {
+    match model {
+        "gpt-6-astra" | "gpt-6.2-astra" => Some(CODEX_CAPACITY_LADDER.len() - 1),
+        _ => CODEX_CAPACITY_LADDER.iter().position(|m| *m == model),
+    }
+}
 
 /// At most one tier below the original spawn, never below Terra, and never
 /// upgrade a later manual choice. Unknown model ids remain opaque.
 pub fn capacity_downgrade(current: &str, starting: &str) -> Option<&'static str> {
-    let current = CODEX_CAPACITY_LADDER.iter().position(|m| *m == current)?;
+    let current = capacity_tier(current)?;
     if current <= 1 { return None; }
-    let starting = CODEX_CAPACITY_LADDER.iter().position(|m| *m == starting)?;
+    let starting = capacity_tier(starting)?;
     let next = (current - 1).max(starting.saturating_sub(1)).max(1);
     (next < current).then_some(CODEX_CAPACITY_LADDER[next])
 }
@@ -105,7 +112,7 @@ impl Default for ModelConfig {
                 DEFAULT_CODEX_MODEL.into(),
                 "gpt-6.1-sol".into(),
                 "gpt-6-luna".into(),
-                "gpt-6-astra".into(),
+                "gpt-6.3-astra".into(),
             ],
             claude_effort: DEFAULT_EFFORT.into(),
             codex_effort: DEFAULT_EFFORT.into(),
@@ -746,6 +753,10 @@ mod tests {
     #[test]
     fn capacity_ladder_obeys_starting_and_terra_floors_without_upgrades() {
         for (current, starting, expected) in [
+            ("gpt-6.3-astra", "gpt-6.3-astra", Some("gpt-6.1-sol")),
+            ("gpt-6.2-astra", "gpt-6.2-astra", Some("gpt-6.1-sol")),
+            ("gpt-6.3-astra", "gpt-6-astra", Some("gpt-6.1-sol")),
+            ("gpt-6.1-sol", "gpt-6.3-astra", None),
             ("gpt-6-astra", "gpt-6-astra", Some("gpt-6.1-sol")),
             ("gpt-6.1-sol", "gpt-6-astra", None),
             ("gpt-6.1-sol", "gpt-6.1-sol", Some("gpt-6.1-terra")),
