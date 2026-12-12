@@ -235,3 +235,19 @@ at 7–9 MB. An explicit rotation (Alt+T, the operator RPC, an agent's
 Codex too: the fork's new rollout is bound by the detector, and the
 rotation confirms once it records the after-notice's marker. The automatic
 policy stays Claude-only for now. See [session handoff](session-handoff.md).
+
+## Retention: old Codex rollouts are compressed (Owner, 2026-12-12)
+
+On cm-sessions and cm-manager, a weekly cron (Sundays 03:30 UTC, marked
+`cm-codex-compress` in lucas's crontab) compresses `~/.codex/sessions/**/*.jsonl`
+rollouts whose mtime is more than 14 days old into `<file>.jsonl.zst`. It
+skips any file a process has open and any transcript CM still references
+(`~/.cm/daemon-sessions.json` / `daemon-tombstones.json`). Each original is
+removed only after `zstd -dc | cmp` verifies the copy, and a manifest records
+the path, both sizes and the original's sha256. The script and the manifests
+are in `~/.local/share/swarm-coord/codex-compress/`.
+
+**To resume or fork a compressed session, decompress its rollout first:**
+`zstd -d --rm <path>.jsonl.zst` restores `<path>.jsonl` byte-for-byte.
+Then run `codex resume`, A-R or fork as usual. The A-s Resume picker lists only
+uncompressed rollouts.
