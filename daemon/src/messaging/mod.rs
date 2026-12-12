@@ -3,6 +3,7 @@ pub mod delivery;
 pub mod health;
 pub mod sync;
 pub mod rpc;
+pub(crate) mod successors;
 pub mod startup;
 pub mod tasks;
 pub(crate) mod members;

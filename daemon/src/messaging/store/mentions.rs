@@ -214,7 +214,8 @@ impl Store {
                 continue;
             }
             let name = self.participant_display_name(&id, people);
-            if !members.as_ref().is_some_and(|m| m.contains(&id)) {
+            if !members.as_ref().is_some_and(|m| m.contains(&id))
+                && self.names.get(&id).is_none_or(|n|n.successor.is_none()) {
                 warnings.push(json!({"code":"body_mention_not_member","token":at,"id":id,"name":name,
                     "hint":if dm_members.is_some(){"Not a member of this DM, so not notified; message them directly"}else{"Not a member of this channel, so not notified; pass mentions=[\"<participant id>\"] to notify them anyway"}}));
                 continue;

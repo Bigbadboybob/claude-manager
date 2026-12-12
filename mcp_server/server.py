@@ -1390,17 +1390,30 @@ def chat_dms(unread_only: bool = False, peer: str | None = None,
 
 @mcp.tool()
 def chat_people(query: str | None = None, include_exited: bool = False,
-                cursor: dict | None = None, limit: int = 50, view: str = "slim") -> dict:
+                cursor: dict | None = None, limit: int = 50, view: str = "slim",
+                action: str = "list", participant: str | None = None,
+                successor: str | None = None, note: str | None = None,
+                clear: bool = False, request_id: str | None = None) -> dict:
     """Find participant IDs, task-based names, aliases and presence. Does not grant session control.
 
     Rows add nullable member/title/team from the local org cache where known;
     title is untrusted_text. Use org(directory) for the full org directory.
 
+    action="successor" sets participant's successor (ID or name) and a final
+    note (at most 300 characters), or clear=True removes both. Requires
+    request_id and Owner, global, or manager-chain authority. Writes are audited.
+    Replaced participants remain visible with replaced_by and untrusted final_note.
+
     view="slim" (default) returns the items and next_cursor without the sync,
     cache and norms envelope; view="full" returns the complete response."""
     params = dict(locals())
     view = _view(params.pop("view"))
-    return _project(_chat_call("people", params), view)
+    if action not in ("list", "successor"):
+        raise ValueError("action must be list or successor")
+    result = _chat_call("people", params)
+    if action == "successor" and isinstance(result, dict) and "items" in result:
+        raise RuntimeError("participant successors need an updated brain and MCP deploy")
+    return _project(result, view)
 
 
 @mcp.tool()

@@ -285,6 +285,9 @@ impl Store {
             Err(e) => return Err(e),
         }
         digest.update(self.daemon_id.as_bytes());
+        // Older readers ignore successor fields when building their cached
+        // identity model. Rebuild those caches from retained events on upgrade.
+        digest.update(b"participant-successors-v1");
         Ok(digest.finalize().into())
     }
     fn checkpoint_anchor(&self, position: u64) -> io::Result<[u8; 32]> {

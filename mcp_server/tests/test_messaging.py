@@ -12,6 +12,22 @@ from mcp_server import control_client, server
 
 
 class MessagingToolsTests(unittest.TestCase):
+    def test_successor_write_and_redirect_warning_survive_slim_view(self):
+        warning = {"from": {"id": "old", "name": "Old"}, "to": {"id": "new", "name": "New"},
+                   "note": {"untrusted_text": "Use New"}}
+        with patch.object(server, "_chat_call", return_value={"redirected": warning}) as call:
+            result = server.chat_people(action="successor", participant="Old", successor="New",
+                                        note="Use New", request_id="replace")
+        self.assertEqual(call.call_args.args[0], "people")
+        self.assertEqual(call.call_args.args[1]["successor"], "New")
+        self.assertEqual(result["redirected"], warning)
+        with patch.object(server, "_chat_call", return_value={}) as call:
+            server.chat_people(action="successor", participant="Old", clear=True, request_id="clear")
+        self.assertTrue(call.call_args.args[1]["clear"])
+        with patch.object(server, "_chat_call", return_value={"items": []}), \
+                self.assertRaisesRegex(RuntimeError, "updated brain"):
+            server.chat_people(action="successor", participant="Old", clear=True, request_id="old-brain")
+
     def test_socket_gap_has_unknown_outcome_and_preserves_id_in_both_views(self):
         notice = {"active": True, "kind": "brain_restart"}
         for view in ["slim", "full"]:

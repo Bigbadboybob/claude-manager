@@ -120,6 +120,35 @@ impl Drop for Network {
     }
 }
 #[test]
+fn messaging_sync_successor_routes_existing_dm_through_home_authorization_and_hub() {
+    let n = Network::new();
+    let a = &n.clients[0];
+    let b = &n.clients[1];
+    let old = with_store(b, |s|s.participant_id("client-1"));
+    let new = with_store(&n.hub, |s|s.participant_id("hub-agent"));
+    call(&n.hub,"hub-agent","send",json!({"channel":"general","body":"ready","name":"Hub-Worker","request_id":"hub-name"}));
+    wait_for(||with_store(a, |s|s.names.contains_key(&old) && s.names.contains_key(&new)));
+    let original = call(a,"client-0","send",json!({"dm":old,"body":"private old history","request_id":"old-dm"}));
+    {
+        let mut state = a.lock().unwrap();
+        state.config.api_url="http://127.0.0.1:1".into();
+        state.config.api_token="test-only".into();
+        state.tui_sessions.get_mut("client-0").unwrap().global_perms=true;
+    }
+    let change=json!({"action":"successor","participant":old,"successor":new,"note":"new agent","request_id":"successor"});
+    let accepted=call(a,"client-0","people",change.clone());
+    wait_for(||with_store(b, |s|s.people(&[]).as_array().unwrap().iter().any(|p|p["id"]==old && p["replaced_by"]["id"]==new)));
+    let sent=call(a,"client-0","send",json!({"conversation":original["event"]["conversation_id"],"body":"new work","request_id":"redirect-existing"}));
+    assert_eq!(sent["redirected"]["to"]["id"],new);
+    assert_ne!(sent["event"]["conversation_id"],original["event"]["conversation_id"]);
+    let denied=rpc(&n.hub,"hub-agent","read",json!({"conversation":original["event"]["conversation_id"]}));
+    assert_eq!(denied["ok"],false);
+    let read=call(&n.hub,"hub-agent","read",json!({"conversation":sent["event"]["conversation_id"]}));
+    assert_eq!(read["items"][0]["body"],"new work");
+    assert_eq!(call(a,"client-0","people",change)["event_id"],accepted["event_id"]);
+}
+
+#[test]
 fn messaging_sync_admin_adds_agent_on_another_host_through_normal_rpc() {
     let n = Network::new();
     let a = &n.clients[0];

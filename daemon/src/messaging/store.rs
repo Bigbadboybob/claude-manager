@@ -56,6 +56,7 @@ mod availability;
 mod maintenance;
 mod inbox;
 mod mentions;
+mod successors;
 mod member_continuity;
 mod preferences;
 mod watches;
@@ -277,6 +278,10 @@ pub struct Name {
     /// the name any longer, so the replacement can take it without a suffix.
     #[serde(default)]
     pub released: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_note: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Person {
@@ -1511,6 +1516,8 @@ impl Store {
             revision_id: uuid(),
             session_uid: uid.into(),
             released: false,
+            successor: old.and_then(|n| n.successor.clone()),
+            final_note: old.and_then(|n| n.final_note.clone()),
         })
     }
     /// A retained system-authored operation for `key`, so scheduler-side
@@ -1747,7 +1754,9 @@ impl Store {
             let peer = match self.resolve_member_participant_ref(actor, &peer, people) {
                 mentions::ParticipantRef::Found(id) => {
                     if !by_id {
-                        self.refuse_closed_name_with_live_successor(&typed, &id, people)?;
+                        if self.names.get(&id).is_none_or(|n|n.successor.is_none()) {
+                            self.refuse_closed_name_with_live_successor(&typed, &id, people)?;
+                        }
                     }
                     id
                 }
@@ -1940,7 +1949,8 @@ impl Store {
                 }
             }
         }
-        let (conv, create) = self.resolve(actor, p, people, true)?;
+        let (routed, mut redirects) = self.successor_dm(actor, p, people)?;
+        let (conv, create) = self.resolve(actor, &routed, people, true)?;
         if create.is_some() || actor != "owner" && !self.names.contains_key(actor) {
             self.shared_mutation_allowed()?;
         }
@@ -1997,7 +2007,8 @@ impl Store {
                 "@here is available in channels; DMs already notify their members",
             ));
         }
-        let mut recipients = mentions.clone();
+        let mut recipients = self.successor_mentions(&conv, members.as_ref(), &mentions, people, &mut redirects)?;
+        let mentions = recipients.clone();
         if mention_here {
             recipients.extend(self.memberships.get(&conv).into_iter().flatten().cloned());
         }
@@ -2051,6 +2062,7 @@ impl Store {
         data["metadata_seen"]["membership"] = json!(self.membership_revisions.get(&conv));
         data["mention_here"] = json!(mention_here);
         data["mention_recipients"] = json!(recipients);
+        if !redirects.is_empty() { data["redirects"] = json!(redirects); }
         if let Some(c) = create {
             data["conversation_create"] = c;
         }
@@ -2112,7 +2124,12 @@ impl Store {
         };
         let published = claim.is_null()
             || candidates.iter().any(|i| self.events[*i].event.with_value(|event| event["data"]["identity"] == *claim));
-        json!({"event":e,"event_id":e["id"],"created_at":e["created_at"],"name":e["actor"]["name"],"operation":{"space_id":self.space_id,"actor_id":e["actor"]["id"],"origin_daemon_id":e["request"]["origin_daemon_id"],"request_id":e["request"]["key"]},"position":self.position_token(self.position),"replication":self.event_replication(strv(e,"id"))["status"],"sync":self.sync_status(),"notification":self.notification_status(e),"name_publication":if published {"published"} else {"pending"},"norms":self.norms})
+        let mut result = json!({"event":e,"event_id":e["id"],"created_at":e["created_at"],"name":e["actor"]["name"],"operation":{"space_id":self.space_id,"actor_id":e["actor"]["id"],"origin_daemon_id":e["request"]["origin_daemon_id"],"request_id":e["request"]["key"]},"position":self.position_token(self.position),"replication":self.event_replication(strv(e,"id"))["status"],"sync":self.sync_status(),"notification":self.notification_status(e),"name_publication":if published {"published"} else {"pending"},"norms":self.norms});
+        if let Some(redirects) = e["data"]["redirects"].as_array().filter(|r|!r.is_empty()) {
+            result["redirected"] = redirects[0].clone();
+            result["redirects"] = json!(redirects);
+        }
+        result
     }
     pub fn rename(&mut self, actor: &str, uid: &str, p: &Value) -> Result<Value> {
         let initiator = p["_authenticated_actor"].as_str().unwrap_or(actor);
@@ -2192,6 +2209,7 @@ impl Store {
                         v["released"] = json!(true);
                     }
                 }
+                self.decorate_successor(&p.id, &mut v, live);
                 v
             })
             .collect::<Vec<_>>())

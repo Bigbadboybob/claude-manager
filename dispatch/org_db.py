@@ -467,7 +467,7 @@ async def _chain(conn, member_id: str) -> list[dict]:
     return chain
 
 
-async def _detail(conn, member_id: str, *, viewer_pid=None) -> dict:
+async def _detail(conn, member_id: str, *, viewer_pid=None, successor_pids=()) -> dict:
     found = await _members(conn, "WHERE m.id = $1", member_id)
     if not found:
         raise _err(404, "not_found", f"no member {member_id}")
@@ -486,8 +486,10 @@ async def _detail(conn, member_id: str, *, viewer_pid=None) -> dict:
     for team in teams:
         team["my_role"] = "lead" if team["lead_member_id"] == member_id else next(
             (m["role"] for m in team["members"] if m["member_id"] == member_id), None)
+    participants = await participant_members(conn, successor_pids) if successor_pids else {}
     return {
         "member": member,
+        "participants": [{"pid": p} for p, member in participants.items() if member == member_id],
         "chain": await _chain(conn, member_id),
         "reports": [member_summary(r) for r in reports],
         "teams": teams,
@@ -496,16 +498,16 @@ async def _detail(conn, member_id: str, *, viewer_pid=None) -> dict:
     }
 
 
-async def get_member(pool, ref: str, *, viewer_pid=None) -> dict:
+async def get_member(pool, ref: str, *, viewer_pid=None, successor_pids=()) -> dict:
     async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
         await conn.execute("SET LOCAL jit=off")
         member_id = await _resolve_member_id(conn, ref)
         if not member_id:
             raise _err(404, "not_found", f"no member {ref!r}")
-        return await _detail(conn, member_id, viewer_pid=viewer_pid)
+        return await _detail(conn, member_id, viewer_pid=viewer_pid, successor_pids=successor_pids)
 
 
-async def member_for_pid(pool, pid: str, *, viewer_pid=None) -> dict:
+async def member_for_pid(pool, pid: str, *, viewer_pid=None, successor_pids=()) -> dict:
     """Whom a session works as: the member whose open main row it is
     (`acting_as: main`), else the member whose assistant its daemon reports
     it to be (`acting_as: assistant`, O5), else none."""
@@ -521,11 +523,11 @@ async def member_for_pid(pool, pid: str, *, viewer_pid=None) -> dict:
                      JOIN members m ON m.id = f.member_id
                     WHERE f.pid = $1 AND f.acting_as IN ('assistant', 'worker')""", pid)
             if row:
-                detail = await _detail(conn, row["member_id"], viewer_pid=viewer_pid)
+                detail = await _detail(conn, row["member_id"], viewer_pid=viewer_pid, successor_pids=successor_pids)
                 return {"pid": pid, "acting_as": row["acting_as"], **detail}
             return {"pid": pid, "member": None, "acting_as": None,
                     "version": await version(conn)}
-        detail = await _detail(conn, member_id, viewer_pid=viewer_pid)
+        detail = await _detail(conn, member_id, viewer_pid=viewer_pid, successor_pids=successor_pids)
         return {"pid": pid, "acting_as": "main", **detail}
 
 
@@ -1342,6 +1344,39 @@ async def authority(pool, actor: dict, ref: str, *, self_ok: bool = False,
                        f"{session} is not a session of member {member_id}")
         acting = await _require_chain(conn, actor, member_id, "control", self_ok=self_ok)
         return {"allowed": True, "member_id": member_id, "acting_member": acting}
+
+
+async def participant_authority(pool, actor: dict, pid: str) -> dict:
+    """Manager authority for a retained chat identity, including closed assistants."""
+    async with pool.acquire() as conn:
+        subject = await conn.fetchrow(
+            """SELECT member_id, acting_as FROM org_session_facts WHERE pid=$1
+               UNION ALL
+               (SELECT member_id, role AS acting_as FROM incarnations WHERE pid=$1
+                ORDER BY started_at DESC LIMIT 1)
+               UNION ALL
+               (SELECT subject_id AS member_id, 'assistant' AS acting_as FROM org_events
+                WHERE subject_type='member' AND type IN ('close_assistant','assistant_killed')
+                  AND prev->>'assistant'=$1 ORDER BY id DESC LIMIT 1)
+               LIMIT 1""", pid)
+        if not subject:
+            raise _err(403, "unknown_participant_authority", "unattributed participants require Owner or global authority")
+        acting = await _require_chain(conn, actor, subject["member_id"], "set a successor for",
+                                      self_ok=subject["acting_as"] != "main")
+        return {"allowed": True, "member_id": subject["member_id"], "acting_member": acting}
+
+
+async def participant_members(conn, pids):
+    """Public attribution only; current facts take precedence over historical rows."""
+    rows = await conn.fetch(
+        """SELECT DISTINCT ON (pid) pid, member_id FROM (
+             SELECT pid, member_id, 0 AS priority, reported_at AS at FROM org_session_facts WHERE pid=ANY($1::text[])
+             UNION ALL SELECT pid, member_id, 1, started_at FROM incarnations WHERE pid=ANY($1::text[])
+             UNION ALL SELECT prev->>'assistant', subject_id, 2, at FROM org_events
+               WHERE subject_type='member' AND type IN ('close_assistant','assistant_killed')
+                 AND prev->>'assistant'=ANY($1::text[])
+           ) attributed ORDER BY pid, priority, at DESC""", list(pids))
+    return {r["pid"]: r["member_id"] for r in rows}
 
 
 async def authority_batch(pool, actor: dict, targets: list[dict], *, self_ok: bool = True) -> dict:

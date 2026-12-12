@@ -150,7 +150,8 @@ pub fn dispatch(state: &Arc<Mutex<DaemonState>>, req: &Request) -> Response {
         super::session_scope::refresh(state);
     }
     match result {
-        Ok(value) => {
+        Ok(mut value) => {
+            if req.method == "org.member" { crate::messaging::successors::decorate_member(state, &mut value); }
             super::s4_attribution::observe_version(&value);
             Response::ok(req.id.clone(), value)
         },
@@ -566,14 +567,17 @@ fn encode(segment: &str) -> String {
 }
 
 fn member(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, p: &Map<String, Value>) -> RpcResult {
+    let mut query = vec![("viewer_pid", ctx.pid.clone())];
+    query.extend(ctx.people.iter().filter(|p|p["replaced_by"].is_object())
+        .filter_map(|p|p["id"].as_str()).map(|pid|("successor_pids",pid.to_owned())));
     if let Some(reference) = str_param(p, "member")? {
-        return api(ctx.api.get(&format!("/org/members/{}", encode(&reference)), &[("viewer_pid", ctx.pid.clone())]));
+        return api(ctx.api.get(&format!("/org/members/{}", encode(&reference)), &query));
     }
     let pid = match (str_param(p, "pid")?, str_param(p, "session_uid")?) {
         (Some(pid), _) => pid,
         (None, Some(uid)) => format!("agent:{}:{uid}", ctx.daemon_id),
         (None, None) if !ctx.owner => ctx.pid.clone(),
-        (None, None) => return api(ctx.api.get("/org/members/owner", &[("viewer_pid", ctx.pid.clone())])),
+        (None, None) => return api(ctx.api.get("/org/members/owner", &query)),
     };
     // An assistant of a member on this daemon (O5) is known here, from its
     // stamp; a member's main session (the cache) still asks the API.
@@ -591,12 +595,13 @@ fn member(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, p: &Map<String, Value>) ->
     });
     if let Some(answer) = local {
         let reference = answer["member"]["id"].as_str().unwrap_or_default();
-        let detail = api(ctx.api.get(&format!("/org/members/{}", encode(reference)), &[("viewer_pid", ctx.pid.clone())]))?;
+        let detail = api(ctx.api.get(&format!("/org/members/{}", encode(reference)), &query))?;
         let mut answer = answer;
         if let (Some(a), Some(d)) = (answer.as_object_mut(), detail.as_object()) { a.extend(d.clone()); }
         return Ok(answer);
     }
-    api(ctx.api.get("/org/members/by-pid", &[("pid", pid), ("viewer_pid", ctx.pid.clone())]))
+    query.insert(0,("pid",pid));
+    api(ctx.api.get("/org/members/by-pid", &query))
 }
 
 /// `org.close_assistant` (doc/org-model.md §4.3, O5): deliberately close
