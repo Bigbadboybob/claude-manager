@@ -31,10 +31,12 @@ Pick the model too. Every spawn names one: the `model=` you pass, else the
 task's default (`metadata.models`, inherited by subtasks), else the compatible
 work-rule model, else the host's
 `[models]` engine default (Claude `claude-opus-5-5`, Codex `gpt-6.1-sol` on CM hosts since 2026-12-01; the built-in fallback is `gpt-6.1-terra`).
-**Default to Codex Sol; Opus for leads**
-(Owner, 2026-12-01, staffing policy v13). Before staffing anything, ask
-whether Codex can do it; usually it can:
+**Default workers to Codex Sol; Astra for new leads**
+(Owner, 2026-12-12, staffing policy v14 trial). Don't interrupt running work
+to switch. No persistent mode without Owner.
 
+- **Codex Astra** (`type="codex", model="gpt-6.3-astra", effort="xhigh"`):
+  new leads, coordinators and Owner-facing judgment sessions.
 - **Codex Sol** (`type="codex", model="gpt-6.1-sol"`, the default engine
   and the `coding` / `math` / `metric` work rules): implementation, tests,
   refactors, debugging, investigations, metrics, math checks and reviews.
@@ -45,18 +47,10 @@ whether Codex can do it; usually it can:
   renames and reformatting, running and triaging known tests or scripts,
   collecting logs or data, filling templates, checklist verification, and
   simple well-specified fixes.
-- **Claude Code `Agent` subagents** (children inside your session): Sonnet by
-  default (`model="sonnet"`). Use Opus only when the work needs real
-  intelligence or attention to detail. Never use Fable.
-- **Full CM Claude sessions**: for leads and coordinators, open-ended design
-  or architecture (the `design` / `architecture` rules), and Owner-facing
-  judgment calls. Opus by default, and always Opus for leads (`claude-opus-5-5`, the host default). Use Sonnet (`model="claude-sonnet-5-5"`) only for a session whose
-  work is plainly simple or routine.
-**Leaders are always Claude** (Owner, 2026-11-21). A session that leads,
-coordinates or manages other sessions runs on Claude (Opus or Fable). Codex
-may own a path (section 13) only when it will not manage or lead other
-sessions. Codex Sol takes leaves that have a written spec and an
-acceptance test; Codex Luna takes chores.
+- **Claude Sonnet** (`type="claude-code", model="claude-sonnet-5-5"`): design
+  and architecture (the `design` / `architecture` rules). Claude Code `Agent`
+  subagents default to Sonnet (`model="sonnet"`).
+- **Claude Opus**: only on Owner request. Never use Fable.
 
 Set a task default with `create_subtask(model=...)` so a whole subtree
 inherits it. Effort works the same way (`effort=`, default `xhigh`; levels
@@ -365,16 +359,16 @@ reservation rule, a retry, a time helper):
 ### 13.1 Path owner
 
 - Each execution path in a project has exactly one named **path owner**. A
-  path owner that leads other sessions is Claude (section 1); Codex may own
-  a path it works alone. The path owner owns the path audit, the smoke
+  new path owner that leads other sessions uses Codex Astra (section 1).
+  The path owner owns the path audit, the smoke
   command, the integration line and the "does it actually run" question.
   Leaf workers own leaves; nobody else owns the whole.
 - **At most 3 concurrent implementation workers per path,** unless the path
   owner splits it into file-disjoint sub-paths. More workers than that add
   conflicts, chat volume and compose work faster than they add throughput.
-- **Staff by role, not by default:** path owners, integration and "why
-  doesn't it run" debugging on a strong Claude model; leaves with a written
-  spec and an acceptance test on Codex Sol; chores on Codex Luna.
+- **Staff by role:** new path leads on Codex Astra; implementation,
+  integration and debugging on Codex Sol; design and architecture on Claude
+  Sonnet; chores on Codex Luna (section 1).
 
 ### 13.2 Hot-file leases
 

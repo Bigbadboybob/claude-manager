@@ -108,8 +108,11 @@ triage reports and prompts are merged into it.
 | Momentum and alpha discovery | momentum-detective | Momentum queue (consumed by the Ingest lead only) |
 | API updates | api-update | Daily |
 
-The lead is Claude Opus. Workers are Codex Terra or Luna. A worker may take
-several items, and workers are reused.
+New leads use Codex Astra (`gpt-6.3-astra`, `xhigh`) under the staffing v14
+trial (Owner, 2026-12-12). Workers use Sol for most work, Luna for mechanical
+work and fan-out, and Sonnet for design and architecture. Opus only on Owner
+request; never Fable. No persistent mode without Owner; don't interrupt
+running work to switch. A worker may take several items, and workers are reused.
 
 ## What Ingest decides alone
 

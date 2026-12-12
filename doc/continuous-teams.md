@@ -32,8 +32,12 @@ A continuous task becomes an ordinary **team** in an org, with two extras:
 
 Everything else is shared with ordinary teams:
 
-- Leads are Claude Opus.
-- Workers are Codex Terra or Luna under the staffing policy.
+- New leads use Codex Astra (`gpt-6.3-astra`, `xhigh`) under the staffing v14
+  trial (Owner, 2026-12-12). Don't interrupt running work to switch; no
+  persistent mode without Owner.
+- Workers use Codex Sol for most work, Luna for mechanical work and fan-out,
+  and Sonnet for design and architecture. Opus only on Owner request; never
+  Fable. See [orchestration guidance](ORCHESTRATION.md#1-pick-the-engine-for-the-work).
 - Workers are reused, and one worker may take several items.
 - Items live on the team's normal board.
 
@@ -91,11 +95,11 @@ over one cross-functional org:
 | `latency-pp` | LatencyPP-Lead (PP-Lead) | article stored → signal emitted | set from the baseline |
 | `latency-ep` | LatencyEP-Lead (EP) | signal emitted → first decision | p99 ≤ 30 s |
 
-- Each team's lead member is a Claude Opus session (Owner, 2026-11-21:
-  the leads reason about the whole stack and launch workers). It is marked
+- Each team's lead member reasons about the whole stack and launches workers;
+  new leads follow staffing v14 above. It is marked
   continuous on host `sessions` with a 3 h `session_wake_schedule`. The
   Codex Terra workers that ran the first passes stay on as its measurement
-  workers, and it starts Codex Terra workers for fix lanes. The pipeline
+  workers; new fix lanes follow the staffing policy above. The pipeline
   lead admits fix lanes, and code lands through that lead's normal gates.
 - The handoff point is the signal-emission timestamp as PP records it.
   Reports give p50/p90/p99 with n over a stated window, from replica rows,
@@ -110,8 +114,9 @@ Baselines and the reports from each pass are in
 `~/.local/share/latency-ep/BASELINE-1121.md` and
 `~/.local/share/latency-pp/BASELINE-1121.md`.
 
-**Leads (Owner, 2026-11-15).** Every continuous team lead is Claude Opus,
-the Ingest lead included.
+**New leads (Owner, 2026-12-12, v14 trial).** Every new continuous team lead
+uses Codex Astra (`gpt-6.3-astra`, `xhigh`), including new Ingest leads.
+Running sessions continue unchanged.
 
 **Retired.**
 
@@ -208,8 +213,8 @@ read for a host-local dashboard or monitor.
 
 ## Prerequisites
 
-- cm-manager's Claude login must be restored before Opus leads can run.
-- Codex quota in cm-manager's pool is needed for the workers.
+- The lead's host needs Codex quota for new Astra leads and Sol/Luna workers.
+- Claude login is needed for Sonnet work or Owner-requested Opus sessions.
 
 ## Lead-bound queue wake
 

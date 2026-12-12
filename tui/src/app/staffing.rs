@@ -16,11 +16,11 @@ const CACHE_STALE_AFTER_SECS: u64 = 90;
 const MODEL_GUIDANCE: &[(&str, &str)] = &[
     (
         "Claude Opus (claude-opus-5-5)",
-        "Use for leads and hard architecture, design, or math reasoning.",
+        "Use only on Owner request.",
     ),
     (
         "Codex Terra (gpt-6.1-terra)",
-        "Use as the general Codex coder and for metrics; it is the best performance per dollar.",
+        "Available Codex choice; Sol is the default worker.",
     ),
     (
         "Codex Luna (gpt-6-luna)",
@@ -28,11 +28,15 @@ const MODEL_GUIDANCE: &[(&str, &str)] = &[
     ),
     (
         "Codex Sol (gpt-6.1-sol)",
-        "Use as the remaining balanced Codex choice when Terra or Luna is not the fit.",
+        "Use for most worker tasks, including code, metrics, math, and reviews.",
     ),
     (
         "Codex Astra (gpt-6.3-astra)",
-        "Use as the remaining high-capability Codex choice for work that needs more depth.",
+        "Use at xhigh for new leads, coordinators, and Owner-facing judgment (v14 trial).",
+    ),
+    (
+        "Claude Sonnet (claude-sonnet-5-5)",
+        "Use for design and architecture.",
     ),
 ];
 const PREFERENCE_ROW: usize = 1 + KINDS.len() * 2;

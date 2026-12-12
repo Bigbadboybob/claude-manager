@@ -1,9 +1,12 @@
 # How to run a continuous team
 
 A continuous team is an ordinary org team with a durable lead, a wake promise,
-and health reporting. The lead is a Claude Opus session on the continuous host.
-Its workers are ordinary Codex Terra or Luna sessions, reused across items. Work
-belongs on the team's normal board and channel.
+and health reporting. New leads use Codex Astra (`gpt-6.3-astra`, `xhigh`) on
+the continuous host under the staffing v14 trial. Workers use Codex Sol for
+most work, Luna for mechanical work and fan-out, and Sonnet for design and
+architecture. Opus only on Owner request; never Fable. No persistent mode
+without Owner; don't interrupt running work to switch. Workers are reused
+across items. Work belongs on the team's normal board and channel.
 
 The old `continuous.create` scheduler creates legacy tasks. It refuses new task
 ids now; keep it only for records that are still running. Read
