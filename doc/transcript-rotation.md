@@ -249,5 +249,5 @@ are in `~/.local/share/swarm-coord/codex-compress/`.
 
 **To resume or fork a compressed session, decompress its rollout first:**
 `zstd -d --rm <path>.jsonl.zst` restores `<path>.jsonl` byte-for-byte.
-Then run `codex resume`, A-R or fork as usual. The A-s Resume picker lists only
-uncompressed rollouts.
+Then run `codex resume`, A-R or fork as usual. Pickers and resume paths that
+scan for `*.jsonl` do not see a compressed rollout until it is restored.
