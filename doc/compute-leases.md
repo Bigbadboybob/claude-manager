@@ -96,6 +96,8 @@ extensions or idle reclaims, and is invisible to placement; from then on it
 queues normally. Up to 7 days ahead; a time already past is an ordinary
 request.
 
+**A booking pinned to one box keeps that box (#79, CM 6c0dc9c0, EP 12-12).** If the request names exactly one box (`boxes=["d7"]`, `--box d7`), other leases are placed on that box before the start only if they end by `start_after`, or if the box would still have the booking's slots free at the start with them on it. Otherwise they wait for another box. On 12-12, TV's 6-slot d7 window booked for 19:18Z was delayed when normal leases granted at 19:11 and 19:16Z ran past its start. A booking that allows several boxes, or none, still holds nothing until it starts.
+
 **Box-constrained requests** (Phase 2 #16, EP 12-09). `compute_request(boxes=["d7"])`
 (`cm-lease-client request --box d7`) places the request only on the named pool
 boxes: it waits for them even while other boxes are free, and `waiting_for`
