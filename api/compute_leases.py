@@ -19,7 +19,7 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from api.auth import verify_token
-from dispatch.compute_scheduler import Box, Policy, box_admits, duration_exceeded, earliest_fit_box, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
+from dispatch.compute_scheduler import Box, Policy, booking_conflict, box_admits, duration_exceeded, earliest_fit_box, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
 from dispatch.compute_idle import Sample, idle_average, next_idle_action
 
 router = APIRouter(prefix='/compute', dependencies=[Depends(verify_token)])
@@ -677,7 +677,8 @@ async def _schedule(conn, policy_data, boxes):
             candidates = [b for b in candidates if b.name in row['boxes']]
         eligible_boxes = [b for b in candidates if (not pinned_box or b.name == pinned_box)
                           and box_admits(row, b, policy)
-                          and not session_cap_blocked(row, rows, effective_policy(policy, b))]
+                          and not session_cap_blocked(row, rows, effective_policy(policy, b))
+                          and not booking_conflict(row, b, rows, policy, now)]
         # A box that is disabled or too small cannot help this request yet;
         # it must not hold up its team or reserve other boxes.
         if not eligible_boxes:

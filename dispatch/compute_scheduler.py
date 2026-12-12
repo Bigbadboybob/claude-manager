@@ -5,7 +5,7 @@ and written under the same database advisory lock by the caller. In particular,
 absence of a confirmed node release is never treated as free capacity.
 """
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import logging
 from typing import Mapping, Sequence
 
@@ -211,6 +211,37 @@ def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
         free = tuple(slot for slot in box.grantable_slots if slot not in used)
         if len(free) >= count:
             return box, free[:count]
+    return None
+
+
+def booking_conflict(lease: Mapping, box: Box, leases: Sequence[Mapping], policy: Policy,
+                     now: datetime) -> str | None:
+    """#79 (EP 12-12 1950b206): a box booked ahead keeps its slots for the booking.
+
+    A booking is a queued request with a future `start_after` that names exactly
+    one box (`boxes=[box]`). Until then it holds nothing, so placing `lease` on
+    that box is allowed only if `lease` ends by the booking's start, or if the
+    box would still have the booking's slots free at that start with `lease` on
+    it. Otherwise this returns the id of the booking it would delay.
+    Leases without an expiry are counted as still running at the start.
+    """
+    end = now + timedelta(seconds=lease['duration_seconds'])
+    for booking in leases:
+        if booking is lease or booking.get('id') == lease.get('id') or booking['status'] != 'queued':
+            continue
+        start = booking.get('start_after')
+        if not start or start <= now or list(booking.get('boxes') or ()) != [box.name]:
+            continue
+        if end <= start:
+            continue
+        box_policy = effective_policy(policy, box)
+        grantable = set(box.grantable_slots)
+        still_used = sum(len(grantable.intersection(x.get('slot_ids') or ()))
+                         for x in leases if x['status'] in OCCUPYING and x.get('box') == box.name
+                         and (x.get('expires_at') is None or x['expires_at'] > start))
+        free_at_start = len(grantable) - still_used - slots_needed(lease, box_policy)
+        if free_at_start < slots_needed(booking, box_policy):
+            return booking.get('id')
     return None
 
 

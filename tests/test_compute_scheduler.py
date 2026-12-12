@@ -351,3 +351,38 @@ def test_earliest_fit_judges_stop_at_from_the_projected_start():
     assert earliest_fit_box(head, [busy_a, busy_b], [a, b], POLICY) == b
     short = lease('short', duration_seconds=300)
     assert earliest_fit_box(short, [busy_a, busy_b], [a, b], POLICY) == a
+
+
+def test_a_booked_box_only_takes_leases_that_end_before_the_booking():
+    # #79 (EP 12-12 1950b206): TV's 6-slot d7 window booked for 19:18Z was delayed when
+    # normal leases granted at 19:11 / 19:16Z ran past its start.
+    from dispatch.compute_scheduler import booking_conflict
+    now = datetime.now(timezone.utc)
+    d7 = Box('d7', 'd7', ("0,8", "1,9", "2,10", "3,11"))
+    booking = lease('tv', cpus=8, mem_gb=64, status='queued', boxes=['d7'],
+                    start_after=now + timedelta(minutes=10), duration_seconds=14400)
+    long_one = lease('long', duration_seconds=1200)
+    short_one = lease('short', duration_seconds=300)
+    assert booking_conflict(long_one, d7, [booking, long_one], POLICY, now) == 'tv'
+    assert booking_conflict(short_one, d7, [booking, short_one], POLICY, now) is None
+    # Another box is never held by it.
+    other = Box('d6', 'd6', d7.slots)
+    assert booking_conflict(long_one, other, [booking, long_one], POLICY, now) is None
+    # A booking that may go to several boxes, or with no box, holds none.
+    for boxes in (['d7', 'd6'], None):
+        loose = dict(booking, boxes=boxes)
+        assert booking_conflict(long_one, d7, [loose, long_one], POLICY, now) is None
+    # Spare room at the start: a 2-slot booking leaves room for a 1-slot overlap.
+    small = dict(booking, cpus=4, mem_gb=32)
+    assert booking_conflict(long_one, d7, [small, long_one], POLICY, now) is None
+    # ...unless running leases still hold that room at the start.
+    running = lease('run', status='active', box='d7', slot_ids=['0,8', '1,9'],
+                    expires_at=now + timedelta(hours=1))
+    assert booking_conflict(long_one, d7, [small, running, long_one], POLICY, now) == 'tv'
+    gone_by_then = dict(running, expires_at=now + timedelta(minutes=5))
+    assert booking_conflict(long_one, d7, [small, gone_by_then, long_one], POLICY, now) is None
+    # Once due, it is an ordinary queued request and holds nothing ahead.
+    due = dict(booking, start_after=now - timedelta(seconds=1))
+    assert booking_conflict(long_one, d7, [due, long_one], POLICY, now) is None
+    # The booking never blocks itself.
+    assert booking_conflict(booking, d7, [booking], POLICY, now) is None
