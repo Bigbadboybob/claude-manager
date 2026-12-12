@@ -282,6 +282,10 @@ pub struct Name {
     pub successor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_note: Option<String>,
+    /// Cache-only decoder version; canonical identity events never write it.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing)]
+    pub checkpoint_successor_version: u8,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Person {
@@ -1518,6 +1522,7 @@ impl Store {
             released: false,
             successor: old.and_then(|n| n.successor.clone()),
             final_note: old.and_then(|n| n.final_note.clone()),
+            checkpoint_successor_version: 0,
         })
     }
     /// A retained system-authored operation for `key`, so scheduler-side

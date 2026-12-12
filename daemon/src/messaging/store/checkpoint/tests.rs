@@ -47,13 +47,22 @@ fn periodic_checkpoint_does_not_queue_behind_the_store_lock() {
 
 // Frozen pre-C3 model layout, independent of the current snapshot field list.
 // A rollback's v2 decoder must consume exactly these fields and model bytes.
+#[derive(Serialize,Deserialize)]
+struct LegacyName {
+    name:String, revision:u64, revision_id:String, aliases:Vec<String>,
+    session_uid:String, released:bool,
+}
+macro_rules! legacy_type {
+    (names,$ty:ty) => {BTreeMap<String,LegacyName>};
+    ($field:ident,$ty:ty) => {$ty};
+}
 macro_rules! v2_reference {
     ($($field:ident: $ty:ty),* $(,)?) => {
         #[derive(Serialize)]
         struct V2Borrowed<'a> { $($field: &'a $ty,)* }
         #[allow(dead_code)]
-        #[derive(Deserialize)]
-        struct V2Reader { $($field: $ty,)* }
+        #[derive(Serialize,Deserialize)]
+        struct V2Reader { $($field: legacy_type!($field,$ty),)* }
         fn v2_bytes(store: &Store) -> Vec<u8> {
             let model = V2Borrowed { $($field: &store.$field,)* };
             let mut payload = rmp_serde::to_vec(&model).unwrap();
@@ -77,6 +86,68 @@ macro_rules! v2_reference {
             header.extend(payload);
             header
         }
+    }
+}
+
+fn rewrite_with_legacy_name_decoder(store:&Store) {
+    let path=store.root.join(FILE);
+    let bytes=fs::read(&path).unwrap();
+    let model_len=u64::from_le_bytes(bytes[128..136].try_into().unwrap()) as usize;
+    let old:V2Reader=rmp_serde::from_slice(&bytes[HEADER as usize..HEADER as usize+model_len]).unwrap();
+    let model=rmp_serde::to_vec(&old).unwrap();
+    let mut payload=model.clone();
+    payload.extend_from_slice(&bytes[HEADER as usize+model_len..]);
+    let mut header=bytes[..HEADER as usize].to_vec();
+    header[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    header[92..124].copy_from_slice(&Sha256::digest(&payload));
+    header[128..136].copy_from_slice(&(model.len() as u64).to_le_bytes());
+    header.extend(payload);
+    fs::write(path,header).unwrap();
+}
+
+#[test]
+fn successor_old_checkpoint_repairs_only_names_and_keeps_the_checkpoint_hit() {
+    for periodic in [false,true] {
+        let dir=tempfile::tempdir().unwrap();
+        let mut store=Store::open(dir.path()).unwrap();
+        let old=store.participant_id("old");
+        let new=store.participant_id("new");
+        for (pid,uid,name) in [(&old,"old","Old"),(&new,"new","New")] {
+            store.rename(pid,uid,&json!({"name":name,"request_id":format!("name-{uid}")})).unwrap();
+        }
+        mkdir(store.root.join(FILE).parent().unwrap()).unwrap();
+        fs::write(store.root.join(FILE),v2_bytes(&store)).unwrap();
+        drop(store);
+        let mut store=Store::open(dir.path()).unwrap();
+        assert!(store.open_report.contains("checkpoint=hit"),"pre-upgrade checkpoint: {}",store.open_report);
+        store.set_successor("owner",&json!({"participant":old,"successor":new,"note":"new agent","request_id":"replace"}),&[]).unwrap();
+        for i in 0..200 {send(&mut store,&format!("message-{i}"),"unchanged message history");}
+        let expected=fingerprint(&store);
+        let handle=Arc::new(Mutex::new(Some(store)));
+        if periodic {Store::save_periodic_checkpoint(&handle).unwrap();}
+        else {handle.lock().unwrap().as_ref().unwrap().save_startup_checkpoint().unwrap();}
+        assert_eq!(handle.lock().unwrap().as_ref().unwrap().read_startup_checkpoint().unwrap().4,0,"current cache must skip the repair");
+        rewrite_with_legacy_name_decoder(handle.lock().unwrap().as_ref().unwrap());
+        drop(handle);
+        lazy_event::reset_materializations();
+        let mut restored=Store::open(dir.path()).unwrap();
+        assert!(restored.degraded.is_none(),"{:?}",restored.degraded);
+        assert!(restored.open_report.contains("checkpoint=hit"),"{}",restored.open_report);
+        assert!(restored.open_report.contains("journal_read=0"),"{}",restored.open_report);
+        assert!(restored.open_report.contains("identity_rebuilt=2"),"{}",restored.open_report);
+        assert!(lazy_event::materializations()<100,"repair decoded ordinary message bodies");
+        assert_eq!(fingerprint(&restored),expected,"non-identity models changed");
+        assert_eq!(restored.names[&old].successor.as_deref(),Some(new.as_str()));
+        assert_eq!(restored.names[&old].final_note.as_deref(),Some("new agent"));
+        // A clear after recovery must not resurrect the previous pointer on
+        // another rollback/re-upgrade.
+        restored.set_successor("owner",&json!({"participant":old,"clear":true,"request_id":"clear"}),&[]).unwrap();
+        restored.save_startup_checkpoint().unwrap();
+        rewrite_with_legacy_name_decoder(&restored);
+        drop(restored);
+        let restored=Store::open(dir.path()).unwrap();
+        assert!(restored.open_report.contains("checkpoint=hit"),"{}",restored.open_report);
+        assert!(restored.names[&old].successor.is_none());
     }
 }
 v2_reference! {
@@ -637,6 +708,56 @@ fn checkpoint_startup_benchmark() {
         "{}",
         json!({"events":count,"full_open_s":full_seconds,"save_s":save_seconds,"fast_open_s":fast_seconds,"checkpoint_bytes":bytes,"open_report":fast.open_report})
     );
+}
+
+#[test]
+#[ignore = "builds a disposable million-event store on a compute lease"]
+fn successor_old_checkpoint_million_event_fixture() {
+    let root=PathBuf::from(std::env::var_os("CM_CHECKPOINT_BENCH_ROOT").expect("set a disposable fixture root"));
+    assert!(!root.exists(),"fixture root must be fresh");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("DISPOSABLE_CHECKPOINT_BENCH"),b"synthetic store only\n").unwrap();
+    fs::write(root.join("OWNER.md"),format!("Session: Successor-Ptr / ts-18f06bc82e295717-a\nCreated: 2026-12-12\nPurpose: 1M-event checkpoint upgrade benchmark; over 5 GB is expected for canonical event/journal files and checkpoint\nkeep: benchmark timing logs in lease runs/ only\ndelete-after: benchmark completes\n")).unwrap();
+    let count=std::env::var("CM_CHECKPOINT_BENCH_EVENTS").ok().and_then(|s|s.parse::<u64>().ok()).unwrap_or(1_000_000);
+    assert!((1..=1_100_000).contains(&count));
+    let began=Instant::now();
+    let mut store=Store::open(&root).unwrap();
+    for i in 0..128 {
+        let uid=format!("synthetic-{i}");
+        let pid=store.participant_id(&uid);
+        store.rename(&pid,&uid,&json!({"name":format!("Synthetic-{i}"),"request_id":uid})).unwrap();
+    }
+    send(&mut store,"template",&"synthetic checkpoint body ".repeat(8));
+    let template=store.events.last().unwrap().event.value().clone();
+    let original=load(&store.journal_dir().join(format!("{:020}.json",store.position))).unwrap();
+    for i in 1..=count {
+        let mut event=template.clone();
+        event["id"]=json!(format!("{}:{}",store.daemon_id,Uuid::from_u128(i as u128)));
+        event["logical_time"]=json!((store.clock+i).to_string());
+        event["request"]["key"]=json!(format!("synthetic-{i}"));
+        let bytes=serde_json::to_vec(&event).unwrap();
+        let path=store.event_path(&event).unwrap();
+        let mut journal=original.clone();
+        journal["position"]=json!(format!("{:020}",store.position+i));
+        journal["event_id"]=event["id"].clone();
+        journal["event_sha256"]=json!(hash(&bytes));
+        journal["data"]["event_path"]=json!(path.strip_prefix(&store.root).unwrap().to_string_lossy());
+        journal["data"]["logical_clock"]=json!(store.clock+i);
+        journal["data"]["hub_receipt"]=json!({"space_id":store.space_id,"coordinator_id":store.daemon_id,
+            "generation":store.generation,"position":format!("{:020}",store.position+i),"event_id":event["id"],"event_sha256":hash(&bytes)});
+        fs::write(path,bytes).unwrap();
+        fs::write(store.journal_dir().join(format!("{:020}.json",store.position+i)),serde_json::to_vec(&journal).unwrap()).unwrap();
+        if i%100_000==0 {println!("fixture events={i} seconds={:.3}",began.elapsed().as_secs_f64());}
+    }
+    drop(store);
+    let opened=Instant::now();
+    let store=Store::open(&root).unwrap();
+    assert!(store.degraded.is_none(),"{:?}",store.degraded);
+    println!("{}",json!({"phase":"fixture_replay","events":store.events.len(),"open_s":opened.elapsed().as_secs_f64(),"open_report":store.open_report}));
+    let checkpoint=v2_bytes(&store);
+    mkdir(store.root.join(FILE).parent().unwrap()).unwrap();
+    fs::write(store.root.join(FILE),&checkpoint).unwrap();
+    println!("{}",json!({"phase":"fixture_ready","events":store.events.len(),"checkpoint_bytes":checkpoint.len(),"names":store.names.len(),"build_s":began.elapsed().as_secs_f64()}));
 }
 #[test]
 fn review_checkpoint_reopen_refuses_corrupted_event_wire_bytes() {

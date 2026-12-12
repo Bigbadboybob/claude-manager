@@ -11,9 +11,12 @@ identity revision and the authenticated writer. The event is the audit trail;
 participant JSON and checkpoints remain rebuildable projections. Renames retain
 these fields. No SQL storage migration or new event vocabulary is needed. Older
 replicas accept the existing event and ignore the additive fields; deploy updated
-brains on sending hosts to obtain forwarding. The checkpoint fingerprint changes
-so an older reader's cache cannot hide these fields after upgrade; retained
-events rebuild it once. Offline sends use the last observed
+brains on sending hosts to obtain forwarding. Checkpoint fingerprints and frames
+stay unchanged. Cached name records use maps with a projection version; older
+readers ignore new keys and drop the version on rewrite. When that version is
+missing, opening repairs only names from cached identity events during the
+existing validation walk. It never replays the journal or other store models.
+Offline sends use the last observed
 pointer, just as existing mentions use the last observed membership.
 
 **Write surface and authority.** Extend `chat_people` with `action="successor"`,
@@ -53,3 +56,6 @@ set/clear/retry/reopen, manager/global/Owner refusals, rename preservation, cycl
 and depth limits, old aliases, DM privacy, member/nonmember mentions, frozen retry
 audiences and hub/replica replay. Deployment needs API, brains and MCP; no live
 state changes are part of development.
+
+Checkpoint compatibility and the million-event comparison are recorded in
+[SUCCESSOR_CHECKPOINTS.md](messaging/SUCCESSOR_CHECKPOINTS.md).

@@ -354,40 +354,13 @@ mod tests {
         assert_eq!(send(&mut s, &p, request)["event_id"], sent["event_id"]);
         s.save_startup_checkpoint().unwrap();
         drop(s);
-        let mut s = Store::open(tmp.path()).unwrap();
+        let s = Store::open(tmp.path()).unwrap();
         assert!(
             s.open_report.contains("checkpoint=hit"),
             "{}",
             s.open_report
         );
         assert!(s.names[&p[1].id].successor.is_none());
-        assert_eq!(
-            s.names[&p[2].id].successor.as_deref(),
-            Some(p[3].id.as_str())
-        );
-        // An older reader can cache the new event while dropping its unknown
-        // identity fields. Its cache fingerprint must force canonical replay.
-        s.names.get_mut(&p[2].id).unwrap().successor = None;
-        s.names.get_mut(&p[2].id).unwrap().final_note = None;
-        s.save_startup_checkpoint().unwrap();
-        let mut legacy_identity = Sha256::new();
-        legacy_identity.update(fs::read(s.root.join("space.json")).unwrap());
-        legacy_identity.update(b"standalone");
-        legacy_identity.update(s.daemon_id.as_bytes());
-        use std::os::unix::fs::FileExt;
-        let cache = OpenOptions::new()
-            .write(true)
-            .open(s.root.join("_replication/startup-checkpoint.bin"))
-            .unwrap();
-        cache.write_all_at(&legacy_identity.finalize(), 28).unwrap();
-        cache.sync_all().unwrap();
-        drop(s);
-        let s = Store::open(tmp.path()).unwrap();
-        assert!(
-            s.open_report.contains("checkpoint=fallback"),
-            "{}",
-            s.open_report
-        );
         assert_eq!(
             s.names[&p[2].id].successor.as_deref(),
             Some(p[3].id.as_str())
