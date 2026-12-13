@@ -297,6 +297,42 @@ fn assign(state: &DaemonState, req: &Request) -> Result<Value> {
         "note":"The viewer applies this display change without restarting sessions."}),
     )
 }
+/// Carry a workspace override across a fork without pinning a member's
+/// automatic section. New member/spawner links supply automatic placement.
+/// Never move co-tenants or overwrite a viewer choice made during the spawn.
+pub(crate) fn inherit_workspace_choice(
+    state: &DaemonState, source: &str, source_uid: &str, target: &str, uid: &str,
+) -> Result<()> {
+    if source == target || workspace_ids(state, target).iter().any(|id| id != uid) {
+        return Ok(());
+    }
+    let mut store = read(state)?;
+    if store.pending.contains_key(target) { return Ok(()); }
+    let Some(publication) = &store.publication else { return Ok(()) };
+    if publication.workspaces.get(target).is_some_and(|w| w.choice.is_some() || w.receipt.is_some()) {
+        return Ok(());
+    }
+    let choice = match store.pending.get(source) {
+        Some(request) => request.choice.as_ref(),
+        None => publication.workspaces.get(source)
+            .or_else(|| publication.workspaces.values().find(|w| w.session_ids.iter().any(|id| id == source_uid)))
+            .and_then(|w| w.choice.as_ref()),
+    };
+    let Some(choice) = choice.filter(|id| id.is_empty() || publication.sections.iter().any(|s| s.id == **id))
+        else { return Ok(()) };
+    let assignment = Assignment {
+        id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: target.into(), session_uid: uid.into(),
+        choice: Some(choice.clone()), workspace: true, member_id: None,
+    };
+    store.pending.insert(target.into(), assignment.clone());
+    save(state, &store)?;
+    state.manifest_watcher.broadcast(ManifestDiff::Updated {
+        uid: uid.into(), entry: json!({"sidebar_assignment": assignment}),
+    });
+    Ok(())
+}
+
 fn publish(state: &DaemonState, req: &Request) -> Result<Value> {
     let p: Publication = serde_json::from_value(req.params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, e.to_string()))?;
@@ -413,6 +449,30 @@ mod tests {
             json!({"session_id":"scout","section":section,"workspace":true}),
         )
     }
+    #[test]
+    fn fork_copies_explicit_workspace_choice_and_respects_newer_and_shared_choices() {
+        let (_dir, s) = fixture();
+        let mut p = publication();
+        p.workspaces.insert("scout-ws".into(), Workspace {
+            choice: Some("s1".into()), ..Default::default()
+        });
+        assert!(call(&s, "sidebar.publish", Caller::operator("owner"), json!(p)).ok);
+        let inherit = |target| inherit_workspace_choice(
+            &s.lock().unwrap(), "scout-ws", "scout", target, "fork").unwrap();
+        inherit("new");
+        assert!(assign_to(&s, "none").ok);
+        inherit("new");
+        inherit("none");
+        inherit("other-ws");
+        assert!(assign_to(&s, "auto").ok);
+        inherit("auto");
+        let pending = snapshot(&s.lock().unwrap()).unwrap();
+        assert_eq!(pending["new"].choice.as_deref(), Some("s1"));
+        assert_eq!(pending["none"].choice.as_deref(), Some(""));
+        assert!(!pending.contains_key("auto"));
+        assert!(!pending.contains_key("other-ws"));
+    }
+
     #[test]
     fn sidebar_scope_and_workspace_side_effects() {
         let _guard = crate::test_support::env_lock();

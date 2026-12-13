@@ -262,9 +262,22 @@ pub fn fork_org(state: &DaemonState, source_uid: &str, session_type: &str) -> Op
     if !crate::org::is_agent_engine(session_type) {
         return None;
     }
-    let (member_id, role) = member_for_spawn(state, source_uid)?;
+    // Closing an assistant ends that instance. Its retained stamp still
+    // identifies the member for a new fork, without copying occupancy,
+    // closure status or any other fields from the original.
+    let tomb = (!state.sessions.contains_key(source_uid))
+        .then(|| state.exited_tombstone(source_uid)).flatten();
+    let mut source = tomb.and_then(|t| t.org.clone()).or_else(|| org_of(state, source_uid));
+    if let Some(org) = source.as_mut() {
+        org.remove(CLOSED_AT);
+    }
+    let member = membership(source_uid, source.as_ref()).or_else(|| {
+        let member_id = tomb?.scope_member.clone()?;
+        Some(Membership { member_id, acting_as: ASSISTANT })
+    })?;
+    let role = child_role(&member);
     let mut org = None;
-    stamp(&mut org, &member_id, role, &format!("fork:{source_uid}"));
+    stamp(&mut org, &member.member_id, role, &format!("fork:{source_uid}"));
     org
 }
 

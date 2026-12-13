@@ -151,6 +151,11 @@ fn a_spawn_by_a_members_session_is_its_assistant_and_inherits_through_assistants
     let fork = fork_org(&st, "as-rev1", "claude").unwrap();
     assert_eq!((fork[MEMBER_ID].as_str(), fork[ACTING_AS].as_str()), (Some("mem_ep"), Some(ASSISTANT)));
     assert_eq!(fork[MEMBER_VIA], "fork:as-rev1");
+    bridge::set(&mut st.sessions.get_mut("as-rev1").unwrap().org, CLOSED_AT, json!("closed"));
+    let revived = fork_org(&st, "as-rev1", "claude").unwrap();
+    assert_eq!(revived[MEMBER_ID], "mem_ep");
+    assert!(!revived.contains_key(CLOSED_AT));
+    assert!(of_session(&st.sessions["as-rev1"]).is_none());
     assert!(fork_org(&st, "as-loner", "claude").is_none());
 
     kill_st(&mut st);
@@ -167,6 +172,7 @@ fn a_continuous_members_spawns_are_workers_attributed_but_torn_down_as_today() {
         let mut st = state.lock().unwrap();
         st.config.session_scope = crate::config::SessionScope::TaskTree;
         st.sessions.insert("cw-orch".into(), session("cw-orch", Some("t-bt"), None, "ws-bt"));
+        st.sessions.get_mut("cw-orch").unwrap().continuous_task_id = Some("t-bt".into());
         let mut org = None;
         assert_eq!(stamp_spawn(&st, "cw-1", Some("cw-orch"), "claude-code", &mut org), Some(WORKER));
         let mut w1 = session("cw-1", Some("t-fix"), Some("cw-orch"), "ws-fix");
@@ -364,7 +370,7 @@ fn an_assistant_survives_its_subtasks_done_and_the_terminal_sweep_and_a_plain_wo
         st.config.session_scope = crate::config::SessionScope::TaskTree;
         st.sessions.insert("sw-main".into(), session("sw-main", Some("t-ep"), None, "ws-home"));
         st.sessions.insert("sw-asst".into(), assistant("sw-asst", Some("t-done"), "sw-main", "ws-asst", "mem_ep"));
-        st.sessions.insert("sw-plain".into(), session("sw-plain", Some("t-done"), None, "ws-plain"));
+        st.sessions.insert("sw-plain".into(), session("sw-plain", Some("t-done"), Some("scheduler"), "ws-plain"));
         st.workspaces.insert("ws-asst".into(), workspace("ws-asst", Some("stream")));
         st.workspaces.insert("ws-plain".into(), workspace("ws-plain", Some("ephemeral")));
     }
@@ -376,7 +382,7 @@ fn an_assistant_survives_its_subtasks_done_and_the_terminal_sweep_and_a_plain_wo
 
     {
         let mut st = state.lock().unwrap();
-        st.sessions.insert("sw-plain2".into(), session("sw-plain2", Some("t-done"), None, "ws-plain"));
+        st.sessions.insert("sw-plain2".into(), session("sw-plain2", Some("t-done"), Some("scheduler"), "ws-plain"));
     }
     crate::control::methods::sweep_task_sessions(&state, "t-done", "sw-main");
     {
@@ -438,7 +444,7 @@ fn an_agents_kill_session_ends_an_assistant_like_a_close_and_operator_kills_stay
                 member: "mem_ep".into(), role, spawned_by: None,
             });
         }
-        st.sessions.insert("dk-main".into(), session("dk-main", Some("t-ep"), None, "ws-home"));
+        st.sessions.insert("dk-main".into(), session("dk-main", Some("t-ep"), Some("scheduler"), "ws-home"));
         for (uid, ws) in [("dk-a", "ws-a"), ("dk-b", "ws-b")] {
             st.sessions.insert(uid.into(), assistant(uid, Some("t-ep"), "dk-main", ws, "mem_ep"));
             st.workspaces.insert(ws.into(), workspace(ws, Some("ephemeral")));
@@ -537,7 +543,7 @@ fn rpc_state(url: &str, root: &std::path::Path) -> Arc<Mutex<DaemonState>> {
     st.config.api_token = "tok".into();
     st.daemon_sessions_path = Some(root.join("daemon-sessions.json"));
     for (uid, task) in [("ca-main", "t-ep"), ("ca-stranger", "t-x")] {
-        st.sessions.insert(uid.into(), session(uid, Some(task), None, &format!("ws-{uid}")));
+        st.sessions.insert(uid.into(), session(uid, Some(task), Some("scheduler"), &format!("ws-{uid}")));
     }
     st.sessions.insert("ca-asst".into(), assistant("ca-asst", Some("t-sub"), "ca-main", "ws-asst", "mem_ep"));
     let mut ws = workspace("ws-asst", Some("ephemeral"));
@@ -560,6 +566,27 @@ fn close(state: &Arc<Mutex<DaemonState>>, caller: Caller, uid: &str) -> crate::c
         method: "org.close_assistant".into(),
         params: json!({"session_uid": uid, "reason": "done with it", "request_id": "r1"}),
     })
+}
+
+#[test]
+fn protected_assistant_refusal_precedes_central_hold_transfer_and_local_release() {
+    let _env = crate::test_support::env_lock();
+    crate::items::org::reset_cache_for_test();
+    members(&[("ca-main", "mem_ep", "agent")]);
+    let root = tempfile::tempdir().unwrap();
+    let (url, seen) = crate::items::org::test_stub(|_, _, _| (500, "{}".into()));
+    let state = rpc_state(&url, root.path());
+    state.lock().unwrap().sessions.get_mut("ca-main").unwrap().managed_by_uid = None;
+    let err = close(&state, Caller::session("ca-main"), "ca-asst").error.unwrap();
+    assert_eq!(err.message, lifecycle_guard::OWNER_CLOSE_REASON);
+    assert!(seen.lock().unwrap().is_empty());
+    let s = state.lock().unwrap();
+    assert!(is_assistant(&s.sessions["ca-asst"]));
+    assert!(!s.sessions["ca-asst"].last_exit.operator_kill_requested());
+    assert_eq!(kind(&s.workspaces["ws-asst"]), lifecycle_guard::WorkspaceKind::Stream);
+    drop(s);
+    kill_all(&state);
+    crate::items::org::reset_cache_for_test();
 }
 
 #[test]
@@ -663,12 +690,12 @@ fn against_an_old_api_only_owner_or_the_members_main_may_close() {
 }
 
 #[test]
-fn org_member_answers_for_an_assistant_locally() {
+fn org_member_resolves_assistant_stamp_before_fetching_member_detail() {
     let _env = crate::test_support::env_lock();
     crate::items::org::reset_cache_for_test();
     members(&[("ca-main", "mem_ep", "agent")]);
     let root = tempfile::tempdir().unwrap();
-    let (url, seen) = crate::items::org::test_stub(|_, _, _| (200, r#"{"member":null,"acting_as":null}"#.into()));
+    let (url, seen) = crate::items::org::test_stub(|_, _, _| (200, r#"{"member":{"id":"mem_ep","handle":"ep"}}"#.into()));
     let state = rpc_state(&url, root.path());
     let resp = crate::items::org::dispatch(&state, &Request {
         id: "t".into(),
@@ -678,7 +705,10 @@ fn org_member_answers_for_an_assistant_locally() {
     });
     let out = resp.result.unwrap();
     assert_eq!((out["acting_as"].as_str(), out["member"]["id"].as_str()), (Some("assistant"), Some("mem_ep")));
-    assert!(seen.lock().unwrap().is_empty(), "no API round trip for a local assistant");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1.split('?').next(), Some("/org/members/mem_ep"));
+    assert_eq!(out["member"]["handle"], "ep");
     kill_all(&state);
     crate::items::org::reset_cache_for_test();
 }
@@ -714,7 +744,7 @@ fn shells_survive_the_sweeps_and_keep_their_checkout() {
         let mut st = state.lock().unwrap();
         st.config.session_scope = crate::config::SessionScope::TaskTree;
         st.sessions.insert("sh-1".into(), session_of("sh-1", Some("t-done"), None, "ws-t", "bash"));
-        st.sessions.insert("sh-w".into(), session("sh-w", Some("t-done"), None, "ws-t"));
+        st.sessions.insert("sh-w".into(), session("sh-w", Some("t-done"), Some("scheduler"), "ws-t"));
         st.workspaces.insert("ws-t".into(), workspace("ws-t", Some("ephemeral")));
     }
     for via_item in [true, false] {

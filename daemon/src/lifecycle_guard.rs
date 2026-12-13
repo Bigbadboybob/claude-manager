@@ -22,6 +22,64 @@
 
 use crate::manifest::ManifestWorkspace;
 use crate::session::DaemonSession;
+use crate::state::DaemonState;
+use cm_holder_proto::session_scope::{session_key, Role};
+
+pub(crate) const OWNER_CLOSE_REASON: &str =
+    "Owner permission required to close an Owner-created session, direct report or spawn descendant. Leave it open for Owner.";
+
+/// Check only spawn ancestry, not the entire org subtree. A direct report is
+/// the member's main session. Keep walking through exited parents, including
+/// those that have aged out of the recent tombstone list.
+pub(crate) fn owner_protected(state: &DaemonState, uid: &str) -> bool {
+    let cache = &state.session_scope_cache;
+    let mut current = uid.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(current.clone()) {
+        let fact = cache.graph.sessions.get(&session_key(&cache.daemon_id, &current));
+        let reports_to_owner = |id: &str| cache.graph.members.get(id)
+            .is_some_and(|m| m.manager.as_deref() == Some("mem_owner"));
+        if fact.is_some_and(|f| f.role == Role::Main && reports_to_owner(&f.member)) {
+            return true;
+        }
+        let member = crate::items::org::cached_member(&current);
+        if member["acting_as"] == "main" && (member["manager_member_id"] == "mem_owner"
+            || member["manager_handle"] == "owner" || member["id"].as_str().is_some_and(reports_to_owner))
+        {
+            return true;
+        }
+        let archived;
+        let (parent, org, scheduled) = if let Some(s) = state.sessions.get(&current) {
+            (&s.managed_by_uid, &s.org, s.continuous_task_id.is_some() || s.workflow_run_id.is_some())
+        } else if let Some(t) = state.exited_tombstone(&current) {
+            (&t.managed_by_uid, &t.org, t.continuous_task_id.is_some() || t.workflow_run_id.is_some())
+        } else {
+            archived = crate::resume_identity::lookup_uid(state, &current).ok().flatten();
+            let entry = archived.as_ref().map(|r| &r.entry).or_else(|| state.workspaces.values()
+                .flat_map(|ws| &ws.sessions).find(|e| e.uid == current));
+            if let Some(e) = entry {
+                (&e.managed_by_uid, &e.org, e.continuous_task_id.is_some() || e.workflow_run_id.is_some())
+            } else if let Some(f) = fact {
+                let Some(key) = &f.spawned_by else { return true };
+                let Some(parent) = key.strip_prefix(&format!("agent:{}:", cache.daemon_id)) else { return true };
+                current = parent.to_owned();
+                continue;
+            } else {
+                // A missing record is not a recorded Owner (null) spawner.
+                return false;
+            }
+        };
+        if org.as_ref().is_some_and(|o| o.get("acting_as").and_then(|v| v.as_str()) == Some("main")
+            && o.get("member_id").and_then(|v| v.as_str()).is_some_and(reports_to_owner)) {
+            return true;
+        }
+        // CM itself starts scheduler and workflow roots without an agent.
+        let Some(parent) = parent else { return !scheduled };
+        current = parent.clone();
+    }
+    // Malformed cycles cannot establish a safe root.
+    true
+}
 
 /// Advertised in every board heartbeat (`capabilities`).
 pub const CAPABILITY: &str = "lifecycle_guard_v1";

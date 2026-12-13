@@ -20,6 +20,25 @@ resume requests reserve both the transcript and the UID until spawning completes
 Workflow and continuous-task identities remain owned by their controllers; use
 the workflow or continuous-task controls to resume those sessions.
 
+## Spawner and group
+
+A revive keeps the recorded spawner, including Owner. A fork creates a new
+identity and credits the same spawner as its source. The result records the
+requester separately in `forked_by_uid`. The requester still has to be allowed
+to read the source and use the destination. Forks do not inherit global access.
+
+A task fork works for the source member as an assistant or worker. A new
+workspace copies an explicit sidebar choice. An existing shared workspace
+keeps its own choice. A source with no task defaults to a top-level task,
+which requires global access. Callers can specify an authorized parent.
+For an item fork the central workspace reservation selects the member.
+When forking someone else's session, a conflicting reservation is refused.
+
+Only Owner may close Owner-created sessions, direct reports and their spawn
+descendants. The check follows retained exit records. Automatic task cleanup
+keeps these sessions and their live checkouts. CM-managed scheduler and workflow
+roots have their own lifecycle. An Owner close in the viewer remains available.
+
 A transient viewer attach failure leaves the resumed worker running and queues
 another attach. Disconnecting the viewer does not stop the worker. For an explicit
 resume, a missing transcript or ambiguous identity is an error; CM does not

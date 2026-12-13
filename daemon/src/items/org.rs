@@ -630,6 +630,11 @@ fn close_assistant(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, mut p: Map<String
     }
     let reason = take_str(&mut p, "reason")?.unwrap_or_else(|| "closed by its member".into());
     let member_id = assistant_of(state, &uid)?;
+    if !ctx.owner && crate::lifecycle_guard::owner_protected(
+        &state.lock().unwrap_or_else(|p| p.into_inner()), &uid,
+    ) {
+        return Err((ErrorCode::Unauthorized, crate::lifecycle_guard::OWNER_CLOSE_REASON.into()));
+    }
     let pid = format!("agent:{}:{uid}", ctx.daemon_id);
     let mut body = Map::new();
     body.insert("pid".into(), json!(pid));
@@ -663,6 +668,10 @@ fn close_assistant(state: &Arc<Mutex<DaemonState>>, ctx: &Ctx, mut p: Map<String
             return Err((ErrorCode::Conflict, format!(
                 "changed: '{uid}' is no longer {member_id}'s live assistant; nothing was closed \
                  (holds already handed back: {})", central["holds"])));
+        }
+        if !ctx.owner && crate::lifecycle_guard::owner_protected(&s, &uid) {
+            return Err((ErrorCode::Conflict, format!(
+                "{} Holds already handed back: {}", crate::lifecycle_guard::OWNER_CLOSE_REASON, central["holds"])));
         }
         let (_, released) = crate::assistants::end_assistant(&mut s, &uid).unwrap_or_default();
         if let Some(sess) = s.sessions.get_mut(&uid) {

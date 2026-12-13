@@ -6671,13 +6671,15 @@ mod tests {
         // not Internal — clients distinguish "you got the id wrong"
         // from "the daemon is broken."
         let state = make_state();
+        let (program, args) = methods::fake_spawn_with_settings(
+            ("/bin/bash".into(), vec![]), "claude-code", Some("test-model"), Some("xhigh"));
         let req = operator_request(
             "start_session",
             serde_json::json!({
                 "uid": "ts-deadbeef-2",
                 "workspace_id": "ws-ghost",
                 "label": "x",
-                "argv": ["/bin/bash"],
+                "argv": std::iter::once(program).chain(args).collect::<Vec<_>>(),
                 "model": "test-model",
                 "effort": "xhigh",
                 "working_dir": "/tmp",
@@ -6943,6 +6945,7 @@ mod tests {
         let state = state_with_session_in_workspace("ts-caller", "ws-shared");
         state.lock().unwrap().config.session_scope = crate::config::SessionScope::TaskTree;
         add_session(&state, "ts-victim", "ws-shared");
+        state.lock().unwrap().sessions.get_mut("ts-victim").unwrap().managed_by_uid = Some("scheduler".into());
         let resp = dispatch_request(
             &state,
             &session_request(
@@ -12791,6 +12794,8 @@ mod tests {
                 .as_nanos(),
             0,
         );
+        let (program, args) = methods::fake_spawn_with_settings(
+            ("/bin/sleep".into(), vec!["30".into()]), "claude-code", Some("test-model"), Some("xhigh"));
         let spawn_resp = dispatch_request(
             &state,
             &operator_request(
@@ -12799,7 +12804,7 @@ mod tests {
                     "uid": &uid,
                     "workspace_id": "ws-trsc",
                     "label": "trsc",
-                    "argv": ["/bin/sleep", "30"],
+                    "argv": std::iter::once(program).chain(args).collect::<Vec<_>>(),
                     "model": "test-model",
                     "effort": "xhigh",
                     "working_dir": worktree,

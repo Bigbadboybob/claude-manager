@@ -808,6 +808,20 @@ fn start_session_with_origin(
         return Err((ErrorCode::Conflict, "session has accepted input still being delivered".into()));
     }
 
+    // Legacy viewer restores also call start_session directly. Resolve the
+    // original manager before acquiring retirement fences or deriving a stamp.
+    // Some(None) is a known Owner session, not a missing record.
+    {
+        let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        let recorded = crate::resume_identity::lookup_uid(&state, &p.uid).ok().flatten()
+            .map(|r| r.entry.managed_by_uid)
+            .or_else(|| state.workspaces.values().flat_map(|ws| &ws.sessions)
+                .find(|e| e.uid == p.uid).map(|e| e.managed_by_uid.clone()))
+            .or_else(|| state.exited_tombstone(&p.uid).map(|t| t.managed_by_uid.clone()));
+        if let Some(manager) = recorded {
+            p.managed_by_uid = manager;
+        }
+    }
     // Serialize the entire spawn/registry insertion with retirement of both
     // this UID and its manager. A late child cannot appear after drain proof.
     let mut fence_uids = vec![p.uid.as_str()];
@@ -895,6 +909,9 @@ fn start_session_with_origin(
     let incoming_org={
         let s=state_arc.lock().unwrap_or_else(|p|p.into_inner());
         let mut org=p.org.clone().or_else(||persisted_org(&s,&p.uid));
+        if let Some(org) = org.as_mut() {
+            org.remove(crate::assistants::CLOSED_AT);
+        }
         crate::assistants::stamp_spawn(&s,&p.uid,p.managed_by_uid.as_deref(),&p.session_type,&mut org);
         org
     };
@@ -3056,6 +3073,11 @@ pub fn kill_session(
             &p.session_uid,
         );
         return_auth_error_if_denied_with_state(decision, cuid, &p.session_uid, Some(&state))?;
+        if state.sessions.contains_key(&p.session_uid)
+            && crate::lifecycle_guard::owner_protected(&state, &p.session_uid)
+        {
+            return Err((ErrorCode::Unauthorized, crate::lifecycle_guard::OWNER_CLOSE_REASON.into()));
+        }
     }
     // O5: an agent's kill of a member's assistant ends it like a close: its
     // tombstone stops protecting its checkout and a stream it claimed goes
@@ -14010,12 +14032,13 @@ pub fn revive_session(
 
         // Start from the daemon's own manifest entry when it has one (it
         // carries the mem-cap triple + transcript_id), else rebuild a minimal
-        // entry from the tombstone; explicit caller params override either.
+        // entry from the tombstone. A recorded null spawner means Owner.
         let mut entry = match ws_entry {
             Some((_, e)) => e,
             None => crate::manifest::ManifestEntry {
                 uid: p.uid.clone(),
-                managed_by_uid: None,
+                managed_by_uid: tomb.as_ref().map(|t| t.managed_by_uid.clone())
+                    .unwrap_or_else(|| p.managed_by_uid.clone()),
                 generation: tomb.as_ref().map(|t| t.generation).unwrap_or(0),
                 label: tomb
                     .as_ref()
@@ -14068,10 +14091,6 @@ pub fn revive_session(
                 .and_then(|t| t.transcript_path.as_deref())
                 .and_then(crate::session::transcript_id_from_path);
         }
-        if entry.managed_by_uid.is_none() {
-            entry.managed_by_uid =
-                tomb.as_ref().and_then(|t| t.managed_by_uid.clone());
-        }
         entry.uid = p.uid.clone();
         if let Some(st) = p.session_type.clone() {
             entry.session_type = st;
@@ -14092,9 +14111,6 @@ pub fn revive_session(
             tomb.as_ref(),
             [(p.model.as_deref(), p.model_source.as_deref()), (p.effort.as_deref(), p.effort_source.as_deref())],
         );
-        if p.managed_by_uid.is_some() {
-            entry.managed_by_uid = p.managed_by_uid.clone();
-        }
         if let Some(gp) = p.global_perms {
             entry.global_perms = gp;
         }
@@ -18778,7 +18794,7 @@ fn take_composed_argv() -> Vec<(String, Vec<String>)> {
 /// Substitute a harmless executable named for the engine, retaining the
 /// composed setting arguments. All files live in the isolated test HOME.
 #[cfg(test)]
-fn fake_spawn_with_settings(
+pub(super) fn fake_spawn_with_settings(
     (program, mut args): (String, Vec<String>), engine: &str,
     model: Option<&str>, effort: Option<&str>,
 ) -> (String, Vec<String>) {
@@ -20608,6 +20624,8 @@ struct ForkSessionParams {
 /// The source conversation a fork starts from.
 #[derive(Debug, Clone, PartialEq)]
 struct ForkSource {
+    managed_by_uid: Option<String>,
+    org: Option<cm_holder_proto::org::OrgObject>,
     engine: String,
     transcript_id: String,
     workspace_id: String,
@@ -20640,9 +20658,10 @@ fn fork_base_choice(raw: Option<&str>) -> Result<bool, (ErrorCode, String)> {
 /// the newest exit tombstone. Fails for bash, for a session with no bound
 /// transcript yet, and for ids that could escape the transcript dirs.
 fn resolve_fork_source(state: &DaemonState, uid: &str) -> Result<ForkSource, (ErrorCode, String)> {
-    let (engine, transcript_path, workspace_id, task_id, label, tomb_worktree, (model, model_source, effort, effort_source, starting_model, capacity_downgrade_owner_locked)) =
+    let (managed_by_uid, engine, transcript_path, workspace_id, task_id, label, tomb_worktree, (model, model_source, effort, effort_source, starting_model, capacity_downgrade_owner_locked)) =
         if let Some(s) = state.sessions.get(uid) {
             (
+                s.managed_by_uid.clone(),
                 s.session_type.clone(),
                 s.transcript_path.clone(),
                 s.workspace_id.clone(),
@@ -20653,6 +20672,7 @@ fn resolve_fork_source(state: &DaemonState, uid: &str) -> Result<ForkSource, (Er
             )
         } else if let Some(t) = state.recently_exited.iter().rev().find(|t| t.session_uid == uid) {
             (
+                t.managed_by_uid.clone(),
                 t.session_type.clone(),
                 t.transcript_path.clone(),
                 t.workspace_id.clone(),
@@ -20697,6 +20717,8 @@ fn resolve_fork_source(state: &DaemonState, uid: &str) -> Result<ForkSource, (Er
         ))?;
     let transcript_file = transcript_path.map(PathBuf::from).filter(|p| p.is_file());
     Ok(ForkSource {
+        managed_by_uid,
+        org: crate::assistants::fork_org(state, uid, &engine),
         engine,
         transcript_id,
         workspace_id,
@@ -20906,10 +20928,7 @@ fn session_fork_once(
                 let parent = if *top_level {
                     None
                 } else {
-                    parent_task_id
-                        .clone()
-                        .or_else(|| source.task_id.clone())
-                        .or_else(|| caller_task.clone())
+                    parent_task_id.clone().or_else(|| source.task_id.clone())
                 };
                 in_scope(parent.as_deref())?;
                 ForkPlan::New { parent }
@@ -21010,10 +21029,21 @@ fn session_fork_once(
     let mut base_downgraded = false;
     let mut rollback_new: Option<(String, String)> = None; // (task_id, workspace_id)
     let mut item_workspace = None;
+    let fresh_workspace = matches!(plan, ForkPlan::New { .. } | ForkPlan::Mint { recover_existing: false });
     let (task_id, task_name, parent_task_id, workspace_id, worktree_path, created_base_sha) =
         match (&target, plan) {
             (ForkTarget::Item(n), ForkPlan::Item) => {
                 let ws = crate::member_workspaces::mint(state_arc, caller_uid.unwrap(), *n, p.board.as_deref(), p.request_id.as_deref())?;
+                // Item reservations are authoritative for the current actor.
+                // Do not silently reassign another session to the actor's
+                // member or stamp a foreign member into a reserved office.
+                if caller_uid != Some(p.source_uid.as_str())
+                    && source.org.as_ref().and_then(|o| o.get(crate::assistants::MEMBER_ID))
+                        .and_then(Value::as_str) != Some(ws.member_id.as_str())
+                {
+                    return Err((ErrorCode::Conflict,
+                        "The item belongs to a different member. Fork to a task to keep the source's group.".into()));
+                }
                 if prompt.is_none() { prompt = Some(ws.prompt.clone()); prompt_source = "item"; }
                 base_downgraded = crate::worktree::main_checkout_of(&source.worktree_path)
                     != crate::worktree::main_checkout_of(&ws.path);
@@ -21200,7 +21230,6 @@ fn session_fork_once(
         cols,
         rows,
         server_path.as_deref(),
-        caller_uid,
         cap_inherit.as_ref(),
         &model,
         &effort,
@@ -21224,14 +21253,6 @@ fn session_fork_once(
     } else {
         Vec::new()
     };
-    // O5: a fork works for the SOURCE's member (as its assistant, or as a
-    // continuous member's worker), not the caller's.
-    {
-        let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(org) = item_workspace.is_none().then(|| crate::assistants::fork_org(&state, &p.source_uid, &source.engine)).flatten() {
-            full["org"] = Value::Object(org);
-        }
-    }
     if let Some(ws) = item_workspace.as_mut() { ws.validate()?; }
     let mut start_result = match start_session(state_arc, &full) {
         Ok(v) => v,
@@ -21333,6 +21354,8 @@ fn session_fork_once(
         "effort_source": effort.as_ref().map(|(_, src)| src.as_str()),
         "label": label,
         "transcript_id": forked_transcript_id,
+        "managed_by_uid": source.managed_by_uid,
+        "forked_by_uid": caller_uid,
         "forked_from": {
             "session_uid": p.source_uid,
             "transcript_id": source.transcript_id,
@@ -21367,6 +21390,14 @@ fn session_fork_once(
     }
     if let Some(warning) = start_result.get("workspace_warning") {
         out["workspace_warning"] = warning.clone();
+    }
+    if fresh_workspace {
+        let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err((_, reason)) = crate::sidebar::inherit_workspace_choice(
+            &state, &source.workspace_id, &p.source_uid, &workspace_id, &session_uid,
+        ) {
+            out["sidebar_warning"] = json!(reason);
+        }
     }
     let staffing = {
         let s = state_arc.lock().unwrap_or_else(|p| p.into_inner());
@@ -21471,7 +21502,6 @@ fn compose_fork_spawn_params(
     cols: u16,
     rows: u16,
     server_path: Option<&str>,
-    managed_by: Option<&str>,
     cap: Option<&InheritedCap>,
     model: &Resolved,
     effort: &Resolved,
@@ -21528,8 +21558,11 @@ fn compose_fork_spawn_params(
     {
         full["transcript_path"] = json!(path.to_string_lossy());
     }
-    if let Some(m) = managed_by {
-        full["managed_by_uid"] = json!(m);
+    // The requester authorizes the operation and supplies resource limits.
+    // Only the source supplies lineage, including an Owner (null) spawner.
+    full["managed_by_uid"] = json!(source.managed_by_uid);
+    if let Some(org) = &source.org {
+        full["org"] = Value::Object(org.clone());
     }
     if let Some(cap) = cap {
         full["memory_cap_bytes"] = json!(cap.soft_bytes);
@@ -23099,6 +23132,7 @@ pub(crate) fn sweep_terminal_task_sessions(
                 // shell is Owner's alone to close.
                 && !crate::assistants::is_member_session(s)
                 && !crate::assistants::is_shell(&s.session_type)
+                && !crate::lifecycle_guard::owner_protected(&state, uid)
                 && (!via_item
                     || crate::lifecycle_guard::sweepable_after_item_close(
                         state.workspaces.get(&s.workspace_id),
@@ -23164,6 +23198,8 @@ fn sweep_task_sessions_scoped(
     for (uid, label) in candidates {
         if caller.is_some_and(|c| !crate::control::auth::check_session_caller(&state, c, &uid).is_allow()) {
             left_running.push(json!({"session_uid": uid, "label": label, "reason": "out of session scope"}));
+        } else if crate::lifecycle_guard::owner_protected(&state, &uid) {
+            left_running.push(json!({"session_uid": uid, "label": label, "reason": crate::lifecycle_guard::OWNER_CLOSE_REASON}));
         } else {
             targets.push(uid);
         }
@@ -23201,6 +23237,7 @@ fn task_cleanup_keeps_live(state: &DaemonState, ws: &str, task: &str, caller: Op
         let eligible = session.task_id.as_deref() == Some(task)
             && !crate::assistants::is_member_session(session)
             && !crate::assistants::is_shell(&session.session_type)
+            && !crate::lifecycle_guard::owner_protected(state, uid)
             && worker
             && caller.is_none_or(|c| crate::control::auth::check_session_caller(state, c, uid).is_allow());
         !eligible
@@ -28452,17 +28489,55 @@ while True:
         kill_all_sessions(&state);
     }
 
-    /// Auth-pass on `kill_session` from a same-workspace
-    /// taskless caller DOES remove the target — proves the
-    /// auth+act pair atomically commits when the decision is
-    /// Allow. Pairs with the deny tests above to bracket the
-    /// "auth gates the act" invariant.
+    /// Even a global agent leaves Owner sessions and their descendants open.
+    #[test]
+    fn owner_protected_closes_refuse_agents_and_cleanup_but_allow_operator() {
+        use cm_holder_proto::session_scope::{session_key, Member, Role, Session};
+        let state = make_state_arc();
+        for uid in ["ts-caller", "ts-owner", "ts-report", "ts-child", "ts-grandchild", "ts-worker"] {
+            insert_session(&state, uid, "ws-shared");
+        }
+        {
+            let mut s = state.lock().unwrap();
+            s.config.session_scope = crate::config::SessionScope::TaskTree;
+            s.sessions.get_mut("ts-caller").unwrap().global_perms = true;
+            s.session_scope_cache.daemon_id = "host".into();
+            s.session_scope_cache.graph.members.insert("direct".into(), Member {
+                org_id: "org".into(), manager: Some("mem_owner".into()), active: true,
+            });
+            s.session_scope_cache.graph.sessions.insert(session_key("host", "ts-report"), Session {
+                member: "direct".into(), role: Role::Main, spawned_by: None,
+            });
+            for (uid, parent) in [("ts-report", "scheduler"), ("ts-child", "ts-report"),
+                ("ts-grandchild", "ts-child"), ("ts-worker", "ts-owner")] {
+                let session = s.sessions.get_mut(uid).unwrap();
+                session.managed_by_uid = Some(parent.into());
+                session.task_id = Some("done-task".into());
+                *session.last_activity_at.lock().unwrap() = None;
+            }
+            assert!(task_cleanup_keeps_live(&s, "ws-shared", "done-task", Some("ts-caller")));
+        }
+        for uid in ["ts-owner", "ts-report", "ts-child", "ts-grandchild", "ts-worker"] {
+            let err = kill_session(&state, &json!({"session_uid":uid}), Some("ts-caller")).unwrap_err();
+            assert_eq!(err, (ErrorCode::Unauthorized, crate::lifecycle_guard::OWNER_CLOSE_REASON.into()));
+        }
+        assert!(sweep_terminal_task_sessions(&state, "done-task", "idle", None, false).is_empty());
+        assert_eq!(sweep_task_sessions_scoped(&state, "done-task", "ts-caller", Some("ts-caller")).1.len(), 4);
+        assert!(state.lock().unwrap().sessions.values().all(|s| !s.last_exit.operator_kill_requested()));
+        kill_session(&state, &json!({"session_uid":"ts-child"}), None).unwrap();
+        poll_until_session_removed(&state, "ts-child");
+        assert!(crate::lifecycle_guard::owner_protected(&state.lock().unwrap(), "ts-grandchild"));
+        kill_all_sessions(&state);
+    }
+
+    /// An authorized same-workspace caller can still close a plain worker.
     #[test]
     fn kill_session_auth_allow_signals_target_and_reaper_removes() {
         let state = Arc::new(Mutex::new(DaemonState::new()));
         state.lock().unwrap().config.session_scope = crate::config::SessionScope::TaskTree;
         insert_session(&state, "ts-caller", "ws-shared");
         insert_session(&state, "ts-victim", "ws-shared");
+        state.lock().unwrap().sessions.get_mut("ts-victim").unwrap().managed_by_uid = Some("scheduler".into());
         let params = json!({ "session_uid": "ts-victim" });
         let result = kill_session(&state, &params, Some("ts-caller")).expect("must allow");
         assert_eq!(result["ok"], true);
@@ -28485,6 +28560,7 @@ while True:
         state.lock().unwrap().config.session_scope = crate::config::SessionScope::TaskTree;
         insert_session(&state, "ts-killer", "ws-shared");
         insert_session(&state, "ts-target", "ws-shared");
+        state.lock().unwrap().sessions.get_mut("ts-target").unwrap().managed_by_uid = Some("scheduler".into());
         kill_session(
             &state,
             &json!({ "session_uid": "ts-target" }),
@@ -28545,6 +28621,7 @@ while True:
         state.lock().unwrap().config.session_scope = crate::config::SessionScope::TaskTree;
         insert_session(&state, "ts-agent", "ws-shared");
         insert_session(&state, "ts-gone", "ws-shared");
+        state.lock().unwrap().sessions.get_mut("ts-gone").unwrap().managed_by_uid = Some("scheduler".into());
         kill_session(&state, &json!({ "session_uid": "ts-gone" }), Some("ts-agent"))
             .expect("first kill ok");
         poll_until_session_removed(&state, "ts-gone");
@@ -28676,6 +28753,7 @@ while True:
         insert_session(&state, "ts-caller-a", "ws-shared");
         insert_session(&state, "ts-caller-b", "ws-shared");
         insert_session(&state, "ts-victim", "ws-shared");
+        state.lock().unwrap().sessions.get_mut("ts-victim").unwrap().managed_by_uid = Some("scheduler".into());
         let lifecycle = crate::claude_recovery::lifecycle_gate("ts-victim");
         let reservation = lifecycle.write().unwrap();
         assert_eq!(
@@ -29436,6 +29514,8 @@ while True:
                 check("continuous fire", engine, &v, &default, &default_effort);
 
                 let source = ForkSource {
+                    managed_by_uid: Some("ts-original".into()),
+                    org: None,
                     engine: engine.into(),
                     transcript_id: "0b4f7c9e-1d2a-4c3b-8e5f-6a7b8c9d0e1f".into(),
                     workspace_id: "ws".into(),
@@ -29451,11 +29531,12 @@ while True:
                     transcript_file: None,
                 };
                 let v = compose_fork_spawn_params(
-                    &fresh_test_uid(), "ws", "l", &source, &wt, "task-1", 80, 24, None, None, None,
+                    &fresh_test_uid(), "ws", "l", &source, &wt, "task-1", 80, 24, None, None,
                     &explicit("fork-m"), &explicit("high"),
                 )
                 .unwrap();
                 check("fork", engine, &v, "fork-m", "high");
+                assert_eq!(v["managed_by_uid"], "ts-original");
                 assert_eq!(v["starting_model"], "source-m", "legacy fork keeps original source model");
 
                 let meta = crate::mcp_config::WorkflowMeta { run_id: "run-1", role: "worker" };
@@ -30948,15 +31029,18 @@ while True:
             ws.worktree_path = Some(wt.clone());
             let mut e = me("ts-e05e-0", "bash");
             e.org = Some(org.clone());
+            e.managed_by_uid = Some("ts-original".into());
+            e.org.as_mut().unwrap().insert(crate::assistants::CLOSED_AT.into(), json!("closed"));
             ws.sessions = vec![e];
             s.workspaces.insert("ws-reuse".into(), ws);
-            assert_eq!(persisted_org(&s, "ts-e05e-0"), Some(org.clone()));
+            assert!(persisted_org(&s, "ts-e05e-0").unwrap().contains_key(crate::assistants::CLOSED_AT));
             assert_eq!(persisted_org(&s, "ts-never-0"), None);
         }
         start_session(
             &state,
             &json!({
                 "uid": "ts-e05e-0", "workspace_id": "ws-reuse", "label": "r",
+                "managed_by_uid": "ts-reviver",
                 "argv": ["/bin/sleep", "60"], "working_dir": wt.to_string_lossy(),
                 "session_type": "bash", "cols": 80, "rows": 24, "env": {},
             }),
@@ -30964,6 +31048,7 @@ while True:
         .expect("spawn");
         let mut s = state.lock().unwrap();
         assert_eq!(s.sessions["ts-e05e-0"].org.as_ref(), Some(&org));
+        assert_eq!(s.sessions["ts-e05e-0"].managed_by_uid.as_deref(), Some("ts-original"));
         s.sessions.clear();
     }
 
@@ -31051,9 +31136,10 @@ while True:
                 entry: current, transcript_ids: Default::default(),
             }).unwrap();
         }
-        revive_session(&state, &json!({"uid":uid})).unwrap();
+        revive_session(&state, &json!({"uid":uid,"managed_by_uid":"ts-reviver"})).unwrap();
         let mut s = state.lock().unwrap();
         let restored = &s.build_daemon_manifest().workspaces["ws-original"].sessions[0];
+        assert_eq!(restored.managed_by_uid, None, "Owner keeps the revived session");
         assert!(restored.global_perms);
         assert_eq!(restored.task_id.as_deref(), Some("current-task"));
         assert_eq!(restored.label, "Current name");
@@ -31183,7 +31269,7 @@ while True:
             report_reason: None,
         });
 
-        revive_session(&state, &json!({ "uid": uid })).expect("revive ok");
+        revive_session(&state, &json!({ "uid": uid, "managed_by_uid": "ts-reviver" })).expect("revive ok");
 
         let mut s = state.lock().unwrap();
         let revived = s.sessions.get(uid).expect("session alive at same uid");
@@ -41618,6 +41704,51 @@ while True:
         });
     }
 
+    #[test]
+    fn session_fork_from_taskless_owner_keeps_source_identity_and_no_caller_parent() {
+        with_home_and_repo("forkowner", |home, name| {
+            let repo = home.join("code/projects").join(name);
+            let state = make_state_arc();
+            seed_fork_source(&state, &repo, name);
+            seed_tasked_caller(&state, "ts-reviver", "ws-src", "task-reviver");
+            {
+                let mut s = state.lock().unwrap();
+                let source = s.sessions.get_mut("ts-src").unwrap();
+                source.task_id = None;
+                source.global_perms = true;
+                crate::assistants::stamp(&mut source.org, "source-member", "assistant", "source");
+                crate::assistants::stamp(&mut s.sessions.get_mut("ts-reviver").unwrap().org,
+                    "other-member", "assistant", "caller");
+            }
+            let params = json!({"source_uid": "ts-src", "task_name": "revived"});
+            assert_eq!(session_fork(&state, &params, Some("ts-reviver")).unwrap_err().0, ErrorCode::Unauthorized);
+            state.lock().unwrap().sessions.get_mut("ts-reviver").unwrap().global_perms = true;
+            let stub = spawn_routed_stub(|method, path, _| match (method, path) {
+                ("POST", "/tasks") => (200, r#"{"id":"task-new","name":"n"}"#.into()),
+                _ => (404, r#"{"detail":"unexpected"}"#.into()),
+            });
+            set_api_env(stub.port);
+            let old_path = fake_claude_on_path(home);
+            let result = session_fork(&state, &params, Some("ts-reviver"));
+            unsafe { std::env::set_var("PATH", old_path) };
+            clear_api_env();
+            let result = result.expect("global revive");
+            assert_eq!(result["parent_task_id"], Value::Null);
+            assert_eq!(result["forked_by_uid"], "ts-reviver");
+            let requests = stub.requests.lock().unwrap();
+            let body: Value = serde_json::from_str(&requests.iter().find(|r| r.method == "POST").unwrap().body).unwrap();
+            assert_eq!(body["parent_task_id"], Value::Null);
+            drop(requests);
+            let s = state.lock().unwrap();
+            let revived = &s.sessions[result["session_uid"].as_str().unwrap()];
+            assert_eq!(revived.managed_by_uid, None);
+            assert!(!revived.global_perms);
+            assert_eq!(revived.org.as_ref().unwrap()["member_id"], "source-member");
+            drop(s);
+            kill_all_sessions(&state);
+        });
+    }
+
     /// New-task parent: an explicit parent, or top-level in the source
     /// task's project.
     #[test]
@@ -43072,6 +43203,32 @@ while True:
         let result = session_fork(&state, &json!({"source_uid":"ts-source", "item":7, "task_id":"task"}), Some("ts-caller")).unwrap_err();
         assert_eq!(result.0, ErrorCode::InvalidParams);
         assert!(state.lock().unwrap().workspaces.is_empty());
+    }
+
+    #[test]
+    fn item_fork_refuses_a_revival_into_another_members_office() {
+        with_home_and_repo("itemforkother", |home, name| {
+            let repo = home.join("code/projects").join(name);
+            let state = make_state_arc();
+            seed_fork_source(&state, &repo, name);
+            seed_tasked_caller(&state, "ts-reviver", "ws-src", "task-src");
+            crate::messaging::startup::open_for_test(&state).unwrap();
+            let stub = item_workspace_stub(name, false);
+            {
+                let mut s = state.lock().unwrap();
+                s.config.api_url = format!("http://127.0.0.1:{}", stub.port);
+                s.config.api_token = "fixture".into();
+                s.sessions.get_mut("ts-reviver").unwrap().global_perms = true;
+                crate::assistants::stamp(&mut s.sessions.get_mut("ts-src").unwrap().org,
+                    "source-member", "assistant", "original");
+            }
+            let err = session_fork(&state, &json!({"source_uid":"ts-src","item":7,"board":"work"}),
+                Some("ts-reviver")).unwrap_err();
+            assert_eq!(err.0, ErrorCode::Conflict, "{err:?}");
+            assert!(err.1.contains("different member"), "{err:?}");
+            assert_eq!(state.lock().unwrap().sessions.len(), 2);
+            kill_all_sessions(&state);
+        });
     }
 
     #[test]
@@ -45603,6 +45760,7 @@ printf ran > "$MAIN_REPO/setup-ran"
             sp.args = vec!["60".into()];
             let mut session = crate::session::DaemonSession::spawn(sp).unwrap();
             session.task_id = Some("done-task".into());
+            session.managed_by_uid = Some("scheduler".into());
             if quiet {
                 *session.last_activity_at.lock().unwrap() = None;
             }
@@ -45702,6 +45860,7 @@ printf ran > "$MAIN_REPO/setup-ran"
             sp.args = vec!["60".to_string()];
             let mut ds = crate::session::DaemonSession::spawn(sp).expect("spawn /bin/sleep");
             ds.task_id = Some(task.to_string());
+            ds.managed_by_uid = Some("scheduler".into());
             // Spawn stamps activity, and the sweep only touches IDLE sessions
             // (production's workers have been idle for days). Clear the stamp
             // rather than sleeping out IDLE_THRESHOLD in a unit test.
@@ -45803,6 +45962,7 @@ printf ran > "$MAIN_REPO/setup-ran"
             let mut s = state.lock().unwrap();
             for uid in ["ts-sweep-a", "ts-sweep-b"] {
                 s.sessions.get_mut(uid).unwrap().task_id = Some("task-swept".into());
+                s.sessions.get_mut(uid).unwrap().managed_by_uid = Some("ts-boss".into());
             }
             s.sessions.get_mut("ts-other").unwrap().task_id = Some("task-other".into());
         }
@@ -45847,6 +46007,7 @@ printf ran > "$MAIN_REPO/setup-ran"
             let mut s = state.lock().unwrap();
             for sess in s.sessions.values_mut() {
                 sess.task_id = Some("task-owner".into());
+                sess.managed_by_uid = Some("scheduler".into());
                 *sess.last_activity_at.lock().unwrap() = None;
             }
             *s.sessions["ts-typed"].last_operator_input_at.lock().unwrap() = Some(Instant::now());
