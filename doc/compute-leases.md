@@ -744,14 +744,25 @@ lease is held, so copy results out first.
 The paths in a spec are what the unit sees. On disk, `unit-start` gives each
 unit a private, root-owned directory and binds it onto those paths, so
 `/var/lib/cm-lease-outputs/job1-<L8>/x` is stored at
-`/var/lib/cm-lease-outputs/<lease id, 32 hex, no dashes>/<unit name>/job1-<L8>/x`.
-The box sweep deletes a released lease's whole directory
-(`/var/lib/cm-lease-outputs/<lease id, no dashes>/`) six hours after release,
-unless that top directory contains a `KEEP` file; a `KEEP` or `OWNER.md`
-deeper down, for instance in the unit's own path, does not count. The top
-directory is root-owned mode 0711, so the box operator places the `KEEP` (with
-an `OWNER.md` saying until when); ask before release. On 12-13 the #5616 cache
-was kept as `/var/lib/cm-lease-outputs/a9fbac52072044e4a2805e7da2004951/KEEP`.
+`/var/lib/cm-lease-outputs/<lease id, 32 hex, no dashes>/<unit name>/job1-<L8>/x`
+(the spec path relative to its output root, under the lease and unit names).
+
+The hourly box sweep deletes a released lease's outputs
+(`/var/lib/cm-lease-outputs/<lease id, no dashes>/`) six hours after the
+lease's `release` audit entry. It never touches an active lease's outputs, and
+it skips a directory a process still has open and retries it on the next run.
+The low-disk rule that frees space early (under 30 GB) applies to workdirs
+only, never to unit outputs. A `KEEP` file keeps them in either of two places:
+- **the lease workdir** (`<workdir>/KEEP`): the self-serve route. Run
+  `<run_prefix> touch KEEP` before release; it keeps both the workdir and its
+  outputs;
+- **the outputs top directory** (`/var/lib/cm-lease-outputs/<lease id, no
+  dashes>/KEEP`): root-owned mode 0711, so the box operator places it, for
+  example after release.
+A `KEEP` or `OWNER.md` anywhere else, such as in a unit's own path, does not
+count. Either way, add an `OWNER.md` saying who keeps it and until when. On
+12-13 the #5616 cache was kept after release as
+`/var/lib/cm-lease-outputs/a9fbac52072044e4a2805e7da2004951/KEEP`.
 
 ### Cloud credentials
 
