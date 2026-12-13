@@ -3876,9 +3876,22 @@ def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch,
     assert detail['network'] == network and detail.get('network_reason', '') == reason
 
 
-def test_run_receipt_names_an_oom_in_the_lease_slice(context, monkeypatch, capsys):
-    # Phase 2 #3: 6e6d292e on jd hit its own 8 GiB MemoryMax and the leg only
-    # showed rc 143. The receipt and stderr now say so.
+FULL = 8589934592
+
+
+@pytest.mark.parametrize('before,after,kills,scope,stderr', [
+    # Phase 2 #3: 6e6d292e on jd hit its own 8 GiB MemoryMax and the leg only showed rc 143.
+    ({'oom_kill': 2, 'oom': 2, 'oom_local': 2, 'memory_peak': 10, 'memory_max': FULL},
+     {'oom_kill': 3, 'oom': 3, 'oom_local': 3, 'memory_peak': FULL, 'memory_max': FULL},
+     1, 'lease', 'hit the lease memory limit (oom_kill=1'),
+    # #81 r3: no baseline, and kills from a previous run: no OOM claim on stderr.
+    ({}, {'oom_kill': 2, 'oom': 2, 'oom_local': 2, 'memory_peak': FULL, 'memory_max': FULL}, None, None, None),
+    # #81 r3: a counter reset to zero proves nothing either.
+    ({'oom_kill': 3, 'memory_peak': 10, 'memory_max': FULL}, {'oom_kill': 0, 'memory_peak': FULL, 'memory_max': FULL},
+     None, None, None),
+])
+def test_run_receipt_names_an_oom_in_the_lease_slice(context, monkeypatch, capsys, before, after, kills, scope, stderr):
+    # The receipt and stderr say which limit a leg hit, and say nothing without proof of a kill.
     cfg, args, _ = context
     row = node.grant(args, cfg)
     state = node.STATE
@@ -3895,8 +3908,7 @@ def test_run_receipt_names_an_oom_in_the_lease_slice(context, monkeypatch, capsy
     monkeypatch.setattr(node.os, 'access', lambda *args: True)
     monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
     monkeypatch.setattr(node.subprocess, 'Popen', lambda argv: launched.append(argv) or object())
-    readings = iter([{'oom_kill': 2, 'oom': 2, 'oom_local': 2, 'memory_peak': 10, 'memory_max': 8589934592},
-                     {'oom_kill': 3, 'oom': 3, 'oom_local': 3, 'memory_peak': 8589934592, 'memory_max': 8589934592}])
+    readings = iter([before, after])
     monkeypatch.setattr(node, 'slice_memory', lambda slice_name: next(readings))
     def oom(process, scope, lock):
         argv = launched[0]
@@ -3917,10 +3929,14 @@ def test_run_receipt_names_an_oom_in_the_lease_slice(context, monkeypatch, capsy
     with pytest.raises(SystemExit) as exc:
         node.main()
     assert exc.value.code == 143
-    assert 'hit the lease memory limit (oom_kill=1' in capsys.readouterr().err
+    err = capsys.readouterr().err
+    if stderr:
+        assert stderr in err
+    else:
+        assert 'OOM' not in err and 'memory limit' not in err
     detail = REAL_LAST_RUN_DETAIL(node.Path(row['workdir']), row['user'], LEASE)['last_run']
-    assert (detail['rc'], detail['oom_kill'], detail['memory_peak'], detail['memory_max']) == (143, 1, 8589934592, 8589934592)
-    assert detail['oom_scope'] == 'lease'
+    assert (detail['rc'], detail['oom_kill'], detail['memory_peak'], detail['memory_max']) == (143, kills, FULL, FULL)
+    assert detail.get('oom_scope') == scope
 
 
 def test_run_memory_record_is_empty_without_counters_and_zero_without_an_oom():
@@ -3930,7 +3946,10 @@ def test_run_memory_record_is_empty_without_counters_and_zero_without_an_oom():
         'oom_kill': 0, 'oom_local': 0}
     # No baseline: a zero lifetime count still proves no kill; a non-zero one is unknown, not zero.
     assert node.run_memory_record({}, {'oom_kill': 0}) == {'oom_kill': 0}
-    assert node.run_memory_record({}, {'oom_kill': 2}) == {'oom_kill': None, 'oom_scope': 'unknown'}
+    assert node.run_memory_record({}, {'oom_kill': 2}) == {'oom_kill': None}
+    # A reset to zero is not a proven zero.
+    assert node.run_memory_record({'oom_kill': 3}, {'oom_kill': 0}) == {'oom_kill': None}
+    assert node.run_memory_record({'oom_kill': 3}, {'oom_kill': 1}) == {'oom_kill': None}
 
 
 LEASE_MAX, SLICE_PEAK = 103079215104, 37900000000
@@ -3965,14 +3984,21 @@ def test_mixed_and_unattributed_kills_get_neutral_advice():
     assert 'box-wide or parent OOM' in text and 'more mem_gb' not in text
 
 
+def peaked(sample, peak):
+    return {**sample, 'memory_peak': peak, 'memory_max': 100}
+
+
+# Every case has a rising, fresh peak at the max, so only the counters can keep it neutral.
 @pytest.mark.parametrize('before,after', [
     ({'oom_kill': 0, 'oom': 0}, {'oom_kill': 1, 'oom': 1, 'oom_local': 1}),   # local missing before
     ({'oom_kill': 0, 'oom': 0, 'oom_local': 5}, {'oom_kill': 1, 'oom': 1, 'oom_local': 1}),  # local reset
-    ({'oom_kill': 0, 'oom_local': 0}, {'oom_kill': 1, 'oom_local': 0}),       # no hierarchical oom
-    ({'oom_kill': 3}, {'oom_kill': 1}),                                        # kill counter reset
+    ({'oom_kill': 0, 'oom_local': 0}, {'oom_kill': 1, 'oom_local': 0}),       # local read twice, no hier
+    ({'oom_kill': 0, 'oom_local': 5}, {'oom_kill': 1, 'oom_local': 1}),       # local reset, no hier
+    ({'oom_kill': 0, 'oom': 3}, {'oom_kill': 1, 'oom': 1}),                   # hier reset, local absent
+    ({'oom_kill': 0, 'oom': 0, 'oom_local': 0}, {'oom_kill': 1, 'oom': 0, 'oom_local': 1}),  # local > hier
 ])
-def test_missing_or_reset_counters_are_unknown_not_zero(before, after):
-    record = node.run_memory_record(before, after)
+def test_missing_reset_or_inconsistent_counters_are_unknown_not_zero(before, after):
+    record = node.run_memory_record(peaked(before, 10), peaked(after, 100))
     assert record['oom_scope'] == 'unknown'
     text = node.oom_message(record)
     assert 'unknown' in text and 'lease memory limit' not in text and 'more mem_gb will not help' not in text
@@ -3991,6 +4017,12 @@ def test_without_local_events_the_peak_heuristic_is_a_fresh_estimate_only():
     assert unlimited['oom_scope'] == 'unknown' and 'of unlimited' in node.oom_message(unlimited)
     no_peak = node.run_memory_record({'oom_kill': 0}, {'oom_kill': 1})
     assert 'lease peak unknown of unknown' in node.oom_message(no_peak)
+    # Local absent on both sides: a paired hierarchical count can still decide or allow the estimate.
+    no_limit_oom = node.run_memory_record(peaked({'oom_kill': 0, 'oom': 0}, 10), peaked({'oom_kill': 1, 'oom': 0}, 100))
+    assert no_limit_oom['oom_scope'] == 'external'
+    some_limit_oom = node.run_memory_record(peaked({'oom_kill': 0, 'oom': 0}, 10), peaked({'oom_kill': 1, 'oom': 1}, 100))
+    assert some_limit_oom['oom_scope'] == 'lease_estimate'
+    assert 'no memory.events.local' in node.oom_message(some_limit_oom)
 
 
 def test_slice_memory_reads_the_slices_own_oom_events(monkeypatch, tmp_path):
