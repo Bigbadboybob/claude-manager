@@ -656,7 +656,9 @@ sha256 in the spec:
 - each `stage` entry, `{"src": "<path in workdir>", "sha256": "…", "dest":
   "<path under an output root>", "mode": "0755"}` (mode 0600, 0640, 0644, 0750
   or 0755), installed at `dest` owned by `cmunit`. Staged files total at most
-  64 MiB per unit and 256 MiB per lease.
+  64 MiB per unit and 256 MiB per lease, in at most 32 `stage` entries per
+  unit. For many small files (a source allowlist), stage one zip or tar and
+  unpack it with the stdlib inside the unit.
 
 Example (#480, 12-13): a Go tool built in a plain run, then run as a `lane_ro`
 unit. Build with `<run_prefix> bash -c "'cd src/go && go build -o
