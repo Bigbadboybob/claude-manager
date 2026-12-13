@@ -255,11 +255,29 @@ with exclusive, no-follow flags and mode 0600: the first line is `none` or
 `last_run.network` reports the mode and `last_run.network_reason` the optional
 reason. Older runs without this file keep their existing result fields.
 Each run also records `runs/<run>/memory` from the lease slice:
-`last_run.oom_kill` (OOM kills in the lease during this run), `memory_peak` and
-`memory_max` (bytes). A leg that hits the lease's own memory limit is killed by
-the kernel and the rest of its scope is stopped, so it exits 137 or 143; with
-`oom_kill > 0` the run also prints a `cm-lease: this run hit the lease memory
-limit` line on stderr. Request more `mem_gb` or run fewer workers.
+`last_run.oom_kill` (OOM kills anywhere in the lease during this run),
+`oom_scope`, `memory_peak` and `memory_max` (bytes). A leg that hits a memory
+limit is killed by the kernel and the rest of its scope is stopped, so it exits
+137 or 143. `oom_scope` says which limit: `lease` when the lease slice's own
+`memory.max` was hit (its `memory.events.local` `oom` count grew; on kernels
+without that file, a slice peak at 99% of its max), printed as `cm-lease: this
+run hit the lease memory limit`: request more `mem_gb` or run fewer workers.
+`nested` when a cgroup below the lease hit its own limit (for example a
+`--delegate-memory` job's signed per-process cap), printed as `cm-lease: a
+process under this lease was OOM-killed by a nested cgroup's own memory limit
+(… lease peak X of Y)`: more `mem_gb` does not help; read that cgroup's
+`memory.max`/`memory.peak` (#81, T v7 2026-12-13).
+
+Size parallelism from the cgroup, not the host. Inside a lease,
+`/proc/meminfo` `MemAvailable` is the whole box's; use the limit of the cgroup
+the work runs in (`/sys/fs/cgroup/<own cgroup>/memory.max`, or the delegated
+`$CM_LEASE_CGROUP`). Paths a run can rely on: `/tmp` and `$TMPDIR` are private
+to each `cm-lease run` (gone for the next run); `<workdir>`, including
+`$XDG_CACHE_HOME=<workdir>/.cache`, lasts for the lease and is removed at
+release (an iteration workdir is kept); `HOME=/home/cmlease` lasts across
+leases and is shared by every lease user on the box, so a cache there (for
+example `~/.local/share/...`) persists but is not isolated per holder. Pin tool
+caches explicitly, e.g. `NUMBA_CACHE_DIR=<workdir>/.cache/numba` (#82).
 Reservations remain occupied until release is confirmed.
 Status includes each box's unfinished executor `pending_actions` count and the caller's `pending_action` kind, age and box queue position (including pending extensions).
 Only eligible `ready` actions get positions in poll order (first 50 per box; beyond that, `position=null, position_limit=50`). An expired claim (`claimed_until <= now`) with due `not_before` is ready again and exposes `prior_claim_until`; a future `not_before` stays delayed.

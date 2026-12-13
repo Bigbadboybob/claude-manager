@@ -3920,11 +3920,53 @@ def test_run_receipt_names_an_oom_in_the_lease_slice(context, monkeypatch, capsy
     assert 'hit the lease memory limit (oom_kill=1' in capsys.readouterr().err
     detail = REAL_LAST_RUN_DETAIL(node.Path(row['workdir']), row['user'], LEASE)['last_run']
     assert (detail['rc'], detail['oom_kill'], detail['memory_peak'], detail['memory_max']) == (143, 1, 8589934592, 8589934592)
+    assert detail['oom_scope'] == 'lease'
 
 
 def test_run_memory_record_is_empty_without_counters_and_zero_without_an_oom():
     assert node.run_memory_record({}, {}) == {}
     assert node.run_memory_record({'oom_kill': 4}, {'oom_kill': 4, 'memory_peak': 5}) == {'oom_kill': 0, 'memory_peak': 5}
+    assert node.run_memory_record({'oom_kill': 4, 'oom_local': 1}, {'oom_kill': 4, 'oom_local': 1}) == {
+        'oom_kill': 0, 'oom_local': 0}
+
+
+def test_an_oom_under_a_nested_cap_is_not_reported_as_the_lease_limit():
+    # #81 (TV dc68f3e7): a delegated warm-solver main hit its own 34.7 GB cap
+    # while the 96G lease slice peaked at 37.9 GB. memory.events is hierarchical,
+    # so only the slice's own memory.events.local "oom" says the lease was full.
+    lease_max, peak = 103079215104, 37900000000
+    nested = node.run_memory_record({'oom_kill': 0, 'oom_local': 0},
+                                    {'oom_kill': 1, 'oom_local': 0, 'memory_peak': peak, 'memory_max': lease_max})
+    assert nested['oom_scope'] == 'nested'
+    text = node.oom_message(nested)
+    assert 'nested cgroup' in text and 'more mem_gb will not help' in text
+    assert 'hit the lease memory limit' not in text and '35.3 GiB of 96.0 GiB' in text
+
+    full = node.run_memory_record({'oom_kill': 2, 'oom_local': 3},
+                                  {'oom_kill': 3, 'oom_local': 4, 'memory_peak': lease_max, 'memory_max': lease_max})
+    assert full['oom_scope'] == 'lease'
+    assert 'hit the lease memory limit (oom_kill=1' in node.oom_message(full)
+
+
+def test_without_local_events_only_a_peak_at_the_lease_max_counts_as_the_lease_limit():
+    assert node.oom_scope({'oom_kill': 1, 'memory_peak': 99, 'memory_max': 100}) == 'lease'
+    assert node.oom_scope({'oom_kill': 1, 'memory_peak': 50, 'memory_max': 100}) == 'nested'
+    assert node.oom_scope({'oom_kill': 1, 'memory_peak': 50, 'memory_max': None}) == 'nested'
+
+
+def test_slice_memory_reads_the_slices_own_oom_events(monkeypatch, tmp_path):
+    cgroup = tmp_path / 'sys/fs/cgroup/cm.slice/cmlease-x.slice'
+    cgroup.mkdir(parents=True)
+    (cgroup / 'memory.events').write_text('low 0\nhigh 0\nmax 9\noom 2\noom_kill 2\n')
+    (cgroup / 'memory.events.local').write_text('low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n')
+    (cgroup / 'memory.peak').write_text('100\n')
+    (cgroup / 'memory.max').write_text('max\n')
+    real_path = node.Path
+    monkeypatch.setattr(node, 'Path', lambda value: real_path(str(tmp_path) + value) if value == '/sys/fs/cgroup' else real_path(value))
+    monkeypatch.setattr(node, 'run', lambda *argv, **kwargs: '/cm.slice/cmlease-x.slice')
+    assert node.slice_memory('cmlease-x.slice') == {'oom_kill': 2, 'oom_local': 0, 'memory_peak': 100, 'memory_max': None}
+    (cgroup / 'memory.events.local').unlink()
+    assert node.slice_memory('cmlease-x.slice') == {'oom_kill': 2, 'memory_peak': 100, 'memory_max': None}
 
 
 def test_run_parser_accepts_junit_before_command_separator():

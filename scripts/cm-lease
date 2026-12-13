@@ -3580,7 +3580,7 @@ try:
     except FileNotFoundError: pass  # run without --delegate-memory
     try:
         memory = json.loads((last / 'memory').read_text() or '{}')
-        for key in ('oom_kill', 'memory_peak', 'memory_max'):
+        for key in ('oom_kill', 'oom_scope', 'memory_peak', 'memory_max'):
             if key in memory: detail[key] = memory[key]
     except (FileNotFoundError, ValueError): pass  # runs from before memory receipts
     print(json.dumps({'last_run': detail}))
@@ -3644,9 +3644,11 @@ def parser():
 
 
 def slice_memory(slice_name):
-    """Best-effort lease-slice memory counters: oom_kill (memory.events) and
-    memory.peak. A run receipt uses them to say when a leg hit the lease's own
-    memory limit, which otherwise shows only as rc 137/143 (Phase 2 #3)."""
+    """Best-effort lease-slice memory counters: oom_kill (memory.events, which
+    counts kills anywhere under the slice), oom_local (memory.events.local
+    "oom": times the slice's OWN memory.max was hit), memory.peak and
+    memory.max. A run receipt uses them to say whether a leg hit the lease's
+    limit or a nested cgroup's own limit (Phase 2 #3, #81)."""
     try:
         group = run('/usr/bin/systemctl', 'show', '--property=ControlGroup', '--value', slice_name)
         if not group.startswith('/') or '..' in Path(group).parts:
@@ -3654,6 +3656,11 @@ def slice_memory(slice_name):
         cgroup = Path('/sys/fs/cgroup') / group.lstrip('/')
         events = dict(line.split() for line in (cgroup / 'memory.events').read_text().splitlines())
         result = {'oom_kill': int(events.get('oom_kill', 0))}
+        try:
+            local = dict(line.split() for line in (cgroup / 'memory.events.local').read_text().splitlines())
+            result['oom_local'] = int(local.get('oom', 0))
+        except (OSError, ValueError):
+            pass  # kernel without memory.events.local: fall back to the peak heuristic
         for name, key in (('memory.peak', 'memory_peak'), ('memory.max', 'memory_max')):
             try:
                 value = (cgroup / name).read_text().strip()
@@ -3670,7 +3677,33 @@ def run_memory_record(before, after):
         return {}
     record = {k: after[k] for k in ('memory_peak', 'memory_max') if k in after}
     record['oom_kill'] = after['oom_kill'] - before.get('oom_kill', after['oom_kill'])
+    if 'oom_local' in after:
+        record['oom_local'] = after['oom_local'] - before.get('oom_local', after['oom_local'])
+    if record['oom_kill']:
+        record['oom_scope'] = oom_scope(record)
     return record
+
+
+def oom_scope(record):
+    """'lease' when the lease slice's own memory.max caused the kill, else
+    'nested' (a cgroup below the lease, e.g. a delegated job's own cap, hit its
+    limit; more mem_gb does not help). Without memory.events.local the slice
+    peak reaching 99% of its max is taken as the lease limit (#81)."""
+    if 'oom_local' in record:
+        return 'lease' if record['oom_local'] > 0 else 'nested'
+    peak, limit = record.get('memory_peak'), record.get('memory_max')
+    return 'lease' if peak is not None and limit and peak >= limit * 0.99 else 'nested'
+
+
+def oom_message(record):
+    gib = lambda value: '%.1f GiB' % (value / 2**30) if isinstance(value, int) else 'unlimited'
+    if record.get('oom_scope') == 'lease':
+        return ('cm-lease: this run hit the lease memory limit (oom_kill=%d, memory.max=%s); '
+                'request more mem_gb or run fewer workers' % (record['oom_kill'], record.get('memory_max')))
+    return ('cm-lease: a process under this lease was OOM-killed by a nested cgroup\'s own memory limit '
+            '(oom_kill=%d; lease peak %s of %s): the lease limit was not reached, so more mem_gb will not help; '
+            'check the memory.max of the cgroup that ran it' % (record['oom_kill'], gib(record.get('memory_peak')),
+                                                                gib(record.get('memory_max'))))
 
 
 def wait_for_scope(process, scope, lock):
@@ -3953,9 +3986,7 @@ def main():
                         fcntl.flock(lock, fcntl.LOCK_UN)
                 memory = run_memory_record(memory_before, slice_memory(row['slice']))
                 if memory.get('oom_kill'):
-                    print('cm-lease: this run hit the lease memory limit (oom_kill=%d, memory.max=%s); '
-                          'request more mem_gb or run fewer workers' % (memory['oom_kill'], memory.get('memory_max')),
-                          file=sys.stderr)
+                    print(oom_message(memory), file=sys.stderr)
                 code = r"""import json, os, pathlib, shlex, sys
 runs = pathlib.Path(sys.argv[1]) / 'runs'
 if runs.is_symlink(): raise RuntimeError('runs must not be a symlink')
