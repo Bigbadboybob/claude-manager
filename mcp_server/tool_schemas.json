@@ -352,6 +352,12 @@
   },
   "chat_people": {
    "params": {
+    "action": {
+     "type": "string"
+    },
+    "clear": {
+     "type": "boolean"
+    },
     "cursor": {
      "type": "object"
     },
@@ -361,7 +367,19 @@
     "limit": {
      "type": "integer"
     },
+    "note": {
+     "type": "string"
+    },
+    "participant": {
+     "type": "string"
+    },
     "query": {
+     "type": "string"
+    },
+    "request_id": {
+     "type": "string"
+    },
+    "successor": {
      "type": "string"
     },
     "view": {
