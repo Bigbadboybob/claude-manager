@@ -64,9 +64,12 @@ pub(super) fn plan_sidebar(
         .collect();
     // Match member_by_session's ambiguity rule while indexing once per plan.
     let mut member_by_session = HashMap::new();
+    let mut assistants = HashSet::new();
     if let Some(s) = snap {
         for (index, member) in s.members.iter().enumerate().filter(|(_, m)| !m.retired()) {
             let main = member.main.as_ref().and_then(|m| Some((m.daemon_id.as_deref()?, m.session_uid.as_deref()?)));
+            assistants.extend(member.assistants.iter().filter(|a| a.acting_as == "assistant")
+                .map(|a| (a.daemon_id.as_str(), a.session_uid.as_str())));
             for key in main.into_iter().chain(member.assistants.iter().map(|a| (a.daemon_id.as_str(), a.session_uid.as_str()))) {
                 member_by_session.entry(key).and_modify(|slot: &mut Option<usize>| {
                     if *slot != Some(index) { *slot = None; }
@@ -123,14 +126,15 @@ pub(super) fn plan_sidebar(
         let mut seen = HashSet::from([ts.uid.as_str()]);
         while let Some(uid) = parent.filter(|uid| seen.insert(*uid)) {
             let Some(&(wi, si)) = by_session.get(&(ts.host_id.as_str(), uid)) else {
-                return (None, true);
+                return (None, true, None);
             };
             if wi != own {
-                return (Some(workspace_ref(wi)), false);
+                let spawner = &workspaces[wi].sessions[si];
+                return (Some(workspace_ref(wi)), spawner.session.exited, actual_member(spawner));
             }
             parent = workspaces[wi].sessions[si].managed_by_uid.as_deref();
         }
-        (None, false)
+        (None, false, None)
     };
     for &wi in &out.order {
         let ws = &workspaces[wi];
@@ -182,7 +186,7 @@ pub(super) fn plan_sidebar(
         });
         let mut anchor = if let Some(ts) = chosen {
             let member = resolve_member(ts);
-            let (spawn_parent, missing_spawner) = spawner_workspace(ts, wi);
+            let (spawn_parent, missing_spawner, spawner_member) = spawner_workspace(ts, wi);
             let main = member.is_some_and(|m| is_main(m, ts)) && actual_member(ts).is_some();
             let mut parent = None;
             if let (Some(s), Some(m)) = (snap, member) {
@@ -203,7 +207,20 @@ pub(super) fn plan_sidebar(
                         manager = mgr.manager_member_id.as_deref();
                     }
                 } else {
-                    parent = spawn_parent;
+                    // Reassignment and revival can leave an assistant pointing at
+                    // another member's workspace or a retired main. Keep genuine
+                    // nested spawns, but use the current main for a broken link.
+                    let assistant = actual_member(ts).is_some()
+                        && s.host_daemons.get(ts.host_id.as_str()).is_some_and(|daemon|
+                            assistants.contains(&(daemon.as_str(), ts.uid.as_str())));
+                    let detached = spawn_parent.is_none() || missing_spawner
+                        || spawner_member.is_some_and(|other| other.id != m.id);
+                    if assistant && detached {
+                        parent = main_workspace(m)
+                            .filter(|p| *p != wi && workspaces[*p].host_id == ws.host_id)
+                            .map(workspace_ref);
+                    }
+                    parent = parent.or(spawn_parent);
                 }
             } else {
                 parent = spawn_parent;
@@ -1636,6 +1653,30 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn reassigned_and_orphaned_assistants_follow_the_current_main_after_revival() {
+        let mut a = app(&["ep", "markets", "design", "odds", "alerts", "nested"]);
+        session(&mut a, 0, "ep", "codex", None);
+        session(&mut a, 1, "markets", "codex", Some("ep"));
+        session(&mut a, 2, "design", "codex", Some("old-markets"));
+        session(&mut a, 3, "odds", "codex", Some("ep"));
+        session(&mut a, 4, "alerts", "codex", Some("ep"));
+        session(&mut a, 5, "nested", "codex", Some("odds"));
+        let mut markets = member("markets", "Markets", Some("mem-owner"), None, Some("markets"));
+        markets["assistants"] = json!(["design", "odds", "alerts", "nested"].map(|uid|
+            json!({"daemon_id":"d1","session_uid":uid,"acting_as":"assistant"})));
+        accept(&mut a, vec![member("ep", "EP", Some("mem-owner"), None, Some("ep")), markets], vec![]);
+        a.member_sections.insert("ep".into(), "SEJD".into());
+        let plan = a.sidebar_plan();
+        for wi in [2, 3, 4] {
+            assert_eq!(plan.workspaces[&wi].parent, Some(1));
+            assert!(!a.task_tree().section_of.contains_key(&wi));
+        }
+        assert_eq!(plan.workspaces[&5].parent, Some(3));
+        a.set_display_anchor_choice("odds", Some(""));
+        assert_eq!(a.sidebar_plan().workspaces[&3].parent, None);
     }
 
     #[test]
