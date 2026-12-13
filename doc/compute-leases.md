@@ -645,8 +645,33 @@ and jd since 2026-12-07; regen2b at its next start). Operator setup is in
    ssh lease-<box> sudo -n /usr/local/bin/cm-lease unit-stop --lease-id <L> --name job1
    ```
 
-A unit cannot read the lease's checkout or `.venv` (home directories are
-hidden), and `stage` carries at most 64 MiB. Jobs that need large
+A unit cannot read the lease workdir: `/home/cmlease` is `cmlease` mode 750,
+`cmunit` is not in that group, and home directories are hidden from the unit
+anyway. So a unit can neither run nor read anything a plain `cm-lease run` left
+in `<workdir>` (a built binary, the checkout, its `.venv`), and it cannot write
+there either (put caches under the unit's own output path). Two things do cross
+over, both read by `unit-start` as the lease user and checked against the
+sha256 in the spec:
+- `exec_script`, which is sealed into the unit's state at start;
+- each `stage` entry, `{"src": "<path in workdir>", "sha256": "…", "dest":
+  "<path under an output root>", "mode": "0755"}` (mode 0600, 0640, 0644, 0750
+  or 0755), installed at `dest` owned by `cmunit`. Staged files total at most
+  64 MiB per unit and 256 MiB per lease.
+
+Example (#480, 12-13): a Go tool built in a plain run, then run as a `lane_ro`
+unit. Build with `<run_prefix> bash -c "'cd src/go && go build -o
+../../tool ./cmd/<tool>'"` (the box's Go defaults keep it offline), note
+`sha256sum tool`, and stage it with `"dest":
+"/var/lib/cm-lease-outputs/job1-<L8>/bin/tool", "mode": "0755"`. The
+`exec_script` is a two-line wrapper that maps the DSN in the environment and
+runs the staged copy, never the workdir one:
+
+```sh
+#!/bin/sh
+POSTGRES_CONNECTION_STRING="$REPLICA_LANE_RO_DSN" exec /var/lib/cm-lease-outputs/job1-<L8>/bin/tool --out /var/lib/cm-lease-outputs/job1-<L8>/out.json
+```
+
+Jobs that need large
 dependencies use a read-only runtime the operator provisions under
 `/opt/cm-toolchains/`, which units can read. For Python,
 `/opt/cm-toolchains/py312-canonical/bin/python` (CPython 3.12 with the
@@ -714,9 +739,19 @@ each call returns up to M bytes from byte N and prints
 so loop until `more=no`. Or use `--tar` (up to 64 MiB, refused above that),
 which can't be combined with `--offset`. At most 2 readers per lease
 and 8 per box run at once. Releasing the lease stops its units; `unit-read` works only while the
-lease is held, so copy results out first. The box sweep deletes a released
-lease's output directory (`/var/lib/cm-lease-outputs/<lease id>/`) six hours
-after release, unless it contains a `KEEP` file.
+lease is held, so copy results out first.
+
+The paths in a spec are what the unit sees. On disk, `unit-start` gives each
+unit a private, root-owned directory and binds it onto those paths, so
+`/var/lib/cm-lease-outputs/job1-<L8>/x` is stored at
+`/var/lib/cm-lease-outputs/<lease id, 32 hex, no dashes>/<unit name>/job1-<L8>/x`.
+The box sweep deletes a released lease's whole directory
+(`/var/lib/cm-lease-outputs/<lease id, no dashes>/`) six hours after release,
+unless that top directory contains a `KEEP` file; a `KEEP` or `OWNER.md`
+deeper down, for instance in the unit's own path, does not count. The top
+directory is root-owned mode 0711, so the box operator places the `KEEP` (with
+an `OWNER.md` saying until when); ask before release. On 12-13 the #5616 cache
+was kept as `/var/lib/cm-lease-outputs/a9fbac52072044e4a2805e7da2004951/KEEP`.
 
 ### Cloud credentials
 
