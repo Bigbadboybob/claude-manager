@@ -255,29 +255,55 @@ with exclusive, no-follow flags and mode 0600: the first line is `none` or
 `last_run.network` reports the mode and `last_run.network_reason` the optional
 reason. Older runs without this file keep their existing result fields.
 Each run also records `runs/<run>/memory` from the lease slice:
-`last_run.oom_kill` (OOM kills anywhere in the lease during this run),
-`oom_scope`, `memory_peak` and `memory_max` (bytes). A leg that hits a memory
-limit is killed by the kernel and the rest of its scope is stopped, so it exits
-137 or 143. `oom_scope` says which limit: `lease` when the lease slice's own
-`memory.max` was hit (its `memory.events.local` `oom` count grew; on kernels
-without that file, a slice peak at 99% of its max), printed as `cm-lease: this
-run hit the lease memory limit`: request more `mem_gb` or run fewer workers.
-`nested` when a cgroup below the lease hit its own limit (for example a
-`--delegate-memory` job's signed per-process cap), printed as `cm-lease: a
-process under this lease was OOM-killed by a nested cgroup's own memory limit
-(… lease peak X of Y)`: more `mem_gb` does not help; read that cgroup's
-`memory.max`/`memory.peak` (#81, T v7 2026-12-13).
+`last_run.oom_kill` (OOM kills anywhere in the lease during this run; `null`
+when there is no usable baseline), `oom_scope`, `memory_peak` (the slice's
+lifetime peak, not this run's) and `memory_max` (bytes; `null` = unlimited).
+A leg that hits a memory limit is killed by the kernel and the rest of its
+scope is stopped, so it exits 137 or 143. The baseline is sampled before the
+job's scope starts. `oom_scope` compares this run's deltas of the slice's
+`memory.events` `oom_kill` and `oom` (hierarchical) and `memory.events.local`
+`oom` (the slice's own limit), and prints one stderr line:
 
-Size parallelism from the cgroup, not the host. Inside a lease,
-`/proc/meminfo` `MemAvailable` is the whole box's; use the limit of the cgroup
-the work runs in (`/sys/fs/cgroup/<own cgroup>/memory.max`, or the delegated
-`$CM_LEASE_CGROUP`). Paths a run can rely on: `/tmp` and `$TMPDIR` are private
-to each `cm-lease run` (gone for the next run); `<workdir>`, including
-`$XDG_CACHE_HOME=<workdir>/.cache`, lasts for the lease and is removed at
-release (an iteration workdir is kept); `HOME=/home/cmlease` lasts across
-leases and is shared by every lease user on the box, so a cache there (for
-example `~/.local/share/...`) persists but is not isolated per holder. Pin tool
-caches explicitly, e.g. `NUMBA_CACHE_DIR=<workdir>/.cache/numba` (#82).
+- `lease`: only the lease slice's own `memory.max` was hit (`cm-lease: this run
+  hit the lease memory limit`). Request more `mem_gb` or run fewer workers.
+- `nested`: a cgroup below the lease hit its own limit, for example a
+  `--delegate-memory` job's signed per-process cap (`… a cgroup below this
+  lease hit its own memory limit (… lease peak X of Y)`). More `mem_gb` does
+  not help; read that cgroup's `memory.max` and `memory.peak`.
+- `mixed`: both limits were hit in this run; the kills cannot be attributed one
+  by one.
+- `external`: processes were OOM-killed but no limit under the slice was hit (a
+  box-wide or parent OOM); tell Lease-Ops.
+- `lease_estimate`: the kernel has no `memory.events.local`, but the slice peak
+  rose during this run to at least 99% of a finite max. An estimate, not proof.
+- `unknown`: a counter is missing or went backwards, or the only peak evidence
+  predates this run. Missing evidence is never read as zero.
+
+See the kernel's cgroup v2 memory interface files for the counter definitions
+(#81, T v7 2026-12-13).
+
+Size parallelism from your own cgroup chain, not the host. Inside a lease,
+`/proc/meminfo` `MemAvailable` is the whole box's. A run scope's own
+`memory.max` often reads `max` while its parent lease slice is finite, and
+`$CM_LEASE_CGROUP` is the delegation root, not a signed child process's own
+cgroup. So take the smallest finite `memory.max` along the cgroup of the
+process that does the work and all its ancestors
+(`/sys/fs/cgroup/$(cut -d: -f3 /proc/self/cgroup)` and its parents), and leave
+room for whatever else shares that budget. Where a run's files live:
+
+- `/tmp`, `/var/tmp` and `$TMPDIR` are bound to `<workdir>/.tmp/<run>`, a new
+  leaf for every `cm-lease run`, so the next run does not see them. If the bind
+  is unavailable the run warns and falls back to the host's shared `/tmp`.
+- `<workdir>`, including `$XDG_CACHE_HOME=<workdir>/.cache`, is shared by all
+  runs of the lease. Release cleans selected parts (for example the disposable
+  `repo/` checkouts); `runs/` and `.tmp` leaves can remain until an operator
+  purge. An iteration workdir is kept across leases.
+- `HOME=/home/cmlease` is the lease user's home on that box. It lasts across
+  leases and is shared by every holder, so a cache there (for example
+  `~/.local/share/...`) persists but is not isolated per holder.
+
+Pin tool caches explicitly, for example
+`NUMBA_CACHE_DIR=<workdir>/.cache/numba` (#82).
 Reservations remain occupied until release is confirmed.
 Status includes each box's unfinished executor `pending_actions` count and the caller's `pending_action` kind, age and box queue position (including pending extensions).
 Only eligible `ready` actions get positions in poll order (first 50 per box; beyond that, `position=null, position_limit=50`). An expired claim (`claimed_until <= now`) with due `not_before` is ready again and exposes `prior_claim_until`; a future `not_before` stays delayed.

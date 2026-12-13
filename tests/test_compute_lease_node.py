@@ -3895,8 +3895,8 @@ def test_run_receipt_names_an_oom_in_the_lease_slice(context, monkeypatch, capsy
     monkeypatch.setattr(node.os, 'access', lambda *args: True)
     monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
     monkeypatch.setattr(node.subprocess, 'Popen', lambda argv: launched.append(argv) or object())
-    readings = iter([{'oom_kill': 2, 'memory_peak': 10, 'memory_max': 8589934592},
-                     {'oom_kill': 3, 'memory_peak': 8589934592, 'memory_max': 8589934592}])
+    readings = iter([{'oom_kill': 2, 'oom': 2, 'oom_local': 2, 'memory_peak': 10, 'memory_max': 8589934592},
+                     {'oom_kill': 3, 'oom': 3, 'oom_local': 3, 'memory_peak': 8589934592, 'memory_max': 8589934592}])
     monkeypatch.setattr(node, 'slice_memory', lambda slice_name: next(readings))
     def oom(process, scope, lock):
         argv = launched[0]
@@ -3928,30 +3928,69 @@ def test_run_memory_record_is_empty_without_counters_and_zero_without_an_oom():
     assert node.run_memory_record({'oom_kill': 4}, {'oom_kill': 4, 'memory_peak': 5}) == {'oom_kill': 0, 'memory_peak': 5}
     assert node.run_memory_record({'oom_kill': 4, 'oom_local': 1}, {'oom_kill': 4, 'oom_local': 1}) == {
         'oom_kill': 0, 'oom_local': 0}
+    # No baseline: a zero lifetime count still proves no kill; a non-zero one is unknown, not zero.
+    assert node.run_memory_record({}, {'oom_kill': 0}) == {'oom_kill': 0}
+    assert node.run_memory_record({}, {'oom_kill': 2}) == {'oom_kill': None, 'oom_scope': 'unknown'}
+
+
+LEASE_MAX, SLICE_PEAK = 103079215104, 37900000000
+
+
+def counters(kill, oom, local, peak=SLICE_PEAK):
+    return {'oom_kill': kill, 'oom': oom, 'oom_local': local, 'memory_peak': peak, 'memory_max': LEASE_MAX}
 
 
 def test_an_oom_under_a_nested_cap_is_not_reported_as_the_lease_limit():
     # #81 (TV dc68f3e7): a delegated warm-solver main hit its own 34.7 GB cap
-    # while the 96G lease slice peaked at 37.9 GB. memory.events is hierarchical,
-    # so only the slice's own memory.events.local "oom" says the lease was full.
-    lease_max, peak = 103079215104, 37900000000
-    nested = node.run_memory_record({'oom_kill': 0, 'oom_local': 0},
-                                    {'oom_kill': 1, 'oom_local': 0, 'memory_peak': peak, 'memory_max': lease_max})
+    # while the 96G lease slice peaked at 37.9 GB. The hierarchical oom count grew
+    # and the slice's own memory.events.local oom did not.
+    nested = node.run_memory_record(counters(0, 0, 0), counters(1, 1, 0))
     assert nested['oom_scope'] == 'nested'
     text = node.oom_message(nested)
-    assert 'nested cgroup' in text and 'more mem_gb will not help' in text
+    assert 'below this lease hit its own memory limit' in text and 'more mem_gb will not help' in text
     assert 'hit the lease memory limit' not in text and '35.3 GiB of 96.0 GiB' in text
 
-    full = node.run_memory_record({'oom_kill': 2, 'oom_local': 3},
-                                  {'oom_kill': 3, 'oom_local': 4, 'memory_peak': lease_max, 'memory_max': lease_max})
+    full = node.run_memory_record(counters(2, 3, 3), counters(3, 4, 4, LEASE_MAX))
     assert full['oom_scope'] == 'lease'
     assert 'hit the lease memory limit (oom_kill=1' in node.oom_message(full)
 
 
-def test_without_local_events_only_a_peak_at_the_lease_max_counts_as_the_lease_limit():
-    assert node.oom_scope({'oom_kill': 1, 'memory_peak': 99, 'memory_max': 100}) == 'lease'
-    assert node.oom_scope({'oom_kill': 1, 'memory_peak': 50, 'memory_max': 100}) == 'nested'
-    assert node.oom_scope({'oom_kill': 1, 'memory_peak': 50, 'memory_max': None}) == 'nested'
+def test_mixed_and_unattributed_kills_get_neutral_advice():
+    mixed = node.run_memory_record(counters(0, 0, 0), counters(2, 2, 1))
+    assert mixed['oom_scope'] == 'mixed' and 'check both' in node.oom_message(mixed)
+    # A box-wide or parent OOM kills a process here without any limit OOM under the slice.
+    external = node.run_memory_record(counters(0, 0, 0), counters(1, 0, 0))
+    assert external['oom_scope'] == 'external'
+    text = node.oom_message(external)
+    assert 'box-wide or parent OOM' in text and 'more mem_gb' not in text
+
+
+@pytest.mark.parametrize('before,after', [
+    ({'oom_kill': 0, 'oom': 0}, {'oom_kill': 1, 'oom': 1, 'oom_local': 1}),   # local missing before
+    ({'oom_kill': 0, 'oom': 0, 'oom_local': 5}, {'oom_kill': 1, 'oom': 1, 'oom_local': 1}),  # local reset
+    ({'oom_kill': 0, 'oom_local': 0}, {'oom_kill': 1, 'oom_local': 0}),       # no hierarchical oom
+    ({'oom_kill': 3}, {'oom_kill': 1}),                                        # kill counter reset
+])
+def test_missing_or_reset_counters_are_unknown_not_zero(before, after):
+    record = node.run_memory_record(before, after)
+    assert record['oom_scope'] == 'unknown'
+    text = node.oom_message(record)
+    assert 'unknown' in text and 'lease memory limit' not in text and 'more mem_gb will not help' not in text
+
+
+def test_without_local_events_the_peak_heuristic_is_a_fresh_estimate_only():
+    before = {'oom_kill': 0, 'memory_peak': 10, 'memory_max': 100}
+    fresh = node.run_memory_record(before, {'oom_kill': 1, 'memory_peak': 99, 'memory_max': 100})
+    assert fresh['oom_scope'] == 'lease_estimate' and 'probably hit' in node.oom_message(fresh)
+    # A peak left by an earlier run (unchanged this run) is stale evidence, not this run's cause.
+    stale = node.run_memory_record({'oom_kill': 0, 'memory_peak': 100, 'memory_max': 100},
+                                   {'oom_kill': 1, 'memory_peak': 100, 'memory_max': 100})
+    assert stale['oom_scope'] == 'unknown'
+    assert node.run_memory_record(before, {'oom_kill': 1, 'memory_peak': 50, 'memory_max': 100})['oom_scope'] == 'unknown'
+    unlimited = node.run_memory_record(before, {'oom_kill': 1, 'memory_peak': 99, 'memory_max': None})
+    assert unlimited['oom_scope'] == 'unknown' and 'of unlimited' in node.oom_message(unlimited)
+    no_peak = node.run_memory_record({'oom_kill': 0}, {'oom_kill': 1})
+    assert 'lease peak unknown of unknown' in node.oom_message(no_peak)
 
 
 def test_slice_memory_reads_the_slices_own_oom_events(monkeypatch, tmp_path):
@@ -3964,9 +4003,12 @@ def test_slice_memory_reads_the_slices_own_oom_events(monkeypatch, tmp_path):
     real_path = node.Path
     monkeypatch.setattr(node, 'Path', lambda value: real_path(str(tmp_path) + value) if value == '/sys/fs/cgroup' else real_path(value))
     monkeypatch.setattr(node, 'run', lambda *argv, **kwargs: '/cm.slice/cmlease-x.slice')
-    assert node.slice_memory('cmlease-x.slice') == {'oom_kill': 2, 'oom_local': 0, 'memory_peak': 100, 'memory_max': None}
+    assert node.slice_memory('cmlease-x.slice') == {'oom_kill': 2, 'oom': 2, 'oom_local': 0,
+                                                    'memory_peak': 100, 'memory_max': None}
     (cgroup / 'memory.events.local').unlink()
-    assert node.slice_memory('cmlease-x.slice') == {'oom_kill': 2, 'memory_peak': 100, 'memory_max': None}
+    (cgroup / 'memory.peak').unlink()
+    # Missing files leave their keys out (absent is not zero; a missing peak is not "unlimited").
+    assert node.slice_memory('cmlease-x.slice') == {'oom_kill': 2, 'oom': 2, 'memory_max': None}
 
 
 def test_run_parser_accepts_junit_before_command_separator():

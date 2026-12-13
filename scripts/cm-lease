@@ -3644,11 +3644,13 @@ def parser():
 
 
 def slice_memory(slice_name):
-    """Best-effort lease-slice memory counters: oom_kill (memory.events, which
-    counts kills anywhere under the slice), oom_local (memory.events.local
-    "oom": times the slice's OWN memory.max was hit), memory.peak and
-    memory.max. A run receipt uses them to say whether a leg hit the lease's
-    limit or a nested cgroup's own limit (Phase 2 #3, #81)."""
+    """Best-effort lease-slice memory counters (cgroup v2, all monotonic):
+    oom_kill (memory.events: victims of ANY OOM killer under the slice,
+    including a box-wide one), oom (memory.events: limit OOMs of the slice OR
+    a descendant), oom_local (memory.events.local oom: the slice's OWN
+    memory.max), memory.peak (slice lifetime) and memory.max. A run receipt
+    uses the deltas to say which limit a leg hit (Phase 2 #3, #81). A missing
+    file leaves its key out; absent is not zero."""
     try:
         group = run('/usr/bin/systemctl', 'show', '--property=ControlGroup', '--value', slice_name)
         if not group.startswith('/') or '..' in Path(group).parts:
@@ -3656,11 +3658,14 @@ def slice_memory(slice_name):
         cgroup = Path('/sys/fs/cgroup') / group.lstrip('/')
         events = dict(line.split() for line in (cgroup / 'memory.events').read_text().splitlines())
         result = {'oom_kill': int(events.get('oom_kill', 0))}
+        if 'oom' in events:
+            result['oom'] = int(events['oom'])
         try:
             local = dict(line.split() for line in (cgroup / 'memory.events.local').read_text().splitlines())
-            result['oom_local'] = int(local.get('oom', 0))
+            if 'oom' in local:
+                result['oom_local'] = int(local['oom'])
         except (OSError, ValueError):
-            pass  # kernel without memory.events.local: fall back to the peak heuristic
+            pass  # kernel without memory.events.local: attribution falls back to an estimate
         for name, key in (('memory.peak', 'memory_peak'), ('memory.max', 'memory_max')):
             try:
                 value = (cgroup / name).read_text().strip()
@@ -3672,38 +3677,73 @@ def slice_memory(slice_name):
         return {}
 
 
+def _counter_delta(before, after, key):
+    """after - before for a monotonic counter; None when either sample lacks it
+    or it went backwards (reset), so missing evidence never reads as zero."""
+    if key not in before or key not in after or after[key] < before[key]:
+        return None
+    return after[key] - before[key]
+
+
 def run_memory_record(before, after):
     if 'oom_kill' not in after:
         return {}
     record = {k: after[k] for k in ('memory_peak', 'memory_max') if k in after}
-    record['oom_kill'] = after['oom_kill'] - before.get('oom_kill', after['oom_kill'])
-    if 'oom_local' in after:
-        record['oom_local'] = after['oom_local'] - before.get('oom_local', after['oom_local'])
-    if record['oom_kill']:
-        record['oom_scope'] = oom_scope(record)
+    record['oom_kill'] = _counter_delta(before, after, 'oom_kill')
+    if record['oom_kill'] is None and after['oom_kill'] == 0:
+        record['oom_kill'] = 0  # no baseline, but a zero lifetime count means no kill in this run either
+    for key in ('oom', 'oom_local'):
+        delta = _counter_delta(before, after, key)
+        if delta is not None:
+            record[key] = delta
+    if record['oom_kill'] != 0:
+        record['oom_scope'] = oom_scope(record, before)
     return record
 
 
-def oom_scope(record):
-    """'lease' when the lease slice's own memory.max caused the kill, else
-    'nested' (a cgroup below the lease, e.g. a delegated job's own cap, hit its
-    limit; more mem_gb does not help). Without memory.events.local the slice
-    peak reaching 99% of its max is taken as the lease limit (#81)."""
-    if 'oom_local' in record:
-        return 'lease' if record['oom_local'] > 0 else 'nested'
-    peak, limit = record.get('memory_peak'), record.get('memory_max')
-    return 'lease' if peak is not None and limit and peak >= limit * 0.99 else 'nested'
+def oom_scope(record, before=None):
+    """Which limit this run's OOM kill(s) came from, from paired deltas (#81):
+    'lease'    the slice's own memory.max (oom_local grew; oom by the same amount);
+    'nested'   a cgroup below the lease hit its own limit (oom grew, oom_local did not);
+    'mixed'    both grew: some kills each way, not attributable per kill;
+    'external' kills with no limit OOM under the slice (a box-wide or parent OOM);
+    'lease_estimate' no memory.events.local, but the slice peak rose this run to >=99% of a finite max;
+    'unknown'  missing, reset or stale counters."""
+    kills, local, hier = record.get('oom_kill'), record.get('oom_local'), record.get('oom')
+    if kills is None:
+        return 'unknown'
+    if local is not None and hier is not None:
+        if local > 0:
+            return 'mixed' if hier > local else 'lease'
+        return 'nested' if hier > 0 else 'external'
+    before = before or {}
+    peak, limit, old_peak = record.get('memory_peak'), record.get('memory_max'), before.get('memory_peak')
+    if (isinstance(peak, int) and isinstance(limit, int) and isinstance(old_peak, int)
+            and peak > old_peak and peak >= limit * 0.99):
+        return 'lease_estimate'
+    return 'unknown'
 
 
 def oom_message(record):
-    gib = lambda value: '%.1f GiB' % (value / 2**30) if isinstance(value, int) else 'unlimited'
-    if record.get('oom_scope') == 'lease':
-        return ('cm-lease: this run hit the lease memory limit (oom_kill=%d, memory.max=%s); '
-                'request more mem_gb or run fewer workers' % (record['oom_kill'], record.get('memory_max')))
-    return ('cm-lease: a process under this lease was OOM-killed by a nested cgroup\'s own memory limit '
-            '(oom_kill=%d; lease peak %s of %s): the lease limit was not reached, so more mem_gb will not help; '
-            'check the memory.max of the cgroup that ran it' % (record['oom_kill'], gib(record.get('memory_peak')),
-                                                                gib(record.get('memory_max'))))
+    def size(key):
+        if key not in record:
+            return 'unknown'
+        return 'unlimited' if record[key] is None else '%.1f GiB' % (record[key] / 2**30)
+    scope, kills = record.get('oom_scope'), record.get('oom_kill')
+    counts = 'oom_kill=%s; lease peak %s of %s' % ('unknown' if kills is None else kills,
+                                                   size('memory_peak'), size('memory_max'))
+    return 'cm-lease: ' + {
+        'lease': 'this run hit the lease memory limit (%s); request more mem_gb or run fewer workers',
+        'lease_estimate': 'this run probably hit the lease memory limit (estimate: no memory.events.local; %s); '
+                          'request more mem_gb or run fewer workers',
+        'nested': 'a cgroup below this lease hit its own memory limit (%s): the lease limit was not reached, '
+                  'so more mem_gb will not help; check the memory.max of the cgroup that ran the job',
+        'mixed': 'both the lease memory limit and a cgroup below it were hit during this run (%s); '
+                 'check both before changing mem_gb',
+        'external': 'a process under this lease was OOM-killed, but neither the lease limit nor a limit below '
+                    'it was hit (%s): a box-wide or parent OOM; tell Lease-Ops',
+    }.get(scope, 'a process under this lease was OOM-killed; the limit responsible is unknown '
+                 '(memory counters missing or reset; %s)') % counts
 
 
 def wait_for_scope(process, scope, lock):
@@ -3935,6 +3975,12 @@ def main():
                 exit_code, launch_error = None, None
                 launched, terminal = False, False
                 launcher = None
+                # Baseline before the scope starts (still under the lock), so a
+                # job that is OOM-killed at once is not already in the "before" sample.
+                try:
+                    memory_before = slice_memory(row['slice'])
+                except Exception:  # receipt metadata must never stop a run
+                    memory_before = {}
                 try:
                     audit('run', args.lease_id, {'network': network, 'network_reason': network_reason,
                                                  **({'delegate_memory': True} if args.delegate_memory else {})})
@@ -3949,7 +3995,6 @@ def main():
                         exit_code = 127
                         raise
                     launcher = record_run_launcher(args.lease_id, run_name, scope, process)
-                    memory_before = slice_memory(row['slice'])
                     exit_code = wait_for_scope(process, scope, lock)
                     terminal = 0 <= exit_code < 128
                     if not terminal:
@@ -3985,7 +4030,7 @@ def main():
                     finally:
                         fcntl.flock(lock, fcntl.LOCK_UN)
                 memory = run_memory_record(memory_before, slice_memory(row['slice']))
-                if memory.get('oom_kill'):
+                if 'oom_scope' in memory:
                     print(oom_message(memory), file=sys.stderr)
                 code = r"""import json, os, pathlib, shlex, sys
 runs = pathlib.Path(sys.argv[1]) / 'runs'
