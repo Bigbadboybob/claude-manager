@@ -966,6 +966,13 @@ def _drop_redundant_prompt(task: dict, fields: dict) -> None:
 async def update_task(task_id: str, body: TaskUpdate, pool=Depends(get_pool)):
     task = await _get_task_or_error(pool, task_id)
     task_id = str(task["id"])
+    # Validate before any placement mirror or other side effect. Only JSON
+    # null detaches a parent, a quoted sentinel is an invalid UUID.
+    if body.parent_task_id is not None:
+        try:
+            db.normalize_task_id(body.parent_task_id)
+        except db.InvalidTaskId as exc:
+            raise HTTPException(status_code=400, detail=f"invalid parent_task_id: {exc}") from exc
 
     # Use model_fields_set so explicit JSON nulls (clear-the-field intent)
     # are kept and omitted fields are dropped. exclude_none=True collapsed

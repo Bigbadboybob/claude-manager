@@ -1845,8 +1845,10 @@ def org(
     closes an assistant; reuse an idle one (board free capacity lists them as
     `rev1 (for ep)`) before spawning another.
       - `action="close_assistant", session_uid=..., reason=...`: close one
-        deliberately. Allowed for the member's main session, a member up its
-        manager chain, or Owner. Its board holds go back to the member's
+        deliberately. Owner-created sessions, direct reports to Owner and
+        their spawn descendants require Owner to close them. For others,
+        the member's main, its manager chain or Owner may close them.
+        Board holds go back to the member's
         main session; its own checkout then goes through the reaper's usual
         protections.
       - `action="reassign", session=<uid>, member=<handle|id>, reason=...`:
@@ -2267,9 +2269,9 @@ def update_task(
     The returned object includes the `source` field so you can confirm
     what you just modified.
 
-    Only the fields you pass (non-None) will be updated. To clear
-    `parent_task_id` (promote a subtask back to top-level), pass the
-    literal string "null".
+    Only the fields you pass (non-None) will be updated. Pass ":detach" to
+    clear either link. This works in clients that interpret "null" as an
+    omitted argument. Clear both links together to leave an initiative tree.
 
     Args:
         task_id: Task UUID.
@@ -2285,11 +2287,11 @@ def update_task(
         project: Reassign to a different project.
         depends: Replace the dependency list (task slugs).
         parent_task_id: Reparent this task under another task's UUID,
-            or "null" to detach (make it top-level). A reparent needs both
+            or ":detach" to make it top-level. A reparent needs both
             this task and the new parent in your own tree (your task or its
             descendants), unless you hold global perms. (The planning API
             itself doesn't enforce this; this tool does.)
-        initiative_id: Attach to an initiative UUID/slug, or "null" to make
+        initiative_id: Attach to an initiative UUID/slug, or ":detach" to make
             the task standalone.
         metadata: Free-form JSONB bag for skill/agent attachments. PATCH
             REPLACES the whole object — read the existing `metadata` via
@@ -2325,15 +2327,15 @@ def update_task(
             "project": project,
             "depends": depends,
             "metadata": metadata,
-            "initiative_id": initiative_id if initiative_id != "null" else None,
             "reason": reason,
             "blocked_by": blocked_by,
         }.items() if v is not None
     }
-    if initiative_id == "null":
-        fields["initiative_id"] = None
-    if parent_task_id is not None:
-        fields["parent_task_id"] = None if parent_task_id == "null" else parent_task_id
+    # FastMCP may decode the legacy "null" string as None before this
+    # function sees it. None must still mean "leave this link alone".
+    for key, value in (("parent_task_id", parent_task_id), ("initiative_id", initiative_id)):
+        if value is not None:
+            fields[key] = None if value in ("null", ":detach") else value
     if not fields:
         raise ValueError("No fields to update — pass at least one field.")
     try:
@@ -3331,6 +3333,8 @@ async def fork_session(
     an identity-preserving engine switch; an unavailable source needs a
     separate `start_session` with explicit context supplied by the caller.
 
+    The fork keeps the source's spawner, including Owner. Task forks keep
+    the source's member. The caller is recorded separately as forked_by_uid.
     The source may be live, rate-limited, errored, or a recent exit as long
     as CM still has a usable transcript on this host. If it does not, the
     error is `source unavailable for fork context`; use `start_session` for a
@@ -3348,7 +3352,8 @@ async def fork_session(
       change; use `items=[...]` via org setup, or item launch, to assign it.
 
     - `task_name`: a NEW task with its own `cm-sub/...` worktree. Parent
-      defaults to the source session's task; `parent_task_id` overrides it
+      defaults to the source session's task or top-level if it has none.
+      `parent_task_id` overrides it
       (must be within your task tree) and `top_level=true` files it
       top-level in the same project (global permissions only).
     - `task_id`: an EXISTING task. The fork joins that task's workspace
@@ -3764,7 +3769,9 @@ def notify_user(message: str = "", urgency: str = "decision") -> dict:
 
 @mcp.tool()
 def kill_session(session_uid: str) -> dict:
-    """Close a session you can see. The PTY is torn down and a tombstone
+    """Close a session in your scope. Owner-created sessions, direct reports
+    to Owner and their spawn descendants must be left open for Owner.
+    The PTY is torn down and a tombstone
     is recorded so `read_session_output` still works for the closed
     session's transcript.
 

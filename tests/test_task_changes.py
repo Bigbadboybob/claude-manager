@@ -284,6 +284,21 @@ class TaskChangesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.json()["parent_task_id"], coord["id"])
         self.assertEqual(r.json()["initiative_id"], init["id"])
 
+        # A literal quoted sentinel used to become an unhandled InvalidTaskId.
+        r = await self.client.patch(f"/tasks/{standalone['id']}",
+                                    json={"parent_task_id": '"null"'})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("parent_task_id", r.json()["detail"])
+        before = (await self.client.get(f"/tasks/{standalone['id']}")).json()
+        self.assertEqual(before["parent_task_id"], coord["id"])
+        self.assertEqual(before["initiative_id"], init["id"])
+        r = await self.client.patch(f"/tasks/{standalone['id']}",
+                                    json={"parent_task_id": None, "initiative_id": None})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(r.json()["parent_task_id"])
+        self.assertIsNone(r.json()["initiative_id"])
+        self.assertEqual(r.json()["project"], before["project"])
+
         # An explicit standalone request is still refused.
         other = await self.create("other")
         r = await self.client.patch(f"/tasks/{other['id']}",

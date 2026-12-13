@@ -10,6 +10,7 @@ an unanswerable check refuses the move.
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 from unittest import mock
 
@@ -86,6 +87,26 @@ class UpdateTaskReparentScopeTests(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(calls, [("task.object_scope_check", {"task_id": "sub-a", "parent_task_id": None})])
         self.assertEqual(client.updates, [("sub-a", {"name": "x", "parent_task_id": None})])
+
+    def test_detach_both_links_without_other_edits(self):
+        # Exercise FastMCP's argument decoding, which can turn "null" into
+        # None before the Python tool sees it.
+        from mcp_server import server, control_client
+
+        client = _FakeClient()
+        with mock.patch.object(server, "PlanningClient", return_value=client), \
+                mock.patch.object(control_client, "call", return_value={"task_object_scope": "shadow"}):
+            asyncio.run(server.mcp.call_tool("update_task", {
+                "task_id": "sub-a", "parent_task_id": ":detach", "initiative_id": ":detach",
+            }))
+        self.assertEqual(client.updates, [
+            ("sub-a", {"parent_task_id": None, "initiative_id": None})
+        ])
+
+    def test_absent_links_remain_untouched(self):
+        _, err, client, _ = self._run({}, task_id="sub-a", name="x")
+        self.assertIsNone(err)
+        self.assertEqual(client.updates, [("sub-a", {"name": "x"})])
 
     def test_direct_shadow_and_old_brain_keep_existing_non_reparent_allow(self):
         from mcp_server import server, control_client
