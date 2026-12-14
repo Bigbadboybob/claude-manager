@@ -96,7 +96,7 @@ impl App {
             return;
         };
         let target_host = target_host.unwrap_or_else(|| ws.host_id.clone());
-        if target_host == cm_daemon::host_id::HostId::local() {
+        if target_host == cm_daemon::host_id::HostId::local() && engine != "antigravity" {
             let candidates = list_transcript_candidates(&wt, &engine);
             self.show_transcript_picker(target, candidates);
             return;

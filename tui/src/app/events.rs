@@ -1972,6 +1972,15 @@ impl App {
         // applied may post-date the daemon's capture, and an A-R
         // force-restart's own kill is skipped like the diff path does.
         self.prune_rows_absent_from_snapshot(&snapshot);
+        let changed = if snapshot.antigravity_enabled {
+            self.antigravity_hosts.insert(snapshot.host.clone())
+        } else {
+            self.antigravity_hosts.remove(&snapshot.host)
+        };
+        if changed {
+            self.usage.invalidate_antigravity();
+            self.needs_redraw = true;
+        }
         if let Some(assignments) = &snapshot.sidebar_assignments {
             self.receive_sidebar_snapshot(&snapshot.host, assignments);
         }
@@ -4001,6 +4010,7 @@ mod apply_manifest_diff_tests {
             session_transcripts: Vec::new(),
             owner_attention: None,
             notification_health: None,
+            antigravity_enabled: false,
             agent_states: None,
             occupancy_launches: None,
             sidebar_assignments: None,
@@ -4996,6 +5006,7 @@ mod apply_manifest_diff_tests {
             session_transcripts: vec![("ts-snap-resume".into(), "current".into())],
             owner_attention: None,
             notification_health: None,
+            antigravity_enabled: false,
             agent_states: None,
             occupancy_launches: None,
             sidebar_assignments: None,
@@ -5031,6 +5042,7 @@ mod apply_manifest_diff_tests {
             session_transcripts: Vec::new(),
             owner_attention: None,
             notification_health: None,
+            antigravity_enabled: false,
             agent_states: None,
             occupancy_launches: None,
             sidebar_assignments: None,
@@ -5080,6 +5092,7 @@ mod apply_manifest_diff_tests {
             session_transcripts: Vec::new(),
             owner_attention: None,
             notification_health: None,
+            antigravity_enabled: false,
             agent_states: None,
             occupancy_launches: None,
             sidebar_assignments: None,
@@ -5247,6 +5260,7 @@ mod apply_manifest_diff_tests {
             session_transcripts: Vec::new(),
             owner_attention: None,
             notification_health: None,
+            antigravity_enabled: false,
             agent_states: None,
             occupancy_launches: None,
             sidebar_assignments: None,
@@ -5294,6 +5308,7 @@ mod apply_manifest_diff_tests {
             session_transcripts: Vec::new(),
             owner_attention: None,
             notification_health: None,
+            antigravity_enabled: false,
             agent_states: None,
             occupancy_launches: None,
             sidebar_assignments: None,

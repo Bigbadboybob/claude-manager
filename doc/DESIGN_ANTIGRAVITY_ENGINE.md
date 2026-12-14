@@ -312,9 +312,10 @@ The transcript alone cannot show turn end.
 
 - `/usage` shows model groups (Gemini; Claude and GPT), each with five-hour and
   weekly limits. **D** <https://antigravity.google/docs/cli/commands/usage/>
-- `agy -p "/usage" --output-format json` prints it without spending a turn
-  (**C** 1.1.11). API key mode exits 2 (**C** 1.5.11, **O**
-  `p-usage-apikey.txt`), so the real output is **U**.
+- **Verified 1.5.25** on cm-sessions. `agy usage --json` returns zero turns and
+  `command.data.groups[].buckets[]`, with `window` (`5h` or `weekly`),
+  `remaining_fraction` and an optional RFC 3339 `reset_time`. F5 reads this
+  through the enabled host's operator-only RPC. See [Usage](usage-panel.md).
 - The statusline JSON has `quota.<bucket>` with remaining fraction or amount
   and reset time. **D** statusline page.
 - The CLI itself waits and retries delays up to 4 minutes; spend-cap and weekly
@@ -357,7 +358,8 @@ The transcript alone cannot show turn end.
   ```
 
   Off: every surface refuses the engine as it refuses any unknown name today.
-- No staffing policy, picker or default names it until slice 5.
+- A-n and A-s offer it only on hosts advertising `antigravity_enabled` in
+  the manifest snapshot. Staffing policy and task defaults remain unchanged.
 
 ### 2.2 Binary
 

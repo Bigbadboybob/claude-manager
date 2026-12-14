@@ -106,6 +106,8 @@ pub struct ManifestSnapshotPayload {
     pub sidebar_assignments: Option<std::collections::BTreeMap<String, cm_daemon::sidebar::Assignment>>,
     pub owner_attention: Option<std::collections::BTreeMap<String, cm_daemon::owner_attention::Alert>>,
     pub notification_health: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Missing on older brains that do not accept Antigravity picker launches.
+    pub antigravity_enabled: bool,
     pub occupancy_launches: Option<Vec<serde_json::Value>>,
     /// `agent_states: {uid: agent_state}` (doc/SESSION_STATE.md); None from
     /// daemons that predate it.
@@ -649,6 +651,7 @@ fn parse_snapshot_payload(
             .transpose().map_err(|e| format!("invalid Owner attention snapshot: {e}"))?,
         notification_health: payload.get("notification_health").and_then(|v| v.as_object())
             .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        antigravity_enabled: payload.get("antigravity_enabled").and_then(|v| v.as_bool()).unwrap_or(false),
         occupancy_launches: payload.get("occupancy_launches").and_then(|v|v.as_array()).cloned(),
         agent_states: payload.get("agent_states").and_then(|v| v.as_object())
             .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
@@ -780,6 +783,10 @@ mod tests {
             }
         });
         let parsed = parse_snapshot_payload(&payload, &HostId::local()).expect("parse");
+        assert!(!parsed.antigravity_enabled);
+        let mut enabled = payload.clone();
+        enabled["antigravity_enabled"] = json!(true);
+        assert!(parse_snapshot_payload(&enabled, &HostId::new("sessions")).unwrap().antigravity_enabled);
         assert_eq!(parsed.listed_uids.len(), 3);
         let mut got = parsed.session_transcripts.clone();
         got.sort();

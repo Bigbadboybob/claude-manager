@@ -728,6 +728,7 @@ pub struct App {
     alerts: HashMap<String, String>,
     owner_alerts: HashMap<(crate::hosts::HostId, String), cm_daemon::owner_attention::Alert>,
     notification_health: HashMap<(crate::hosts::HostId, String), serde_json::Value>,
+    antigravity_hosts: HashSet<crate::hosts::HostId>,
     /// Engine-reported `agent_state` per (host, uid); see `app/agent_state.rs`.
     agent_states: HashMap<(crate::hosts::HostId, String), agent_state::AgentStateView>,
     owner_alert_rows: HashMap<(crate::hosts::HostId, String), String>,
@@ -1198,6 +1199,7 @@ impl App {
             alerts: HashMap::new(),
             owner_alerts: HashMap::new(),
             notification_health: HashMap::new(),
+            antigravity_hosts: HashSet::new(),
             agent_states: HashMap::new(),
             owner_alert_rows: HashMap::new(),
             dismissed_owner_alerts: HashSet::new(),

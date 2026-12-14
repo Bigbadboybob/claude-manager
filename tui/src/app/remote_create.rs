@@ -61,6 +61,7 @@ fn run_remote_create(
     let wire_engine = match job.engine {
         LaunchEngine::Claude => "claude-code",
         LaunchEngine::Codex => "codex",
+        LaunchEngine::Antigravity => "antigravity",
     };
     let discard = |error: anyhow::Error| -> anyhow::Error {
         match crate::client_session::rpc_kill_session(socket, &token, &job.uid) {

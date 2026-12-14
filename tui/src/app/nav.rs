@@ -2521,7 +2521,7 @@ mod nav_quickswitch_tests {
     }
 
     fn ctx<'a>() -> InputCtx<'a> {
-        InputCtx { repo_urls: &[], host_ids: &[], section_ids: &[] }
+        InputCtx { repo_urls: &[], host_ids: &[], section_ids: &[], antigravity: false }
     }
 
     // ── palette_match_indices ─────────────────────────────────────

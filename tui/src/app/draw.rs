@@ -638,7 +638,8 @@ impl App {
         engine: LaunchEngine,
         active_field: u8,
     ) {
-        let width = 60u16.min(area.width.saturating_sub(4));
+        let agy = self.antigravity_hosts.contains(host_id);
+        let width = 68u16.min(area.width.saturating_sub(4));
         let height = 17u16;
         let x = (area.width.saturating_sub(width)) / 2;
         let y = (area.height.saturating_sub(height)) / 2;
@@ -691,10 +692,13 @@ impl App {
             ""
         };
 
-        let seed_label = sanitize_for_display(seed_from.unwrap_or("[none]"));
+        let seed_label = sanitize_for_display(seed_from.unwrap_or(
+            if engine == LaunchEngine::Antigravity { "[N/A]" } else { "[none]" },
+        ));
         let seed_style = if active_field == 4 { highlight } else { white };
         let seed_hint = match (active_field == 4, seed_from.is_some()) {
             (true, true) => "  Esc clear",
+            (true, false) if engine == LaunchEngine::Antigravity => "  snapshots unavailable",
             (true, false) => "  Enter pick",
             _ => "",
         };
@@ -708,7 +712,7 @@ impl App {
             ""
         };
 
-        let mut engine_line = crate::planning::engine_line(engine);
+        let mut engine_line = crate::planning::engine_line(engine, agy);
         if active_field == 6 {
             engine_line.spans.push(Span::styled("  ←/→ change", dim));
         }
@@ -783,9 +787,10 @@ impl App {
         resume_from: Option<&str>,
         active_field: u8,
     ) {
-        let width = 50u16.min(area.width.saturating_sub(4));
-        // +2 rows for the seed-from line, +1 for resume-from, +1 model.
-        let height = 14u16;
+        let agy = self.form_host(workspace_id).is_some_and(|h| self.antigravity_hosts.contains(h));
+        let options = super::input::session_types(agy || session_type == "antigravity");
+        let width = 68u16.min(area.width.saturating_sub(4));
+        let height = 11 + options.len() as u16;
         let x = (area.width.saturating_sub(width)) / 2;
         let y = (area.height.saturating_sub(height)) / 2;
         let dialog_area = Rect::new(x, y, width, height);
@@ -814,7 +819,6 @@ impl App {
         let inner = block.inner(dialog_area);
         frame.render_widget(block, dialog_area);
 
-        let options = ["claude", "codex", "bash"];
         let max_name = (width as usize).saturating_sub(8);
         let display_name: String = ws_name.chars().take(max_name).collect();
 
@@ -835,7 +839,7 @@ impl App {
         // A `▸` marker on the active row group makes it easy to see which
         // field has focus once the seed-from line is in play below.
         let type_marker = if active_field == 0 { "▸ " } else { "  " };
-        for opt in &options {
+        for opt in options {
             let ind = if session_type == *opt { ">" } else { " " };
             let st = if session_type == *opt {
                 if active_field == 0 { highlight } else { white }
@@ -843,18 +847,19 @@ impl App {
                 Style::default().fg(theme::MUTED)
             };
             lines.push(Line::from(Span::styled(
-                format!("{}{} {}", type_marker, ind, opt),
+                format!("{}{} {}{}", type_marker, ind, opt,
+                    if *opt == "antigravity" && !agy { " (unavailable)" } else { "" }),
                 st,
             )));
         }
         lines.push(Line::from(Span::styled(self.form_host_label(workspace_id), dim)));
         lines.push(Line::from(""));
         let seed_label = sanitize_for_display(seed_from.unwrap_or(
-            if session_type == "bash" { "[N/A]" } else { "[none]" },
+            if matches!(session_type, "bash" | "antigravity") { "[N/A]" } else { "[none]" },
         ));
         let seed_style = if active_field == 1 { highlight } else { white };
         let seed_hint = match (active_field == 1, seed_from.is_some(), session_type) {
-            (true, _, "bash") => "  not pickable",
+            (true, _, "bash" | "antigravity") => "  not pickable",
             (true, true, _) => "  Esc clear",
             (true, false, _) => "  Enter pick",
             _ => "",

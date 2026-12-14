@@ -135,6 +135,8 @@ pub(super) struct Usage {
     last_poll: Option<Instant>,
     age_redraw: Option<Instant>,
     pending: Option<mpsc::Receiver<(&'static str, Result<Snapshot, String>)>>,
+    agy_pending: Option<mpsc::Receiver<(String, Result<Vec<Account>, String>)>>,
+    agy_errors: BTreeMap<String, String>,
 }
 impl Default for Usage {
     fn default() -> Self {
@@ -154,9 +156,76 @@ impl Default for Usage {
             last_poll: None,
             age_redraw: None,
             pending: None,
+            agy_pending: None,
+            agy_errors: BTreeMap::new(),
         }
     }
 }
+
+// The account hub and each enabled Antigravity host are independent. Either
+// may be slow or down. Keep the selected account stable as replies arrive.
+impl Usage {
+    fn update_data(&mut self, update: impl FnOnce(&mut Snapshot)) {
+        let d = self.data.get_or_insert_with(Snapshot::default);
+        let previous = sorted_accounts(d).get(self.selected)
+            .map(|a| (a.engine.clone(), a.email.clone(), a.pool_host.clone()));
+        update(d);
+        self.selected = previous.and_then(|(engine, email, host)| {
+            sorted_accounts(d).iter().position(|a| {
+                a.engine == engine && a.email == email && a.pool_host == host
+            })
+        }).unwrap_or(0);
+    }
+
+    pub(super) fn invalidate_antigravity(&mut self) {
+        self.agy_pending = None;
+        self.agy_errors.clear();
+        self.last_poll = None;
+        if self.data.is_some() {
+            self.update_data(|d| d.accounts.retain(|a| a.engine != "antigravity"));
+        }
+    }
+
+    fn receive_quota(&mut self, host: String, result: Result<Vec<Account>, String>) {
+        match result {
+            Ok(accounts) => {
+                self.agy_errors.remove(&host);
+                self.update_data(|d| {
+                    d.accounts.retain(|a| a.engine != "antigravity" || a.pool_host.as_ref() != Some(&host));
+                    d.accounts.extend(accounts);
+                });
+            }
+            Err(error) => {
+                self.agy_errors.insert(host, error);
+            }
+        }
+    }
+}
+
+fn quota_groups(host: &str, v: serde_json::Value) -> Result<Vec<Account>, String> {
+    #[derive(Deserialize)]
+    struct Group { name: String, limits: Vec<Limit> }
+    #[derive(Deserialize)]
+    struct Quota { groups: Vec<Group> }
+    let quota: Quota = serde_json::from_value(v).map_err(|_| "invalid quota reply".to_string())?;
+    if quota.groups.is_empty() { return Err("no quota groups".into()); }
+    Ok(quota.groups.into_iter().map(|g| {
+        let short = match g.name.as_str() {
+            "Gemini Models" => "Gemini",
+            "Claude and GPT models" => "Claude/GPT",
+            name => name,
+        };
+        Account {
+            engine: "antigravity".into(),
+            alias: Some(short.into()),
+            email: g.name,
+            pool_host: Some(host.into()),
+            limits: g.limits,
+            ..Default::default()
+        }
+    }).collect())
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -227,32 +296,25 @@ impl App {
             self.usage.age_redraw = Some(Instant::now());
             self.needs_redraw = true;
         }
+        while let Some(rx) = &self.usage.agy_pending {
+            match rx.try_recv() {
+                Ok((host, result)) => self.usage.receive_quota(host, result),
+                Err(mpsc::TryRecvError::Disconnected) => self.usage.agy_pending = None,
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+            self.needs_redraw = true;
+        }
         if let Some(rx) = &self.usage.pending {
             match rx.try_recv() {
                 Ok((g, result)) => {
                     self.usage.pending = None;
                     if g == self.usage.granularity {
                         match result {
-                            Ok(d) => {
-                                let previous = self.usage.data.as_ref().and_then(|old| {
-                                    sorted_accounts(old).get(self.usage.selected).map(|a| {
-                                        (a.engine.clone(), a.email.clone(), a.pool_host.clone())
-                                    })
+                            Ok(mut d) => {
+                                self.usage.update_data(|old| {
+                                    d.accounts.extend(old.accounts.drain(..).filter(|a| a.engine == "antigravity"));
+                                    *old = d;
                                 });
-                                if let Some((engine, email, pool)) = previous {
-                                    self.usage.selected = sorted_accounts(&d)
-                                        .iter()
-                                        .position(|a| {
-                                            a.engine == engine
-                                                && a.email == email
-                                                && a.pool_host == pool
-                                        })
-                                        .unwrap_or(0);
-                                } else {
-                                    self.usage.selected =
-                                        self.usage.selected.min(d.accounts.len().saturating_sub(1));
-                                }
-                                self.usage.data = Some(d);
                                 self.usage.error = None;
                             }
                             Err(e) => self.usage.error = Some(e),
@@ -279,6 +341,24 @@ impl App {
             return;
         }
         self.usage.last_poll = Some(Instant::now());
+        if !self.antigravity_hosts.is_empty() && self.usage.agy_pending.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.usage.agy_pending = Some(rx);
+            for id in self.antigravity_hosts.iter().cloned() {
+                let pool = std::sync::Arc::clone(&self.host_pool);
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let result = (|| {
+                        let socket = pool.live_socket_path(&id).ok_or("host unreachable")?;
+                        let v = crate::client_session::rpc_messaging_board(
+                            &socket, &pool.operator_token_for(&id), "usage.antigravity", serde_json::json!({}),
+                        ).map_err(|e| format!("{e:#}"))?;
+                        quota_groups(id.as_str(), v)
+                    })();
+                    let _ = tx.send((id.to_string(), result));
+                });
+            }
+        }
         let pool = std::sync::Arc::clone(&self.host_pool);
         let host = self.global_settings.usage_host().to_owned();
         let g = self.usage.granularity;
@@ -328,6 +408,7 @@ impl App {
             KeyCode::Esc | KeyCode::F(5) | KeyCode::Char('q') => {
                 self.usage.open = false;
                 self.usage.pending = None;
+                self.usage.agy_pending = None;
             }
             KeyCode::Char('?') => self.usage.help = !self.usage.help,
             KeyCode::Tab => {
@@ -634,6 +715,7 @@ fn fmt_utc(t: Option<f64>, format: &str) -> String {
         .unwrap_or_else(|| "?".into())
 }
 fn reset_icons(a: &Account, detail: bool) -> Vec<Span<'static>> {
+    if a.engine == "antigravity" { return vec![]; }
     let Some(resets) = &a.resets else {
         return vec![Span::styled("?", Style::default().fg(theme::DIM))];
     };
@@ -708,6 +790,10 @@ fn sorted_accounts(d: &Snapshot) -> Vec<&Account> {
     v.sort_by(|a, b| {
         a.engine
             .cmp(&b.engine)
+            .then_with(|| if a.engine == "antigravity" {
+                a.pool_host.cmp(&b.pool_host)
+                    .then_with(|| b.email.starts_with("Gemini").cmp(&a.email.starts_with("Gemini")))
+            } else { std::cmp::Ordering::Equal })
             .then_with(|| a.active_on.is_empty().cmp(&b.active_on.is_empty()))
             .then_with(|| {
                 let remaining = |a: &Account| {
@@ -810,18 +896,23 @@ fn account_list_lines(
     let selected = u.selected.min(accounts.len().saturating_sub(1));
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut focus_row = 0;
-    let mut previous = "";
-    let name_width = if width >= 65 { 13 } else { 9 }.min(width.saturating_sub(2));
+    let mut previous = None;
+    let name_width = if width >= 65 { 13 } else if accounts.iter().any(|a| a.engine == "antigravity") {
+        10 // Keep both names in "Claude/GPT" visible at the 64-column split.
+    } else { 9 }.min(width.saturating_sub(2));
     let prefix_width = 3 + name_width;
     // Percent, reset countdown, 5h indicator, reset credits, and status markers.
     let bar_width = width
         .saturating_sub(prefix_width + 5 + 8 + 7 + 9 + 3)
         .clamp(1, 70);
     for (i, a) in accounts.iter().enumerate() {
-        if a.engine != previous {
-            previous = &a.engine;
+        let host = a.pool_host.as_deref().filter(|_| a.engine == "antigravity");
+        let group = (a.engine.as_str(), host);
+        if Some(group) != previous {
+            previous = Some(group);
             lines.push(Line::styled(
-                format!("{} · weekly used", a.engine.to_uppercase()),
+                if let Some(host) = host { format!("ANTIGRAVITY · {host} · weekly used") }
+                else { format!("{} · weekly used", a.engine.to_uppercase()) },
                 Style::default()
                     .fg(theme::HEADER)
                     .add_modifier(Modifier::BOLD),
@@ -1036,6 +1127,25 @@ fn chart_lines(d: &Snapshot, a: &Account, width: usize, at: i64) -> Vec<Line<'st
 fn account_detail_lines(d: &Snapshot, a: &Account, width: usize, at: i64) -> Vec<Line<'static>> {
     let w = weekly_limit(a);
     let f = five_limit(a);
+    if a.engine == "antigravity" {
+        let mut lines = vec![
+            Line::styled(a.email.clone(), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+            Line::styled(format!("Antigravity · {}", a.pool_host.as_deref().unwrap_or("?")), Style::default().fg(theme::HEADER)),
+        ];
+        for (label, limit) in [("Week", w), ("5h", f)] {
+            lines.push(limit_detail_line(label, limit, width, at));
+            let reset = limit.and_then(|l| l.resets_at);
+            let text = match reset {
+                Some(_) => format!("Resets {} (in {})", fmt_utc(reset, "%a %H:%MZ"), countdown(reset)),
+                None => "No reset time reported".into(),
+            };
+            lines.push(Line::styled(text, Style::default().fg(theme::MUTED)));
+        }
+        if let Some(t) = w.or(f).and_then(|l| l.read_at) {
+            lines.push(Line::styled(format!("Read {} ago", countdown_age(t as i64)), Style::default().fg(theme::MUTED)));
+        }
+        return lines;
+    }
     let mut out = vec![Line::from(vec![
         Span::styled(
             a.email.clone(),
@@ -1242,8 +1352,9 @@ fn render_usage(frame: &mut Frame, area: Rect, u: &Usage, host: &str) {
     let age = u
         .data
         .as_ref()
+        .filter(|d| d.generated_at > 0.0)
         .map(|d| format!("updated {} ago", countdown_age(d.generated_at as i64)))
-        .unwrap_or_else(|| "no data".into());
+        .unwrap_or_else(|| "no hub data".into());
     let summary = Line::from(vec![
         Span::styled(
             " Usage ",
@@ -1280,6 +1391,16 @@ fn render_usage(frame: &mut Frame, area: Rect, u: &Usage, host: &str) {
         if top < bottom {
             frame.render_widget(
                 Paragraph::new(format!("Error: {e}")).style(Style::default().fg(theme::ERROR)),
+                Rect::new(area.x, top, area.width, 1),
+            );
+            top += 1;
+        }
+    }
+    if u.tab == 0 {
+        for (source, error) in &u.agy_errors {
+            if top >= bottom { break; }
+            frame.render_widget(
+                Paragraph::new(format!("Antigravity · {source} · refresh failed · {error}")).style(Style::default().fg(theme::ERROR)),
                 Rect::new(area.x, top, area.width, 1),
             );
             top += 1;
@@ -1501,6 +1622,40 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n")
     }
+    #[test]
+    fn antigravity_groups_arrive_independently_and_render_next_to_hub_accounts() {
+        let mut a = app();
+        a.usage.open = true;
+        a.usage.error = Some("hub offline".into());
+        let quota = || quota_groups("sessions", serde_json::json!({"groups":[
+            {"name":"Gemini Models","limits":[
+                {"percent":25.0,"window_minutes":10080,"read_at":now(),"resets_at":now()+86400},
+                {"percent":80.0,"window_minutes":300,"read_at":now(),"resets_at":now()+7200}]},
+            {"name":"Claude and GPT models","limits":[
+                {"percent":0.0,"window_minutes":10080,"read_at":now()}]}
+        ]}));
+        a.usage.receive_quota("sessions".into(), quota());
+        let only = screen(&mut a, 120, 30);
+        for s in ["hub offline", "ANTIGRAVITY · sessions", "Gemini", "Claude/GPT", "25%", "5h80%", "80% used"] {
+            assert!(only.contains(s), "missing {s} in {only}");
+        }
+        assert!(!only.contains("switch at"));
+        a.usage.data = Some(fixture());
+        let selected = sorted_accounts(a.usage.data.as_ref().unwrap())[0].email.clone();
+        a.usage.receive_quota("sessions".into(), quota());
+        a.usage.receive_quota("sessions".into(), quota());
+        let accounts = sorted_accounts(a.usage.data.as_ref().unwrap());
+        assert_eq!(accounts[a.usage.selected].email, selected);
+        assert_eq!(accounts.iter().filter(|a| a.engine == "antigravity").count(), 2);
+        a.usage.receive_quota("sessions".into(), Err("unavailable".into()));
+        let mixed = screen(&mut a, 80, 30);
+        for s in ["refresh failed", "ANTIGRAVITY", "Gemini", "CLAUDE", "CODEX"] {
+            assert!(mixed.contains(s), "missing {s} in {mixed}");
+        }
+        a.usage.invalidate_antigravity();
+        assert!(!screen(&mut a, 80, 30).contains("ANTIGRAVITY"));
+    }
+
     #[test]
     fn fixture_renders_full_screen_and_details_at_all_widths() {
         let mut a = app();

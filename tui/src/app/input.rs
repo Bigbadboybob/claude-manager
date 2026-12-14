@@ -449,6 +449,8 @@ pub(crate) fn slots_to_role_engines(
 /// reference is too coarse — only fields actually needed by some handler
 /// land here. The dispatcher builds this fresh per call.
 pub(crate) struct InputCtx<'a> {
+    /// Current form host advertised daemon-composed Antigravity launches.
+    pub antigravity: bool,
     /// Repo URLs in the user's config, sorted by repo name. Used by
     /// `handle_new_session` to cycle the repo picker (←/→).
     pub repo_urls: &'a [String],
@@ -995,6 +997,7 @@ fn picker_target_engine(t: &PickerTarget) -> Option<Engine> {
         PickerTarget::NewSession { engine, .. } => Some(match engine {
             LaunchEngine::Claude => Engine::ClaudeCode,
             LaunchEngine::Codex => Engine::Codex,
+            LaunchEngine::Antigravity => return None,
         }),
         PickerTarget::NewTerminalSession { session_type, .. } => {
             match session_type.as_str() {
@@ -1198,11 +1201,17 @@ pub(crate) fn handle_new_session(
             InputOutcome::Consumed
         }
         KeyCode::Left | KeyCode::Right if *state.active_field == 6 => {
-            *state.engine = state.engine.cycle();
+            *state.engine = state.engine.cycle(key.code == KeyCode::Right, ctx.antigravity);
             // A snapshot is specific to its engine, as in the A-s form.
             *state.seed_from = None;
             state.model.retarget(state.engine.as_session_type());
             InputOutcome::Consumed
+        }
+        KeyCode::Enter if *state.engine == LaunchEngine::Antigravity && !ctx.antigravity => {
+            InputOutcome::Status("Antigravity is unavailable on this host. Change host or engine.".into())
+        }
+        KeyCode::Enter if *state.active_field == 4 && *state.engine == LaunchEngine::Antigravity => {
+            InputOutcome::Status("Antigravity does not support snapshot seeds.".into())
         }
         KeyCode::Enter if *state.active_field == 4 => {
             // Open the snapshot catalog in picker mode. The dispatcher
@@ -1314,18 +1323,39 @@ pub(crate) fn handle_new_session(
     }
 }
 
+pub(super) fn session_types(antigravity: bool) -> &'static [&'static str] {
+    if antigravity { &["claude", "codex", "antigravity", "bash"] }
+    else { &["claude", "codex", "bash"] }
+}
+
 pub(crate) fn handle_new_terminal_session(
     state: NewTerminalSessionMut<'_>,
-    _ctx: InputCtx<'_>,
+    ctx: InputCtx<'_>,
     event: &CrosstermEvent,
 ) -> InputOutcome {
     let CrosstermEvent::Key(key) = event else {
         return InputOutcome::Consumed;
     };
-    if *state.active_field == 0 && key.modifiers == KeyModifiers::ALT && matches!(key.code, KeyCode::Char('u' | 'd')) {
-        let types = ["claude", "codex", "bash"];
-        let current = types.iter().position(|t| *t == state.session_type.as_str()).unwrap_or(0);
-        let next = if key.code == KeyCode::Char('u') { current.saturating_sub(1) } else { (current + 1).min(types.len() - 1) };
+    if state.session_type == "antigravity" && !ctx.antigravity && key.code == KeyCode::Enter {
+        return InputOutcome::Status("Antigravity is unavailable on this host. Change host or engine.".into());
+    }
+    let step = match key.code {
+        KeyCode::Char('u') if key.modifiers == KeyModifiers::ALT => Some((false, false)),
+        KeyCode::Char('d') if key.modifiers == KeyModifiers::ALT => Some((true, false)),
+        KeyCode::Char('j') | KeyCode::Down => Some((true, true)),
+        KeyCode::Char('k') | KeyCode::Up => Some((false, true)),
+        _ => None,
+    };
+    if let Some((down, wrap)) = step.filter(|_| *state.active_field == 0) {
+        let types = session_types(ctx.antigravity);
+        let n = types.len();
+        let current = types.iter().position(|t| *t == state.session_type.as_str()).unwrap_or(n);
+        let next = match (down, wrap) {
+            (true, true) => (current + 1).min(n) % n,
+            (false, true) => (current + n - 1) % n,
+            (true, false) => (current + 1).min(n - 1),
+            (false, false) => current.saturating_sub(1),
+        };
         if next != current {
             *state.session_type = types[next].to_owned();
             *state.seed_from = None;
@@ -1359,38 +1389,11 @@ pub(crate) fn handle_new_terminal_session(
             *state.active_field = (*state.active_field + 3) % 4;
             InputOutcome::Consumed
         }
-        (KeyCode::Char('j') | KeyCode::Down, 0) => {
-            if state.session_type == "antigravity" { return InputOutcome::Consumed; }
-            *state.session_type = match state.session_type.as_str() {
-                "claude" => "codex".to_string(),
-                "codex" => "bash".to_string(),
-                _ => "claude".to_string(),
-            };
-            // Engine changed — any previously-picked snapshot or
-            // transcript was engine-filtered for the OLD value and no
-            // longer applies.
-            *state.seed_from = None;
-            *state.resume_from = None;
-            state.model.retarget(state.session_type);
-            InputOutcome::Consumed
-        }
-        (KeyCode::Char('k') | KeyCode::Up, 0) => {
-            if state.session_type == "antigravity" { return InputOutcome::Consumed; }
-            *state.session_type = match state.session_type.as_str() {
-                "claude" => "bash".to_string(),
-                "bash" => "codex".to_string(),
-                _ => "claude".to_string(),
-            };
-            *state.seed_from = None;
-            *state.resume_from = None;
-            state.model.retarget(state.session_type);
-            InputOutcome::Consumed
-        }
         (KeyCode::Enter, 1) => {
             // Bash doesn't have transcripts and so isn't pickable; bounce
             // the user back to field 0 with a no-op rather than opening
             // an empty picker.
-            if state.session_type == "bash" {
+            if matches!(state.session_type.as_str(), "bash" | "antigravity") {
                 return InputOutcome::Consumed;
             }
             InputOutcome::Submit(
@@ -4128,6 +4131,15 @@ impl App {
             Vec::new()
         };
         let previous_parent = self.new_session_reports_to.parent_task_id().map(str::to_owned);
+        let host = match &self.input_mode {
+            InputMode::NewSession { host_id, .. } => Some(host_id),
+            InputMode::NewTerminalSession { workspace_id, .. } => self.form_host(workspace_id),
+            _ => None,
+        };
+        let ctx = InputCtx {
+            repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids,
+            antigravity: host.is_some_and(|h| self.antigravity_hosts.contains(h)),
+        };
         let outcome = match &mut self.input_mode {
             InputMode::WorktreeCleanup(menu) => match event {
                 CrosstermEvent::Key(key) => menu.key(*key),
@@ -4170,7 +4182,7 @@ impl App {
                     report_tasks: &report_tasks,
                     model: &mut self.form_model,
                 },
-                InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                ctx,
                 event,
             ),
             InputMode::NewTerminalSession {
@@ -4190,7 +4202,7 @@ impl App {
                     active_field,
                     model: &mut self.form_model,
                 },
-                InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                ctx,
                 event,
             ),
             InputMode::SessionSettings {
@@ -4241,7 +4253,7 @@ impl App {
                     global_perms,
                     color,
                     active_field,
-                    }, InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids }, event);
+                    }, ctx, event);
                     if let InputOutcome::Submit(SubmitAction::SaveSessionSettings { member_section: target, .. }) = &mut outcome {
                         *target = member_section.as_ref().filter(|m| m.editable).map(|m| (m.member_id.clone(), m.choice.clone()));
                     }
@@ -4273,7 +4285,7 @@ impl App {
                     task_at,
                     active_field,
                 },
-                InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                ctx,
                 event,
             ),
             InputMode::SectionSettings { section_id, name, color, active_field } => {
@@ -4284,7 +4296,7 @@ impl App {
                         color,
                         active_field,
                     },
-                    InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                    ctx,
                     event,
                 )
             }
@@ -4304,7 +4316,7 @@ impl App {
                     active_field,
                     error,
                 },
-                InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                ctx,
                 event,
             ),
             InputMode::SnapshotCatalog {
@@ -4322,7 +4334,7 @@ impl App {
                     picker_target: picker_target.as_ref(),
                     status_msg,
                 },
-                InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                ctx,
                 event,
             ),
             InputMode::WorkflowLaunchConfirm {
@@ -4341,7 +4353,7 @@ impl App {
                     goal,
                     cursor_task_id: cursor_task_id.as_deref(),
                 },
-                InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                ctx,
                 event,
             ),
             InputMode::WorkflowPicker {
@@ -4358,18 +4370,18 @@ impl App {
                     selected,
                     cursor_task_id: cursor_task_id.as_deref(),
                 },
-                InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                ctx,
                 event,
             ),
             InputMode::WorkflowHistory { run_id: _ } => {
-                handle_workflow_history(InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids }, event)
+                handle_workflow_history(ctx, event)
             }
             InputMode::PastWorkspacePicker { candidates, query, selected } => {
                 handle_past_workspace_picker(
                     candidates,
                     query,
                     selected,
-                    InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                    ctx,
                     event,
                 )
             }
@@ -4378,7 +4390,7 @@ impl App {
                     candidates,
                     query,
                     selected,
-                    InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                    ctx,
                     event,
                 )
             }
@@ -4387,13 +4399,13 @@ impl App {
                 handle_task_peek(scroll, *max_scroll, event)
             }
             InputMode::Confirm { action, .. } => {
-                handle_confirm(action, InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids }, event)
+                handle_confirm(action, ctx, event)
             }
             InputMode::TranscriptPicker { candidates, selected, .. } => {
                 handle_transcript_picker(
                     candidates,
                     selected,
-                    InputCtx { repo_urls: &urls, host_ids: &host_ids, section_ids: &section_ids },
+                    ctx,
                     event,
                 )
             }
@@ -5656,7 +5668,7 @@ mod input_handler_tests {
     }
 
     fn ctx_no_repos<'a>() -> InputCtx<'a> {
-        InputCtx { repo_urls: &[], host_ids: &[], section_ids: &[] }
+        InputCtx { repo_urls: &[], host_ids: &[], section_ids: &[], antigravity: false }
     }
 
     #[test]
@@ -5961,7 +5973,7 @@ mod input_handler_tests {
                 picker: &mut None,
                 report_tasks: &[],
             },
-            InputCtx { repo_urls: &urls, host_ids: &[], section_ids: &[] },
+            InputCtx { repo_urls: &urls, host_ids: &[], section_ids: &[], antigravity: false },
             &key(KeyCode::Right),
         );
         assert_consumed(&outcome);
@@ -6254,6 +6266,64 @@ mod input_handler_tests {
     }
 
     #[test]
+    fn antigravity_workspace_picker_uses_host_capability_and_retargets_settings() {
+        let (mut label, mut branch, mut timeout, mut repo, mut host, mut active) =
+            new_session_state("Neon", "", "2", "https://github.com/a/b", 6);
+        let mut engine = LaunchEngine::Codex;
+        let mut model = super::super::model_field::ModelField::new("codex");
+        let mut seed = Some("codex-seed".to_string());
+        let mut press = |code, enabled| {
+            handle_new_session(
+                NewSessionMut {
+                    model: &mut model, engine: &mut engine, label_text: &mut label,
+                    branch_text: &mut branch, idle_timeout_text: &mut timeout, repo_url: &mut repo,
+                    seed_from: &mut seed, host_id: &mut host, active_field: &mut active,
+                    reports_to: &mut Default::default(), picker: &mut None, report_tasks: &[],
+                },
+                InputCtx { antigravity: enabled, ..ctx_no_repos() },
+                &key(code),
+            )
+        };
+        assert_consumed(&press(KeyCode::Right, true));
+        assert!(matches!(press(KeyCode::Enter, false), InputOutcome::Status(_)));
+        let InputOutcome::Submit(SubmitAction::CreateLocalSession {
+            engine, model, effort, seed_from, ..
+        }) = press(KeyCode::Enter, true) else { panic!("expected Antigravity launch") };
+        assert_eq!(engine, LaunchEngine::Antigravity);
+        assert_eq!(model.as_deref(), Some(cm_daemon::antigravity::MODEL));
+        assert_eq!(effort.as_deref(), Some(cm_daemon::antigravity::EFFORT));
+        assert!(seed_from.is_none());
+        assert_eq!(engine.cycle(false, true), LaunchEngine::Codex);
+        assert_eq!(LaunchEngine::Claude.cycle(false, true), engine);
+        assert_eq!(LaunchEngine::Codex.cycle(true, false), LaunchEngine::Claude);
+        assert!(crate::planning::engine_line(engine, true).to_string().contains("[antigravity]"));
+        assert!(!crate::planning::engine_line(LaunchEngine::Codex, false).to_string().contains("antigravity"));
+    }
+
+    #[test]
+    fn antigravity_add_session_can_cycle_in_and_out_without_carrying_a_seed_or_resume() {
+        let mut kind = "codex".to_string();
+        let mut model = super::super::model_field::ModelField::new("codex");
+        let mut seed = Some("seed".into());
+        let mut resume = Some("previous".into());
+        let mut press = |code, field| handle_new_terminal_session(
+            NewTerminalSessionMut {
+                model: &mut model, session_type: &mut kind, workspace_id: "ws-7", task_id: &None,
+                seed_from: &mut seed, resume_from: &mut resume, active_field: &mut { field },
+            },
+            InputCtx { antigravity: true, ..ctx_no_repos() },
+            &key(code),
+        );
+        assert_consumed(&press(KeyCode::Down, 0));
+        assert_consumed(&press(KeyCode::Enter, 1));
+        assert!(matches!(press(KeyCode::Enter, 0), InputOutcome::Submit(
+            SubmitAction::SpawnSessionOnWorkspace { session_type, seed_from: None, resume_from: None, .. }
+        ) if session_type == "antigravity"));
+        assert_consumed(&press(KeyCode::Up, 0));
+        assert_eq!(kind, "codex");
+    }
+
+    #[test]
     fn new_session_engine_choice_clears_seed_and_reaches_submit() {
         let (mut label, mut branch, mut timeout, mut repo, mut host, mut active) =
             new_session_state("task", ".", "2", "https://github.com/a/b", 6);
@@ -6404,7 +6474,7 @@ mod input_handler_tests {
                     picker: &mut None,
                     report_tasks: &[],
                 },
-                InputCtx { repo_urls: &[], host_ids: &hosts, section_ids: &[] },
+                InputCtx { repo_urls: &[], host_ids: &hosts, section_ids: &[], antigravity: false },
                 &key(code),
             );
         };
@@ -6447,7 +6517,7 @@ mod input_handler_tests {
                 picker: &mut None,
                 report_tasks: &[],
             },
-            InputCtx { repo_urls: &[], host_ids: &hosts, section_ids: &[] },
+            InputCtx { repo_urls: &[], host_ids: &hosts, section_ids: &[], antigravity: false },
             &key(KeyCode::Right),
         );
         let outcome = handle_new_session(
@@ -6465,7 +6535,7 @@ mod input_handler_tests {
                 picker: &mut None,
                 report_tasks: &[],
             },
-            InputCtx { repo_urls: &[], host_ids: &hosts, section_ids: &[] },
+            InputCtx { repo_urls: &[], host_ids: &hosts, section_ids: &[], antigravity: false },
             &key(KeyCode::Enter),
         );
         match outcome {
@@ -9501,7 +9571,7 @@ mod past_workspace_search_tests {
             c,
             q,
             sel,
-            InputCtx { repo_urls: &[], host_ids: &[], section_ids: &[] },
+            InputCtx { repo_urls: &[], host_ids: &[], section_ids: &[], antigravity: false },
             &ev(code, mods),
         )
     }

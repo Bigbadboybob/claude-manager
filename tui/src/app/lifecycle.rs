@@ -2325,7 +2325,7 @@ impl App {
         // attaches over the host's socket. Local A-n runs the existing path
         // below, unchanged (it always passed the old `guard_local_host_only`,
         // so removing that guard is a no-op for the local branch).
-        if active_host != crate::hosts::HostId::local() {
+        if active_host != crate::hosts::HostId::local() || engine == LaunchEngine::Antigravity {
             self.create_remote_session(
                 &active_host,
                 repo_url,
@@ -2397,6 +2397,7 @@ impl App {
                 match engine {
                     LaunchEngine::Claude => Engine::ClaudeCode,
                     LaunchEngine::Codex => Engine::Codex,
+                    LaunchEngine::Antigravity => unreachable!("daemon-only launch"),
                 },
                 &worktree_path,
             ) {
@@ -2418,6 +2419,7 @@ impl App {
             (LaunchEngine::Claude, true) => None,
             (LaunchEngine::Claude, false) => Some(Self::list_jsonl_files(&worktree_path)),
             (LaunchEngine::Codex, _) => Some(Self::list_codex_sessions(&worktree_path)),
+            (LaunchEngine::Antigravity, _) => unreachable!("daemon-only launch"),
         };
 
         // Slice 10c-e-3: pre-generate the workspace id so the
@@ -2976,6 +2978,7 @@ impl App {
                 let pending = match engine {
                     LaunchEngine::Claude => Self::list_jsonl_files(&wt),
                     LaunchEngine::Codex => Self::list_codex_sessions(&wt),
+                    LaunchEngine::Antigravity => return,
                 };
                 match self.try_spawn_via_daemon(
                     &session_uid,
@@ -3244,7 +3247,7 @@ impl App {
         let spawn_host = self.workspaces[ws_index].sessions.first().map(|session| session.host_id.clone()).unwrap_or_else(|| self.workspaces[ws_index].host_id.clone());
         // Let the owning daemon resolve any inherited task setting, even for
         // a local workspace: the viewer's task snapshot may be incomplete.
-        if spawn_host != crate::hosts::HostId::local() || resume_from.is_some()
+        if spawn_host != crate::hosts::HostId::local() || resume_from.is_some() || session_type == "antigravity"
             || (task_id.is_some() && (model.is_none() || effort.is_none()))
         {
             self.add_remote_session(
@@ -4259,7 +4262,7 @@ impl App {
             workspace_id: workspace_id_pre.clone(), start_branch: start_branch.map(str::to_owned),
             model: model.map(str::to_owned), effort: effort.map(str::to_owned),
         };
-        if active_host != cm_daemon::host_id::HostId::local() || model.is_none() || effort.is_none() {
+        if active_host != cm_daemon::host_id::HostId::local() || engine == "antigravity" || model.is_none() || effort.is_none() {
             // The daemon, including the local daemon, owns task inheritance.
             self.start_remote_plan_launch(spec);
             return;
@@ -4602,9 +4605,13 @@ impl App {
         (chosen != &ws.host_id).then(|| chosen.clone())
     }
 
+    pub(super) fn form_host(&self, workspace_id: &str) -> Option<&cm_daemon::host_id::HostId> {
+        self.session_form_host.as_ref().or_else(|| self.workspaces.iter()
+            .find(|ws| ws.id == workspace_id).map(|ws| &ws.host_id))
+    }
+
     pub(super) fn form_host_label(&self, workspace_id: &str) -> String {
-        let host = self.session_form_host.as_ref().or_else(|| self.workspaces.iter()
-            .find(|ws| ws.id == workspace_id).map(|ws| &ws.host_id));
+        let host = self.form_host(workspace_id);
         format!("Host: {}{} (Alt+h)", host.map(|h| h.as_str()).unwrap_or("?"),
             if self.alternate_form_host(workspace_id).is_some() { " · new workspace" } else { "" })
     }
@@ -4973,6 +4980,37 @@ mod slice_12e_tests {
             }
             _ => panic!("expected NewSession form open"),
         }
+    }
+
+    #[test]
+    fn antigravity_new_workspace_render_follows_host_without_changing_a_selected_engine() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{backend::TestBackend, Terminal};
+        let guard = crate::test_support::home_lock();
+        let (mut app, _tmp) = build_app_with_hosts(&[("manager", false), ("sessions", true)], &guard);
+        app.config.repos.insert("claude-manager".into(), "https://github.com/a/b".into());
+        app.antigravity_hosts.insert(HostId::new("sessions"));
+        app.start_new_session();
+        let key = |code| CrosstermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let screen = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(88, 26)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>()
+        };
+        if let InputMode::NewSession { active_field, .. } = &mut app.input_mode { *active_field = 6; }
+        app.handle_input_event(&key(KeyCode::Right));
+        let drawn = screen(&mut app);
+        for text in ["New Workspace", "Host: sessions", "[antigravity]", "gemini-4-neon", "xhigh", "[N/A]"] {
+            assert!(drawn.contains(text), "missing {text} in {drawn}");
+        }
+        app.handle_input_event(&key(KeyCode::BackTab));
+        app.handle_input_event(&key(KeyCode::Left));
+        assert!(screen(&mut app).contains("antigravity unavailable"));
+        app.handle_input_event(&key(KeyCode::Tab));
+        app.handle_input_event(&key(KeyCode::Left));
+        let drawn = screen(&mut app);
+        assert!(drawn.contains("[codex]"));
+        assert!(!drawn.contains("antigravity"));
     }
 
     #[test]

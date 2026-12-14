@@ -454,6 +454,7 @@ enum NewProjectField { Name, RepoUrl }
 pub enum LaunchEngine {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl LaunchEngine {
@@ -463,21 +464,27 @@ impl LaunchEngine {
             cm_daemon::staffing::Engine::Claude => Self::Claude,
         }
     }
-    /// Internal TUI session-type vocabulary (`"claude"` / `"codex"`) —
+    /// Internal TUI session-type vocabulary (`"claude"`, `"codex"`, `"antigravity"`) —
     /// what `try_spawn_via_daemon` and `TerminalSession::session_type`
     /// expect. NOT the public MCP wire form (`"claude-code"`).
     pub fn as_session_type(self) -> &'static str {
         match self {
             LaunchEngine::Claude => "claude",
             LaunchEngine::Codex => "codex",
+            LaunchEngine::Antigravity => "antigravity",
         }
     }
 
-    pub(crate) fn cycle(self) -> Self {
-        match self {
-            LaunchEngine::Claude => LaunchEngine::Codex,
-            LaunchEngine::Codex => LaunchEngine::Claude,
-        }
+    fn options(antigravity: bool) -> &'static [Self] {
+        if antigravity { &[Self::Claude, Self::Codex, Self::Antigravity] }
+        else { &[Self::Claude, Self::Codex] }
+    }
+
+    pub(crate) fn cycle(self, forward: bool, antigravity: bool) -> Self {
+        let engines = Self::options(antigravity);
+        let n = engines.len();
+        let i = engines.iter().position(|e| *e == self).unwrap_or(n);
+        engines[if forward { (i + 1).min(n) % n } else { (i + n - 1) % n }]
     }
 }
 
@@ -490,15 +497,17 @@ impl Default for LaunchEngine {
 /// The `Engine: [claude]  codex` row of the workspace dialog.
 /// Selected option is bracketed + bold so it reads at a glance in the
 /// same style as the other in-place cyclers (A-e color pickers).
-pub(crate) fn engine_line(engine: LaunchEngine) -> Line<'static> {
+pub(crate) fn engine_line(engine: LaunchEngine, antigravity: bool) -> Line<'static> {
     let dim = Style::default().fg(theme::DIM);
     let mut spans = vec![Span::styled("  Engine: ", dim)];
-    for (i, opt) in [LaunchEngine::Claude, LaunchEngine::Codex].iter().enumerate() {
+    for (i, opt) in LaunchEngine::options(antigravity || engine == LaunchEngine::Antigravity).iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled(" ", dim));
         }
         let is_sel = *opt == engine;
-        let label = if is_sel {
+        let label = if *opt == LaunchEngine::Antigravity && !antigravity {
+            "[antigravity unavailable]".into()
+        } else if is_sel {
             format!("[{}]", opt.as_session_type())
         } else {
             format!(" {} ", opt.as_session_type())
