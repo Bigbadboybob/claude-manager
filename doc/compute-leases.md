@@ -53,6 +53,15 @@ absolute limit. Placement and extensions use the target box's limits;
 `mem_gb_per_slot` must be a positive integer (for example, 7 on jd-cpu),
 and slot sizing uses the target box's memory value with the global CPUs per
 slot. Session and team usage still counts reserved slots on every box.
+A box's `max_slots_per_session` / `max_slots_per_team` override is therefore
+the holder's overall allowance for a grant on that box, not a limit on that
+box alone. It can only raise the global cap: a value below the global is
+refused and disables that box (EP-89-CAP-VALIDATOR-1214, #89; jd's override
+of 2 in 12-13 kept anyone holding 2 slots anywhere off it). A box with fewer
+slots than the global session or team cap must omit those keys and inherit.
+`max_slots_per_lease` stays independently configurable, below the global
+too (jd: 2). The `session cap (…)` and `team soft cap (…)` waits name a box
+override as `N for a grant on <box>` (#90).
 A request needs `max(ceil(cpus / 2), ceil(mem_gb / mem_gb_per_slot))` slots on
 each box, and a box where that exceeds its slot count (or its per-lease cap) is
 left out of `waiting_for`. So jd (2 slots of 7 GB) takes only requests with
