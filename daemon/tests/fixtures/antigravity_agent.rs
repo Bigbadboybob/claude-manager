@@ -112,6 +112,11 @@ fn main() {
         println!("1.5.21");
         return;
     }
+    if args.get(1).map(String::as_str) == Some("usage") {
+        assert_eq!(args[2..], ["--json"]);
+        println!("{}", r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.75},{"window":"5h","remaining_fraction":0.125}]}]}}}"#);
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("models") {
         // Real 1.5.21 creates this empty placeholder during the first models
         // probe. It must not erase an existing user's MCP configuration.

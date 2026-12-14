@@ -51,6 +51,11 @@ static CACHE: OnceLock<Mutex<HashMap<Params, (Instant, Value)>>> = OnceLock::new
 pub(crate) fn validate(req: &Request) -> Result<(), Response> {
     operator::validate_operator(&req.caller)
         .map_err(|e| Response::err(req.id.clone(), ErrorCode::Unauthorized, e))?;
+    if req.method == "usage.antigravity" && !req.params.is_null()
+        && !req.params.as_object().is_some_and(|o| o.is_empty())
+    {
+        return Err(Response::err(req.id.clone(), ErrorCode::InvalidParams, "usage.antigravity takes no parameters"));
+    }
     params(&req.params).map_err(|e| Response::err(req.id.clone(), ErrorCode::InvalidParams, e))?;
     Ok(())
 }

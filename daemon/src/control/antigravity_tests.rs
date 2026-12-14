@@ -371,6 +371,69 @@ fn antigravity_readiness_failures_are_counted_in_health_after_session_removal() 
 }
 
 #[test]
+fn antigravity_picker_create_and_add_bind_only_the_launched_conversation() {
+    with_home_and_repo("agyrepo", |home, name| {
+        let fixture = agy_fixture();
+        let first = fresh_test_uid();
+        let create = json!({"uid":first,"workspace_id":"ws-agy-new","label":"from picker",
+            "engine":"antigravity","repo_url":name,"slug":"agy-picker"});
+        fixture.state.lock().unwrap().config.antigravity.enabled = false;
+        assert!(create_session(&fixture.state, &create).unwrap_err().1.contains("disabled"));
+        assert!(!home.join(".cm/worktrees/agyrepo-agy-picker").exists());
+        fixture.state.lock().unwrap().config.antigravity.enabled = true;
+        let mut seeded = create.clone();
+        seeded["seed_from"] = json!("no");
+        assert!(create_session(&fixture.state, &seeded).unwrap_err().1.contains("snapshots"));
+        let created = create_session(&fixture.state, &create).expect("New Workspace");
+        let path = PathBuf::from(created["worktree_path"].as_str().unwrap());
+        assert!(path.join(".git").exists());
+        assert_eq!(created["model"], crate::antigravity::MODEL);
+        assert_eq!(created["effort"], crate::antigravity::EFFORT);
+        let second = fresh_test_uid();
+        let added = add_session(&fixture.state, &json!({"uid":second,"workspace_id":"ws-agy-new",
+            "label":"additional","engine":"antigravity","model":"gemini-4-neon","effort":"xhigh"})).expect("Add Session");
+        assert_eq!(created["worktree_path"], added["worktree_path"]);
+        for uid in [&first, &second] {
+            let id = fixture.id(uid, "current-id");
+            assert_eq!(fixture.report(uid, &agy_report(uid, &path, &id))["ok"], true);
+            let state = fixture.state.lock().unwrap();
+            let session = &state.sessions[uid];
+            assert_eq!(session.session_type, "antigravity");
+            assert_eq!(session.workspace_id, "ws-agy-new");
+            assert!(session.managed_by_uid.is_none());
+        }
+        let raw = json!({"uid":fresh_test_uid(),"workspace_id":"ws-agy-new","label":"raw",
+            "argv":["agy"],"env":{},"working_dir":path,"session_type":"antigravity"});
+        assert!(start_session(&fixture.state, &raw).unwrap_err().1.contains("raw launch"));
+    });
+}
+
+#[test]
+fn antigravity_usage_is_operator_only_and_runs_the_quota_subcommand() {
+    use crate::control::dispatch::{dispatch_request, DispatchOutcome};
+    with_temp_home(|| {
+        let fixture = agy_fixture();
+        let mut request = crate::control::protocol::Request {
+            id: "quota".into(), caller: Caller::session("ts-aa-1"),
+            method: "usage.antigravity".into(), params: json!({}),
+        };
+        let call = |r: &crate::control::protocol::Request| dispatch_request(&fixture.state, r).into_response();
+        assert_eq!(call(&request).error.unwrap().code, ErrorCode::Unauthorized);
+        request.caller = Caller::operator("test");
+        request.params = json!({"binary":"forbidden"});
+        assert_eq!(call(&request).error.unwrap().code, ErrorCode::InvalidParams);
+        request.params = json!({});
+        let pending = dispatch_request(&fixture.state, &request);
+        assert!(matches!(pending, DispatchOutcome::Deferred(_)));
+        let data = pending.into_response().result.unwrap();
+        assert_eq!(data["groups"][0]["limits"][0]["percent"], 25.0);
+        assert_eq!(data["groups"][0]["limits"][1]["percent"], 87.5);
+        fixture.state.lock().unwrap().config.antigravity.enabled = false;
+        assert!(call(&request).error.unwrap().message.contains("disabled"));
+    });
+}
+
+#[test]
 fn antigravity_enabled_rpc_spawn_accepts_the_real_models_empty_config_placeholder() {
     with_temp_home(|| {
         let fixture = agy_fixture();

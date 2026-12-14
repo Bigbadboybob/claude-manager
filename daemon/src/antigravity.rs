@@ -134,10 +134,11 @@ pub fn validate_resume(
 
 /// Avoid a hung login holding a control RPC. Discard stderr: CLI auth details
 /// belong in the Owner's CLI, never CM logs or error responses.
-fn probe(binary: &Path, arg: &str) -> Result<String, String> {
+fn probe(binary: &Path, args: &[&str]) -> Result<String, String> {
+    let arg = args[0];
     let output = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut child = Command::new(binary)
-        .arg(arg)
+        .args(args)
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(Stdio::null())
         .stdout(output.try_clone().map_err(|e| e.to_string())?)
@@ -185,9 +186,7 @@ fn validate_version(output: &str) -> Result<(), String> {
     }
 }
 
-/// Probe one immutable descriptor image and return the identity runtime
-/// admission must verify before acknowledging this launch.
-pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<crate::antigravity_provenance::Executable, String> {
+fn installed_image(config: &Config) -> Result<(crate::antigravity_provenance::Executable, fs::File, PathBuf), String> {
     require_enabled(config)?;
     if !config.binary.is_absolute() || !config.binary.is_file() {
         return Err(
@@ -197,8 +196,71 @@ pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<crate::an
     let (executable, image) = crate::antigravity_provenance::Executable::open(&config.binary)?;
     use std::os::fd::AsRawFd;
     let image_path = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), image.as_raw_fd()));
-    let version = probe(&image_path, "--version")?;
+    let version = probe(&image_path, &["--version"])?;
     validate_version(&version)?;
+    Ok((executable, image, image_path))
+}
+
+/// Only the CLI knows the signed-in account. Never return raw CLI output,
+/// provider messages, or credentials to the viewer.
+pub(crate) fn usage(config: &Config) -> Result<Value, String> {
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(PathBuf, Instant, Value)>> = Mutex::new(None);
+    require_enabled(config)?;
+    // Coalesce concurrent viewers without holding the daemon state lock.
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((path, at, data)) = cache.as_ref() {
+        if path == &config.binary && at.elapsed() < Duration::from_secs(30) {
+            return Ok(data.clone());
+        }
+    }
+    let (_, _image, path) = installed_image(config)?;
+    let output = probe(&path, &["usage", "--json"])?;
+    let data = parse_usage(&output, chrono::Utc::now().timestamp())?;
+    *cache = Some((config.binary.clone(), Instant::now(), data.clone()));
+    Ok(data)
+}
+
+fn parse_usage(output: &str, read_at: i64) -> Result<Value, String> {
+    const INVALID: &str = "Antigravity returned no usable quota data";
+    let result: Value = serde_json::from_str(output).map_err(|_| INVALID)?;
+    if result["status"] != "SUCCESS" {
+        return Err(INVALID.into());
+    }
+    let mut groups = Vec::new();
+    for group in result["command"]["data"]["groups"].as_array().ok_or(INVALID)? {
+        let Some(name) = group["name"].as_str().map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 100 && !s.chars().any(char::is_control))
+        else { continue };
+        let mut limits = Vec::new();
+        for bucket in group["buckets"].as_array().into_iter().flatten() {
+            let minutes = match bucket["window"].as_str() {
+                Some("weekly") => 10080,
+                Some("5h") => 300,
+                _ => continue,
+            };
+            let Some(remaining) = bucket["remaining_fraction"].as_f64()
+                .filter(|v| (0.0..=1.0).contains(v)) else { continue };
+            // A full, as-yet unused window may have no reset or an epoch sentinel.
+            let resets_at = bucket["reset_time"].as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.timestamp()).filter(|t| *t > 0);
+            limits.push(json!({"kind":bucket["window"], "window_minutes":minutes,
+                "percent":(1.0 - remaining) * 100.0, "read_at":read_at, "resets_at":resets_at,
+                "switch_at":100.0}));
+        }
+        if !limits.is_empty() {
+            groups.push(json!({"name":name, "limits":limits}));
+        }
+    }
+    if groups.is_empty() { return Err(INVALID.into()); }
+    Ok(json!({"groups":groups}))
+}
+
+/// Probe one immutable descriptor image and return the identity runtime
+/// admission must verify before acknowledging this launch.
+pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<crate::antigravity_provenance::Executable, String> {
+    let (executable, image, image_path) = installed_image(config)?;
     let onboarding = app_data()
         .ok_or("HOME is unset")?
         .join("cache/onboarding.json");
@@ -211,7 +273,7 @@ pub fn preflight(config: &Config, model: &str, effort: &str) -> Result<crate::an
             "antigravity onboarding is incomplete; Owner must run agy and review its terms".into(),
         );
     }
-    let models = probe(&image_path, "models")?;
+    let models = probe(&image_path, &["models"])?;
     if !models
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .any(|m| m == model || m == format!("{model}-{effort}"))
@@ -354,6 +416,37 @@ pub fn add_env(env: &mut BTreeMap<String, String>) {
 #[cfg(test)]
 mod tests {
     use super::validate_version;
+
+    #[test]
+    fn antigravity_usage_handles_multiple_groups_reset_sentinels_and_missing_buckets() {
+        let reply = serde_json::json!({
+            "status":"SUCCESS","response":"private provider text",
+            "command":{"data":{"groups":[
+                {"name":"Gemini Models","buckets":[
+                    {"window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-21T01:56:55Z"},
+                    {"window":"5h","remaining_fraction":0.5,"reset_time":"1970-01-01T00:00:00Z"}]},
+                {"name":"Claude and GPT models","buckets":[
+                    {"window":"weekly","remaining_fraction":1},
+                    {"window":"5h","remaining_fraction":-1},
+                    {"window":"other","remaining_fraction":0.5}]}
+            ]}}
+        });
+        let data = super::parse_usage(&reply.to_string(), 123).unwrap();
+        assert!(!data.to_string().contains("private"));
+        let groups = data["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        let week = &groups[0]["limits"][0];
+        assert_eq!(week["percent"], 75.0);
+        assert_eq!(week["read_at"], 123);
+        assert_eq!(week["window_minutes"], 10080);
+        assert!(week["resets_at"].as_i64().unwrap() > 0);
+        assert_eq!(groups[0]["limits"][1]["window_minutes"], 300);
+        assert!(groups[0]["limits"][1]["resets_at"].is_null());
+        assert_eq!(groups[1]["limits"].as_array().unwrap().len(), 1);
+        assert_eq!(groups[1]["limits"][0]["percent"], 0.0);
+        assert!(super::parse_usage(r#"{"status":"ERROR","response":"secret"}"#, 1).unwrap_err().find("secret").is_none());
+        assert!(super::parse_usage("{}", 1).is_err());
+    }
 
     #[test]
     fn only_allow_explicitly_supported_cli_versions() {
