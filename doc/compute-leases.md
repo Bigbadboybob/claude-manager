@@ -69,6 +69,31 @@ left out of `waiting_for`. So jd (2 slots of 7 GB) takes only requests with
 burst waits for d6/d7/d8 only (CM 12-09). Ask for the memory you need, not a
 round number: 14 GB fits jd, 16 GB does not.
 
+### Retry safely after a lost reply (request_token)
+
+A `compute_request` whose reply never arrives (an API restart, a dropped
+connection) may or may not have filed a lease. Pass an optional
+`request_token` (8–64 characters of `A-Za-z0-9._:-`, unique per owner) and the
+call becomes idempotent (#92): run **the same request again with the same
+token** and the API returns the request already filed
+(`request_token_replayed: true`, its live status or terminal status), or files
+it once if the first call never committed. The token is checked against the
+request as first submitted, so every argument must match the original,
+including defaults: `scripts/cm-lease-client` always sends `pinned=true` while
+the MCP tool defaults to `false`, so retry through the same client. The same
+token with a different request is refused (409); a later amend does not change
+what the token matches. `compute_status(request_token=…)` returns that request
+in any status with `request_token_found`; `false` is a snapshot, not proof that
+a call still in flight won't commit, so the retry is the safe answer.
+`cm-lease-client request --request-token T` and `status --request-token T`
+work now; the MCP parameters arrive with a later CM rollout.
+
+A queue operator (`queue_cancel_pids` or the quarantine operator) can call
+`compute_status(owner=<pid>)` to list another owner's live and queued leases,
+for example when the holder's session is gone. It returns reconciliation
+fields and queue positions only, records no activity, and cannot be combined
+with `lease_id`, `history`, `cursor` or `request_token`.
+
 ### Amend a queued request
 
 `POST /compute/amend` accepts the authenticated `actor`, `lease_id` and one or
