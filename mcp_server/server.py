@@ -6089,8 +6089,10 @@ def compute_status(lease_id: str = "", history: bool = False, limit: int = 20, c
 
     history=True returns terminal history pages (limit 1..50, default 20); pass next_cursor as cursor for more.
     Large run/cleanup details are truncated explicitly; complete artifacts remain in the lease workdir.
-    request_token returns the request you filed with that token in any status (request_token_found=false
-    means none was committed). owner (queue operators only) lists another owner's live and queued leases.
+    request_token returns the request you filed with that token in any status. request_token_found=false is a
+    snapshot, not proof a call still in flight will not commit: to be sure, retry compute_request with the same
+    token, which returns the request if it exists and files it once if not. owner (queue operators only) lists
+    another owner's live and queued leases (reconciliation fields only).
     """
     params = {"lease_id": lease_id} if lease_id else {}
     if history:

@@ -745,9 +745,11 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                                      self.request)
             self.assertTrue(found['request_token_found'])
             self.assertEqual([str(lease['id']) for lease in found['leases']], [str(first['lease_id'])])
+            # An unknown token lists none of the owner's other queued requests.
+            await api.request_lease(self.body('holder').model_copy(update={'purpose': 'untokened second'}), self.request)
             missing = await api.status(api.StatusRequest(actor=self.body('holder').actor, request_token='tok-9999'),
                                        self.request)
-            self.assertEqual((missing['request_token_found'], missing['leases']), (False, []))
+            self.assertEqual((missing['request_token_found'], missing['leases'], missing['queue']), (False, [], []))
             # After release the replay reports the terminal lease, and still files nothing new.
             await api.release(api.LeaseChange(actor=self.body('holder').actor, lease_id=first['lease_id']), self.request)
             after = await api.request_lease(self.body('holder').model_copy(update={'request_token': 'tok-0001'}),
@@ -756,7 +758,7 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             # A granting lease's release is recorded as release_requested until the executor acts.
             self.assertIn(after['status'], ('granting', 'releasing', 'released'))
             async with self.pool.acquire() as conn:
-                self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_leases WHERE owner='agent:d:holder'"), 1)
+                self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_leases WHERE owner='agent:d:holder' AND request_token='tok-0001'"), 1)
                 self.assertTrue(await conn.fetchval('SELECT release_requested FROM compute_leases WHERE id=$1',
                                                     first['lease_id']))
         # A retry is answered even when admission would now refuse (a drain on the only box).
@@ -767,6 +769,66 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((replay['lease_id'], replay['request_token_replayed']), (other['lease_id'], True))
         with self.assertRaises(Exception):
             api.LeaseRequest(**{**self.body('x').model_dump(by_alias=True), 'request_token': 'bad token!'})
+
+    async def test_a_request_token_replays_against_the_original_request(self):
+        """#92 review 8c66ddef: the fingerprint is of the request as first submitted, so a
+        changed booking time or fresh flag is refused, an amend does not move it, two
+        simultaneous calls file once, a terminal lease replays as terminal, and a requeued
+        lease replays as its replacement."""
+        import uuid
+        from datetime import UTC, datetime
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box]):
+            await self.enable_test_boxes([box])
+            start = int((datetime.now(UTC) + timedelta(hours=1)).timestamp())
+            booked = self.body('booker').model_copy(update={'request_token': 'tok-book1', 'start_after': start})
+            booking = await api.request_lease(booked, self.request)
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(booked.model_copy(update={'start_after': start + 60}), self.request)
+            self.assertEqual(exc.exception.status_code, 409)
+            warm = self.body('iter').model_copy(update={'request_token': 'tok-iter1', 'iteration': True})
+            first_iter = await api.request_lease(warm, self.request)
+            replay_iter = await api.request_lease(warm, self.request)
+            self.assertEqual(replay_iter['lease_id'], first_iter['lease_id'])
+            self.assertEqual(replay_iter.get('iteration_workdir'), first_iter.get('iteration_workdir'))
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(warm.model_copy(update={'fresh': True}), self.request)
+            self.assertEqual(exc.exception.status_code, 409)
+            # An amended queued request still replays its ORIGINAL shape; the edited one is refused.
+            queued = self.body('amender').model_copy(update={'request_token': 'tok-amd01'})
+            filed = await api.request_lease(queued, self.request)
+            self.assertEqual(filed['status'], 'queued')
+            await api.amend(api.LeaseAmend(actor=queued.actor, lease_id=filed['lease_id'], duration_seconds=600),
+                            self.request)
+            self.assertEqual((await api.request_lease(queued, self.request))['lease_id'], filed['lease_id'])
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(queued.model_copy(update={'duration': 600}), self.request)
+            self.assertEqual(exc.exception.status_code, 409)
+            # Two simultaneous calls with one token file one lease.
+            racer = self.body('racer').model_copy(update={'request_token': 'tok-race1'})
+            a, b = await asyncio.gather(api.request_lease(racer, self.request), api.request_lease(racer, self.request))
+            self.assertEqual(a['lease_id'], b['lease_id'])
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_leases WHERE owner='agent:d:racer'"), 1)
+                # A requeue (replaced_by chain) replays as the replacement.
+                replacement = uuid.uuid4()
+                await conn.execute("""INSERT INTO compute_leases (id,owner,team,purpose,priority,class,cpus,mem_gb,
+                    duration_seconds,pinned,status) SELECT $2,owner,team,purpose,priority,class,cpus,mem_gb,
+                    duration_seconds,pinned,'queued' FROM compute_leases WHERE id=$1""", booking['lease_id'], replacement)
+                await conn.execute("UPDATE compute_leases SET status='released', released_at=now(), replaced_by=$2 "
+                                   "WHERE id=$1", booking['lease_id'], replacement)
+            chained = await api.request_lease(booked, self.request)
+            self.assertEqual((chained['lease_id'], chained['original_lease_id']), (replacement, booking['lease_id']))
+            # A really released lease replays as released, and nothing new is filed.
+            holder = next(x for x in (first_iter, filed, a) if x['status'] == 'granting')
+            holder_body = {first_iter['lease_id']: warm, filed['lease_id']: queued, a['lease_id']: racer}[holder['lease_id']]
+            await self._activate(holder)
+            await api.release(api.LeaseChange(actor=holder_body.actor, lease_id=holder['lease_id']), self.request)
+            release = (await api.executor_poll(self.request))['action']
+            await api.executor_complete(api.ActionReceipt(action_id=release['action_id'], result={
+                'lease_id': str(holder['lease_id']), 'released': True}), self.request)
+            done = await api.request_lease(holder_body, self.request)
+            self.assertEqual((done['lease_id'], done['status']), (holder['lease_id'], 'released'))
 
     async def test_an_operator_lists_another_owners_leases(self):
         """#92: a queue operator reads a gone holder's live/queued leases (the #563 lost
@@ -780,10 +842,26 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 await api.status(api.StatusRequest(actor=self.body('stranger').actor, owner='agent:d:gone'),
                                  self.request)
             self.assertEqual(exc.exception.status_code, 403)
+            async with self.pool.acquire() as conn:
+                before = await conn.fetch('SELECT id, last_activity_at FROM compute_leases ORDER BY id')
             view = await api.status(api.StatusRequest(actor=self.body('op').actor, owner='agent:d:gone'), self.request)
             self.assertEqual(view['owner'], 'agent:d:gone')
             self.assertEqual(sorted(str(lease['id']) for lease in view['leases']),
                              sorted([str(granted['lease_id']), str(waiting['lease_id'])]))
+            # Reconciliation fields only: no pool, queue summary, run prefix or run details.
+            self.assertEqual(set(view), {'owner', 'leases'})
+            self.assertTrue(all(set(lease) <= set(api._OPERATOR_VIEW_FIELDS) | {'queue_position'}
+                                for lease in view['leases']))
+            self.assertEqual([lease.get('queue_position') for lease in view['leases']
+                              if lease['id'] == waiting['lease_id']], [1])
+            async with self.pool.acquire() as conn:
+                after = await conn.fetch('SELECT id, last_activity_at FROM compute_leases ORDER BY id')
+            self.assertEqual([tuple(r) for r in before], [tuple(r) for r in after])
+            for selector in ({'history': True}, {'lease_id': granted['lease_id']}, {'request_token': 'tok-12345'}):
+                with self.assertRaises(api.HTTPException) as exc:
+                    await api.status(api.StatusRequest(actor=self.body('op').actor, owner='agent:d:gone', **selector),
+                                     self.request)
+                self.assertEqual(exc.exception.status_code, 422)
             # Asking for yourself through owner= is the ordinary view.
             own = await api.status(api.StatusRequest(actor=self.body('op').actor, owner='agent:d:op'), self.request)
             self.assertEqual((own['leases'], 'owner' in own), ([], False))

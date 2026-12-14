@@ -171,3 +171,23 @@ def test_real_unix_socket_framing_and_errors(tmp_path, kind):
     assert not worker.is_alive()
     assert seen[0]['caller'] == {'session_uid': 'ts-parent'}
     assert 'token_id' not in seen[0]['caller']
+
+
+@pytest.mark.parametrize('action,extra,expected', [
+    ('request', ['--cpus', '2', '--mem-gb', '8', '--duration', '300', '--purpose', 'retry-safe',
+                 '--request-token', 'tok-retry-01'], {'request_token': 'tok-retry-01'}),
+    ('status', ['--request-token', 'tok-retry-01'], {'request_token': 'tok-retry-01'}),
+    ('status', ['--owner', 'agent:d:gone'], {'owner': 'agent:d:gone'}),
+])
+def test_request_token_and_owner_flags_are_forwarded(parents, monkeypatch, capsys, action, extra, expected):
+    """#92: the API-first rollout is usable from the client before the MCP parameters ship."""
+    calls = []
+    def rpc(ident, endpoint, method, params):
+        calls.append((method, params))
+        return {'uid': 'ts-parent', 'caller_kind': 'session'} if method == 'ping' else {'status': 'ok'}
+    monkeypatch.setattr(client, 'rpc', rpc)
+    assert client.main([action, *extra]) == 0
+    assert calls[1][0] == 'compute.' + action
+    assert expected.items() <= calls[1][1].items()
+    assert not {'actor', 'session_uid'} & calls[1][1].keys()
+    capsys.readouterr()

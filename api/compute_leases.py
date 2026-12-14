@@ -5,6 +5,7 @@ lock. An uncertain remote operation holds capacity until reconciled.
 """
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import os
@@ -41,7 +42,7 @@ LEASE_COLUMNS_SQL = ', '.join('l.' + column for column in '''
     iteration iteration_slug previous_iteration_box previous_iteration_workdir
     holder_name checkout_bytes_freed checkout_logical_bytes checkout_cleanup
     pin_strict affinity_fallback start_after boxes grant_refusals replaced_by
-    iteration_placement_snapshot request_token
+    iteration_placement_snapshot request_token request_fingerprint
 '''.split())
 # Shared by poll and status. A claim is reclaimable at its exact deadline.
 ACTION_READY_SQL = """a.not_before <= {now} AND
@@ -1070,12 +1071,13 @@ async def request_lease(body: LeaseRequest, request: Request):
         team = await conn.fetchval("""SELECT m.primary_team_id::text FROM incarnations i
             JOIN members m ON m.id=i.member_id WHERE i.pid=$1 AND i.ended_at IS NULL""", owner)
         await conn.execute("""INSERT INTO compute_leases
-            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name,pin_strict,start_after,boxes,request_token)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17,$18,$19,$20)""", ident, owner,
+            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name,pin_strict,start_after,boxes,request_token,request_fingerprint)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)""", ident, owner,
             team, body.purpose, body.priority, body.lease_class, body.cpus,
             body.mem_gb, body.duration, body.pinned, body.justification.strip() or None, body.iteration, iteration_slug,
             previous['box'] if body.fresh and previous else None, (previous['workdir'] or '/home/cmlease/owners/' + previous['slug']) if body.fresh and previous else None,
-            body.actor.name or owner, body.pin_strict, start_after, named_boxes, body.request_token)
+            body.actor.name or owner, body.pin_strict, start_after, named_boxes, body.request_token,
+            _request_fingerprint(body) if body.request_token else None)
         await _schedule(conn, p, boxes)
         rows = await _rows(conn)
         row = next(x for x in rows if x['id'] == ident)
@@ -1086,6 +1088,8 @@ async def request_lease(body: LeaseRequest, request: Request):
     if body.iteration and body.fresh and previous:
         result['previous_iteration_box'] = previous['box']
         result['previous_iteration_workdir'] = previous['workdir'] or '/home/cmlease/owners/' + previous['slug']
+    if body.request_token:
+        result['request_token'] = body.request_token
     if body.priority == 'v221-gate':
         logger.info('v221-gate request lease=%s owner=%r team=%r purpose=%r time=%s',
                     ident, owner, team, body.purpose, row['created_at'].isoformat())
@@ -1119,25 +1123,46 @@ async def _eta_inputs(conn, policy_data, boxes, now):
     return policy, placement, policy_data.get('affinity_wait_max_seconds', 0)
 
 
-_TOKEN_SHAPE = ('purpose', 'priority', 'cpus', 'mem_gb', 'iteration', 'pin_strict')
+# #92: what a queue operator sees of another owner's live and queued leases.
+_OPERATOR_VIEW_FIELDS = ('id', 'status', 'priority', 'class', 'cpus', 'mem_gb', 'duration_seconds', 'purpose',
+                         'box', 'slot_ids', 'boxes', 'start_after', 'created_at', 'granted_at', 'expires_at',
+                         'release_requested', 'request_token')
+
+def _request_fingerprint(body):
+    """#92: sha256 of the request as submitted, normalized (boxes as a sorted set,
+    justification stripped, start_after as given). Stored once at INSERT; amend and
+    requeue never change it, so a retry is always compared with the original."""
+    canonical = {'purpose': body.purpose, 'priority': body.priority, 'class': body.lease_class,
+                 'cpus': body.cpus, 'mem_gb': body.mem_gb, 'duration': body.duration, 'pinned': body.pinned,
+                 'justification': body.justification.strip(), 'iteration': body.iteration, 'fresh': body.fresh,
+                 'pin_strict': body.pin_strict, 'start_after': body.start_after,
+                 'boxes': sorted(set(body.boxes)) if body.boxes else None}
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _iteration_result(row):
+    """The iteration fields a successful request returns, rebuilt from its row (#92 replay)."""
+    if not row['iteration'] or not row['iteration_slug']:
+        return {}
+    result = {'iteration_slug': row['iteration_slug'],
+              'iteration_workdir': '/home/cmlease/owners/' + row['iteration_slug']}
+    if row['previous_iteration_box'] or row['previous_iteration_workdir']:
+        result.update(previous_iteration_box=row['previous_iteration_box'],
+                      previous_iteration_workdir=row['previous_iteration_workdir'])
+    return result
 
 
 async def _replay_token(conn, policy_data, boxes, body, owner):
     """#92: the result for a request this owner already filed with body.request_token, or
-    None. Same token with a different request is a 409, never a second lease. Caller holds
-    the lock."""
+    None. Same token with a different original request is a 409, never a second lease.
+    Caller holds the lock."""
     if not body.request_token:
         return None
-    prior = await conn.fetchrow('SELECT * FROM compute_leases WHERE owner=$1 AND request_token=$2',
+    prior = await conn.fetchrow('SELECT id, request_fingerprint FROM compute_leases WHERE owner=$1 AND request_token=$2',
                                 owner, body.request_token)
     if prior is None:
         return None
-    asked = {'purpose': body.purpose, 'priority': body.priority, 'cpus': body.cpus, 'mem_gb': body.mem_gb,
-             'iteration': body.iteration, 'pin_strict': body.pin_strict}
-    same = (all(prior[key] == asked[key] for key in _TOKEN_SHAPE)
-            and prior['class'] == body.lease_class and prior['duration_seconds'] == body.duration
-            and sorted(prior['boxes'] or []) == sorted(set(body.boxes or [])))
-    if not same:
+    if prior['request_fingerprint'] != _request_fingerprint(body):
         raise HTTPException(409, f"request_token was already used for a different request (lease {prior['id']}); "
                                  'use a new token for a new request')
     current = await _resolve_lease(conn, prior['id'], owner)
@@ -1145,7 +1170,8 @@ async def _replay_token(conn, policy_data, boxes, body, owner):
     live = next((r for r in rows if r['id'] == current['id']), None)
     result = (await _request_result(conn, policy_data, boxes, live, rows) if live else
               {'lease_id': current['id'], 'status': current['status'], 'queue_position': 0, 'eta': None})
-    return {**result, 'request_token': body.request_token, 'request_token_replayed': True,
+    return {**result, **_iteration_result(current), 'request_token': body.request_token,
+            'request_token_replayed': True,
             **({'original_lease_id': prior['id']} if prior['id'] != current['id'] else {})}
 
 
@@ -1274,13 +1300,21 @@ async def status(body: StatusRequest, request: Request):
     p, boxes = settings()
     operator_view = bool(body.owner and body.owner != owner)
     if operator_view:
-        # #92: a holder whose session is gone cannot be asked; an operator may look.
-        operators = set(p.get('queue_cancel_pids', []))
-        if p.get('quarantine_operator_pid'):
-            operators.add(p['quarantine_operator_pid'])
-        if owner not in operators:
+        # #92: a holder whose session is gone cannot be asked; a queue operator may look.
+        if owner not in _queue_cancellers(p):
             raise HTTPException(403, "only a queue operator may read another owner's leases")
-        owner = body.owner
+        if body.lease_id or body.history or body.cursor or body.request_token:
+            raise HTTPException(422, 'owner= is a live/queued reconciliation view; it cannot be combined '
+                                     'with lease_id, history, cursor or request_token')
+        async with _pool(request).acquire() as conn, conn.transaction():
+            await _lock(conn)
+            rows = await _rows(conn)
+        ordered = queue_order(rows)
+        # Reconciliation fields only: no run prefix, run details, notices or activity changes.
+        return {'owner': body.owner, 'leases': [
+            {**{key: r[key] for key in _OPERATOR_VIEW_FIELDS},
+             **({'queue_position': 1 + ordered.index(r)} if r['status'] == 'queued' else {})}
+            for r in rows if r['owner'] == body.owner]}
     token_found = token_row = None
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
@@ -1296,8 +1330,7 @@ async def status(body: StatusRequest, request: Request):
             if not row:
                 raise HTTPException(404, 'lease not found')
             selected_lease_id = row['id']
-            if not operator_view:
-                await _record_activity(conn, selected_lease_id, owner, only_issued_notice=True)
+            await _record_activity(conn, selected_lease_id, owner, only_issued_notice=True)
         rows = await _rows(conn)
         box_rows = await conn.fetch('SELECT name,enabled,evidence FROM compute_boxes')
         box_state = {r['name']: r for r in box_rows}
@@ -1429,7 +1462,9 @@ async def status(body: StatusRequest, request: Request):
                      {'waiting': 'no enabled box fits'} if r['id'] in no_fit else
                      {'waiting': 'justification required'} if r['id'] in unjustified else {})}
                  for i, r in enumerate(ordered) if r['owner'] == owner and
-                 (not selected_lease_id or r['id'] == selected_lease_id)]
+                 (not selected_lease_id or r['id'] == selected_lease_id)
+                 # #92: an unknown request_token selects nothing, not the whole queue.
+                 and not (body.request_token and token_row is None)]
         occupancy = []
         for b in boxes:
             evidence = _json_object(box_state[b.name]['evidence']) if b.name in box_state else {}
@@ -1468,8 +1503,7 @@ async def status(body: StatusRequest, request: Request):
                 WHERE affinity_fallback IS NOT NULL AND created_at > now() - interval '24 hours'""")
         return _bounded_status_response({'leases': mine, 'queue': queue, 'pool': occupancy,
                 'eta': queue_eta(rows, now), 'next_cursor': next_cursor, 'queue_summary': summary,
-                **({'request_token_found': token_found} if body.request_token else {}),
-                **({'owner': owner} if operator_view else {})})
+                **({'request_token_found': token_found} if body.request_token else {})})
 
 
 def _queue_cancellers(p):
