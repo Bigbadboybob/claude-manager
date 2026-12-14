@@ -30,8 +30,12 @@ parent CM session identity and checks the daemon's live ping.
 `cm-lease-client schedule` prints the all-holder schedule, the same reply as
 `compute_schedule`, so a script can save it (`> schedule.json`). The schedule is
 the portal's copy, fed asynchronously from lease changes, so it can lag the
-lease table. For a live check use `status`: the pool rows and your own leases
-come straight from the lease table. See the
+lease table. Its `observed_at` is the time of the newest change it holds, not
+the read time: on a quiet pool it stays put for minutes while still current
+(12-14: unchanged 18:30:58–18:33:16Z, matching live `status`). Don't gate on its
+age; check that it is no older than the change you need it to include (for
+example your grant's `granted_at`). For a live check use `status`: the pool
+rows and your own leases come straight from the lease table. See the
 [helper and key-install runbook](compute-lease-key-install.md).
 Current pool configuration allows 1800 seconds for the default `burst` class,
 14400 seconds for `long`, and 43200 seconds total across extensions. A 60-minute
