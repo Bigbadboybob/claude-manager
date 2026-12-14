@@ -210,7 +210,7 @@ struct StartSessionParams {
     /// (e.g. `systemd-run --user --scope -- claude ...` for a
     /// memory-capped session) are baked in by the caller.
     argv: Vec<String>,
-    /// Internal fresh-agy funnel only; raw/picker agy spawns are refused.
+    /// Executable identity captured during daemon composition. Raw launches are refused.
     #[serde(default)]
     antigravity_executable: Option<crate::antigravity_provenance::Executable>,
     /// The model a claude / codex argv selects. Required for agents
@@ -775,7 +775,7 @@ fn start_session_with_origin(
     state_arc: &Arc<Mutex<DaemonState>>,
     params: &Value,
     watcher_spawn_fn: crate::session_watch::WatcherSpawnFn,
-    local_mcp_spawn: bool,
+    daemon_composed: bool,
     mut occupancy: OccupancySpawn<'_>,
 ) -> MethodResult {
     let mut p: StartSessionParams = serde_json::from_value(params.clone())
@@ -847,7 +847,7 @@ fn start_session_with_origin(
     if p.session_type == "antigravity" {
         let config = state_arc.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone();
         crate::antigravity::require_enabled(&config).map_err(|e| (ErrorCode::InvalidParams, e))?;
-        if !local_mcp_spawn { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("raw/picker launch; use start_session(type=antigravity)"))); }
+        if !daemon_composed { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("raw launch; use create_session or add_session"))); }
         if p.antigravity_executable.is_none() { return Err((ErrorCode::InvalidParams, "antigravity launch executable identity is required".into())); }
     }
     if p.session_type != "antigravity" && !is_valid_session_type(&p.session_type) {
@@ -1665,7 +1665,7 @@ fn start_session_with_origin(
         session.agent_state.lock().unwrap_or_else(|p| p.into_inner())
             .antigravity_executable = p.antigravity_executable;
     }
-    if local_mcp_spawn && p.managed_by_uid.is_some() && p.workflow_run_id.is_none()
+    if daemon_composed && p.managed_by_uid.is_some() && p.workflow_run_id.is_none()
         && p.continuous_task_id.is_none() && crate::org::is_agent_engine(&p.session_type)
     {
         session.s4_spawn_origin = Some((session.pid, session.holder_incarnation, session.generation, session.org.clone()));
@@ -12318,8 +12318,8 @@ fn compose_daemon_spawn_params_launch(
     model: &Resolved,
     effort: &Resolved,
 ) -> MethodResult {
-    if engine == "antigravity" && (resume_session_id.is_none() || fork) {
-        return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("fresh picker/fork launch")));
+    if engine == "antigravity" && fork {
+        return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("fork")));
     }
     // P-2: prefer the daemon's configured `mcp_server_path` so the
     // written MCP config points at the server on the daemon's host.
@@ -12419,9 +12419,12 @@ fn compose_daemon_spawn_params_launch(
     full.insert("session_type".into(), Value::String(engine.to_string()));
     if let Some(executable) = antigravity_executable {
         full.insert("antigravity_executable".into(), serde_json::to_value(executable).unwrap());
-        let path = resume_session_id.and_then(crate::antigravity::transcript_path)
-            .ok_or((ErrorCode::Conflict, "invalid antigravity resume binding".into()))?;
-        full.insert("transcript_path".into(), json!(path));
+        // Fresh conversations bind only from the verified launch's hook.
+        if let Some(id) = resume_session_id {
+            let path = crate::antigravity::transcript_path(id)
+                .ok_or((ErrorCode::Conflict, "invalid antigravity resume binding".into()))?;
+            full.insert("transcript_path".into(), json!(path));
+        }
     }
     insert_pick(&mut full, model, effort);
     // H1 (restart hardening): same eager transcript stamp as
@@ -18043,6 +18046,26 @@ pub fn continuous_delete(
     Ok(json!({ "deleted": true, "task_id": p.task_id, "gc": p.gc }))
 }
 
+fn validate_picker_engine(state: &Arc<Mutex<DaemonState>>, engine: &str, seed: Option<&str>) -> Result<(), (ErrorCode, String)> {
+    if engine == "antigravity" {
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        crate::antigravity::require_enabled(&st.config.antigravity).map_err(|e| (ErrorCode::InvalidParams, e))?;
+        if seed.is_some() {
+            return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("snapshots")));
+        }
+    } else if !is_valid_session_type(engine) {
+        return Err((ErrorCode::InvalidParams, format!("engine must be claude-code, codex, antigravity or bash; got '{engine}'")));
+    }
+    Ok(())
+}
+
+// Only accept the output of compose_daemon_spawn_params here. Never forward
+// a caller's raw start_session payload as a daemon-composed launch.
+fn start_picker_session(state: &Arc<Mutex<DaemonState>>, full: &Value) -> MethodResult {
+    start_session_with_origin(state, full, crate::session_watch::default_watcher_spawn_fn(),
+        true, OccupancySpawn::Observe)
+}
+
 fn load_session_seed(
     name: Option<&str>,
     engine: &str,
@@ -18114,16 +18137,7 @@ pub fn create_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value) -> Me
             format!("invalid session uid '{}' (expected ts-<hex>-<hex>)", p.uid),
         ));
     }
-    if p.engine == "antigravity" { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("picker launch"))); }
-    if !is_valid_session_type(&p.engine) {
-        return Err((
-            ErrorCode::InvalidParams,
-            format!(
-                "engine must be one of \"claude-code\", \"codex\", \"bash\"; got '{}'",
-                p.engine
-            ),
-        ));
-    }
+    validate_picker_engine(state_arc, &p.engine, p.seed_from.as_deref())?;
     if p.label.trim().is_empty() {
         return Err((ErrorCode::InvalidParams, "label must be non-empty".into()));
     }
@@ -18266,7 +18280,7 @@ pub fn create_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value) -> Me
             return Err(e);
         }
     };
-    let start_result = match start_session(state_arc, &full) {
+    let start_result = match start_picker_session(state_arc, &full) {
         Ok(v) => v,
         Err(e) => {
             cleanup_if_created(&worktree_path);
@@ -18435,16 +18449,7 @@ pub fn add_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value) -> Metho
             format!("invalid session uid '{}' (expected ts-<hex>-<hex>)", p.uid),
         ));
     }
-    if p.engine == "antigravity" && p.resume_id.is_none() { return Err((ErrorCode::InvalidParams, crate::antigravity::unsupported("fresh picker launch"))); }
-    if p.engine != "antigravity" && !is_valid_session_type(&p.engine) {
-        return Err((
-            ErrorCode::InvalidParams,
-            format!(
-                "engine must be one of \"claude-code\", \"codex\", \"bash\"; got '{}'",
-                p.engine
-            ),
-        ));
-    }
+    validate_picker_engine(state_arc, &p.engine, p.seed_from.as_deref())?;
     if p.label.trim().is_empty() {
         return Err((ErrorCode::InvalidParams, "label must be non-empty".into()));
     }
@@ -18546,7 +18551,7 @@ pub fn add_session(state_arc: &Arc<Mutex<DaemonState>>, params: &Value) -> Metho
         &model,
         &effort,
     )?;
-    let start_result = start_session(state_arc, &full)?;
+    let start_result = start_picker_session(state_arc, &full)?;
 
     seed.0 = None;
     let session_uid = start_result

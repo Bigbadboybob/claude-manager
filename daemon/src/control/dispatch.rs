@@ -826,14 +826,23 @@ pub fn dispatch_request_with_peer_pid(
         // fix-loud-preflight: post-restart health probe. Operator-only —
         // it reports host-environment diagnosis, not per-session state.
         "daemon.health" => DispatchOutcome::Done(dispatch_daemon_health(state, req)),
-        "usage.snapshot" => {
+        "usage.snapshot" | "usage.antigravity" => {
             if let Err(response) = crate::usage_snapshot::validate(req) {
                 return DispatchOutcome::Done(response);
             }
+            let agy = (req.method == "usage.antigravity").then(|| {
+                state.lock().unwrap_or_else(|p| p.into_inner()).config.antigravity.clone()
+            });
             let request = req.clone();
             match std::thread::Builder::new()
                 .name("cm-usage-snapshot".into())
-                .spawn(move || crate::usage_snapshot::dispatch(&request))
+                .spawn(move || match agy {
+                    Some(config) => match crate::antigravity::usage(&config) {
+                        Ok(data) => Response::ok(request.id, data),
+                        Err(error) => Response::err(request.id, ErrorCode::Internal, error),
+                    },
+                    None => crate::usage_snapshot::dispatch(&request),
+                })
             {
                 Ok(worker) => DispatchOutcome::Deferred(DeferredResponse {
                     response: std::sync::OnceLock::new(),
@@ -3803,6 +3812,7 @@ fn dispatch_manifest_watch(state: &mut DaemonState, req: &Request) -> DispatchOu
             eprintln!("cm-daemon: {e}; sidebar requests unavailable in snapshot");
         }).ok(),
         "owner_attention": owner_attention,
+        "antigravity_enabled": state.config.antigravity.enabled,
         "notification_health": crate::messaging::delivery::alarm::snapshot(&state.messaging_root)
             .map_err(|e| eprintln!("cm-daemon: notification health snapshot unavailable: {e}"))
             .ok(),
