@@ -309,17 +309,28 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         enabled and idle and the waits named other boxes."""
         from datetime import UTC, datetime
         box = {'name': 'dr', 'ssh_target': 'dr', 'enabled': True, 'slots': ['0,8', '1,9']}
+        busy = {'name': 'busy', 'ssh_target': 'busy', 'enabled': True, 'slots': ['2,10']}
         stop = (datetime.now(UTC) + timedelta(seconds=120)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        # Only the draining box could take it: the refusal names the drain.
         with self.override_config([dict(box, stop_at=stop)]):
             await self.enable_test_boxes([box])
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(self.body('only-dr'), self.request)
+            self.assertEqual(exc.exception.status_code, 422)
+            self.assertIn(f'dr stops at {stop} (draining)', exc.exception.detail)
+        # TV's d7 case: another box is full, so the request queues; status names the drain.
+        with self.override_config([dict(box, stop_at=stop), busy]):
+            await self.enable_test_boxes([box, busy])
+            holder = await api.request_lease(self.body('busy-holder'), self.request)
+            self.assertEqual(holder['status'], 'granting')
             waiter = self.body('drain-wait')
             self.assertEqual((await api.request_lease(waiter, self.request))['status'], 'queued')
             status = await api.status(api.StatusRequest(actor=waiter.actor), self.request)
             self.assertEqual([p.get('stop_at') for p in status['pool'] if p['box'] == 'dr'], [stop])
             wait = status['queue_summary']['head'][0]['waiting_for']
-            self.assertIn(f'dr stops at {stop}', wait)
-            self.assertIn('draining', wait)
-        with self.override_config([box]):
+            self.assertIn('capacity on busy', wait)
+            self.assertIn(f'dr stops at {stop} (draining', wait)
+        with self.override_config([box, busy]):
             status = await api.status(api.StatusRequest(actor=waiter.actor), self.request)
             self.assertNotIn('stop_at', next(p for p in status['pool'] if p['box'] == 'dr'))
 

@@ -362,6 +362,12 @@ def _check_admission(requested, policy, boxes):
     if all(justification_missing(requested, candidate) for candidate in candidates):
         raise HTTPException(422, 'justification is required for requests above the per-lease slot cap')
     if not _fits_any_box(requested, policy, boxes):
+        # #95: say so when only a box's stop_at (a maintenance drain) stands in the way.
+        draining = [b for b in boxes if b.stop_at and _fits_any_box(requested, policy, [replace(b, stop_at=None)])]
+        if draining:
+            raise HTTPException(422, 'request cannot fit any configured box now: ' + ', '.join(
+                f'{b.name} stops at {b.stop_at:%Y-%m-%dT%H:%M:%SZ} (draining)' for b in draining) +
+                '; ask for a duration that ends before it, or file again once it reopens')
         raise HTTPException(422, 'request cannot fit any configured box')
 
 
