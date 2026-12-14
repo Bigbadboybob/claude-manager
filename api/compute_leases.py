@@ -362,13 +362,20 @@ def _check_admission(requested, policy, boxes):
     if all(justification_missing(requested, candidate) for candidate in candidates):
         raise HTTPException(422, 'justification is required for requests above the per-lease slot cap')
     if not _fits_any_box(requested, policy, boxes):
-        # #95: say so when only a box's stop_at (a maintenance drain) stands in the way.
-        draining = [b for b in boxes if b.stop_at and _fits_any_box(requested, policy, [replace(b, stop_at=None)])]
-        if draining:
-            raise HTTPException(422, 'request cannot fit any configured box now: ' + ', '.join(
-                f'{b.name} stops at {b.stop_at:%Y-%m-%dT%H:%M:%SZ} (draining)' for b in draining) +
-                '; ask for a duration that ends before it, or file again once it reopens')
-        raise HTTPException(422, 'request cannot fit any configured box')
+        raise HTTPException(422, 'request cannot fit any configured box' + _drain_note(requested, policy, boxes))
+
+
+def _drain_note(requested, policy, boxes):
+    """#95: name the boxes among the request's own targets that only their stop_at
+    (a maintenance drain) keeps out, so a temporary drain does not read as never."""
+    named, pin = requested.get('boxes'), requested.get('iteration_affinity_box')
+    draining = [b for b in boxes if b.stop_at and (not named or b.name in named) and (not pin or b.name == pin)
+                and not box_admits(requested, b, policy, check_justification=False)
+                and box_admits(requested, replace(b, stop_at=None), policy, check_justification=False)]
+    if not draining:
+        return ''
+    return ('; ' + ', '.join(f'{b.name} stops at {b.stop_at:%Y-%m-%dT%H:%M:%SZ} (draining)' for b in draining)
+            + ': ask for a duration that ends before it, or file again once it reopens')
 
 
 def _justification_missing(row, policy, boxes):
@@ -980,10 +987,13 @@ async def request_lease(body: LeaseRequest, request: Request):
             requested['iteration_affinity_box'] = preexisting['box']
             _check_admission(requested, policy, [b for b in boxes if b.name == preexisting['box']])
         if named_boxes:
-            if not _fits_any_box(requested, policy, [b for b in boxes if b.name in named_boxes]):
-                raise HTTPException(409, 'none of the named boxes can ever fit this request')
+            named = [b for b in boxes if b.name in named_boxes]
+            if not _fits_any_box(requested, policy, named):
+                note = _drain_note(requested, policy, named)
+                raise HTTPException(409, ('none of the named boxes can fit this request now' + note) if note else
+                                    'none of the named boxes can ever fit this request')
         elif not _fits_any_box(requested, policy, enabled_boxes) and not preexisting:
-            raise HTTPException(409, 'no enabled box fits this request')
+            raise HTTPException(409, 'no enabled box fits this request' + _drain_note(requested, policy, enabled_boxes))
         iteration_slug = None
         previous = None
         if body.iteration:
@@ -1026,7 +1036,7 @@ async def request_lease(body: LeaseRequest, request: Request):
         await _schedule(conn, p, boxes)
         rows = await _rows(conn)
         row = next(x for x in rows if x['id'] == ident)
-        result = _request_result(row, rows, datetime.now(timezone.utc))
+        result = await _request_result(conn, p, boxes, row, rows)
     if body.iteration:
         result['iteration_slug'] = iteration_slug
         result['iteration_workdir'] = '/home/cmlease/owners/' + iteration_slug
@@ -1039,14 +1049,42 @@ async def request_lease(body: LeaseRequest, request: Request):
     return result
 
 
-def _request_result(row, rows, now):
+def _request_eta(row, rows, policy, placement_boxes, wait_max, now):
+    """(eta, eta_basis) for one queued request (#97), shared by request, amend and status.
+
+    A start_after still ahead is the eta. Otherwise only leases on the boxes this
+    request may use count: its named boxes, its effective iteration pin (dropped
+    after the affinity fallback, as _schedule does on its copy), enabled and not
+    disk-held, and judged against each box's stop_at at that expiry."""
+    if _not_started(row, now):
+        return row['start_after'], 'start_after'
+    lease = dict(row)
+    affinity = row.get('iteration_affinity_box') if row.get('iteration') else None
+    if _affinity_fallback(row, affinity, wait_max, now):
+        affinity = None
+    lease['iteration_affinity_box'] = affinity
+    candidates = [b for b in placement_boxes if (not row.get('boxes') or b.name in row['boxes'])
+                  and (not affinity or b.name == affinity)]
+    return request_eta(lease, rows, candidates, policy, now), 'earliest_capacity_change_not_guaranteed_start'
+
+
+async def _eta_inputs(conn, policy_data, boxes, now):
+    """The scheduling policy, placement boxes and affinity wait that _schedule uses."""
+    policy = scheduling_policy(Policy(**{k: policy_data[k] for k in Policy.__dataclass_fields__}), boxes)
+    box_rows = await conn.fetch('SELECT name, enabled, evidence FROM compute_boxes WHERE enabled')
+    placement, _ = _placement_boxes(boxes, box_rows, now)
+    return policy, placement, policy_data.get('affinity_wait_max_seconds', 0)
+
+
+async def _request_result(conn, policy_data, boxes, row, rows):
     if row['status'] != 'queued':
         return {'lease_id': row['id'], 'status': row['status'], 'queue_position': 0, 'eta': None}
+    now = datetime.now(timezone.utc)
+    eta, basis = _request_eta(row, rows, *await _eta_inputs(conn, policy_data, boxes, now), now)
     result = {'lease_id': row['id'], 'status': 'queued', 'queue_position': 1 + queue_order(rows).index(row),
-              # #97: only leases on the boxes this request may use can free room for it.
-              'eta': request_eta(row, rows, now), 'eta_basis': 'earliest_capacity_change_not_guaranteed_start'}
+              'eta': eta, 'eta_basis': basis}
     if row['start_after']:
-        result.update(start_after=row['start_after'], eta=row['start_after'], eta_basis='start_after')
+        result['start_after'] = row['start_after']
     return result
 
 
@@ -1077,8 +1115,9 @@ async def amend(body: LeaseAmend, request: Request):
         _check_admission(requested, policy, targets)
         if not row['boxes'] and not (affinity and affinity['box']):
             enabled = {r['name'] for r in await conn.fetch('SELECT name FROM compute_boxes WHERE enabled')}
-            if not _fits_any_box(requested, policy, [box for box in targets if box.configured_enabled and box.name in enabled]):
-                raise HTTPException(409, 'no enabled box fits this request')
+            enabled_targets = [box for box in targets if box.configured_enabled and box.name in enabled]
+            if not _fits_any_box(requested, policy, enabled_targets):
+                raise HTTPException(409, 'no enabled box fits this request' + _drain_note(requested, policy, enabled_targets))
         at = datetime.now(timezone.utc).isoformat()
         entries = [{'at': at, 'field': field, 'old': row[field], 'new': value}
                    for field, value in changes.items()]
@@ -1089,7 +1128,7 @@ async def amend(body: LeaseAmend, request: Request):
         rows = await _rows(conn)
         updated = next(lease for lease in rows if lease['id'] == row['id'])
         return {**_public({**updated, 'amendments': amendments + entries}, boxes),
-                **_request_result(updated, rows, datetime.now(timezone.utc))}
+                **await _request_result(conn, p, boxes, updated, rows)}
 
 
 async def _pending_action_visibility(conn, leases, now):
@@ -1188,11 +1227,12 @@ async def status(body: StatusRequest, request: Request):
                 [] if body.history else [_public(r, boxes) for r in rows if r['owner'] == owner])
         for lease in mine:
             if lease['status'] == 'queued':
-                # #97: this request's own eta, over the boxes it may use only.
+                # #97: this request's own eta, as the request/amend responses give it.
                 raw = next((r for r in rows if r['id'] == lease['id']), None)
-                if raw is not None and not raw.get('start_after'):
-                    lease.update(eta=request_eta(raw, rows, now),
-                                 eta_basis='earliest_capacity_change_not_guaranteed_start')
+                if raw is not None:
+                    eta, basis = _request_eta(raw, rows, policy, placement_boxes,
+                                              p['affinity_wait_max_seconds'], now)
+                    lease.update(eta=eta, eta_basis=basis)
             affinity = affinities.get(owner) if lease.get('iteration') and lease['status'] == 'queued' else None
             if affinity and affinity['box']:
                 box = affinity['box']

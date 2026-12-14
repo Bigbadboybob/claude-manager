@@ -318,6 +318,20 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 await api.request_lease(self.body('only-dr'), self.request)
             self.assertEqual(exc.exception.status_code, 422)
             self.assertIn(f'dr stops at {stop} (draining)', exc.exception.detail)
+        # Review 49d3594d: a request naming the draining box hears about the drain, not
+        # "can ever fit"; a request naming another box never hears about dr.
+        with self.override_config([dict(box, stop_at=stop), busy]):
+            await self.enable_test_boxes([box, busy])
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(self.body('named-dr').model_copy(update={'boxes': ['dr']}), self.request)
+            self.assertEqual(exc.exception.status_code, 409)
+            self.assertIn(f'none of the named boxes can fit this request now; dr stops at {stop} (draining)',
+                          exc.exception.detail)
+            too_big = self.body('named-busy').model_copy(update={'boxes': ['busy'], 'cpus': 4})
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(too_big, self.request)
+            self.assertNotIn('dr', exc.exception.detail.replace('draining', ''))
+            self.assertNotIn('stops at', exc.exception.detail)
         # TV's d7 case: another box is full, so the request queues; status names the drain.
         with self.override_config([dict(box, stop_at=stop), busy]):
             await self.enable_test_boxes([box, busy])
@@ -351,14 +365,84 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                     ends[box] = now + timedelta(minutes=5 if box == 'near' else 50)
                     await conn.execute('UPDATE compute_leases SET expires_at=$2 WHERE id=$1',
                                        granted['lease_id'], ends[box])
+            async def my_eta(body):
+                mine = (await api.status(api.StatusRequest(actor=body.actor), self.request))['leases']
+                return [(lease['eta'], lease['eta_basis']) for lease in mine]
+            capacity = 'earliest_capacity_change_not_guaranteed_start'
             pinned = self.body('pinned').model_copy(update={'boxes': ['far']})
             queued = await api.request_lease(pinned, self.request)
             self.assertEqual(queued['status'], 'queued')
             self.assertEqual(queued['eta'], ends['far'])
-            mine = (await api.status(api.StatusRequest(actor=pinned.actor), self.request))['leases']
-            self.assertEqual([lease['eta'] for lease in mine], [ends['far']])
-            anywhere = await api.request_lease(self.body('anywhere'), self.request)
-            self.assertEqual(anywhere['eta'], ends['near'])
+            self.assertEqual(await my_eta(pinned), [(ends['far'], capacity)])
+            anywhere = self.body('anywhere')
+            self.assertEqual((await api.request_lease(anywhere, self.request))['eta'], ends['near'])
+            both = self.body('both').model_copy(update={'boxes': ['near', 'far']})
+            self.assertEqual((await api.request_lease(both, self.request))['eta'], ends['near'])
+            near_only = self.body('near-only').model_copy(update={'boxes': ['near']})
+            near_q = await api.request_lease(near_only, self.request)
+            self.assertEqual(near_q['eta'], ends['near'])
+            # Review 49d3594d: near stops 7 min out, so a 300 s request starting when near
+            # frees (+5) would outlive it; only far's end counts, and near alone gives None.
+            stop = (now + timedelta(minutes=7)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            with self.override_config([dict(boxes[0], stop_at=stop), boxes[1]]):
+                self.assertEqual(await my_eta(anywhere), [(ends['far'], capacity)])
+                self.assertEqual(await my_eta(both), [(ends['far'], capacity)])
+                self.assertEqual(await my_eta(near_only), [(None, capacity)])
+                # Amend: 60 s now ends before near's stop, so near's end counts again.
+                amended = await api.amend(api.LeaseAmend(actor=near_only.actor, lease_id=near_q['lease_id'],
+                                                         duration_seconds=60), self.request)
+                self.assertEqual((amended['eta'], amended['eta_basis']), (ends['near'], capacity))
+            # A disabled box's leases do not count either.
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_boxes SET enabled=false WHERE name='near'")
+            self.assertEqual(await my_eta(anywhere), [(ends['far'], capacity)])
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_boxes SET enabled=true WHERE name='near'")
+            # A booking: its start_after is the eta while ahead; once due but still queued
+            # it gets a capacity eta, never a past start_after (status and amend alike).
+            start = int((now + timedelta(minutes=30)).timestamp())
+            booked = self.body('booked').model_copy(update={'start_after': start})
+            booking = await api.request_lease(booked, self.request)
+            self.assertEqual((int(booking['eta'].timestamp()), booking['eta_basis']), (start, 'start_after'))
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET start_after=now()-interval '1 second' WHERE id=$1",
+                                   booking['lease_id'])
+            self.assertEqual(await my_eta(booked), [(ends['near'], capacity)])
+            due = await api.amend(api.LeaseAmend(actor=booked.actor, lease_id=booking['lease_id'],
+                                                 duration_seconds=240), self.request)
+            self.assertEqual((due['eta'], due['eta_basis']), (ends['near'], capacity))
+            self.assertIn('start_after', due)
+
+    def test_request_eta_follows_the_affinity_fallback_and_pin_strict(self):
+        """Review 49d3594d: after the affinity wait a soft pin may go anywhere (as _schedule
+        does on its copy), while pin_strict keeps waiting for the warm box."""
+        from datetime import UTC, datetime
+        from dispatch.compute_scheduler import Box, Policy
+        now = datetime.now(UTC)
+        policy = Policy(cpus_per_slot=2, mem_gb_per_slot=16, max_slots_per_session=8,
+                        max_slots_per_lease=4, max_slots_per_team=12)
+        warm, other = Box('warm', 'warm', ('0,8',)), Box('other', 'other', ('0,8',))
+        rows = [{'id': 'a', 'status': 'active', 'box': 'warm', 'expires_at': now + timedelta(minutes=50)},
+                {'id': 'b', 'status': 'active', 'box': 'other', 'expires_at': now + timedelta(minutes=5)}]
+
+        def row(**over):
+            base = dict(id='q', status='queued', priority='normal', cpus=2, mem_gb=16, duration_seconds=300,
+                        boxes=None, start_after=None, iteration=True, iteration_affinity_box='warm',
+                        pin_strict=False, created_at=now)
+            base.update(over)
+            return base
+        eta = lambda r: api._request_eta(r, rows, policy, [warm, other], 600, now)  # noqa: E731
+        self.assertEqual(eta(row())[0], now + timedelta(minutes=50))  # still pinned
+        waited = now - timedelta(seconds=601)
+        self.assertEqual(eta(row(created_at=waited))[0], now + timedelta(minutes=5))  # fallback
+        self.assertEqual(eta(row(created_at=waited, pin_strict=True))[0], now + timedelta(minutes=50))
+        # A non-iteration row's stale affinity is ignored, as in placement.
+        self.assertEqual(eta(row(iteration=False))[0], now + timedelta(minutes=5))
+        # An elapsed start_after is not the eta.
+        self.assertEqual(eta(row(iteration=False, start_after=now - timedelta(seconds=1))),
+                         (now + timedelta(minutes=5), 'earliest_capacity_change_not_guaranteed_start'))
+        ahead = now + timedelta(minutes=9)
+        self.assertEqual(eta(row(start_after=ahead)), (ahead, 'start_after'))
 
     async def test_status_summarises_the_whole_queue_with_each_waiting_rule(self):
         """CM 78df0efa: the caller's own queue hid every other holder's waiters."""

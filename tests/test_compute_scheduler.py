@@ -112,19 +112,30 @@ def test_eta_is_earliest_possible_release_not_claimed_start():
     assert queue_eta([], NOW) is None
 
 
-def test_request_eta_counts_only_the_boxes_the_request_may_use():
-    """#97 (IL-Search 12-14): a jd-pinned request was shown a d7 lease's end."""
+def test_request_eta_counts_only_candidate_boxes_and_their_stop_at():
+    """#97 (IL-Search 12-14): a jd-pinned request was shown a d7 lease's end.
+    Review 49d3594d: the boxes are placement candidates, and a box's stop_at is judged
+    at each expiry."""
     from dispatch.compute_scheduler import request_eta
-    rows = [lease("d7", status="active", box="d7", expires_at=NOW+timedelta(minutes=10)),
-            lease("jd", status="active", box="jd", expires_at=NOW+timedelta(minutes=80))]
-    assert queue_eta(rows, NOW, ["jd"]) == NOW+timedelta(minutes=80)
-    assert queue_eta(rows, NOW, ["d6"]) is None
-    assert request_eta(lease("pinned", boxes=["jd"]), rows, NOW) == NOW+timedelta(minutes=80)
-    assert request_eta(lease("any"), rows, NOW) == NOW+timedelta(minutes=10)
-    warm = lease("warm", iteration=True, iteration_affinity_box="jd", boxes=None)
-    assert request_eta(warm, rows, NOW) == NOW+timedelta(minutes=80)
-    # A stale affinity on a non-iteration row is ignored, as in placement.
-    assert request_eta(lease("plain", iteration_affinity_box="jd"), rows, NOW) == NOW+timedelta(minutes=10)
+    d7 = Box("d7", "d7", ("0,8",))
+    jd = Box("jd", "jd", ("0,8",))
+    rows = [lease("on-d7", status="active", box="d7", expires_at=NOW+timedelta(minutes=10)),
+            lease("on-jd", status="active", box="jd", expires_at=NOW+timedelta(minutes=80)),
+            lease("gone", status="released", box="d7", expires_at=NOW+timedelta(minutes=1))]
+    short = lease("short", duration_seconds=300)
+    assert request_eta(short, rows, [d7, jd], POLICY, NOW) == NOW+timedelta(minutes=10)
+    assert request_eta(short, rows, [jd], POLICY, NOW) == NOW+timedelta(minutes=80)
+    assert request_eta(short, rows, [], POLICY, NOW) is None
+    # d7 stops 12 min out: a 300 s request starting at +10 would outlive it, so only jd counts.
+    stopping = replace(d7, stop_at=NOW+timedelta(minutes=12))
+    assert request_eta(short, rows, [stopping, jd], POLICY, NOW) == NOW+timedelta(minutes=80)
+    assert request_eta(short, rows, [stopping], POLICY, NOW) is None
+    # A 60 s request still fits before d7's stop.
+    assert request_eta(lease("tiny", duration_seconds=60), rows, [stopping, jd], POLICY, NOW) == NOW+timedelta(minutes=10)
+    # A box that can never admit the request (too small) does not count.
+    assert request_eta(lease("wide", cpus=4, duration_seconds=300), rows, [d7, jd], POLICY, NOW) is None
+    # The pool eta is unchanged: earliest active end anywhere.
+    assert queue_eta(rows, NOW) == NOW+timedelta(minutes=10)
 
 
 def test_above_normal_lease_size_requires_explicit_justification():

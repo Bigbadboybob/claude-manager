@@ -7,7 +7,7 @@ absence of a confirmed node release is never treated as free capacity.
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import logging
-from typing import Iterable, Mapping, Sequence
+from typing import Mapping, Sequence
 
 PRIORITIES = {"v221-gate": 0, "normal": 1, "low": 2}
 # Burst precedence (#65 part b): small, short burst-class requests. Checked from
@@ -283,24 +283,33 @@ def earliest_fit_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[
     return best[1] if best else None
 
 
-def queue_eta(leases: Sequence[Mapping], now: datetime,
-              box_names: Iterable[str] | None = None) -> datetime | None:
-    """Return a conservative earliest possible change, not a promised start.
-
-    ``box_names`` limits it to leases on those boxes (#97): a request pinned to
-    one box only gains capacity when a lease there ends."""
-    names = None if box_names is None else set(box_names)
+def queue_eta(leases: Sequence[Mapping], now: datetime) -> datetime | None:
+    """Return a conservative earliest possible change, not a promised start."""
     expiries = [x["expires_at"] for x in leases
-                if x["status"] == "active" and x.get("expires_at") and x["expires_at"] > now
-                and (names is None or x.get("box") in names)]
+                if x["status"] == "active" and x.get("expires_at") and x["expires_at"] > now]
     return min(expiries) if expiries else None
 
 
-def request_eta(lease: Mapping, leases: Sequence[Mapping], now: datetime) -> datetime | None:
-    """queue_eta for one queued request: only the boxes it may run on (#97)."""
-    affinity = lease.get("iteration_affinity_box") if lease.get("iteration") else None
-    if affinity:
-        return queue_eta(leases, now, [affinity])
-    if lease.get("boxes"):
-        return queue_eta(leases, now, lease["boxes"])
-    return queue_eta(leases, now)
+def request_eta(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box], policy: Policy,
+                now: datetime) -> datetime | None:
+    """Earliest end of an active lease on one of ``boxes`` after which ``lease`` could
+    start there (#97). Still a capacity change, not a promised start.
+
+    ``boxes`` are the request's placement candidates: enabled boxes after its
+    named-box list and effective pin (the caller applies the affinity fallback).
+    A box whose stop_at the request would outlive if it started at that expiry,
+    or that can never admit it, does not count. None if no expiry qualifies."""
+    by_name = {box.name: box for box in boxes}
+    best = None
+    for other in leases:
+        expires = other.get("expires_at")
+        box = by_name.get(other.get("box"))
+        if other["status"] != "active" or not expires or expires <= now or box is None:
+            continue
+        if stop_at_blocks(lease, box, expires):
+            continue
+        if not box_admits(lease, replace(box, stop_at=None), policy, check_justification=False):
+            continue
+        if best is None or expires < best:
+            best = expires
+    return best
