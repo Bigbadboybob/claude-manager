@@ -428,3 +428,19 @@ def test_a_future_booking_of_another_team_does_not_bind_the_team_soft_cap():
     assert limit_reason(mine, [running, mine, plain], policy, [BOX], now=NOW) == 'soft_team'
     # With no other team waiting at all, the cap never binds (work-conserving).
     assert limit_reason(mine, [running, mine], policy, [BOX], now=NOW) is None
+
+
+def test_request_eta_skips_a_box_that_still_needs_a_justification():
+    """Review 046ef3b5 (Swarm-Coord, lease 4ee84084): near caps leases at 1 slot, so a
+    2-slot request without a justification is admissible only on far."""
+    from dispatch.compute_scheduler import request_eta
+    policy = Policy(2, 16, 4, 2, 8)
+    near = Box("near", "near", ("0,8", "1,9"), policy_overrides={"max_slots_per_lease": 1})
+    far = Box("far", "far", ("2,10", "3,11"))
+    rows = [lease("on-near", status="active", box="near", expires_at=NOW+timedelta(minutes=5)),
+            lease("on-far", status="active", box="far", expires_at=NOW+timedelta(minutes=50))]
+    bare = lease("wide", cpus=4, mem_gb=16, duration_seconds=300)
+    assert select_box(bare, [], [near, far], policy) == (far, ("2,10", "3,11"))
+    assert request_eta(bare, rows, [near, far], policy, NOW) == NOW+timedelta(minutes=50)
+    justified = dict(bare, justification="two-slot run, EP ok")
+    assert request_eta(justified, rows, [near, far], policy, NOW) == NOW+timedelta(minutes=5)

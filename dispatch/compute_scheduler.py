@@ -198,11 +198,12 @@ def reservation_state(box: Box, leases: Sequence[Mapping], policy: Policy) -> tu
 
 
 def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
-               policy: Policy, *, enabled_boxes: Sequence[Box] | None = None) -> tuple[Box, tuple[str, ...]] | None:
+               policy: Policy, *, enabled_boxes: Sequence[Box] | None = None,
+               now: datetime | None = None) -> tuple[Box, tuple[str, ...]] | None:
     """Find capacity without oversubscription. Slot lists are disjoint CPU sets."""
     for box in boxes:
         if not box_admits(lease, box, policy) or limit_reason(
-                lease, leases, policy, boxes if enabled_boxes is None else enabled_boxes, box=box):
+                lease, leases, policy, boxes if enabled_boxes is None else enabled_boxes, box=box, now=now):
             continue
         count = slots_needed(lease, effective_policy(policy, box))
         used, reason = reservation_state(box, leases, policy)
@@ -313,7 +314,7 @@ def request_eta(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
             continue
         if stop_at_blocks(lease, box, expires):
             continue
-        if not box_admits(lease, replace(box, stop_at=None), policy, check_justification=False):
+        if not box_admits(lease, replace(box, stop_at=None), policy):
             continue
         if best is None or expires < best:
             best = expires

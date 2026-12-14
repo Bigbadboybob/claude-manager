@@ -370,8 +370,8 @@ def _drain_note(requested, policy, boxes):
     (a maintenance drain) keeps out, so a temporary drain does not read as never."""
     named, pin = requested.get('boxes'), requested.get('iteration_affinity_box')
     draining = [b for b in boxes if b.stop_at and (not named or b.name in named) and (not pin or b.name == pin)
-                and not box_admits(requested, b, policy, check_justification=False)
-                and box_admits(requested, replace(b, stop_at=None), policy, check_justification=False)]
+                and not box_admits(requested, b, policy)
+                and box_admits(requested, replace(b, stop_at=None), policy)]
     if not draining:
         return ''
     return ('; ' + ', '.join(f'{b.name} stops at {b.stop_at:%Y-%m-%dT%H:%M:%SZ} (draining)' for b in draining)
@@ -710,7 +710,7 @@ async def _schedule(conn, policy_data, boxes):
             deferred_boxes.setdefault(row['team'], set()).update(b.name for b in capped)
             continue
         choice = select_box(row, rows, [b for b in eligible_boxes if b.name not in held_boxes], policy,
-                            enabled_boxes=boxes)
+                            enabled_boxes=boxes, now=now)
         if not choice:
             # Hold for it only the box where it fits soonest; the others may
             # still serve later, smaller requests (EP-LEASE-BACKFILL-1208).
@@ -875,7 +875,7 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None, *, disk_low=None):
                                 f'team soft cap ({policy.max_slots_per_team} slots per team)') + pinned
             continue
         free_boxes = [b for b in eligible_boxes if b.name not in held_boxes]
-        choice = select_box(row, rows, free_boxes, policy, enabled_boxes=boxes)
+        choice = select_box(row, rows, free_boxes, policy, enabled_boxes=boxes, now=now)
         if not choice:
             names = ', '.join(b.name for b in eligible_boxes)
             waits[row['id']] = (f'capacity on {names}' if free_boxes else

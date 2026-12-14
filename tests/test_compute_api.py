@@ -304,6 +304,25 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             with self.override_config([dict(box, stop_at='23:30')]):
                 self.assertIn('stop_at must be a UTC time', api.settings()[1][0].config_error)
 
+    async def test_a_drain_is_not_blamed_when_the_box_still_needs_a_justification(self):
+        """Review 046ef3b5: a box that would still refuse an unjustified request with its
+        stop_at removed is not reported as blocked only by the drain."""
+        from datetime import UTC, datetime
+        dl = {'name': 'dl', 'ssh_target': 'dl', 'enabled': True, 'slots': ['0,8', '1,9'],
+              'policy_overrides': {'max_slots_per_lease': 1}}
+        small = {'name': 'small', 'ssh_target': 'small', 'enabled': True, 'slots': ['2,10']}
+        stop = (datetime.now(UTC) + timedelta(seconds=120)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        with self.override_config([dict(dl, stop_at=stop), small]):
+            await self.enable_test_boxes([dl, small])
+            wide = self.body('wide-dl').model_copy(update={'cpus': 4, 'boxes': ['dl']})
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(wide, self.request)
+            self.assertNotIn('stops at', exc.exception.detail)
+            justified = wide.model_copy(update={'justification': 'two-slot run'})
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(justified, self.request)
+            self.assertIn(f'dl stops at {stop} (draining)', exc.exception.detail)
+
     async def test_a_draining_box_is_named_in_the_pool_and_the_wait(self):
         """#95 (TV cc182ec5): d7's stop_at gate blocked every grant while status showed it
         enabled and idle and the waits named other boxes."""
