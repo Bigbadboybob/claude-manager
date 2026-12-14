@@ -432,6 +432,41 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((due['eta'], due['eta_basis']), (ends['near'], capacity))
             self.assertIn('start_after', due)
 
+    async def test_queue_waits_report_the_override_cap_not_a_global_justification(self):
+        """#90 review 49296d64: with a global lease cap of 1, a 2-slot request needs no
+        justification on a box whose own lease cap is 2; held there by that box's team
+        cap, its wait names the team cap, not 'justification required'."""
+        ov = {'name': 'ov', 'ssh_target': 'ov', 'enabled': True, 'slots': ['0,8', '1,9', '2,10', '3,11'],
+              'policy_overrides': {'max_slots_per_lease': 2, 'max_slots_per_team': 2}}
+        with self.override_config([ov], max_slots_per_lease=1, max_slots_per_team=1):
+            await self.enable_test_boxes([ov])
+            await self._members([('a1', 'a'), ('a2', 'a'), ('b1', 'b')])
+            self.assertEqual((await api.request_lease(self.body('a1'), self.request))['status'], 'granting')
+            other = self.body('b1').model_copy(update={'cpus': 8, 'mem_gb': 16, 'justification': 'whole box'})
+            self.assertEqual((await api.request_lease(other, self.request))['status'], 'queued')
+            wide = self.body('a2').model_copy(update={'cpus': 4})
+            self.assertEqual((await api.request_lease(wide, self.request))['status'], 'queued')
+            summary = (await api.status(api.StatusRequest(actor=wide.actor), self.request))['queue_summary']
+            waits = {h['holder']: h['waiting_for'] for h in summary['head']}
+            self.assertEqual(waits['agent:d:a2'],
+                             'team soft cap (2 for a grant on ov (slots per team on all boxes))')
+
+    async def test_queue_waits_name_a_pinned_session_cap_override(self):
+        """#90: a request pinned to a box with its own (raised) session cap reads that cap."""
+        n = {'name': 'n', 'ssh_target': 'n', 'enabled': True, 'slots': ['0,8', '1,9', '2,10']}
+        sc = {'name': 'sc', 'ssh_target': 'sc', 'enabled': True, 'slots': ['3,11', '4,12'],
+              'policy_overrides': {'max_slots_per_session': 2}}
+        with self.override_config([n, sc], max_slots_per_session=1):
+            await self.enable_test_boxes([n, sc])
+            holder = self.body('s1')
+            first = await api.request_lease(holder.model_copy(update={'boxes': ['sc']}), self.request)
+            self.assertEqual(first['status'], 'granting')
+            second = await api.request_lease(holder.model_copy(update={'boxes': ['sc'], 'cpus': 4}), self.request)
+            self.assertEqual(second['status'], 'queued')
+            summary = (await api.status(api.StatusRequest(actor=holder.actor), self.request))['queue_summary']
+            self.assertEqual([h['waiting_for'] for h in summary['head']],
+                             ['session cap (2 for a grant on sc (slots per session on all boxes))'])
+
     def test_cap_waits_name_the_cap_that_applies(self):
         """#90 (Latent-Arb 70d00860): a jd-only request read 'team soft cap (12 slots per
         team)' while jd's own cap of 2 held it."""

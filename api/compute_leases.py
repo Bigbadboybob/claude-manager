@@ -879,11 +879,15 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None, *, disk_low=None):
             waits[row['id']] = 'behind an earlier request of its team held by the team cap' + pinned
             continue
         capped = eligible_boxes
-        eligible_boxes = [b for b in eligible_boxes if limit_reason(row, rows, policy, boxes, box=b, now=now) is None]
+        reasons = {b.name: limit_reason(row, rows, policy, boxes, box=b, now=now) for b in capped}
+        eligible_boxes = [b for b in capped if reasons[b.name] is None]
         if not eligible_boxes:
             deferred_boxes.setdefault(row['team'], set()).update(b.name for b in capped)
-            waits[row['id']] = ('justification required' if justification_missing(row, policy) else
-                                'team soft cap (' + _cap_text(policy, capped, 'max_slots_per_team', 'team') + ')') + pinned
+            # #90: report what limit_reason found per box (an override can lift the
+            # global justification need), and name the cap of the boxes it blocks on.
+            teamed = [b for b in capped if reasons[b.name] == 'soft_team']
+            waits[row['id']] = ('team soft cap (' + _cap_text(policy, teamed, 'max_slots_per_team', 'team') + ')'
+                                if teamed else 'justification required') + pinned
             continue
         free_boxes = [b for b in eligible_boxes if b.name not in held_boxes]
         choice = select_box(row, rows, free_boxes, policy, enabled_boxes=boxes, now=now)
