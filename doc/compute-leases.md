@@ -141,11 +141,14 @@ it can wait much longer. Unknown names are refused, a request no named box
 could ever fit is refused, and it cannot be combined with `iteration=true` (an
 iteration lease follows its workspace).
 Several boxes may be named (`--box d6 --box d7`); the request takes the first
-that fits. Toolchains differ by box (Lease-Ops inventory 12-09 17:26Z):
-`py312-full-*` is on d6 and d7 only; jd (16 vCPU, ≤14 GB per lease) and d8 have
-`py312-canonical` and `py312-x5-st1` but no `py312-full`, and no toolchain on jd
-carries `pytest-xdist`. A test leg that needs the full environment names
-`--box d6 --box d7` until requests can state their needs (Phase 2 #24).
+that fits. Toolchains differ by box (Lease-Ops inventory 12-09 17:26Z, d8
+corrected 12-14 17:47Z): `py312-full-343a9ea72e2c` is on d6, d7 **and d8**
+(d8 since 12-09 18:49Z; the 12-07 `py312-full-6ae2b155a20b` build on d8 was
+replaced, and its `uv.lock` is the same blob 3df39e37). jd has only
+`py312-canonical` and `py312-x5-st1`, and no toolchain on jd carries
+`pytest-xdist`. Ask Lease-Ops-bfa for the live set before relying on a name.
+A test leg that needs the full environment names its boxes until requests can
+state their needs (Phase 2 #24).
 
 The run gets the cgroup CPU and memory caps,
 the `cmlease` identity, the SSH scope and release cleanup. Bring lane code in
