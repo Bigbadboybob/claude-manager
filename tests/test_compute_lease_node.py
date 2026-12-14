@@ -4340,8 +4340,6 @@ def test_peak_survives_a_bad_newest_receipt_and_lies_outside_the_history(tmp_pat
         (d / 'stdout.log').write_text(name + '\n')
         if isinstance(memory, str):
             (d / 'memory').write_text(memory)
-        elif memory == 'dir':
-            pass
         else:
             (d / 'memory').write_text(json.dumps(memory))
         return d
