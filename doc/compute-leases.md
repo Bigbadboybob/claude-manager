@@ -129,7 +129,15 @@ global `policy` still make the whole pool invalid, and every compute call
 fails until the file is fixed.
 
 An ETA is the earliest known capacity change, not a promised start; it can be
-unknown. A queue position of zero means a grant is being installed.
+unknown. A queued request's own `eta` (request, amend and the holder's
+`compute_status` rows) counts only leases on the boxes it may use: its named
+boxes, its iteration box until the affinity wait lets it go elsewhere,
+enabled boxes only, and only an expiry after which it could start without
+outliving the box's `stop_at` or missing a justification that box needs
+(#97). It is `null` when no such expiry exists. A due booking gets this
+capacity `eta`, and a booking still ahead shows its `start_after`
+(`eta_basis: start_after`). The top-level `eta` in `compute_status` is the
+pool-wide earliest end. A queue position of zero means a grant is being installed.
 Requests too large for every configured box are rejected. If no enabled box
 can fit a new request, the request is refused. Existing queued requests show
 `waiting: no enabled box fits` until a suitable box is enabled; they do not
@@ -1083,6 +1091,12 @@ disables only that box. `long_max_seconds` and `enabled: false` (the 12-09
 regen2b recipe) are no longer needed for a drain. `enabled: false` still works
 as an immediate stop for new grants: `extend` on a disabled box is refused
 ("draining").
+
+While a box drains, its `compute_status` pool row carries `stop_at`. A queued
+request held off that box only by the stop says `<box> stops at <ts>
+(draining, no grant that outlives it)` in `waiting_for`, and a request that
+only that drain refuses is told so in its refusal (#95). File a shorter
+duration, or file again once the box reopens.
 
 ### Switching a box's service account
 
