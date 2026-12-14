@@ -775,12 +775,28 @@ after release as
 
 ### Cloud credentials
 
-Plain lease jobs and units can both reach the VM metadata server, so they act
-with the box's service account: `lane-archive-reader` (read-only storage) on
-d6 and d8, `rental-noroles` plus its conditioned bucket grants on regen2b, and
-none on d7. Any IAM grant to a box's service account is therefore a grant to
-every lease on that box; ask the lease owner before adding one. A unit holding
-`replica_ro` or `lane_ro` holds that account as well as the replica login.
+Plain lease jobs and units with host networking can both reach the VM
+metadata server, so they act with the box's service account. Runs with
+`--network none` and units with `"network": "none"` cannot reach it.
+
+**OWNER-BROAD-DEFAULT-SA-1214:** every lease box moves to the project's
+default compute service account (`3391082710-compute@…`, `roles/owner` plus
+editor, `secretAccessor` and `aiplatform.user`) with scope `cloud-platform`.
+The boxes switch one at a time, after a drain (see "Switching a box's service
+account" below). Until a box has switched, it keeps its old account:
+`lane-archive-reader` (read-only storage) on d6 and d8, none on d7 and jd, and
+`rental-noroles` plus conditioned bucket grants on regen2b (stopped).
+
+**Exposure, accepted by the Owner (EP 512c214f):** all leases on a box run as
+the one `cmlease` user. Once a box carries the broad account, any
+host-network lease job or unit there, from any holder, can mint a token that
+reads Secret Manager values, changes project IAM or touches any project
+resource. The box no longer enforces the "no reading `.env` / secret values"
+rule; it is a rule of conduct only. There is no narrower variant:
+`roles/owner` includes secret access. Never read secrets from a lease. A job
+that must not hold these rights runs with `--network none`. A
+replica-credential unit (`replica_ro`, `lane_ro`) holds the box account as
+well as the replica login.
 
 One standing exception (Owner rule OWNER-PGARCHIVE-READ-ALL-SA-1207): any
 project service account, including lease boxes and rentals, may hold read-only
@@ -1052,21 +1068,42 @@ Before setting `enabled: true`, run these checks as the lease user. A box that l
 
 On 12-07, regen1b was enabled without its private-PG step, and PRIVATE_PG legs failed with rc 127 for 13 minutes. Check `unit-preflight` (root) through the executor route.
 
-A box enrolled for a fixed number of hours (regen3, 12-11) needs the drain settings below from the start: `stop_at` alone refuses only extensions, so without a `long_max_seconds` override a 4 h lease granted late still runs past the VM stop.
+A box enrolled for a fixed number of hours (regen3, 12-11) needs `stop_at` from the start (see below).
 
 Record anything the box does differently from the d boxes, such as its OS release and its git and system-python versions. Lease owners need those facts to steer legs that depend on them.
 
 ### Draining a box before a scheduled stop
 
-For a box whose VM stops at a fixed time (regen2b, 12-09: stop 23:30Z), set three
-things in its pool entry (EP 12-09):
-- `"policy_overrides": {"long_max_seconds": 3600}` from the start, so no lease longer
-  than an hour is placed there;
-- `"stop_at": "2026-12-09T23:30:00Z"`, so no extension runs past the stop (409
-  "box … stops at …"); a malformed value disables only that box;
-- `"enabled": false` one `long_max_seconds` before the stop (22:30Z). It must be the
-  pool entry, not only `compute_boxes.enabled`: new grants stop, and `extend` on a
-  disabled box is refused ("draining"), so live leases run to their expiry.
+For a box whose VM stops at a fixed time, set `"stop_at": "<UTC>Z"` in its pool
+entry. Since #59 the scheduler places no lease whose requested duration would
+run past it, and `extend` refuses any extension past it (409 "box … stops at
+…"). Live grants are never shortened, so the box is empty at the stop as long
+as `stop_at` is no earlier than the latest live expiry. A malformed value
+disables only that box. `long_max_seconds` and `enabled: false` (the 12-09
+regen2b recipe) are no longer needed for a drain. `enabled: false` still works
+as an immediate stop for new grants: `extend` on a disabled box is refused
+("draining").
+
+### Switching a box's service account
+
+A service-account or scope change needs the VM stopped (OWNER-BROAD-DEFAULT-SA-1214,
+12-14). Do one box at a time, and never preempt a live grant:
+1. The lease owner sets the box's `stop_at` (the drain gate above). If a live
+   lease expires later than that, its holder keeps it to its expiry, and the
+   stop moves to just after it.
+2. The provider operator (CM) stops the box only once `compute_status` shows
+   0 occupied slots and 0 pending actions on it and the release cleanup is
+   done. Then it sets the account and scope and starts the box.
+3. A box without a reserved static external IP gets a new IP on start. jd's
+   was ephemeral on 12-14: promote the IP to static before the stop, or update
+   the `lease-<box>` SSH alias and the pool `ssh_target`.
+4. Lease-Ops runs the post-boot checks: the cm-lease sha and `unit-preflight`,
+   the mirror and pins (restricted blobs still absent), the warm roots,
+   toolchains, the sweep timer, SSH alias and host key, and the metadata
+   account. It logs the box in RESOURCES.
+5. After that readback, the lease owner clears `stop_at`.
+
+Don't switch a box inside a compose or deploy window that needs it.
 
 ### Reserving a CPU pair for out-of-pool work
 
