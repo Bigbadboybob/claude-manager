@@ -307,7 +307,11 @@ lifetime peak, not this run's) and `memory_max` (bytes; `null` = unlimited).
 refresh) can hide the real peak. It also carries `memory_peak_max` and
 `memory_peak_max_run`, the highest `memory_peak` across this lease's retained
 runs, and, when there are several, `runs_memory`: up to the last 10 runs with
-`run`, `rc`, `memory_peak` and `oom_kill` (#94).
+`run`, `rc`, `memory_peak` and `oom_kill` (#94). Each `memory_peak` is the slice's
+lifetime peak as observed when that run ended, not that run's own use, and
+`memory_peak_max_run` names the run whose receipt recorded the highest one. The
+max can come from a run older than the 10 shown. A missing, unreadable or
+non-numeric receipt is skipped, never fatal.
 A leg that hits a memory limit is killed by the kernel and the rest of its
 scope is stopped, so it exits 137 or 143. The baseline is sampled before the
 job's scope starts. `oom_scope` compares this run's deltas of the slice's

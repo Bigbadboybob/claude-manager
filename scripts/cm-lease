@@ -3578,31 +3578,34 @@ try:
         delegated = (last / 'delegate').read_text().strip()
         if delegated: detail['delegate_cgroup'] = delegated
     except FileNotFoundError: pass  # run without --delegate-memory
-    try:
-        memory = json.loads((last / 'memory').read_text() or '{}')
-        for key in ('oom_kill', 'oom_scope', 'memory_peak', 'memory_max'):
-            if key in memory: detail[key] = memory[key]
-    except (FileNotFoundError, ValueError): pass  # runs from before memory receipts
     # Phase 2 #94 (12-14 #5400 X4A1N): a lock-extend run after the pytest run showed
-    # 2.05 GB while the real peak was 37.7 GiB. Report the peak across the retained runs
-    # and a short per-run history, not only the newest run's receipt.
+    # 2.05 GB while the real peak was 37.7 GiB. Each run's memory receipt is parsed once
+    # (a missing, unreadable, non-object or null receipt is {}), and that one snapshot
+    # feeds the newest run's fields, the peak across retained runs and a short history,
+    # so a bad newest receipt never hides earlier evidence.
     def receipt(p):
         try:
             value = json.loads((p / 'memory').read_text() or '{}')
             return value if isinstance(value, dict) else {}
         except (OSError, ValueError): return {}
-    peaks = [(m['memory_peak'], p.name) for p in runs for m in [receipt(p)]
-             if isinstance(m.get('memory_peak'), int) and not isinstance(m.get('memory_peak'), bool)]
+    def peak(m):
+        value = m.get('memory_peak')
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+    receipts = {p: receipt(p) for p in runs}
+    memory = receipts[last]
+    for key in ('oom_kill', 'oom_scope', 'memory_peak', 'memory_max'):
+        if key in memory: detail[key] = memory[key]
+    peaks = [(peak(m), p.name) for p, m in receipts.items() if peak(m) is not None]
     if peaks:
         detail['memory_peak_max'], detail['memory_peak_max_run'] = max(peaks)
     if len(runs) > 1:
         history = []
         for p in runs[-10:]:
-            entry, m = {'run': p.name}, receipt(p)
+            entry, m = {'run': p.name}, receipts[p]
             try: entry['rc'] = int((p / 'rc').read_text().strip())
             except (OSError, ValueError): pass
-            for key in ('memory_peak', 'oom_kill'):
-                if key in m: entry[key] = m[key]
+            if peak(m) is not None: entry['memory_peak'] = peak(m)
+            if 'oom_kill' in m: entry['oom_kill'] = m['oom_kill']
             history.append(entry)
         detail['runs_memory'] = history
     print(json.dumps({'last_run': detail}))

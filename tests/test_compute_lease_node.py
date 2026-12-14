@@ -4326,3 +4326,42 @@ def test_last_run_reports_the_peak_across_runs_not_only_the_newest(tmp_path, mon
     make('20261214T130000-z', 0, {'memory_peak': 5})
     only = REAL_LAST_RUN_DETAIL(single, 'cmlease', LEASE)['last_run']
     assert 'runs_memory' not in only and only['memory_peak_max'] == 5
+
+
+def test_peak_survives_a_bad_newest_receipt_and_lies_outside_the_history(tmp_path, monkeypatch):
+    """#94 review b73e82b6: a null or unreadable newest receipt must not hide earlier
+    evidence, and the max may come from a run older than the 10-run history."""
+    runs = tmp_path / 'runs'
+    def make(name, memory):
+        d = runs / name
+        d.mkdir(parents=True)
+        (d / 'lease_id').write_text(LEASE + '\n')
+        (d / 'rc').write_text('0\n')
+        (d / 'stdout.log').write_text(name + '\n')
+        if isinstance(memory, str):
+            (d / 'memory').write_text(memory)
+        elif memory == 'dir':
+            pass
+        else:
+            (d / 'memory').write_text(json.dumps(memory))
+        return d
+    make('20261214T100000-00', {'memory_peak': 40_500_000_000})  # the max, outside the last 10
+    for i in range(1, 12):
+        make(f'20261214T10{i:02d}00-{i:02d}', {'memory_peak': 1_000 + i, 'oom_kill': 0})
+    make('20261214T110000-zz', {'memory_peak': 'big'})  # non-numeric: never counted or shown
+    newest = make('20261214T120000-zz', 'null')
+    monkeypatch.setattr(node.os, 'geteuid', lambda: 1000)
+    monkeypatch.setattr(node, 'run', lambda *argv, **kwargs: subprocess.run(
+        argv[4:], check=True, text=True, capture_output=True).stdout.strip())
+    detail = REAL_LAST_RUN_DETAIL(tmp_path, 'cmlease', LEASE)['last_run']
+    assert detail['rc'] == 0 and 'memory_peak' not in detail  # newest receipt is null
+    assert (detail['memory_peak_max'], detail['memory_peak_max_run']) == (40_500_000_000, '20261214T100000-00')
+    assert len(detail['runs_memory']) == 10
+    assert '20261214T100000-00' not in [e['run'] for e in detail['runs_memory']]
+    assert all(e.get('memory_peak') != 'big' for e in detail['runs_memory'])
+    # An unreadable newest receipt (a directory: OSError, not FileNotFoundError) keeps it all too.
+    (newest / 'memory').unlink()
+    (newest / 'memory').mkdir()
+    again = REAL_LAST_RUN_DETAIL(tmp_path, 'cmlease', LEASE)['last_run']
+    assert again['rc'] == 0 and again['tail'] == '20261214T120000-zz\n'
+    assert again['memory_peak_max'] == 40_500_000_000
