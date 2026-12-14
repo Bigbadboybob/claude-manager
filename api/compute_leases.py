@@ -811,6 +811,17 @@ def _disk_low_wait(row, policy, boxes, disk_low, now, wait_max=0):
                      for name, (box, until) in disk_low.items() if admits(box)) or None
 
 
+def _cap_text(policy, boxes, key, unit):
+    """#90: name the cap that actually applies. A box override raises (or lowers) the
+    holder's overall allowance for a grant placed on that box; occupancy on every
+    box still counts against it (per-box overrides, 12-06)."""
+    text = f'{getattr(policy, key)} slots per {unit}'
+    own = [f'{b.policy_overrides[key]} for a grant on {b.name}' for b in boxes if key in b.policy_overrides]
+    if own and len(own) == len(boxes):
+        return ', '.join(own) + f' (slots per {unit} on all boxes)'
+    return text + ('; ' + ', '.join(own) if own else '')
+
+
 def _queue_waits(rows, policy, boxes, wait_max=0, now=None, *, disk_low=None):
     """Why each queued request is not granted, by walking the queue as _schedule does.
 
@@ -851,7 +862,7 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None, *, disk_low=None):
         if not eligible_boxes:
             disk_wait = _disk_low_wait(row, policy, boxes, disk_low or {}, now, wait_max)
             if admitting:
-                waits[row['id']] = f'session cap ({policy.max_slots_per_session} slots per session)'
+                waits[row['id']] = 'session cap (' + _cap_text(policy, admitting, 'max_slots_per_session', 'session') + ')'
             elif disk_wait:
                 waits[row['id']] = disk_wait
             elif affinity:
@@ -872,7 +883,7 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None, *, disk_low=None):
         if not eligible_boxes:
             deferred_boxes.setdefault(row['team'], set()).update(b.name for b in capped)
             waits[row['id']] = ('justification required' if justification_missing(row, policy) else
-                                f'team soft cap ({policy.max_slots_per_team} slots per team)') + pinned
+                                'team soft cap (' + _cap_text(policy, capped, 'max_slots_per_team', 'team') + ')') + pinned
             continue
         free_boxes = [b for b in eligible_boxes if b.name not in held_boxes]
         choice = select_box(row, rows, free_boxes, policy, enabled_boxes=boxes, now=now)

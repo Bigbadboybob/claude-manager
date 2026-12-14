@@ -432,6 +432,19 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((due['eta'], due['eta_basis']), (ends['near'], capacity))
             self.assertIn('start_after', due)
 
+    def test_cap_waits_name_the_cap_that_applies(self):
+        """#90 (Latent-Arb 70d00860): a jd-only request read 'team soft cap (12 slots per
+        team)' while jd's own cap of 2 held it."""
+        from dispatch.compute_scheduler import Box, Policy
+        policy = Policy(2, 16, 8, 4, 12)
+        jd = Box('jd', 'jd', ('0,8', '1,9'), policy_overrides={'max_slots_per_team': 2})
+        d7 = Box('d7', 'd7', ('0,8',))
+        self.assertEqual(api._cap_text(policy, [jd], 'max_slots_per_team', 'team'),
+                         '2 for a grant on jd (slots per team on all boxes)')
+        self.assertEqual(api._cap_text(policy, [d7, jd], 'max_slots_per_team', 'team'),
+                         '12 slots per team; 2 for a grant on jd')
+        self.assertEqual(api._cap_text(policy, [d7], 'max_slots_per_session', 'session'), '8 slots per session')
+
     def test_request_eta_follows_the_affinity_fallback_and_pin_strict(self):
         """Review 49d3594d: after the affinity wait a soft pin may go anywhere (as _schedule
         does on its copy), while pin_strict keeps waiting for the warm box."""
