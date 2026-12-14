@@ -222,6 +222,13 @@ def _box(item, policy, p):
                        None if key == 'mem_gb_per_slot' else len(slots))
             if maximum is not None and value > maximum:
                 raise ValueError(f'policy_overrides.{key} must be <= {maximum}')
+        # EP-89-CAP-VALIDATOR-1214 (#89): a box session/team override is the holder's
+        # overall allowance for a grant on that box (occupancy on every box counts), so
+        # it may only raise the global cap; a lower value cannot mean "at most N here".
+        for key in ('max_slots_per_session', 'max_slots_per_team'):
+            if key in overrides and overrides[key] < p[key]:
+                raise ValueError(f'policy_overrides.{key} ({overrides[key]}) is below the global {p[key]}; '
+                                 'a box override can only raise this cap (it counts slots on all boxes)')
         reserved = item.get('reserved_slots', [])
         if (not isinstance(reserved, list) or any(not isinstance(s, str) for s in reserved) or
                 len(set(reserved)) != len(reserved) or not set(reserved) <= set(slots)):

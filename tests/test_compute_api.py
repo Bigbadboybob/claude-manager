@@ -32,6 +32,8 @@ class ComputePoolSettingsTests(unittest.TestCase):
         for key in (*slot_keys, 'long_max_seconds', 'mem_gb_per_slot'):
             invalid.extend({key: value} for value in (True, False, 0, -1, 1.5, '2'))
         invalid.extend({key: len(box['slots']) + 1} for key in slot_keys)
+        # EP-89-CAP-VALIDATOR-1214: a session/team override below the global is refused.
+        invalid.extend({key: cfg['policy'][key] - 1} for key in ('max_slots_per_session', 'max_slots_per_team'))
         with tempfile.TemporaryDirectory(prefix='cm-pool-overrides-') as tmp:
             root = Path(tmp)
             (root / 'OWNER.md').write_text('owner: BoxCaps-API\ncreated: 2026-12-06\npurpose: config validation\nkeep: none\ndelete-after: test\n')
@@ -48,7 +50,7 @@ class ComputePoolSettingsTests(unittest.TestCase):
                         self.assertEqual(boxes[0].slots, tuple(box['slots']))
                         self.assertTrue(all(not other.config_error for other in boxes[1:]))
                 for value in (1, len(box['slots'])):
-                    box['policy_overrides'] = {key: value for key in slot_keys}
+                    box['policy_overrides'] = {'max_slots_per_lease': value}
                     box['policy_overrides']['long_max_seconds'] = cfg['policy']['absolute_max_seconds']
                     box['policy_overrides']['mem_gb_per_slot'] = 32
                     path.write_text(json.dumps(cfg))
@@ -450,6 +452,22 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             waits = {h['holder']: h['waiting_for'] for h in summary['head']}
             self.assertEqual(waits['agent:d:a2'],
                              'team soft cap (2 for a grant on ov (slots per team on all boxes))')
+
+    async def test_a_box_cap_override_below_the_global_disables_only_that_box(self):
+        """EP-89-CAP-VALIDATOR-1214 (#89): jd's session/team overrides of 2 (12-13) read as
+        'at most 2 here' but meant 'overall allowance 2 for a grant here'. A lowering
+        session/team override is refused; equal or higher is fine."""
+        good = {'name': 'good', 'ssh_target': 'good', 'enabled': True, 'slots': ['0,8', '1,9']}
+        for key in ('max_slots_per_session', 'max_slots_per_team'):
+            low = {'name': 'low', 'ssh_target': 'low', 'enabled': True, 'slots': ['2,10', '3,11'],
+                   'policy_overrides': {key: 1}}
+            with self.override_config([good, low], **{key: 2}):
+                _, configured = api.settings()
+                errors = {b.name: b.config_error for b in configured}
+                self.assertEqual(errors['good'], '')
+                self.assertIn(f'policy_overrides.{key} (1) is below the global 2', errors['low'])
+            with self.override_config([good, dict(low, policy_overrides={key: 2})], **{key: 2}):
+                self.assertEqual({b.name: b.config_error for b in api.settings()[1]}, {'good': '', 'low': ''})
 
     async def test_queue_waits_name_a_pinned_session_cap_override(self):
         """#90: a request pinned to a box with its own (raised) session cap reads that cap."""
