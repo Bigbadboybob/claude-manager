@@ -41,7 +41,7 @@ LEASE_COLUMNS_SQL = ', '.join('l.' + column for column in '''
     iteration iteration_slug previous_iteration_box previous_iteration_workdir
     holder_name checkout_bytes_freed checkout_logical_bytes checkout_cleanup
     pin_strict affinity_fallback start_after boxes grant_refusals replaced_by
-    iteration_placement_snapshot
+    iteration_placement_snapshot request_token
 '''.split())
 # Shared by poll and status. A claim is reclaimable at its exact deadline.
 ACTION_READY_SQL = """a.not_before <= {now} AND
@@ -80,6 +80,10 @@ class LeaseRequest(BaseModel):
     start_after: int | None = Field(default=None, gt=0, strict=True)
     # Only these pool boxes may take it (Phase 2 #16; 12-09 IBKR Gateway trusts only d7).
     boxes: list[str] | None = Field(default=None, min_length=1, max_length=8)
+    # Phase 2 #92: unique per owner. A retry with the same token returns the request it
+    # already made instead of filing a second one; compute_status(request_token=) finds it.
+    request_token: str | None = Field(default=None, min_length=8, max_length=64,
+                                      pattern=r'^[A-Za-z0-9._:-]+$')
 
 
 class LeaseChange(BaseModel):
@@ -112,6 +116,12 @@ class StatusRequest(BaseModel):
     history: bool = False
     limit: int = Field(default=20, ge=1, le=RECENT_LEASE_LIMIT, strict=True)
     cursor: str = Field(default='', max_length=512)
+    # Phase 2 #92: find the caller's request filed with this token, in any status.
+    request_token: str | None = Field(default=None, min_length=8, max_length=64,
+                                      pattern=r'^[A-Za-z0-9._:-]+$')
+    # Phase 2 #92: an operator (queue_cancel_pids / quarantine_operator_pid) lists
+    # another owner's live and queued leases, e.g. when the holder's session is gone.
+    owner: str | None = Field(default=None, max_length=200)
 
 
 def _history_cursor(row):
@@ -973,6 +983,14 @@ def _public(row, boxes):
 async def request_lease(body: LeaseRequest, request: Request):
     owner = body.actor.checked()
     p, boxes = settings()
+    if body.request_token:
+        # #92: a retry of a request already filed returns it, even if admission would now
+        # refuse (a drain, a lower cap); checked again under the same lock below.
+        async with _pool(request).acquire() as conn, conn.transaction():
+            await _lock(conn)
+            replay = await _replay_token(conn, p, boxes, body, owner)
+        if replay:
+            return replay
     if body.priority not in ('v221-gate', 'normal', 'low') or body.lease_class not in ('burst', 'long'):
         raise HTTPException(422, 'invalid priority or class; priority must be v221-gate, normal, or low; class must be burst or long')
     policy = Policy(**{k: p[k] for k in Policy.__dataclass_fields__})
@@ -1002,6 +1020,9 @@ async def request_lease(body: LeaseRequest, request: Request):
     ident = uuid.uuid4()
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
+        replay = await _replay_token(conn, p, boxes, body, owner)
+        if replay:
+            return replay
         enabled = {r['name'] for r in await conn.fetch('SELECT name FROM compute_boxes WHERE enabled')}
         enabled_boxes = [b for b in boxes if b.configured_enabled and b.name in enabled]
         preexisting = await conn.fetchrow('SELECT * FROM compute_iteration_affinity WHERE owner=$1', owner) if body.iteration and not body.fresh else None
@@ -1049,12 +1070,12 @@ async def request_lease(body: LeaseRequest, request: Request):
         team = await conn.fetchval("""SELECT m.primary_team_id::text FROM incarnations i
             JOIN members m ON m.id=i.member_id WHERE i.pid=$1 AND i.ended_at IS NULL""", owner)
         await conn.execute("""INSERT INTO compute_leases
-            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name,pin_strict,start_after,boxes)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17,$18,$19)""", ident, owner,
+            (id,owner,team,purpose,priority,class,cpus,mem_gb,duration_seconds,pinned,justification,status,iteration,iteration_slug,previous_iteration_box,previous_iteration_workdir,holder_name,pin_strict,start_after,boxes,request_token)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17,$18,$19,$20)""", ident, owner,
             team, body.purpose, body.priority, body.lease_class, body.cpus,
             body.mem_gb, body.duration, body.pinned, body.justification.strip() or None, body.iteration, iteration_slug,
             previous['box'] if body.fresh and previous else None, (previous['workdir'] or '/home/cmlease/owners/' + previous['slug']) if body.fresh and previous else None,
-            body.actor.name or owner, body.pin_strict, start_after, named_boxes)
+            body.actor.name or owner, body.pin_strict, start_after, named_boxes, body.request_token)
         await _schedule(conn, p, boxes)
         rows = await _rows(conn)
         row = next(x for x in rows if x['id'] == ident)
@@ -1096,6 +1117,36 @@ async def _eta_inputs(conn, policy_data, boxes, now):
     box_rows = await conn.fetch('SELECT name, enabled, evidence FROM compute_boxes WHERE enabled')
     placement, _ = _placement_boxes(boxes, box_rows, now)
     return policy, placement, policy_data.get('affinity_wait_max_seconds', 0)
+
+
+_TOKEN_SHAPE = ('purpose', 'priority', 'cpus', 'mem_gb', 'iteration', 'pin_strict')
+
+
+async def _replay_token(conn, policy_data, boxes, body, owner):
+    """#92: the result for a request this owner already filed with body.request_token, or
+    None. Same token with a different request is a 409, never a second lease. Caller holds
+    the lock."""
+    if not body.request_token:
+        return None
+    prior = await conn.fetchrow('SELECT * FROM compute_leases WHERE owner=$1 AND request_token=$2',
+                                owner, body.request_token)
+    if prior is None:
+        return None
+    asked = {'purpose': body.purpose, 'priority': body.priority, 'cpus': body.cpus, 'mem_gb': body.mem_gb,
+             'iteration': body.iteration, 'pin_strict': body.pin_strict}
+    same = (all(prior[key] == asked[key] for key in _TOKEN_SHAPE)
+            and prior['class'] == body.lease_class and prior['duration_seconds'] == body.duration
+            and sorted(prior['boxes'] or []) == sorted(set(body.boxes or [])))
+    if not same:
+        raise HTTPException(409, f"request_token was already used for a different request (lease {prior['id']}); "
+                                 'use a new token for a new request')
+    current = await _resolve_lease(conn, prior['id'], owner)
+    rows = await _rows(conn)
+    live = next((r for r in rows if r['id'] == current['id']), None)
+    result = (await _request_result(conn, policy_data, boxes, live, rows) if live else
+              {'lease_id': current['id'], 'status': current['status'], 'queue_position': 0, 'eta': None})
+    return {**result, 'request_token': body.request_token, 'request_token_replayed': True,
+            **({'original_lease_id': prior['id']} if prior['id'] != current['id'] else {})}
 
 
 async def _request_result(conn, policy_data, boxes, row, rows):
@@ -1218,16 +1269,35 @@ async def status(body: StatusRequest, request: Request):
         raise HTTPException(422, 'lease_id cannot be combined with history or cursor')
     if body.cursor and not body.history:
         raise HTTPException(422, 'cursor requires history=true')
+    if body.request_token and (body.lease_id or body.history or body.cursor):
+        raise HTTPException(422, 'request_token cannot be combined with lease_id, history or cursor')
     p, boxes = settings()
+    operator_view = bool(body.owner and body.owner != owner)
+    if operator_view:
+        # #92: a holder whose session is gone cannot be asked; an operator may look.
+        operators = set(p.get('queue_cancel_pids', []))
+        if p.get('quarantine_operator_pid'):
+            operators.add(p['quarantine_operator_pid'])
+        if owner not in operators:
+            raise HTTPException(403, "only a queue operator may read another owner's leases")
+        owner = body.owner
+    token_found = token_row = None
     async with _pool(request).acquire() as conn, conn.transaction():
         await _lock(conn)
         selected_lease_id = body.lease_id
+        if body.request_token:
+            prior = await conn.fetchval('SELECT id FROM compute_leases WHERE owner=$1 AND request_token=$2',
+                                        owner, body.request_token)
+            token_found = prior is not None
+            token_row = await _resolve_lease(conn, prior, owner) if prior else None
+            selected_lease_id = token_row['id'] if token_row else None
         if body.lease_id:
             row = await _resolve_lease(conn, body.lease_id, owner)
             if not row:
                 raise HTTPException(404, 'lease not found')
             selected_lease_id = row['id']
-            await _record_activity(conn, selected_lease_id, owner, only_issued_notice=True)
+            if not operator_view:
+                await _record_activity(conn, selected_lease_id, owner, only_issued_notice=True)
         rows = await _rows(conn)
         box_rows = await conn.fetch('SELECT name,enabled,evidence FROM compute_boxes')
         box_state = {r['name']: r for r in box_rows}
@@ -1246,6 +1316,7 @@ async def status(body: StatusRequest, request: Request):
                        _justification_missing(r, policy, enabled_boxes)}
         affinities = {r['owner']: r for r in await conn.fetch('SELECT owner,box FROM compute_iteration_affinity WHERE owner=$1', owner)}
         mine = ([_public(dict(row), boxes)] if body.lease_id else
+                ([_public(dict(token_row), boxes)] if token_row else []) if body.request_token else
                 [] if body.history else [_public(r, boxes) for r in rows if r['owner'] == owner])
         for lease in mine:
             if lease['status'] == 'queued':
@@ -1396,7 +1467,9 @@ async def status(body: StatusRequest, request: Request):
             summary['affinity_fallbacks_24h'] = await conn.fetchval("""SELECT count(*) FROM compute_leases
                 WHERE affinity_fallback IS NOT NULL AND created_at > now() - interval '24 hours'""")
         return _bounded_status_response({'leases': mine, 'queue': queue, 'pool': occupancy,
-                'eta': queue_eta(rows, now), 'next_cursor': next_cursor, 'queue_summary': summary})
+                'eta': queue_eta(rows, now), 'next_cursor': next_cursor, 'queue_summary': summary,
+                **({'request_token_found': token_found} if body.request_token else {}),
+                **({'owner': owner} if operator_view else {})})
 
 
 def _queue_cancellers(p):

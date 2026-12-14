@@ -6027,8 +6027,9 @@ def compute_request(cpus: int, mem_gb: int, duration: int, priority: str, purpos
                     lease_class: Annotated[str, Field(alias="class")] = "burst",
                     pinned: bool = False, justification: str = "",
                     iteration: bool = False, fresh: bool = False, pin_strict: bool = False,
-                    start_after: int = 0, boxes: list[str] | None = None) -> dict:
-    """Request compute for duration seconds. Priority: v221-gate, normal, or low. Policy: use v221-gate only for work named by EP or the deploy lead, and put the authorizing ruling ID in purpose; the API validates the value but does not verify that authorization. Class: burst or long (default burst). Requests above the per-lease slot limit (four by default) require justification. Iteration reuses the owner workspace (pinned to its box); fresh starts a new one. A pinned request that waits past the pool's affinity limit (10 min) is placed on any box with a fresh workspace, unless pin_strict=true keeps it waiting for the warm box. start_after (epoch seconds, within 7 days) delays placement: until then the request is listed but holds no box, so a full-box window can be booked without idling a box (EP-BIG-WINDOW-NO-HOL-1209). boxes limits placement to the named pool boxes (e.g. ["d7"] when only d7 can reach a service); it waits for them even while other boxes are free, and cannot be combined with iteration. Poll compute_status for a queued grant."""
+                    start_after: int = 0, boxes: list[str] | None = None,
+                    request_token: str = "") -> dict:
+    """Request compute for duration seconds. Priority: v221-gate, normal, or low. Policy: use v221-gate only for work named by EP or the deploy lead, and put the authorizing ruling ID in purpose; the API validates the value but does not verify that authorization. Class: burst or long (default burst). Requests above the per-lease slot limit (four by default) require justification. Iteration reuses the owner workspace (pinned to its box); fresh starts a new one. A pinned request that waits past the pool's affinity limit (10 min) is placed on any box with a fresh workspace, unless pin_strict=true keeps it waiting for the warm box. start_after (epoch seconds, within 7 days) delays placement: until then the request is listed but holds no box, so a full-box window can be booked without idling a box (EP-BIG-WINDOW-NO-HOL-1209). boxes limits placement to the named pool boxes (e.g. ["d7"] when only d7 can reach a service); it waits for them even while other boxes are free, and cannot be combined with iteration. request_token (8-64 chars of A-Za-z0-9._:-, unique per owner) makes the call idempotent: if the reply is lost, retry with the same token and you get the request already filed (request_token_replayed) instead of a second lease; a different request with a used token is refused. Poll compute_status for a queued grant."""
     params = {"cpus": cpus, "mem_gb": mem_gb,
         "duration": duration, "priority": priority, "purpose": purpose,
         "class": lease_class, "pinned": pinned}
@@ -6044,6 +6045,8 @@ def compute_request(cpus: int, mem_gb: int, duration: int, priority: str, purpos
         params['start_after'] = start_after
     if boxes:
         params['boxes'] = list(boxes)
+    if request_token:
+        params['request_token'] = request_token
     return control_client.call("compute.request", params)
 
 
@@ -6080,11 +6083,14 @@ def compute_clear_quarantine(box: str, reason: str) -> dict:
 
 
 @mcp.tool()
-def compute_status(lease_id: str = "", history: bool = False, limit: int = 20, cursor: str = "") -> dict:
+def compute_status(lease_id: str = "", history: bool = False, limit: int = 20, cursor: str = "",
+                   request_token: str = "", owner: str = "") -> dict:
     """Inspect your live/queued leases and pool. lease_id returns only that lease and acknowledges its idle notice.
 
     history=True returns terminal history pages (limit 1..50, default 20); pass next_cursor as cursor for more.
     Large run/cleanup details are truncated explicitly; complete artifacts remain in the lease workdir.
+    request_token returns the request you filed with that token in any status (request_token_found=false
+    means none was committed). owner (queue operators only) lists another owner's live and queued leases.
     """
     params = {"lease_id": lease_id} if lease_id else {}
     if history:
@@ -6093,6 +6099,10 @@ def compute_status(lease_id: str = "", history: bool = False, limit: int = 20, c
         params['limit'] = limit
     if cursor:
         params['cursor'] = cursor
+    if request_token:
+        params['request_token'] = request_token
+    if owner:
+        params['owner'] = owner
     return control_client.call("compute.status", params)
 
 

@@ -186,6 +186,9 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             amend_sql = (ROOT / 'sql/060_compute_lease_amend.sql').read_text()
             await conn.execute(amend_sql)
             await conn.execute(amend_sql)
+            token_sql = (ROOT / 'sql/061_compute_request_token.sql').read_text()
+            await conn.execute(token_sql)
+            await conn.execute(token_sql)
             cleanup_sql = (ROOT / 'sql/047_compute_checkout_cleanup.sql').read_text()
             await conn.execute(cleanup_sql)
             await conn.execute(cleanup_sql)
@@ -711,6 +714,74 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await api.request_lease(self.body('a2'), self.request))['status'], 'granting')
             summary = (await api.status(api.StatusRequest(actor=self.body('b1').actor), self.request))['queue_summary']
             self.assertEqual([h['waiting_for'][:21] for h in summary['head']], ['scheduled to start at'])
+
+    async def test_a_request_token_makes_a_retry_return_the_request_already_filed(self):
+        """#92 (#563, R7-Corpus 12-14 16:39Z): a call whose reply is lost can be retried
+        with the same token without filing a second lease, and status finds it."""
+        from datetime import UTC, datetime
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box]):
+            await self.enable_test_boxes([box])
+            first = await api.request_lease(self.body('holder').model_copy(update={'request_token': 'tok-0001'}),
+                                            self.request)
+            self.assertEqual(first['status'], 'granting')
+            again = await api.request_lease(self.body('holder').model_copy(update={'request_token': 'tok-0001'}),
+                                            self.request)
+            self.assertEqual((again['lease_id'], again['request_token_replayed']), (first['lease_id'], True))
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_leases WHERE owner='agent:d:holder'"), 1)
+            # A different request under a used token is refused, never a second lease.
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.request_lease(self.body('holder').model_copy(update={'request_token': 'tok-0001', 'cpus': 4}),
+                                        self.request)
+            self.assertEqual(exc.exception.status_code, 409)
+            self.assertIn('already used for a different request', exc.exception.detail)
+            # Another owner may use the same token string.
+            other = await api.request_lease(self.body('other').model_copy(update={'request_token': 'tok-0001'}),
+                                            self.request)
+            self.assertNotEqual(other['lease_id'], first['lease_id'])
+            # Status answers committed / not committed.
+            found = await api.status(api.StatusRequest(actor=self.body('holder').actor, request_token='tok-0001'),
+                                     self.request)
+            self.assertTrue(found['request_token_found'])
+            self.assertEqual([str(lease['id']) for lease in found['leases']], [str(first['lease_id'])])
+            missing = await api.status(api.StatusRequest(actor=self.body('holder').actor, request_token='tok-9999'),
+                                       self.request)
+            self.assertEqual((missing['request_token_found'], missing['leases']), (False, []))
+            # After release the replay reports the terminal lease, and still files nothing new.
+            await api.release(api.LeaseChange(actor=self.body('holder').actor, lease_id=first['lease_id']), self.request)
+            after = await api.request_lease(self.body('holder').model_copy(update={'request_token': 'tok-0001'}),
+                                            self.request)
+            self.assertEqual(after['lease_id'], first['lease_id'])
+            self.assertIn(after['status'], ('releasing', 'released'))
+        # A retry is answered even when admission would now refuse (a drain on the only box).
+        stop = (datetime.now(UTC) + timedelta(seconds=60)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        with self.override_config([dict(box, stop_at=stop)]):
+            replay = await api.request_lease(self.body('other').model_copy(update={'request_token': 'tok-0001'}),
+                                             self.request)
+            self.assertEqual((replay['lease_id'], replay['request_token_replayed']), (other['lease_id'], True))
+        with self.assertRaises(Exception):
+            api.LeaseRequest(**{**self.body('x').model_dump(by_alias=True), 'request_token': 'bad token!'})
+
+    async def test_an_operator_lists_another_owners_leases(self):
+        """#92: a queue operator reads a gone holder's live/queued leases (the #563 lost
+        reply needed a DB read); anyone else is refused."""
+        box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
+        with self.override_config([box], queue_cancel_pids=['agent:d:op']):
+            await self.enable_test_boxes([box])
+            granted = await api.request_lease(self.body('gone'), self.request)
+            waiting = await api.request_lease(self.body('gone').model_copy(update={'purpose': 'second'}), self.request)
+            with self.assertRaises(api.HTTPException) as exc:
+                await api.status(api.StatusRequest(actor=self.body('stranger').actor, owner='agent:d:gone'),
+                                 self.request)
+            self.assertEqual(exc.exception.status_code, 403)
+            view = await api.status(api.StatusRequest(actor=self.body('op').actor, owner='agent:d:gone'), self.request)
+            self.assertEqual(view['owner'], 'agent:d:gone')
+            self.assertEqual(sorted(str(lease['id']) for lease in view['leases']),
+                             sorted([str(granted['lease_id']), str(waiting['lease_id'])]))
+            # Asking for yourself through owner= is the ordinary view.
+            own = await api.status(api.StatusRequest(actor=self.body('op').actor, owner='agent:d:op'), self.request)
+            self.assertEqual((own['leases'], 'owner' in own), ([], False))
 
     async def test_an_operator_cancels_only_another_holders_queued_request(self):
         box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}

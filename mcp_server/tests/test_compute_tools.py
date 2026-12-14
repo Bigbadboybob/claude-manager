@@ -114,3 +114,17 @@ def test_compute_request_forwards_iteration_and_fresh():
     assert result['status'] == 'queued'
     assert call.call_args.args[1]['iteration'] is True
     assert call.call_args.args[1]['fresh'] is True
+
+
+def test_request_token_and_operator_owner_are_forwarded_only_when_set():
+    """#92: idempotent requests and an operator's per-owner view; old calls unchanged."""
+    with patch.object(server.control_client, 'call', return_value={'status': 'queued'}) as call:
+        server.compute_request(2, 16, 300, 'normal', 'tokened', request_token='retry-1234')
+        assert call.call_args.args[1]['request_token'] == 'retry-1234'
+        server.compute_request(2, 16, 300, 'normal', 'plain')
+        assert 'request_token' not in call.call_args.args[1]
+        server.compute_status(request_token='retry-1234')
+        call.assert_called_with('compute.status', {'request_token': 'retry-1234'})
+        server.compute_status(owner='agent:d:gone')
+        call.assert_called_with('compute.status', {'owner': 'agent:d:gone'})
+    assert 'request_token' in server.mcp._tool_manager.get_tool('compute_request').description
