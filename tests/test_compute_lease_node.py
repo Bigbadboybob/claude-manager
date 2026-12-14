@@ -4291,3 +4291,38 @@ def test_owner_dir_cap_still_refuses_a_vanished_entry_total_over_the_cap(context
         1, f'{2 * 1024 ** 3}\t/w\n', "du: cannot access '/w/x': No such file or directory\n"))
     with pytest.raises(node.Refused, match='cap is'):
         node.check_owner_dir_cap(tmp_path, cfg)
+
+
+def test_last_run_reports_the_peak_across_runs_not_only_the_newest(tmp_path, monkeypatch):
+    """Phase 2 #94 (12-14 #5400 X4A1N): a lock-extend run after the pytest run showed
+    2.05 GB while the real peak was 37.7 GiB."""
+    runs = tmp_path / 'runs'
+    def make(name, rc, memory=None, lease=LEASE):
+        d = runs / name
+        d.mkdir(parents=True)
+        (d / 'lease_id').write_text(lease + '\n')
+        (d / 'rc').write_text(f'{rc}\n')
+        (d / 'stdout.log').write_text(f'{name}\n')
+        if memory is not None:
+            (d / 'memory').write_text(json.dumps(memory))
+    make('20261214T120000-a', 1, {'memory_peak': 40_500_000_000, 'oom_kill': 0})
+    make('20261214T120500-b', 0)  # before memory receipts
+    make('20261214T121000-c', 0, {'memory_peak': 2_200_000_000, 'oom_kill': 0})
+    make('20261214T121500-x', 0, {'memory_peak': 99_000_000_000}, lease='00000000-0000-4000-8000-000000000000')
+    monkeypatch.setattr(node.os, 'geteuid', lambda: 1000)
+    monkeypatch.setattr(node, 'run', lambda *argv, **kwargs: subprocess.run(
+        argv[4:], check=True, text=True, capture_output=True).stdout.strip())
+    detail = REAL_LAST_RUN_DETAIL(tmp_path, 'cmlease', LEASE)['last_run']
+    assert detail['memory_peak'] == 2_200_000_000  # newest run's own receipt, as before
+    assert (detail['memory_peak_max'], detail['memory_peak_max_run']) == (40_500_000_000, '20261214T120000-a')
+    assert [e['run'] for e in detail['runs_memory']] == ['20261214T120000-a', '20261214T120500-b', '20261214T121000-c']
+    assert detail['runs_memory'][0] == {'run': '20261214T120000-a', 'rc': 1, 'memory_peak': 40_500_000_000, 'oom_kill': 0}
+    assert detail['runs_memory'][1] == {'run': '20261214T120500-b', 'rc': 0}
+    # Another lease's run in the same workdir never counts.
+    assert all(e['run'] != '20261214T121500-x' for e in detail['runs_memory'])
+    # A single run keeps the old shape plus the max.
+    single = tmp_path / 'one'
+    runs = single / 'runs'
+    make('20261214T130000-z', 0, {'memory_peak': 5})
+    only = REAL_LAST_RUN_DETAIL(single, 'cmlease', LEASE)['last_run']
+    assert 'runs_memory' not in only and only['memory_peak_max'] == 5

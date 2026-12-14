@@ -303,6 +303,11 @@ Each run also records `runs/<run>/memory` from the lease slice:
 `last_run.oom_kill` (OOM kills anywhere in the lease during this run; `null`
 when there is no usable baseline), `oom_scope`, `memory_peak` (the slice's
 lifetime peak, not this run's) and `memory_max` (bytes; `null` = unlimited).
+`last_run` reads the newest run only, so a short run after a big one (a lock
+refresh) can hide the real peak. It also carries `memory_peak_max` and
+`memory_peak_max_run`, the highest `memory_peak` across this lease's retained
+runs, and, when there are several, `runs_memory`: up to the last 10 runs with
+`run`, `rc`, `memory_peak` and `oom_kill` (#94).
 A leg that hits a memory limit is killed by the kernel and the rest of its
 scope is stopped, so it exits 137 or 143. The baseline is sampled before the
 job's scope starts. `oom_scope` compares this run's deltas of the slice's
