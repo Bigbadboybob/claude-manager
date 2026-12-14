@@ -7,7 +7,7 @@ absence of a confirmed node release is never treated as free capacity.
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import logging
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 PRIORITIES = {"v221-gate": 0, "normal": 1, "low": 2}
 # Burst precedence (#65 part b): small, short burst-class requests. Checked from
@@ -283,8 +283,24 @@ def earliest_fit_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[
     return best[1] if best else None
 
 
-def queue_eta(leases: Sequence[Mapping], now: datetime) -> datetime | None:
-    """Return a conservative earliest possible change, not a promised start."""
+def queue_eta(leases: Sequence[Mapping], now: datetime,
+              box_names: Iterable[str] | None = None) -> datetime | None:
+    """Return a conservative earliest possible change, not a promised start.
+
+    ``box_names`` limits it to leases on those boxes (#97): a request pinned to
+    one box only gains capacity when a lease there ends."""
+    names = None if box_names is None else set(box_names)
     expiries = [x["expires_at"] for x in leases
-                if x["status"] == "active" and x.get("expires_at") and x["expires_at"] > now]
+                if x["status"] == "active" and x.get("expires_at") and x["expires_at"] > now
+                and (names is None or x.get("box") in names)]
     return min(expiries) if expiries else None
+
+
+def request_eta(lease: Mapping, leases: Sequence[Mapping], now: datetime) -> datetime | None:
+    """queue_eta for one queued request: only the boxes it may run on (#97)."""
+    affinity = lease.get("iteration_affinity_box") if lease.get("iteration") else None
+    if affinity:
+        return queue_eta(leases, now, [affinity])
+    if lease.get("boxes"):
+        return queue_eta(leases, now, lease["boxes"])
+    return queue_eta(leases, now)

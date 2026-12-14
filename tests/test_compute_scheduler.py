@@ -112,6 +112,21 @@ def test_eta_is_earliest_possible_release_not_claimed_start():
     assert queue_eta([], NOW) is None
 
 
+def test_request_eta_counts_only_the_boxes_the_request_may_use():
+    """#97 (IL-Search 12-14): a jd-pinned request was shown a d7 lease's end."""
+    from dispatch.compute_scheduler import request_eta
+    rows = [lease("d7", status="active", box="d7", expires_at=NOW+timedelta(minutes=10)),
+            lease("jd", status="active", box="jd", expires_at=NOW+timedelta(minutes=80))]
+    assert queue_eta(rows, NOW, ["jd"]) == NOW+timedelta(minutes=80)
+    assert queue_eta(rows, NOW, ["d6"]) is None
+    assert request_eta(lease("pinned", boxes=["jd"]), rows, NOW) == NOW+timedelta(minutes=80)
+    assert request_eta(lease("any"), rows, NOW) == NOW+timedelta(minutes=10)
+    warm = lease("warm", iteration=True, iteration_affinity_box="jd", boxes=None)
+    assert request_eta(warm, rows, NOW) == NOW+timedelta(minutes=80)
+    # A stale affinity on a non-iteration row is ignored, as in placement.
+    assert request_eta(lease("plain", iteration_affinity_box="jd"), rows, NOW) == NOW+timedelta(minutes=10)
+
+
 def test_above_normal_lease_size_requires_explicit_justification():
     box = Box('big', 'big', tuple(f'{i},{i+8}' for i in range(8)))
     big = lease('big', cpus=10, mem_gb=80)

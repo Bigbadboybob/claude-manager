@@ -304,6 +304,51 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             with self.override_config([dict(box, stop_at='23:30')]):
                 self.assertIn('stop_at must be a UTC time', api.settings()[1][0].config_error)
 
+    async def test_a_draining_box_is_named_in_the_pool_and_the_wait(self):
+        """#95 (TV cc182ec5): d7's stop_at gate blocked every grant while status showed it
+        enabled and idle and the waits named other boxes."""
+        from datetime import UTC, datetime
+        box = {'name': 'dr', 'ssh_target': 'dr', 'enabled': True, 'slots': ['0,8', '1,9']}
+        stop = (datetime.now(UTC) + timedelta(seconds=120)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        with self.override_config([dict(box, stop_at=stop)]):
+            await self.enable_test_boxes([box])
+            waiter = self.body('drain-wait')
+            self.assertEqual((await api.request_lease(waiter, self.request))['status'], 'queued')
+            status = await api.status(api.StatusRequest(actor=waiter.actor), self.request)
+            self.assertEqual([p.get('stop_at') for p in status['pool'] if p['box'] == 'dr'], [stop])
+            wait = status['queue_summary']['head'][0]['waiting_for']
+            self.assertIn(f'dr stops at {stop}', wait)
+            self.assertIn('draining', wait)
+        with self.override_config([box]):
+            status = await api.status(api.StatusRequest(actor=waiter.actor), self.request)
+            self.assertNotIn('stop_at', next(p for p in status['pool'] if p['box'] == 'dr'))
+
+    async def test_a_pinned_request_eta_ignores_leases_on_other_boxes(self):
+        """#97 (IL-Search bb9b2d80): a jd-pinned request read a d7 lease's end as its eta."""
+        from datetime import UTC, datetime
+        boxes = [{'name': 'near', 'ssh_target': 'near', 'enabled': True, 'slots': ['0,8']},
+                 {'name': 'far', 'ssh_target': 'far', 'enabled': True, 'slots': ['1,9']}]
+        with self.override_config(boxes):
+            await self.enable_test_boxes(boxes)
+            now = datetime.now(UTC)
+            ends = {}
+            for uid in ('h1', 'h2'):
+                granted = await api.request_lease(self.body(uid), self.request)
+                await self._activate(granted)
+                async with self.pool.acquire() as conn:
+                    box = await conn.fetchval('SELECT box FROM compute_leases WHERE id=$1', granted['lease_id'])
+                    ends[box] = now + timedelta(minutes=5 if box == 'near' else 50)
+                    await conn.execute('UPDATE compute_leases SET expires_at=$2 WHERE id=$1',
+                                       granted['lease_id'], ends[box])
+            pinned = self.body('pinned').model_copy(update={'boxes': ['far']})
+            queued = await api.request_lease(pinned, self.request)
+            self.assertEqual(queued['status'], 'queued')
+            self.assertEqual(queued['eta'], ends['far'])
+            mine = (await api.status(api.StatusRequest(actor=pinned.actor), self.request))['leases']
+            self.assertEqual([lease['eta'] for lease in mine], [ends['far']])
+            anywhere = await api.request_lease(self.body('anywhere'), self.request)
+            self.assertEqual(anywhere['eta'], ends['near'])
+
     async def test_status_summarises_the_whole_queue_with_each_waiting_rule(self):
         """CM 78df0efa: the caller's own queue hid every other holder's waiters."""
         boxes = [{'name': 'qb', 'ssh_target': 'qb', 'enabled': True, 'slots': ['0,8']}]

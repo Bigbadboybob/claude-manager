@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from api.auth import verify_token
-from dispatch.compute_scheduler import Box, Policy, booking_conflict, box_admits, duration_exceeded, earliest_fit_box, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
+from dispatch.compute_scheduler import Box, Policy, booking_conflict, box_admits, duration_exceeded, earliest_fit_box, effective_policy, justification_missing, limit_reason, queue_eta, queue_order, request_eta, reservation_state, scheduling_policy, select_box, session_cap_blocked, slots_needed
 from dispatch.compute_idle import Sample, idle_average, next_idle_action
 
 router = APIRouter(prefix='/compute', dependencies=[Depends(verify_token)])
@@ -807,7 +808,7 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None, *, disk_low=None):
     """
     rows = [dict(row) for row in rows]
     now = now or datetime.now(timezone.utc)
-    held_boxes, deferred_boxes, waits = set(), {}, {}
+    held_boxes, deferred_boxes, waits, stop_notes = set(), {}, {}, {}
     enabled_names = {b.name for b in boxes}
     for row in queue_order(rows):
         if _not_started(row, now):
@@ -825,6 +826,14 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None, *, disk_low=None):
         if row.get('boxes'):
             candidates = [b for b in candidates if b.name in row['boxes']]
         admitting = [b for b in candidates if (not affinity or b.name == affinity) and box_admits(row, b, policy)]
+        # #95: a box held out only by its stop_at (a maintenance drain) is named, so
+        # the wait does not read as "no box fits" or as capacity elsewhere.
+        stopped = [b for b in candidates if b.stop_at and (not affinity or b.name == affinity)
+                   and b not in admitting and box_admits(row, replace(b, stop_at=None), policy)]
+        if stopped:
+            stop_notes[row['id']] = '; ' + ', '.join(
+                f'{b.name} stops at {b.stop_at:%Y-%m-%dT%H:%M:%SZ} (draining, no grant that outlives it)'
+                for b in stopped)
         eligible_boxes = [b for b in admitting if not session_cap_blocked(row, rows, effective_policy(policy, b))]
         if not eligible_boxes:
             disk_wait = _disk_low_wait(row, policy, boxes, disk_low or {}, now, wait_max)
@@ -863,6 +872,9 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None, *, disk_low=None):
         box, selected = choice
         waits[row['id']] = f'grantable now on {box.name}' + pinned
         row.update(status='granting', box=box.name, slot_ids=list(selected))
+    for lease_id, note in stop_notes.items():
+        if lease_id in waits and not waits[lease_id].startswith('grantable now'):
+            waits[lease_id] += note
     return waits
 
 
@@ -1025,7 +1037,8 @@ def _request_result(row, rows, now):
     if row['status'] != 'queued':
         return {'lease_id': row['id'], 'status': row['status'], 'queue_position': 0, 'eta': None}
     result = {'lease_id': row['id'], 'status': 'queued', 'queue_position': 1 + queue_order(rows).index(row),
-              'eta': queue_eta(rows, now), 'eta_basis': 'earliest_capacity_change_not_guaranteed_start'}
+              # #97: only leases on the boxes this request may use can free room for it.
+              'eta': request_eta(row, rows, now), 'eta_basis': 'earliest_capacity_change_not_guaranteed_start'}
     if row['start_after']:
         result.update(start_after=row['start_after'], eta=row['start_after'], eta_basis='start_after')
     return result
@@ -1168,6 +1181,12 @@ async def status(body: StatusRequest, request: Request):
         mine = ([_public(dict(row), boxes)] if body.lease_id else
                 [] if body.history else [_public(r, boxes) for r in rows if r['owner'] == owner])
         for lease in mine:
+            if lease['status'] == 'queued':
+                # #97: this request's own eta, over the boxes it may use only.
+                raw = next((r for r in rows if r['id'] == lease['id']), None)
+                if raw is not None and not raw.get('start_after'):
+                    lease.update(eta=request_eta(raw, rows, now),
+                                 eta_basis='earliest_capacity_change_not_guaranteed_start')
             affinity = affinities.get(owner) if lease.get('iteration') and lease['status'] == 'queued' else None
             if affinity and affinity['box']:
                 box = affinity['box']
@@ -1294,6 +1313,8 @@ async def status(body: StatusRequest, request: Request):
                               # still on a reserved pair show in reserved_pending_drain.
                               'occupied_slots': sum(len(set(r['slot_ids'] or []) - b.reserved_slots) for r in live),
                               **({'config_error': b.config_error} if b.config_error else {}),
+                              # #95: a set stop_at drains the box (no grant that outlives it).
+                              **({'stop_at': b.stop_at.strftime('%Y-%m-%dT%H:%M:%SZ')} if b.stop_at else {}),
                               'quarantined': bool(reason), 'quarantine_reason': reason,
                               'quarantine_reasons': (evidence or {}).get('quarantine_reasons', [reason] if reason else []),
                               # Phase 2 #38: no new grants here until this time (a recent free-space refusal).
