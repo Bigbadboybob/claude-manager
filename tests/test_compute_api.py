@@ -753,7 +753,12 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             after = await api.request_lease(self.body('holder').model_copy(update={'request_token': 'tok-0001'}),
                                             self.request)
             self.assertEqual(after['lease_id'], first['lease_id'])
-            self.assertIn(after['status'], ('releasing', 'released'))
+            # A granting lease's release is recorded as release_requested until the executor acts.
+            self.assertIn(after['status'], ('granting', 'releasing', 'released'))
+            async with self.pool.acquire() as conn:
+                self.assertEqual(await conn.fetchval("SELECT count(*) FROM compute_leases WHERE owner='agent:d:holder'"), 1)
+                self.assertTrue(await conn.fetchval('SELECT release_requested FROM compute_leases WHERE id=$1',
+                                                    first['lease_id']))
         # A retry is answered even when admission would now refuse (a drain on the only box).
         stop = (datetime.now(UTC) + timedelta(seconds=60)).strftime('%Y-%m-%dT%H:%M:%SZ')
         with self.override_config([dict(box, stop_at=stop)]):
