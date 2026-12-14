@@ -761,10 +761,16 @@ only, never to unit outputs. A `KEEP` file keeps them in either of two places:
   outputs;
 - **the outputs top directory** (`/var/lib/cm-lease-outputs/<lease id, no
   dashes>/KEEP`): root-owned mode 0711, so the box operator places it, for
-  example after release.
+  example after release. The box operator can also place `<workdir>/KEEP`
+  after release (the lease user's `touch` needs an active lease).
 A `KEEP` or `OWNER.md` anywhere else, such as in a unit's own path, does not
-count. Either way, add an `OWNER.md` saying who keeps it and until when. On
-12-13 the #5616 cache was kept after release as
+count. Write who keeps it and until when **inside the `KEEP` file itself** (or
+in a `KEEP.md` beside it). **Never write, overwrite or remove `<workdir>/OWNER.md`:**
+cm-lease creates it at grant and records its device, inode and sha256 in the
+release receipt, and `cm-lease purge` refuses once it has changed. On 12-14
+(#5400) a hold note `tee`'d over it, then removed with the KEEP, left lease
+`dda49894` sweepable but no longer purgeable. On 12-13 the #5616 cache was kept
+after release as
 `/var/lib/cm-lease-outputs/a9fbac52072044e4a2805e7da2004951/KEEP`.
 
 ### Cloud credentials
