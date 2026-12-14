@@ -26,7 +26,12 @@ Shells in older sessions can use `scripts/cm-lease-client` without reconnecting:
 `cm-lease-client request --cpus 2 --mem-gb 16 --duration 300 --purpose 'tests'`.
 Its `status`, `extend` and `release` commands accept `--lease-id`; request
 supports `--iteration`, `--fresh` and `--justification`. It recovers only its
-parent CM session identity and checks the daemon's live ping. See the
+parent CM session identity and checks the daemon's live ping.
+`cm-lease-client schedule` prints the all-holder schedule, the same reply as
+`compute_schedule`, so a script can save it (`> schedule.json`). The schedule is
+the portal's copy, fed asynchronously from lease changes, so it can lag the
+lease table. For a live check use `status`: the pool rows and your own leases
+come straight from the lease table. See the
 [helper and key-install runbook](compute-lease-key-install.md).
 Current pool configuration allows 1800 seconds for the default `burst` class,
 14400 seconds for `long`, and 43200 seconds total across extensions. A 60-minute

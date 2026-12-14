@@ -93,6 +93,7 @@ def test_changed_process_identity_refused(parents, monkeypatch):
     ('status', ['--lease-id', LEASE, '--history', '--limit', '3', '--cursor', 'opaque']),
     ('extend', ['--lease-id', LEASE, '--duration', '60']),
     ('release', ['--lease-id', LEASE]),
+    ('schedule', []),
 ])
 def test_only_compute_methods_and_own_identity_are_sent(parents, monkeypatch, capsys, action, extra):
     calls = []
@@ -105,6 +106,8 @@ def test_only_compute_methods_and_own_identity_are_sent(parents, monkeypatch, ca
     assert calls[1][:3] == ('ts-parent', '/cm/daemon.sock', 'compute.' + action)
     params = calls[1][3]
     assert not {'actor', 'role', 'session_uid', 'token', 'action'} & params.keys()
+    if action == 'schedule':
+        assert params == {}
     if action == 'request':
         assert params['iteration'] and params['justification'] == 'five workers'
         assert params['class'] == 'burst' and params['pinned'] is True

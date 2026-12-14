@@ -138,6 +138,8 @@ def parser():
                         help='the request filed with this token, in any status (found=false is a snapshot only)')
     status.add_argument('--owner', metavar='PID',
                         help="queue operators only: another owner's live and queued leases")
+    actions.add_parser('schedule', help='the all-holder current, queued and recent lease schedule '
+                                        '(the same reply as the compute_schedule MCP tool)')
     for name in ('extend', 'release'):
         sub = actions.add_parser(name)
         sub.add_argument('--lease-id', type=lease_id, required=True)
