@@ -412,3 +412,19 @@ def test_a_booked_box_only_takes_leases_that_end_before_the_booking():
     assert booking_conflict(long_one, d7, [due, long_one], POLICY, now) is None
     # The booking never blocks itself.
     assert booking_conflict(booking, d7, [booking], POLICY, now) is None
+
+
+def test_a_future_booking_of_another_team_does_not_bind_the_team_soft_cap():
+    """#98 (12-14 16:06Z): Ingest-Lead-370's 17:30Z booking capped another team's six
+    waiters with jd and d8 idle. Not-yet-started requests are not waiting yet."""
+    policy = replace(POLICY, max_slots_per_team=1)
+    running = lease("run", team="t", status="active", box="lane", slot_ids=["0,8"])
+    mine = lease("mine", team="t")
+    later = lease("later", team="u", start_after=NOW+timedelta(hours=1))
+    assert limit_reason(mine, [running, mine, later], policy, [BOX], now=NOW) is None
+    due = dict(later, start_after=NOW-timedelta(seconds=1))
+    assert limit_reason(mine, [running, mine, due], policy, [BOX], now=NOW) == 'soft_team'
+    plain = dict(later, start_after=None)
+    assert limit_reason(mine, [running, mine, plain], policy, [BOX], now=NOW) == 'soft_team'
+    # With no other team waiting at all, the cap never binds (work-conserving).
+    assert limit_reason(mine, [running, mine], policy, [BOX], now=NOW) is None

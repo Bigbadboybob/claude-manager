@@ -157,7 +157,8 @@ def box_admits(lease: Mapping, box: Box, policy: Policy, *, check_justification:
 
 
 def limit_reason(lease: Mapping, leases: Sequence[Mapping], policy: Policy,
-                 enabled_boxes: Sequence[Box], *, box: Box | None = None) -> str | None:
+                 enabled_boxes: Sequence[Box], *, box: Box | None = None,
+                 now: datetime | None = None) -> str | None:
     """Distinguish the team soft cap from limits that must retain queue order."""
     effective = effective_policy(policy, box) if box else policy
     count = slots_needed(lease, effective)
@@ -167,7 +168,11 @@ def limit_reason(lease: Mapping, leases: Sequence[Mapping], policy: Policy,
     if session_cap_blocked(lease, leases, effective):
         return 'session_cap'
     team = lease.get("team")
+    now = now or datetime.now(UTC)
+    # #98: a booking whose start_after is still ahead is not waiting yet; counting it
+    # held 3 slots idle on 12-14 (another team's 17:30Z booking capped this team at 16:06Z).
     other_waiters = team and any(x["status"] == "queued" and x.get("team") != team and
+        not (x.get("start_after") and x["start_after"] > now) and
         any(candidate.configured_enabled and box_admits(x, candidate, policy) and
             not session_cap_blocked(x, leases, effective_policy(policy, candidate))
             for candidate in enabled_boxes)

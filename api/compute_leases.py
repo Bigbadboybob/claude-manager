@@ -705,7 +705,7 @@ async def _schedule(conn, policy_data, boxes):
         if not eligible_boxes:
             continue
         capped = eligible_boxes
-        eligible_boxes = [b for b in eligible_boxes if limit_reason(row, rows, policy, boxes, box=b) is None]
+        eligible_boxes = [b for b in eligible_boxes if limit_reason(row, rows, policy, boxes, box=b, now=now) is None]
         if not eligible_boxes:
             deferred_boxes.setdefault(row['team'], set()).update(b.name for b in capped)
             continue
@@ -868,7 +868,7 @@ def _queue_waits(rows, policy, boxes, wait_max=0, now=None, *, disk_low=None):
             waits[row['id']] = 'behind an earlier request of its team held by the team cap' + pinned
             continue
         capped = eligible_boxes
-        eligible_boxes = [b for b in eligible_boxes if limit_reason(row, rows, policy, boxes, box=b) is None]
+        eligible_boxes = [b for b in eligible_boxes if limit_reason(row, rows, policy, boxes, box=b, now=now) is None]
         if not eligible_boxes:
             deferred_boxes.setdefault(row['team'], set()).update(b.name for b in capped)
             waits[row['id']] = ('justification required' if justification_missing(row, policy) else

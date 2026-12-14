@@ -609,6 +609,24 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
             waits = {str(h['lease_id']): h['waiting_for'] for h in summary['head']}
             self.assertTrue(waits[str(head['lease_id'])].startswith('team soft cap'))
 
+    async def test_another_teams_future_booking_does_not_cap_a_team_on_idle_slots(self):
+        """#98 (12-14 16:06Z): one 17:30Z booking of another team held six requests behind
+        the team soft cap while jd and d8 sat idle."""
+        from datetime import UTC, datetime
+        box = {'name': 'tc', 'ssh_target': 'tc', 'enabled': True, 'slots': ['0,8', '1,9', '2,10']}
+        with self.override_config([box], max_slots_per_team=1):
+            await self.enable_test_boxes([box])
+            await self._members([('a1', 'a'), ('a2', 'a'), ('b1', 'b')])
+            self.assertEqual((await api.request_lease(self.body('a1'), self.request))['status'], 'granting')
+            start = int((datetime.now(UTC) + timedelta(hours=1)).timestamp())
+            booking = await api.request_lease(self.body('b1').model_copy(update={'start_after': start}), self.request)
+            self.assertEqual(booking['eta_basis'], 'start_after')
+            # The booking is not waiting yet, so team a may use an idle pair past its cap
+            # (before #98 this queued as 'team soft cap').
+            self.assertEqual((await api.request_lease(self.body('a2'), self.request))['status'], 'granting')
+            summary = (await api.status(api.StatusRequest(actor=self.body('b1').actor), self.request))['queue_summary']
+            self.assertEqual([h['waiting_for'][:21] for h in summary['head']], ['scheduled to start at'])
+
     async def test_an_operator_cancels_only_another_holders_queued_request(self):
         box = {'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8']}
         with self.override_config([box], queue_cancel_pids=['agent:d:op']):
