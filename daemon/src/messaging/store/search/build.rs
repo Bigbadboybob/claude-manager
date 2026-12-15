@@ -110,14 +110,11 @@ impl Build {
             .install(self.cid.clone(), std::mem::take(&mut self.index));
     }
     fn reserve(&self, store: &mut Store) -> bool {
-        let documents = store.read_model.conversations[&self.cid].timeline.len();
         let search = &mut store.read_model.search;
         if search.reserve(self.index.bytes) {
             return true;
         }
-        // Use the full current conversation length, not the partial build's
-        // length, so a retry does not immediately invalidate this refusal.
-        search.remember_oversize(self.cid.clone(), self.index.bytes, documents);
+        search.remember_oversize(self.cid.clone());
         search.active = None;
         search.building_bytes = 0;
         false

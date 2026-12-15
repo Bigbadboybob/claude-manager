@@ -97,12 +97,24 @@ impl Store {
             #[cfg(test)]
             tests::visit();
             page.scanned = Some(event.event.id.to_string());
-            if eligible
-                && matches(&event)
-                && (search.words.len() <= 1
-                    || event.event.with_value(|value| words(strv(value, "body"))
-                        .windows(search.words.len()).any(|w| w == search.words)))
-            {
+            if !eligible || !matches(&event) {
+                continue;
+            }
+            let hit = match search.words.as_slice() {
+                [] => true,
+                [_] if self.read_model.search.conversations.contains_key(&cids[n]) => true,
+                [word] => event.event.with_value(|v| {
+                    normalize(strv(v, "body"))
+                        .unicode_words()
+                        .any(|w| w == word)
+                }),
+                phrase => event.event.with_value(|v| {
+                    words(strv(v, "body"))
+                        .windows(phrase.len())
+                        .any(|w| w == phrase)
+                }),
+            };
+            if hit {
                 page.items.push(event);
                 if page.items.len() > limit {
                     break;

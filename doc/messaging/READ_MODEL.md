@@ -65,9 +65,12 @@ zero disables search. Config reload applies it on the next messaging RPC.
 Accounting includes vector capacities, string storage and a conservative hash
 table allowance, across cached indexes and the worker's in-progress index;
 it is not a bound on whole-process RSS. Least-recently-searched indexes are
-evicted and freed outside the store lock. A conversation exceeding the whole
-budget returns `search_too_large`; its measured size is remembered until the
-conversation grows or the budget changes, avoiding repeated builds/evictions.
+evicted and freed outside the store lock. A cold conversation with more than
+65,536 readable events uses the existing timeline immediately. Smaller indexes
+that exceed the budget switch to the same bounded search on the next request.
+The daemon remembers that choice across new arrivals until the budget changes
+or the store reopens. The 65,536 cutoff limits speculative index construction
+and does not limit how much history is searchable.
 A direct request takes priority over queued broad builds.
 
 Broad searches select at most 20 recently active conversations and initially
@@ -76,7 +79,10 @@ means some visible conversations are omitted; narrow to a channel for complete
 coverage. Continuations pin the exposed conversation set as well as the read
 snapshot, so later activity cannot silently change page scope.
 
-Reads seek within the smallest posting and intersect the others. Across the
+Indexed reads seek within the smallest posting and intersect the others.
+Timeline searches seek from the cursor, using the existing author list for
+sender filters on message-only timelines. Body matching uses the same Unicode
+rules. Both paths share the same page limits and can be merged in one read. Across the
 whole page, candidate work stops at 10,000 visits or about 20 ms (checked between
 candidates), including failed phrase checks and other filters. Budget exhaustion
 returns `search_truncated:true` and a continuation cursor. Even an empty page

@@ -49,6 +49,10 @@ pub(super) struct ConversationIndex {
 pub(super) struct ReadModel {
     #[serde(skip)]
     pub search: super::search::SearchIndex,
+    // The ordinary arrivals list is deliberately message-only (replication
+    // and watches rely on that). Keep any other readable activity separate.
+    #[serde(skip)]
+    pub activity_arrivals: HashMap<String, Vec<(u64, usize)>>,
     pub conversations: BTreeMap<String, ConversationIndex>,
     pub metadata: Vec<usize>,
     pub pending_local: BTreeSet<usize>,
@@ -67,6 +71,12 @@ fn insert<T: Ord>(v: &mut Vec<T>, value: T) {
     }
 }
 impl Store {
+    pub(super) fn index_activity(model: &mut ReadModel, e: &Published, i: usize) {
+        if Self::readable_indexed(&e.event) {
+            model.activity_arrivals.entry(e.event.conversation.to_string())
+                .or_default().push((e.position, i));
+        }
+    }
     pub(super) fn readable_event(event: &Value) -> bool {
         event["conversation_id"].is_string()
             && !matches!(
@@ -136,6 +146,7 @@ impl Store {
             "read.ack" | "read.cursor" | "reaction"
         ) {
             self.read_model.metadata.push(index);
+            Self::index_activity(&mut self.read_model, e, index);
         }
     }
     fn merge_cursor_memory(&mut self, actor: &str, cid: &str, cursor: ReadCursor) -> bool {

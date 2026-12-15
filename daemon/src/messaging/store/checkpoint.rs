@@ -629,6 +629,9 @@ impl Store {
                 return Err(invalid("startup checkpoint publication index mismatch"));
             }
             previous = event.position;
+            if &*event.event.kind != "message.create" {
+                Self::index_activity(&mut snapshot.read_model, event, i);
+            }
             // Reuse the mandatory cached-event validation walk. No journal
             // reads, message decoding, or membership/read-model replay.
             if !stale_names.is_empty() && &*event.event.kind == "identity.update" {

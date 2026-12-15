@@ -1228,10 +1228,11 @@ def chat_read(channel: str | None = None, dm: str | list[str] | None = None,
     case-insensitive whole words in message bodies; multiple words must be
     adjacent under Unicode word boundaries (e.g. Final: VERDICT). No prefix,
     stemming or regex search.
-    Both use indexes and compose with the scope/time/cursor filters. Keep sender
+    Both compose with the scope/time/cursor filters. Keep sender
     and query unchanged on subsequent pages; name resolution is pinned by the
-    cursor. A cold search returns indexing=true and retry_after (seconds).
-    Retry after that delay. search_truncated=true means the candidate budget was
+    cursor. If a cold search returns indexing=true, retry after retry_after
+    seconds. Large channels may search the timeline directly.
+    search_truncated=true means the candidate budget was
     reached: follow next_cursor, including on empty pages. Broad searches cover
     at most 20 recently active conversations; partial_scope=true means omitted
     history, so narrow to a channel for complete coverage.

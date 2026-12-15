@@ -4,11 +4,6 @@ pub(super) struct Failure {
     pub until: Instant,
     pub message: String,
 }
-pub(super) struct Oversized {
-    bytes: usize,
-    documents: usize,
-    budget: usize,
-}
 
 impl Default for SearchIndex {
     fn default() -> Self {
@@ -18,7 +13,7 @@ impl Default for SearchIndex {
             worker: None,
             active: None,
             failed: HashMap::new(),
-            oversized: HashMap::new(),
+            oversized: HashSet::new(),
             requested: HashMap::new(),
             budget: 512 * 1024 * 1024,
             total_bytes: 0,
@@ -80,31 +75,10 @@ impl SearchIndex {
                 )
             })
     }
-    pub(super) fn too_large(&mut self, cid: &str, documents: usize) -> Option<ChatError> {
-        let size = self.oversized.get(cid)?;
-        if size.documents != documents || size.budget != self.budget {
-            self.oversized.remove(cid);
-            return None;
-        }
-        Some(err(
-            "search_too_large",
-            format!(
-                "Conversation index requires at least {} bytes; search budget is {} bytes",
-                size.bytes, size.budget
-            ),
-        ))
-    }
-    pub(super) fn remember_oversize(&mut self, cid: String, bytes: usize, documents: usize) {
+    pub(super) fn remember_oversize(&mut self, cid: String) {
         self.pending.retain(|c| *c != cid);
         self.requested.remove(&cid);
-        self.oversized.insert(
-            cid,
-            Oversized {
-                bytes,
-                documents,
-                budget: self.budget,
-            },
-        );
+        self.oversized.insert(cid);
     }
     fn retire(&mut self, index: ConversationSearch) {
         // The disposer is started by the first search read, never by a send or
@@ -151,7 +125,7 @@ impl SearchIndex {
         for cid in oversized {
             let index = self.conversations.remove(&cid).unwrap();
             self.total_bytes -= index.bytes;
-            self.remember_oversize(cid, index.bytes, index.documents.len());
+            self.remember_oversize(cid);
             self.retire(index);
         }
         while self.total_bytes.saturating_add(self.building_bytes) > self.budget {
