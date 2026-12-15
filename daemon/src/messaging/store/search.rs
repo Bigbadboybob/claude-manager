@@ -66,7 +66,9 @@ pub(super) struct SearchIndex {
     worker: Option<String>,
     active: Option<String>,
     failed: HashMap<String, cache::Failure>,
-    oversized: HashMap<String, cache::Oversized>,
+    // Events are immutable and append-only. A failed fit cannot improve
+    // on arrival of another message. A new budget or store resets this set.
+    oversized: HashSet<String>,
     requested: HashMap<String, u64>,
     budget: usize,
     total_bytes: usize,
@@ -296,7 +298,7 @@ impl Store {
     ) -> Box<dyn Iterator<Item = (&'a Published, bool)> + 'a> {
         let index = &self.read_model.search;
         let Some(c) = index.conversations.get(cid) else {
-            return Box::new(std::iter::empty());
+            return self.timeline_candidates(cid, search, anchor, newest, after, high);
         };
         let mut lists = Vec::new();
         if let Some(sender) = &search.sender {
@@ -350,6 +352,74 @@ impl Store {
                         .is_ok()
                 });
             (&self.events[c.documents[i].1], eligible)
+        }))
+    }
+
+    // SearchScope has already checked visibility and the cache budget. Expose
+    // every candidate (including sender misses) to the page's shared budget.
+    // Never decode or normalize bodies in peek(), before the merge picks a row.
+    fn timeline_candidates<'a>(
+        &'a self,
+        cid: &str,
+        search: &'a SearchFilter,
+        anchor: Option<&ReadCursor>,
+        newest: bool,
+        after: Option<u64>,
+        high: u64,
+    ) -> Box<dyn Iterator<Item = (&'a Published, bool)> + 'a> {
+        let conv = &self.read_model.conversations[cid];
+        let rows: Box<dyn Iterator<Item = &Published>> = if let Some(after) = after {
+            let lo = conv.arrivals.partition_point(|(p, _)| *p <= after);
+            let hi = conv.arrivals.partition_point(|(p, _)| *p <= high);
+            let messages = conv.arrivals[lo.min(hi)..hi]
+                .iter()
+                .map(|&(_, i)| &self.events[i]);
+            if let Some(meta) = self.read_model.activity_arrivals.get(cid) {
+                let lo = meta.partition_point(|(p, _)| *p <= after);
+                let hi = meta.partition_point(|(p, _)| *p <= high);
+                let mut other = meta[lo.min(hi)..hi]
+                    .iter()
+                    .map(|&(_, i)| &self.events[i])
+                    .peekable();
+                let mut messages = messages.peekable();
+                Box::new(std::iter::from_fn(move || {
+                    match (messages.peek(), other.peek()) {
+                        (Some(m), Some(e)) if m.position < e.position => messages.next(),
+                        (_, Some(_)) => other.next(),
+                        _ => messages.next(),
+                    }
+                }))
+            } else {
+                Box::new(messages)
+            }
+        } else if let Some(sender) = search
+            .sender
+            .as_ref()
+            .filter(|_| conv.timeline.len() == conv.messages.len())
+        {
+            // Most channels contain only messages. Seek the existing author
+            // posting so a rare sender never requires scanning all authors.
+            let Some(keys) = conv.authors.get(sender) else {
+                return Box::new(std::iter::empty());
+            };
+            let iter: Box<dyn Iterator<Item = &ReadCursor>> = if newest {
+                let hi = anchor.map_or(keys.len(), |k| keys.partition_point(|v| v < k));
+                Box::new(keys[..hi].iter().rev())
+            } else {
+                let lo = anchor.map_or(0, |k| keys.partition_point(|v| v <= k));
+                Box::new(keys[lo..].iter())
+            };
+            Box::new(iter.map(|k| &self.events[self.event_index[&k.event_id]]))
+        } else {
+            self.message_candidates("", cid, anchor, newest, false, false)
+        };
+        Box::new(rows.map(move |e| {
+            let eligible = e.position <= high
+                && search
+                    .sender
+                    .as_deref()
+                    .is_none_or(|sender| e.event.actor.as_deref() == Some(sender));
+            (e, eligible)
         }))
     }
 }

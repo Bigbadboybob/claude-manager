@@ -1,5 +1,9 @@
 use super::*;
 
+// Bound the work of a first cold search even before we have a measured
+// byte count. Large timelines can be searched directly from the first RPC.
+pub(super) const MAX_COLD_INDEX_DOCUMENTS: usize = 65_536;
+
 #[derive(Default)]
 pub(in crate::messaging::store) struct SearchScope {
     pub ids: Vec<String>,
@@ -54,16 +58,17 @@ impl Store {
         for cid in selected {
             let documents = self.read_model.conversations[&cid].timeline.len();
             let search = &mut self.read_model.search;
-            if let Some(error) = search
-                .too_large(&cid, documents)
-                .or_else(|| search.failure(&cid))
-            {
+            if let Some(error) = search.failure(&cid) {
                 if conv.is_some() || pinned.is_some() {
                     return Err(error);
                 }
                 failed = Some(error);
             } else if search.conversations.contains_key(&cid) {
                 search.touch(&cid);
+                scope.ids.push(cid);
+            } else if documents > MAX_COLD_INDEX_DOCUMENTS || search.oversized.contains(&cid) {
+                // Eligible for a bounded scan, including on a continuation
+                // that was issued before a warm index grew past the budget.
                 scope.ids.push(cid);
             } else {
                 search.enqueue(cid, conv.is_some());

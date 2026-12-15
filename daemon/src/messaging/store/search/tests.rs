@@ -197,7 +197,8 @@ fn indexed(
     s.push_published(Published {
         event: json!({"id":id,"type":"message.create","conversation_id":cid,
         "actor":{"id":sender,"name":"Synthetic"},"body":body,"logical_time":logical.to_string(),
-        "created_at":created,"data":{}}).into(),
+        "created_at":created,"data":{}})
+        .into(),
         position: s.position,
         received_at: "2026-10-20T21:00:00Z".into(),
         event_sha256: String::new(),
@@ -820,7 +821,7 @@ fn chat_search_byte_budget_lru_and_failure_backoff() {
 }
 
 #[test]
-fn chat_search_oversize_is_remembered_until_growth_or_budget_change() {
+fn chat_search_oversize_scans_through_growth_until_budget_change() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut s, people) = setup(tmp.path());
     let cid = s.channel_id_at_path("general").unwrap().to_owned();
@@ -876,20 +877,15 @@ fn chat_search_oversize_is_remembered_until_growth_or_budget_change() {
     assert!(s.read_model.search.conversations.contains_key(&cid));
     let attempts = s.read_model.search.probe.spawn_attempts;
     for _ in 0..3 {
-        assert_eq!(
-            s.prepare_search("owner", Some(&huge), false, false)
-                .unwrap_err()
-                .code,
-            "search_too_large"
-        );
+        s.prepare_search("owner", Some(&huge), false, false)
+            .unwrap();
         s.start_search_worker(&handle).unwrap();
     }
     assert_eq!(s.read_model.search.probe.spawn_attempts, attempts);
     assert!(s.read_model.search.pending.is_empty());
     assert!(s.read_model.search.conversations.contains_key(&cid));
-    // The recorded size came from a partial batch, but the generation must
-    // cover all 300 messages. One new arrival explicitly invalidates it.
-    indexed(
+    assert!(s.read_model.search.oversized.contains(&huge));
+    let id = indexed(
         s,
         &huge,
         &people[0].id,
@@ -897,21 +893,17 @@ fn chat_search_oversize_is_remembered_until_growth_or_budget_change() {
         500,
         "2026-10-20T20:00:00Z",
     );
+    let q = json!({"conversation":huge,"query":"arrival","newest_first":true});
+    assert_eq!(all(s, "owner", q), [id]);
+    assert!(s.read_model.search.pending.is_empty());
+    assert_eq!(s.read_model.search.probe.spawn_attempts, attempts);
+    assert!(s.read_model.search.oversized.contains(&huge));
+    s.configure_search(&handle, 0);
     assert_eq!(
         s.prepare_search("owner", Some(&huge), false, false)
             .unwrap_err()
             .code,
-        "search_indexing"
-    );
-    let documents = s.read_model.conversations[&huge].timeline.len();
-    s.read_model
-        .search
-        .remember_oversize(huge.clone(), budget + 1, documents);
-    assert_eq!(
-        s.prepare_search("owner", Some(&huge), false, false)
-            .unwrap_err()
-            .code,
-        "search_too_large"
+        "search_disabled"
     );
     s.configure_search(&handle, budget * 2);
     assert_eq!(
@@ -948,12 +940,10 @@ fn chat_search_oversize_warm_growth_preserves_other_indexes() {
         "2026-10-20T20:00:00Z",
     );
     assert!(s.read_model.search.conversations.contains_key("other"));
-    assert_eq!(
-        s.prepare_search("owner", Some(&cid), false, false)
-            .unwrap_err()
-            .code,
-        "search_too_large"
-    );
+    assert!(s.read_model.search.oversized.contains(&cid));
+    let q = json!({"channel":"general","query":"word999","sender":"Scout-a"});
+    assert_eq!(all(&mut s, "owner", q).len(), 1);
+    assert!(s.read_model.search.pending.is_empty());
 }
 
 #[test]
@@ -1235,4 +1225,176 @@ fn chat_search_startup_and_resident_bench() {
         disabled[1].as_secs_f64()*1000.,enabled[1].as_secs_f64()*1000.,cold.as_secs_f64()*1000.,
         rss_before,rss_after,rss_after.saturating_sub(rss_before),alloc_before,alloc_after,alloc_after.saturating_sub(alloc_before),
         words,senders,postings,warm.as_micros(),VISITS.with(Cell::get),ids(&result).len());
+}
+
+#[test]
+fn chat_search_large_cold_channel_serves_first_page_without_a_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut s, people) = setup(tmp.path());
+    let cid = s.channel_id_at_path("general").unwrap().to_owned();
+    let when = "2026-10-20T20:00:00Z";
+    let first = indexed(&mut s, &cid, &people[0].id, "V01", 100, when);
+    for i in 0..scope::MAX_COLD_INDEX_DOCUMENTS {
+        indexed(
+            &mut s,
+            &cid,
+            &people[2].id,
+            "V011 unrelated",
+            i as u64 + 101,
+            when,
+        );
+    }
+    let latest = indexed(&mut s, &cid, &people[0].id, "v01: Straße", 100_000, when);
+    let reader = &people[1].id;
+    let read_before = s.read_cursor(reader, &cid);
+    let mut q = json!({"conversation":cid,"query":"V01","limit":3,"newest_first":true});
+    let p = s.read(reader, &q, &[]).unwrap();
+    assert_ne!(p["indexing"], true);
+    assert!(p["search_truncated"] == true);
+    assert_eq!(ids(&p), [latest.clone()]);
+    assert!(p["next_cursor"]["last_id"].is_string());
+    assert_eq!(s.read_cursor(reader, &cid), read_before);
+
+    // Sender-only and combined searches seek directly through author postings.
+    let by_sender = json!({"channel":"general","sender":"Scout-a","newest_first":true,
+        "time":{"start":"2026-10-20T19:59:00Z","end":"2026-10-20T20:01:00Z"}});
+    VISITS.with(|n| n.set(0));
+    assert_eq!(
+        all(&mut s, reader, by_sender.clone()),
+        [latest.clone(), first.clone()]
+    );
+    assert!(VISITS.with(Cell::get) <= 3);
+    let mut combined = by_sender;
+    combined["query"] = json!("V01 STRASSE");
+    assert_eq!(all(&mut s, reader, combined), [latest]);
+    assert!(s.read_model.search.pending.is_empty());
+    assert_eq!(s.read_model.search.total_bytes, 0);
+
+    // New posts, including a backfill behind the cursor, must stay out.
+    indexed(&mut s, &cid, &people[2].id, "V01", 102, when);
+    q["cursor"] = p["next_cursor"].clone();
+    let mut results = Vec::new();
+    let mut empty = 0;
+    for _ in 0..2000 {
+        VISITS.with(|n| n.set(0));
+        let next = s.read(reader, &q, &[]).unwrap();
+        assert!(VISITS.with(Cell::get) <= 10_000);
+        results.extend(ids(&next));
+        if next["next_cursor"].is_null() {
+            assert_eq!(results, [first]);
+            assert!(empty > 0);
+            assert_eq!(s.read_cursor(reader, &cid), read_before);
+            assert!(s.read_model.search.pending.is_empty());
+            return;
+        }
+        if ids(&next).is_empty() {
+            assert_eq!(next["search_truncated"], true);
+            empty += 1;
+        }
+        assert_ne!(next["next_cursor"], q["cursor"]);
+        q["cursor"] = next["next_cursor"].clone();
+    }
+    panic!("search continuation failed to make progress");
+}
+
+#[test]
+fn chat_search_fallback_agrees_with_index_across_order_scope_and_filters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut s, people) = setup(tmp.path());
+    let reader = &people[1].id;
+    let cid = s.channel_id_at_path("general").unwrap().to_owned();
+    s.create_channel("owner", &json!({"path":"second","request_id":"second"}))
+        .unwrap();
+    let second = s.channel_id_at_path("second").unwrap().to_owned();
+    let after = s.position_token(s.position);
+    let when = "2026-10-20T20:00:00Z";
+    for (ch, n, who, body) in [
+        (&cid, 300, 0, "V01 Straße"),
+        (&second, 202, 0, "v01 Strasse"),
+        (&cid, 102, 2, "V01 unrelated Straße"),
+        (&cid, 101, 0, "no V011"),
+        (&cid, 201, 0, "v01: Strasse"),
+        (&cid, 201, 0, "V01 STRASSE"),
+    ] {
+        indexed(&mut s, ch, &people[who].id, body, n, when);
+    }
+    post(
+        &mut s,
+        &people,
+        0,
+        "V01 Straße",
+        json!({"channel":"general","tags":["verdict"]}),
+    );
+    let dm = post(&mut s, &people, 0, "V01 Straße", json!({"dm":people[2].id}));
+    let mut cases = vec![
+        json!({"channel":"general","sender":"Scout-a"}),
+        json!({"channel":"general","query":"V01","newest_first":true}),
+        json!({"channel":"general","query":"v01 strasse","tags":["verdict"]}),
+        json!({"channel":"general","query":"V01","time":{"start":"2026-10-20T19:00:00Z","end":"2026-10-20T20:30:00Z"}}),
+        json!({"channel":"general","query":"v01","sender":"Scout-a","after":after}),
+        json!({"channel":"*","query":"V01 STRASSE","newest_first":true}),
+        json!({"channel":"*","query":"V01","after":after}),
+    ];
+    s.prepare_search(reader, None, true, false).unwrap_err();
+    s.finish_search_for_test();
+    let mut expected = Vec::new();
+    for case in &mut cases {
+        case["limit"] = json!(1);
+        let hits = all(&mut s, reader, case.clone());
+        assert!(!hits.is_empty(), "{case}");
+        assert!(!hits.contains(&strv(&dm, "id").to_owned()));
+        expected.push(hits);
+    }
+    let mut continued = cases[1].clone();
+    let first = s.read(reader, &continued, &[]).unwrap();
+    continued["cursor"] = first["next_cursor"].clone();
+    let index = s.read_model.search.conversations.remove(&cid).unwrap();
+    s.read_model.search.total_bytes -= index.bytes;
+    s.read_model.search.remember_oversize(cid.clone());
+    assert_eq!(all(&mut s, reader, continued), expected[1][1..]);
+    for (case, want) in cases.into_iter().zip(expected) {
+        assert_eq!(all(&mut s, reader, case.clone()), want, "{case}");
+    }
+    assert!(s.read_model.search.pending.is_empty());
+    assert!(s.read_model.search.conversations.contains_key(&second));
+    assert!(s
+        .read(
+            reader,
+            &json!({"conversation":dm["conversation_id"],"query":"V01"}),
+            &[]
+        )
+        .is_err());
+}
+
+#[test]
+fn chat_search_fallback_after_keeps_readable_activity_across_checkpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut s, people) = setup(tmp.path());
+    let cid = s.channel_id_at_path("general").unwrap().to_owned();
+    let after = s.position_token(s.position);
+    let a = post(&mut s, &people, 0, "V01", json!({"channel":"general"}));
+    let b = s
+        .publish(
+            "future.activity",
+            Some(&cid),
+            "V01",
+            json!({}),
+            "owner",
+            "Owner",
+            "owner",
+            "future",
+            "",
+        )
+        .unwrap();
+    let c = post(&mut s, &people, 2, "V01", json!({"channel":"general"}));
+    let expected = [strv(&a, "id"), strv(&b, "id"), strv(&c, "id")];
+    let q = json!({"channel":"general","query":"V01","after":after,"limit":1});
+    s.read_model.search.remember_oversize(cid.clone());
+    assert_eq!(all(&mut s, "owner", q.clone()), expected);
+    s.save_startup_checkpoint().unwrap();
+    drop(s);
+    let mut s = Store::open(tmp.path()).unwrap();
+    assert!(s.checkpoint_prefix.is_some(), "{}", s.open_report);
+    s.read_model.search.remember_oversize(cid);
+    assert_eq!(all(&mut s, "owner", q), expected);
 }

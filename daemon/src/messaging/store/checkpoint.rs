@@ -589,7 +589,7 @@ impl Store {
         if header[92..124] != digest.finalize()[..] {
             return Err(invalid("startup checkpoint digest mismatch"));
         }
-        let (snapshot, continuity, events) = decode_sections(&file, &sections, version)?;
+        let (mut snapshot, continuity, events) = decode_sections(&file, &sections, version)?;
         if snapshot.position != position || events.len() != snapshot.event_index.len() {
             return Err(invalid("startup checkpoint model shape mismatch"));
         }
@@ -603,6 +603,9 @@ impl Store {
                 return Err(invalid("startup checkpoint publication index mismatch"));
             }
             previous = event.position;
+            if &*event.event.kind != "message.create" {
+                Self::index_activity(&mut snapshot.read_model, event, i);
+            }
         }
         let continuity = match continuity {
             Some(state) => state,
