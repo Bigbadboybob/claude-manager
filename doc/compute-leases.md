@@ -577,6 +577,16 @@ who knows it can `run`, `runs` and `run-stop` in that lease; holder authenticati
 is tracked as #46. Expired or partially configured leases refuse these commands;
 their cleanup belongs to reap and the operator.
 
+`run` prints `CM_LEASE_RUN name=<run_name>` (the whole line) on stderr once the run is
+registered and before its job starts (#110). A caller that loses its ssh session
+or hits a local timeout must `run-stop --run <run_name>` and then confirm, in a
+`runs` reply whose `lease_id` matches, that every run reports `finished: true`:
+killing the local ssh does not stop the remote scope. `active` and `finished`
+appear only when the scope check succeeded; a run without them (for example with
+`capture_error`) is unproven, never inactive. If the proof fails, release the
+lease (the fence) and tell the operator.
+Older nodes do not print the line; there, take the new name from a `runs` read.
+
 `runs` returns JSON with `run_name`, `scope`, `started`, `active` and any
 recorded exit code. The root-owned lease registry and systemd supply the
 control fields; `capture` data is explicitly labelled `holder_written` and

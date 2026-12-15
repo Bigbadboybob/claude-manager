@@ -3879,6 +3879,38 @@ def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch,
 FULL = 8589934592
 
 
+def test_run_announces_its_registered_name_before_the_job_starts(context, monkeypatch, capsys):
+    # #110(d): a caller whose ssh is cut must be able to `run-stop --run <name>`
+    # without diffing `runs`, so the name is on stderr before the scope starts.
+    cfg, args, _ = context
+    node.grant(args, cfg)
+    state = node.STATE
+    class RootOwnedState:
+        def mkdir(self, **kwargs): return state.mkdir(**kwargs)
+        def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
+        def is_symlink(self): return False
+        def __truediv__(self, name): return state / name
+    published, seen_at_launch = [], []
+    monkeypatch.setattr(node, 'record_run_scope', lambda ident, cfg, name, scope, lock:
+                        published.append(name))
+    monkeypatch.setattr(node, 'STATE', RootOwnedState())
+    monkeypatch.setattr(node, 'config', lambda: cfg)
+    monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(node.os, 'access', lambda *args: True)
+    monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
+    def launch(argv, **kwargs):
+        seen_at_launch.append(capsys.readouterr().err)
+        return object()
+    monkeypatch.setattr(node.subprocess, 'Popen', launch)
+    monkeypatch.setattr(node, 'wait_for_scope', lambda p, scope, lock: 0)
+    monkeypatch.setattr(node, 'run_scope_state', lambda *args, **kwargs: {'active': False, 'finished': True})
+    with pytest.raises(SystemExit) as exc:
+        node.main()
+    assert exc.value.code == 0
+    assert len(published) == 1 and node.RUN_NAME_RE.fullmatch(published[0])
+    assert f'CM_LEASE_RUN name={published[0]}\n' in seen_at_launch[0]
+
+
 @pytest.mark.parametrize('before,after,kills,scope,stderr', [
     # Phase 2 #3: 6e6d292e on jd hit its own 8 GiB MemoryMax and the leg only showed rc 143.
     ({'oom_kill': 2, 'oom': 2, 'oom_local': 2, 'memory_peak': 10, 'memory_max': FULL},

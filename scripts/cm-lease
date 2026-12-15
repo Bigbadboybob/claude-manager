@@ -4007,6 +4007,9 @@ def main():
                 # the lease and starting a job, letting a late job recreate it.
                 scope = 'cmlease-job-' + uuid.uuid4().hex + '.scope'
                 record_run_scope(args.lease_id, cfg, run_name, scope, lock)
+                # #110(d): announce the registered name before the job starts, so a
+                # caller whose ssh is cut can `run-stop --run <name>` without diffing `runs`.
+                print(f'CM_LEASE_RUN name={run_name}', file=sys.stderr, flush=True)
                 launch_row = load(args.lease_id)
                 launch_entry = (launch_row or {}).get('run_scopes', {}).get(run_name)
                 expected_run = (launch_row, launch_entry) if launch_entry else None
