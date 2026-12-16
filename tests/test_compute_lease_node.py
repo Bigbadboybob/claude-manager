@@ -3888,6 +3888,40 @@ def test_capture_pruning_failure_never_changes_the_run_exit_status(tmp_path):
     assert 'Traceback' not in result.stderr
 
 
+def test_capture_skips_unverifiable_records_and_keeps_the_job_rc(tmp_path):
+    # #116 review (Swarm-Coord a8e744a4): an undecodable or unreadable lease_id is unverified
+    # evidence, not "another lease": such records are never pruned, and the scan cannot turn
+    # the job's rc into a traceback. Legacy records (no lease_id file) keep the old rule.
+    import sys
+    runs = tmp_path / 'runs'
+    runs.mkdir()
+    now = time.time()
+    def record(name, lease_bytes, ended_ago):
+        path = runs / name
+        path.mkdir()
+        if lease_bytes is not None:
+            (path / 'lease_id').write_bytes(lease_bytes)
+        (path / 'rc').write_text('0')
+        os.utime(path / 'rc', (now - ended_ago, now - ended_ago))
+        return path
+    undecodable = record('20261214T010000.000000Z-aaaa0001', b'\xff\xfe\x00bad', 200000)
+    unreadable = record('20261214T010001.000000Z-aaaa0002', b'an-earlier-lease\n', 200001)
+    legacy = record('20261214T010002.000000Z-aaaa0003', None, 200002)
+    newer = [record(f'20261216T0900{i:02d}.000000Z-bbbb{i:04x}', (LEASE + '\n').encode(), 60 + i) for i in range(25)]
+    (unreadable / 'lease_id').chmod(0o000)
+    try:
+        result = subprocess.run([sys.executable, '-c', node.CAPTURE_RUN, str(tmp_path), '',
+            '20261216T091500.000000Z-12345678', LEASE, 'none', '', sys.executable, '-c',
+            'import sys; sys.exit(3)'], capture_output=True, text=True)
+    finally:
+        (unreadable / 'lease_id').chmod(0o600)
+    assert result.returncode == 3, result.stderr
+    assert 'Traceback' not in result.stderr
+    assert undecodable.exists() and unreadable.exists()   # unverified: never pruned
+    assert not legacy.exists()                              # no lease_id: old rule, outside the newest 20, >1 h
+    assert all(p.exists() for p in newer)
+
+
 def test_iteration_cap_is_checked_before_run(context, tmp_path, monkeypatch):
     cfg, args, _ = context
     owners = tmp_path / 'owners'

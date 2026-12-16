@@ -299,13 +299,20 @@ for an iteration lease), not on `/home`. These are checks at those boundaries, n
 
 Runs retain combined output, command, exit status, and network mode under `runs/`; pass
 `--junit relative/path.xml` before `--` to copy an existing JUnit file. **Every run
-directory of the current lease is kept while the lease lives** (up to 256, the
-registry's limit; #116, 12-16: a 165-leg sheet longer than an hour lost its early
-leg records to the old pruning, and the sheet runner's exit network audit failed
-on them). Run directories of *other* (earlier) leases, which build up in a reused
-iteration workspace, follow the older rule: the 20 most recently *ended* are kept,
-and none is pruned within an hour of its end (since 12-09: ordering by start pruned
-a long run minutes after it finished, before its owner read it). Status and release report the
+directory of the current lease is kept while the lease lives** (#116, 12-16: a
+165-leg sheet longer than an hour lost its early leg records to the old pruning,
+and the sheet runner's exit network audit failed on them). The bound is 256 of
+them, the registry's limit, and it counts every `cm-lease run` of the lease
+(staging and bookkeeping runs too, not only sheet legs): beyond it the
+oldest-ended go, even ones that ended under an hour ago. Every other record (an
+earlier lease's in a reused iteration workspace, or a legacy one without a
+`lease_id` file) is pruned only when it is outside the **global** window of the 20
+most recently *ended* records (all leases counted together) and ended at least an
+hour ago. So when 20 or more of the current lease's records are newer, earlier
+leases' records older than an hour all go. Ordering is by end time (since 12-09:
+ordering by start pruned a long run minutes after it finished, before its owner
+read it). A record whose end time or `lease_id` cannot be read or decoded is never
+pruned, and pruning never changes a run's exit status. Status and release report the
 last result for that lease and its final 40 output lines; active API status
 updates on the executor sampling interval. `runs/<name>/network` is created
 with exclusive, no-follow flags and mode 0600: the first line is `none` or

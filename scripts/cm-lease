@@ -3658,34 +3658,52 @@ if junit:
             shutil.copyfile(resolved, out / 'junit')
     except (OSError, shutil.Error):
         pass
-# Pruning (see #116 below for this lease's own records). For other leases' records: keep the
-# 20 most recently ENDED runs, and any run that ended within the last hour:
-# ordering by start let a long run (started early, ended last) be pruned minutes after its
-# END by shorter runs started later (SL-C27 cache build, 12-09 16:11Z).
-def ended(p):
-    try: return (p / 'rc').stat().st_mtime
-    except OSError: return 0.0
-entries = sorted((p for p in runs.iterdir() if p.is_dir() and not p.is_symlink()
-                  and re.fullmatch(r'[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{8}', p.name)
-                  and (p / 'rc').is_file()), key=ended)
-now = time.time()
-# #116 (12-16 #6355): a 165-leg, >1 h sheet lost its early leg records to this pruning before
-# the sheet runner's exit network audit read them (missing_legs, rc 10). This lease's own
-# records now stay while the lease lives (bounded at 256, the registry's MAX_RUN_RECORDS);
-# the 20-newest / 1-hour rule applies only to records of other (earlier) leases, which
-# accumulate in a reused iteration workspace. A record without lease_id counts as other.
-def owner(p):
-    try: return (p / 'lease_id').read_text().strip()
+# Pruning of completed run records (#116, 12-16 #6355: a 165-leg, >1 h sheet lost its early leg
+# records before the sheet runner's exit network audit read them; missing_legs, rc 10).
+# - This lease's records (lease_id == this run's lease) stay while the lease lives, except that
+#   beyond 256 of them (the registry's MAX_RUN_RECORDS; every cm-lease run counts, staging and
+#   bookkeeping included) the oldest-ended go, even ones that ended under an hour ago.
+# - Every other record (an earlier lease's, or a legacy one without a lease_id file) is pruned
+#   only if it is outside the GLOBAL window of the 20 most recently ended records (all leases
+#   together) and ended at least an hour ago. Ordering is by END time (12-09: ordering by start
+#   pruned a long run minutes after it finished).
+# - Everything here is best effort: a record whose rc time or lease_id cannot be read or decoded
+#   is skipped (never pruned, not counted in the window), and no scan or removal error may
+#   replace this run's exit status.
+LEGACY = object()  # no lease_id file: a record from before lease_id was written
+def ended(p):  # a completed record has a regular, non-symlink rc file; its mtime is the END time
+    try:
+        r = p / 'rc'
+        if r.is_symlink() or not r.is_file(): return None
+        return r.stat().st_mtime
     except OSError: return None
-def prune(p):  # best effort: pruning must never change this run's exit status (a concurrent run may prune it first)
+def owner(p):
+    try: return (p / 'lease_id').read_bytes().decode('ascii').strip()
+    except FileNotFoundError: return LEGACY
+    except (OSError, ValueError): return None  # unreadable / undecodable: unverified, skipped
+def prune(p):  # a concurrent run may prune it first
     try: shutil.rmtree(p)
     except OSError: pass
-owners = {p: owner(p) for p in entries}  # read once, before anything is removed
-mine = [p for p in entries if owners[p] == lease_id]
-for old in mine[:-256]: prune(old)
-keep = set(entries[-20:])
-for old in entries:
-    if owners[old] != lease_id and old not in keep and now - ended(old) >= 3600: prune(old)
+try:
+    found = []
+    for p in runs.iterdir():
+        try:
+            if p.is_symlink() or not p.is_dir() or not re.fullmatch(r'[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{8}', p.name):
+                continue
+        except OSError:
+            continue
+        e, o = ended(p), owner(p)  # read once, before anything is removed
+        if e is not None and o is not None:
+            found.append((e, p.name, p, o))
+    found.sort(key=lambda t: (t[0], t[1]))
+    now = time.time()
+    mine = [p for e, _, p, o in found if o == lease_id]
+    for old in mine[:-256]: prune(old)
+    keep = {p for _, _, p, _ in found[-20:]}
+    for e, _, p, o in found:
+        if o != lease_id and p not in keep and now - e >= 3600: prune(p)
+except Exception:
+    pass  # pruning is housekeeping; the job's result below always stands
 sys.exit(rc if rc >= 0 else 128 - rc)
 """
 
