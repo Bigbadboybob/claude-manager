@@ -3090,9 +3090,12 @@ def matching_run(ident, previous, name, expected):
 def announce_run_name(name):
     """#110(d): tell the caller the registered run name before the job starts.
 
-    Called with STATE/.lock held, so the write is bounded: one line (atomic for a
-    pipe) once stderr is writable within RUN_ANNOUNCE_SECONDS, else Refused. A
-    stderr without a usable descriptor is an in-process object and cannot stall."""
+    Called with STATE/.lock held, so the write is bounded: the descriptor is put in
+    non-blocking mode for this one write (and restored on every path, before any job
+    inherits it), and EAGAIN after a stale select readiness is retried only until the
+    same monotonic deadline (RUN_ANNOUNCE_SECONDS), then Refused. Success means the
+    OS accepted the line, not that the client read it. A stderr without a usable
+    descriptor is an in-process object and cannot stall."""
     line = f'CM_LEASE_RUN name={name}\n'
     stream = sys.stderr
     if stream is None:
@@ -3106,17 +3109,40 @@ def announce_run_name(name):
         except (OSError, ValueError) as exc:
             raise Refused(f'cannot announce the run name: {exc}') from exc
         return
+    # No stream.flush(): it could block without bound on a stalled pipe. Earlier
+    # stderr output is complete lines (line-buffered), so the marker starts a line.
+    data = line.encode('ascii')
+    deadline = time.monotonic() + RUN_ANNOUNCE_SECONDS
     try:
-        # No stream.flush(): it could block without bound on a stalled pipe. Earlier
-        # stderr output is complete lines (line-buffered), so the marker starts a line.
-        _, ready, _ = select.select([], [fd], [], RUN_ANNOUNCE_SECONDS)
-        if not ready:
-            raise Refused(f'cannot announce the run name: stderr not writable within {RUN_ANNOUNCE_SECONDS}s')
-        data = line.encode('ascii')
-        if os.write(fd, data) != len(data):
-            raise Refused('cannot announce the run name: short write to stderr')
+        was_blocking = os.get_blocking(fd)
     except OSError as exc:
         raise Refused(f'cannot announce the run name: {exc}') from exc
+    try:
+        os.set_blocking(fd, False)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Refused('cannot announce the run name: stderr not writable within '
+                              f'{RUN_ANNOUNCE_SECONDS}s')
+            _, ready, _ = select.select([], [fd], [], remaining)
+            if not ready:
+                continue  # the loop re-checks the deadline
+            try:
+                written = os.write(fd, data)
+            except BlockingIOError:
+                # Readiness went stale (another writer took the space): retry, never block.
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                continue
+            if written != len(data):
+                raise Refused('cannot announce the run name: short write to stderr')
+            return
+    except OSError as exc:
+        raise Refused(f'cannot announce the run name: {exc}') from exc
+    finally:
+        try:
+            os.set_blocking(fd, was_blocking)
+        except OSError:
+            pass  # a descriptor that vanished needs no mode restored
 
 
 def drop_unlaunched_run(ident, name, expected, error):

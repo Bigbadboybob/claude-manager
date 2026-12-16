@@ -3902,8 +3902,10 @@ def test_run_announces_its_registered_name_before_the_job_starts(run_control_cli
     registered = _announce_run(run_control_cli, monkeypatch)
     err_path = tmp_path / 'stderr'
     seen_at_launch = []
+    blocking_at_launch = []
     def launch(argv, **kwargs):
         seen_at_launch.append((err_path.read_text(), dict(node.load(LEASE)['run_scopes'])))
+        blocking_at_launch.append(os.get_blocking(node.sys.stderr.fileno()))
         raise _StopAtLaunch
     monkeypatch.setattr(node.subprocess, 'Popen', launch)
     with err_path.open('w') as err:
@@ -3915,14 +3917,17 @@ def test_run_announces_its_registered_name_before_the_job_starts(run_control_cli
     text, scopes = seen_at_launch[0]
     assert f'CM_LEASE_RUN name={registered[0]}\n' in text
     assert scopes[registered[0]]['launch_pending'] is True  # announced after the reservation exists
+    assert blocking_at_launch == [True]  # the job inherits stderr in its original (blocking) mode
 
 
-@pytest.mark.parametrize('caller', ['cut', 'stalled'])
+@pytest.mark.parametrize('caller', ['cut', 'stalled', 'stale'])
 def test_run_that_cannot_announce_never_starts_and_leaves_no_run(run_control_cli, monkeypatch, caller):
-    # #110(d) review (Swarm-Coord 32c0e412): a cut or stalled caller must not leave a
-    # launch_pending reservation with no launcher (reconcile would keep it uncertain
-    # forever). The run is refused before Popen and its exact entry is removed, under
-    # the lock and within RUN_ANNOUNCE_SECONDS; the sibling run-A is untouched.
+    # #110(d) review (Swarm-Coord 32c0e412, fbad54eb): a cut or stalled caller must not
+    # leave a launch_pending reservation with no launcher (reconcile would keep it
+    # uncertain forever). The run is refused before Popen and its exact entry is removed,
+    # under the lock and within RUN_ANNOUNCE_SECONDS; the sibling run-A is untouched.
+    # 'stale': select says writable but the pipe is full (another writer took the
+    # space); the write must be non-blocking, so this fails fast instead of hanging.
     registered = _announce_run(run_control_cli, monkeypatch)
     cfg = run_control_cli.cfg
     monkeypatch.setattr(node.subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('must not start the job'))
@@ -3939,6 +3944,21 @@ def test_run_that_cannot_announce_never_starts_and_leaves_no_run(run_control_cli
         except BlockingIOError:
             pass
         os.set_blocking(write_end, True)
+    blocking_at_write = []
+    if caller == 'stale':
+        real_select, real_write = node.select.select, node.os.write
+        def stale_select(r, w, x, timeout=None):
+            if w == [write_end]:
+                return [], [write_end], []  # readiness that is already stale
+            return real_select(r, w, x, timeout)
+        def checked_write(fd, data):
+            if fd == write_end:
+                blocking_at_write.append(os.get_blocking(fd))
+                if blocking_at_write[-1]:
+                    pytest.fail('announcement write on a blocking descriptor would hang under the lock')
+            return real_write(fd, data)
+        monkeypatch.setattr(node.select, 'select', stale_select)
+        monkeypatch.setattr(node.os, 'write', checked_write)
     err = os.fdopen(write_end, 'w')
     try:
         with monkeypatch.context() as scoped:
@@ -3947,6 +3967,9 @@ def test_run_that_cannot_announce_never_starts_and_leaves_no_run(run_control_cli
             with pytest.raises(node.Refused, match='cannot announce the run name'):
                 node.main()
             assert time.monotonic() - started < 5
+        assert os.get_blocking(write_end) is True  # original mode restored before Popen
+        if caller == 'stale':
+            assert blocking_at_write and not any(blocking_at_write)  # retried, never blocked
     finally:
         try:
             err.close()

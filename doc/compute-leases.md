@@ -590,10 +590,14 @@ must not be stopped or released because of it. If the identified run cannot be
 proven finished, or the run cannot be identified unambiguously (no line and more
 than one candidate), stop and escalate to the operator; release the lease only on
 the holder's or operator's decision, since that ends every run on it.
-The line is written under the node lock with a bounded wait (`RUN_ANNOUNCE_SECONDS`,
-5 s): if the caller is already gone or not reading, `run` refuses with
+The line is written under the node lock as one non-blocking write, retried only
+until a 5 s deadline (`RUN_ANNOUNCE_SECONDS`); the descriptor's mode is restored
+before the job starts. A written line means the OS accepted it, not that the caller
+read it. If the caller is already gone or not reading, `run` refuses with
 `cannot announce the run name`, never starts the job, and deletes that run's
-reservation, so `runs` shows nothing for it.
+reservation, so `runs` shows nothing for it. Only the time under the node lock is
+bounded: printing that refusal happens after the lock is released and can itself
+wait on the same full stderr, so the `run` process may not exit promptly.
 Older nodes do not print the line; there, take the new name from a `runs` read.
 
 `runs` returns JSON with `run_name`, `scope`, `started`, `active` and any
