@@ -593,7 +593,7 @@ the holder's or operator's decision, since that ends every run on it.
 The line is written under the node lock as one non-blocking write, retried only
 until a 5 s deadline (`RUN_ANNOUNCE_SECONDS`); the descriptor's mode is restored
 before the job starts. A written line means the OS accepted it, not that the caller
-read it. If the caller is already gone or not reading, `run` refuses with
+read it. If the write fails or times out, `run` refuses with
 `cannot announce the run name`, never starts the job, and deletes that run's
 reservation, so `runs` shows nothing for it. Only the time under the node lock is
 bounded: printing that refusal happens after the lock is released and can itself
