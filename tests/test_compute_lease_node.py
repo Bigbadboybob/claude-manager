@@ -3811,6 +3811,83 @@ def test_capture_keeps_a_long_run_that_ended_last_and_anything_ended_within_the_
     assert not any(p.exists() for p in stale)               # beyond 20 by END and over an hour old
 
 
+def test_capture_keeps_every_record_of_the_live_lease_and_prunes_only_other_leases(tmp_path):
+    """#116 (12-16 #6355): a 165-leg sheet over an hour lost its early leg records to the
+    20-newest / 1-hour rule, so the runner's exit network audit failed (missing_legs).
+    This lease's records stay while it lives; only other leases' old records are pruned."""
+    import sys
+    runs = tmp_path / 'runs'
+    runs.mkdir()
+    now = time.time()
+    def record(name, lease, ended_ago):
+        path = runs / name
+        path.mkdir()
+        if lease is not None:
+            (path / 'lease_id').write_text(lease + '\n')
+        (path / 'rc').write_text('0')
+        os.utime(path / 'rc', (now - ended_ago, now - ended_ago))
+        return path
+    mine = [record(f'20261216T0700{i:02d}.000000Z-1111{i:04x}', LEASE, 7200 - i) for i in range(30)]
+    theirs = [record(f'20261215T0700{i:02d}.000000Z-2222{i:04x}', 'an-earlier-lease', 90000 - i) for i in range(5)]
+    unowned = record('20261215T060000.000000Z-33330000', None, 90000)
+    result = subprocess.run([sys.executable, '-c', node.CAPTURE_RUN, str(tmp_path), '',
+        '20261216T090000.000000Z-12345678', LEASE, 'none', '', sys.executable, '-c', 'print(1)'],
+        capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert all(p.exists() for p in mine)                    # 30 > 20 and 2 h old: all kept
+    assert not any(p.exists() for p in theirs)              # other lease, old, not in the newest 20
+    assert not unowned.exists()                              # no lease_id: treated as another lease's
+
+
+def test_capture_bounds_the_live_lease_records_at_256(tmp_path):
+    import sys
+    runs = tmp_path / 'runs'
+    runs.mkdir()
+    now = time.time()
+    paths = []
+    for i in range(260):
+        path = runs / f'20261216T{i // 60:02d}{i % 60:02d}00.000000Z-{i:08x}'
+        path.mkdir()
+        (path / 'lease_id').write_text(LEASE + '\n')
+        (path / 'rc').write_text('0')
+        os.utime(path / 'rc', (now - 10000 + i, now - 10000 + i))
+        paths.append(path)
+    result = subprocess.run([sys.executable, '-c', node.CAPTURE_RUN, str(tmp_path), '',
+        '20261216T235900.000000Z-12345678', LEASE, 'none', '', sys.executable, '-c', 'print(1)'],
+        capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    kept = [p for p in runs.iterdir() if (p / 'rc').is_file()]
+    assert len(kept) == 256                                   # 260 old + 1 new, oldest 5 dropped
+    assert not any(p.exists() for p in paths[:5]) and all(p.exists() for p in paths[5:])
+
+
+def test_capture_pruning_failure_never_changes_the_run_exit_status(tmp_path):
+    # #116: pruning is best effort; an unremovable (or concurrently removed) record
+    # must not turn the job's own rc into a pruning traceback.
+    import sys
+    runs = tmp_path / 'runs'
+    runs.mkdir()
+    now = time.time()
+    stuck = []
+    for i in range(22):
+        path = runs / f'20261215T0800{i:02d}.000000Z-4444{i:04x}'
+        path.mkdir()
+        (path / 'lease_id').write_text('an-earlier-lease\n')
+        (path / 'rc').write_text('0')
+        (path / 'stdout.log').write_text('x')
+        os.utime(path / 'rc', (now - 90000 + i, now - 90000 + i))
+        stuck.append(path)
+    stuck[0].chmod(0o500)  # its files cannot be unlinked: rmtree raises
+    try:
+        result = subprocess.run([sys.executable, '-c', node.CAPTURE_RUN, str(tmp_path), '',
+            '20261216T091000.000000Z-12345678', LEASE, 'none', '', sys.executable, '-c',
+            'import sys; sys.exit(3)'], capture_output=True, text=True)
+    finally:
+        stuck[0].chmod(0o700)
+    assert result.returncode == 3, result.stderr
+    assert 'Traceback' not in result.stderr
+
+
 def test_iteration_cap_is_checked_before_run(context, tmp_path, monkeypatch):
     cfg, args, _ = context
     owners = tmp_path / 'owners'

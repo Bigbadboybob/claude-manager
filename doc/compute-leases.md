@@ -298,10 +298,14 @@ grants, on the filesystem the lease writes to (`workdir_root`, or `/home/cmlease
 for an iteration lease), not on `/home`. These are checks at those boundaries, not filesystem quotas.
 
 Runs retain combined output, command, exit status, and network mode under `runs/`; pass
-`--junit relative/path.xml` before `--` to copy an existing JUnit file. The
-20 most recently *ended* run directories are retained, and no run is pruned
-within an hour of its end (since 12-09: ordering by start pruned a long run minutes
-after it finished, before its owner read it). Status and release report the
+`--junit relative/path.xml` before `--` to copy an existing JUnit file. **Every run
+directory of the current lease is kept while the lease lives** (up to 256, the
+registry's limit; #116, 12-16: a 165-leg sheet longer than an hour lost its early
+leg records to the old pruning, and the sheet runner's exit network audit failed
+on them). Run directories of *other* (earlier) leases, which build up in a reused
+iteration workspace, follow the older rule: the 20 most recently *ended* are kept,
+and none is pruned within an hour of its end (since 12-09: ordering by start pruned
+a long run minutes after it finished, before its owner read it). Status and release report the
 last result for that lease and its final 40 output lines; active API status
 updates on the executor sampling interval. `runs/<name>/network` is created
 with exclusive, no-follow flags and mode 0600: the first line is `none` or

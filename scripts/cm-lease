@@ -3658,7 +3658,8 @@ if junit:
             shutil.copyfile(resolved, out / 'junit')
     except (OSError, shutil.Error):
         pass
-# Keep the 20 most recently ENDED runs, and any run that ended within the last hour:
+# Pruning (see #116 below for this lease's own records). For other leases' records: keep the
+# 20 most recently ENDED runs, and any run that ended within the last hour:
 # ordering by start let a long run (started early, ended last) be pruned minutes after its
 # END by shorter runs started later (SL-C27 cache build, 12-09 16:11Z).
 def ended(p):
@@ -3668,8 +3669,23 @@ entries = sorted((p for p in runs.iterdir() if p.is_dir() and not p.is_symlink()
                   and re.fullmatch(r'[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{8}', p.name)
                   and (p / 'rc').is_file()), key=ended)
 now = time.time()
-for old in entries[:-20]:
-    if now - ended(old) >= 3600: shutil.rmtree(old)
+# #116 (12-16 #6355): a 165-leg, >1 h sheet lost its early leg records to this pruning before
+# the sheet runner's exit network audit read them (missing_legs, rc 10). This lease's own
+# records now stay while the lease lives (bounded at 256, the registry's MAX_RUN_RECORDS);
+# the 20-newest / 1-hour rule applies only to records of other (earlier) leases, which
+# accumulate in a reused iteration workspace. A record without lease_id counts as other.
+def owner(p):
+    try: return (p / 'lease_id').read_text().strip()
+    except OSError: return None
+def prune(p):  # best effort: pruning must never change this run's exit status (a concurrent run may prune it first)
+    try: shutil.rmtree(p)
+    except OSError: pass
+owners = {p: owner(p) for p in entries}  # read once, before anything is removed
+mine = [p for p in entries if owners[p] == lease_id]
+for old in mine[:-256]: prune(old)
+keep = set(entries[-20:])
+for old in entries:
+    if owners[old] != lease_id and old not in keep and now - ended(old) >= 3600: prune(old)
 sys.exit(rc if rc >= 0 else 128 - rc)
 """
 
