@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import socket
@@ -42,6 +43,35 @@ from mcp_server.notifications import (
     consume_supervised,
     transcript_observed,
 )
+
+
+# Codex 0.165's remote client limits both a frame and a message to 128 MiB.
+# Use the trusted app-server's response envelope to avoid decoding the catalog.
+# The prefix and suffix searches are bounded independently of the reply size.
+_CATALOG_LIMIT = 128 << 20
+_CATALOG_FAST_PATH = 1 << 20
+_RPC_OBJECT = rb'^\s*\{\s*(?:"jsonrpc"\s*:\s*"2\.0"\s*,\s*)?'
+_RPC_ID = rb'"id"\s*:\s*("(?:[^"\\]|\\.)*"|-?[0-9]+)'
+_CATALOG_RESULT = rb'"result"\s*:\s*\{\s*"(?:marketplaces|marketplaceLoadErrors|featuredPluginIds)"\s*:'
+_ID_BEFORE_CATALOG = re.compile(_RPC_OBJECT + _RPC_ID + rb'\s*,\s*' + _CATALOG_RESULT)
+_CATALOG_FIRST = re.compile(_RPC_OBJECT + _CATALOG_RESULT)
+_ID_AFTER_CATALOG = re.compile(rb'\}\s*,\s*' + _RPC_ID + rb'\s*\}\s*$')
+
+
+def _catalog_reply_id(raw):
+    """Return a candidate ID. The request table must also identify plugin/list."""
+    if len(raw) < _CATALOG_FAST_PATH:
+        return None
+    head = raw[:512]
+    match = _ID_BEFORE_CATALOG.match(head)
+    if not match and _CATALOG_FIRST.match(head):
+        match = _ID_AFTER_CATALOG.search(raw[-512:])
+    if not match:
+        return None
+    try:
+        return json.loads(match[1])
+    except ValueError:
+        return None
 
 
 def launch_permissions():
@@ -955,9 +985,46 @@ class Relay:
             await self.upstream.close()
             raise
 
+    async def forward_catalog(self, request_id, raw):
+        # Bytes sent as a text frame preserve UTF-8 and JSON formatting. A
+        # parse and json.dumps here can push a valid reply over the client cap.
+        frontend = self.frontend
+        if frontend is None:
+            return
+        if len(raw) > _CATALOG_LIMIT:
+            await self.to_frontend({
+                "id": request_id,
+                "error": {
+                    "code": -32000,
+                    "message": "Plugin catalog exceeds the terminal message limit",
+                },
+            })
+            return
+        with suppress(ConnectionClosed):
+            await frontend.send(raw, text=True)
+
+    async def fast_catalog(self, raw):
+        request_id = _catalog_reply_id(raw)
+        if request_id is None or (
+            isinstance(request_id, str) and request_id.startswith(self.prefix)
+        ):
+            return False
+        request = self.requests.get(request_id)
+        if not request or request[0] != "plugin/list":
+            return False
+        if request_id in self.pending or request_id in self.capacity_fork.inflight:
+            return False
+        self.requests.pop(request_id)
+        await self.forward_catalog(request_id, raw)
+        return True
+
     async def read_connection(self):
         try:
-            async for raw in self.upstream:
+            while True:
+                raw = await self.upstream.recv(decode=False)
+                if await self.fast_catalog(raw):
+                    del raw
+                    continue
                 message = json.loads(raw)
                 request_id = message.get("id")
                 if request_id in self.pending and (
@@ -999,7 +1066,12 @@ class Relay:
                     select=method in {"thread/start", "thread/resume", "thread/fork"},
                 )
                 self.track_server_request(message)
-                await self.to_frontend(message)
+                if method == "plugin/list" and "result" in message and "method" not in message:
+                    # Unusual envelope order or a small catalog. Never re-encode it.
+                    await self.forward_catalog(request_id, raw)
+                else:
+                    await self.to_frontend(message)
+                del raw, message
         except (ConnectionClosed, OSError, ValueError):
             pass
         finally:

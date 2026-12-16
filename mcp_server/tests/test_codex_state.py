@@ -278,6 +278,103 @@ class PublisherTests(unittest.IsolatedAsyncioTestCase):
         relay.connected.set()
         return relay
 
+    async def read_frames(self, relay, frames):
+        relay.upstream = AsyncMock()
+        relay.upstream.recv.side_effect = [*frames, OSError("closed")]
+        await relay.read_connection()
+        relay.upstream.recv.assert_called_with(decode=False)
+
+    async def test_catalog_preserves_utf8_and_both_id_orders(self):
+        for key, first in [(0, True), ('p"\\🌐', True), ("list-4", False), (-7, False)]:
+            with self.subTest(key=key):
+                relay = self.relay()
+                relay.frontend = AsyncMock()
+                relay.requests[key] = ("plugin/list", {})
+                result = {"marketplaces": ["🌐" * (1 << 18)]}
+                message = {"id": key, "result": result} if first else {"result": result, "id": key}
+                raw = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode()
+                with patch.object(relay, "observe") as observe:
+                    await self.read_frames(relay, [raw])
+                    observe.assert_not_called()
+                relay.frontend.send.assert_awaited_once_with(raw, text=True)
+                self.assertFalse(relay.requests)
+                # Neither duplicate responses nor a reused ID for another RPC
+                # can consume a new request via the catalog shortcut.
+                self.assertFalse(await relay.fast_catalog(raw))
+                relay.requests[key] = ("thread/resume", {})
+                self.assertFalse(await relay.fast_catalog(raw))
+                self.assertIn(key, relay.requests)
+
+    async def test_catalog_bounds_and_unknown_order_keep_approvals(self):
+        relay = self.relay()
+        relay.frontend = AsyncMock()
+        relay.requests.update({1: ("plugin/list", {}), 2: ("plugin/list", {})})
+        small = b'{"result":{"futureKey":"abc"},"id":1}'
+        big = b'{"id":2,"result":{"marketplaces":["' + b'x' * 300 + b'"]}}'
+        approval = {"id": 2, "method": "item/commandExecution/requestApproval", "params": {}}
+        with patch("mcp_server.native_codex._CATALOG_LIMIT", len(small)):
+            await self.read_frames(relay, [small, json.dumps(approval).encode(), big])
+        sends = relay.frontend.send.await_args_list
+        self.assertEqual(len(sends), 3)
+        self.assertEqual(sends[0].args, (small,))
+        self.assertTrue(sends[0].kwargs["text"])
+        self.assertEqual(json.loads(sends[1].args[0]), approval)
+        self.assertEqual(relay.server_requests, {2: approval})
+        error = json.loads(sends[2].args[0])
+        self.assertEqual(error["id"], 2)
+        self.assertEqual(error["error"]["code"], -32000)
+        self.assertFalse(relay.requests)
+
+    async def test_catalog_error_and_unrelated_server_request_are_forwarded(self):
+        relay = self.relay()
+        relay.frontend = AsyncMock()
+        relay.requests["p"] = ("plugin/list", {})
+        error = {"id": "p", "error": {"code": -32601, "message": "unsupported"}}
+        approval = {"id": "a", "method": "item/fileChange/requestApproval", "params": {}}
+        await self.read_frames(relay, [json.dumps(msg).encode() for msg in (error, approval)])
+        self.assertEqual(
+            [json.loads(send.args[0]) for send in relay.frontend.send.await_args_list],
+            [error, approval],
+        )
+        self.assertFalse(relay.requests)
+        self.assertEqual(relay.server_requests, {"a": approval})
+
+    async def test_internal_or_fork_responses_never_shortcut(self):
+        relay = self.relay()
+        internal = relay.prefix + "expire"
+        pending = asyncio.get_running_loop().create_future()
+        relay.pending[3] = pending
+        relay.capacity_fork.inflight[4] = {}
+        relay.frontend = AsyncMock()
+        frames = []
+        for key in [internal, 3, 4]:
+            relay.requests[key] = ("plugin/list", {})
+            raw = json.dumps({"id": key, "result": {"marketplaces": ["x" * (1 << 20)]}}).encode()
+            self.assertFalse(await relay.fast_catalog(raw))
+            self.assertIn(key, relay.requests)
+            frames.append(raw)
+        await self.read_frames(relay, frames[:2])
+        self.assertEqual(pending.result()["id"], 3)
+        relay.frontend.send.assert_not_awaited()
+
+    async def test_detached_catalog_and_ordinary_reply(self):
+        relay = self.relay()
+        relay.requests[7] = ("plugin/list", {})
+        raw = b'{"id":7,"result":{"marketplaces":["' + b'x' * (1 << 20) + b'"]}}'
+        await self.read_frames(relay, [raw])
+        self.assertFalse(relay.requests)
+        relay.frontend = AsyncMock()
+        relay.requests[7] = ("thread/resume", {})
+        relay.selecting.add(7)
+        relay.queue.health = lambda *args, **kwargs: None
+        thread = {"id": "main", "path": "/main.jsonl", "status": {"type": "idle"}, "turns": []}
+        reply = {"id": 7, "result": {"thread": thread, "padding": "x" * (1 << 20)}}
+        await self.read_frames(relay, [json.dumps(reply).encode()])
+        self.assertEqual(relay.thread["id"], "main")
+        self.assertFalse(relay.selecting)
+        self.assertFalse(relay.requests)
+        self.assertEqual(json.loads(relay.frontend.send.await_args.args[0]), reply)
+
     async def test_observer_failure_keeps_forwarding_and_native_wakes_alive(self):
         relay = self.relay()
         relay.thread = {"id": "main", "path": "/fixture.jsonl"}
@@ -298,11 +395,6 @@ class PublisherTests(unittest.IsolatedAsyncioTestCase):
             },
         ]
 
-        async def incoming():
-            for message in messages:
-                yield json.dumps(message)
-
-        relay.upstream = incoming()
         forwarded = []
 
         async def forward(message):
@@ -315,7 +407,7 @@ class PublisherTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch("builtins.print", side_effect=OSError("closed stderr")),
         ):
-            await relay.read_connection()
+            await self.read_frames(relay, [json.dumps(msg).encode() for msg in messages])
         self.assertEqual(forwarded, messages)
         self.assertFalse(relay.state_enabled)
         relay.ready.set()

@@ -320,6 +320,15 @@ frontend connects over a private Unix websocket relay. CM inserts
 connection. Server approval requests and human decisions pass through unchanged.
 Native receipts require the named `function_call_output` transcript item.
 
+The terminal accepts WebSocket messages up to 128 MiB. The relay sends
+successful `plugin/list` replies as their original UTF-8 text. Reformatting
+JSON can expand a valid catalog past that limit and trigger repeated
+reconnects before the first turn. For large catalogs the relay checks the
+app-server envelope and the outstanding request ID before skipping decoding.
+If the original reply already exceeds the limit, only that request gets an
+error. The connection stays open. Codex 0.178.0 uses `plugin/installed` at
+startup and still requests the full list when opening the plugin menu.
+
 Codex compaction discards tool outputs from replacement history. On a live
 `item/completed` `contextCompaction` event for the selected thread, the relay
 therefore starts one user-input turn with up to eight recent inbound inbox

@@ -48,6 +48,8 @@ async def main():
             json.dumps({"CM_DAEMON_SOCKET": str(work / "absent.sock")}),
             "--",
             "--dangerously-bypass-approvals-and-sandbox",
+            "-m", "gpt-6.3-astra",
+            "-c", 'model_reasoning_effort="xhigh"',
         ),
     ).start()
     q = Queue("ts-native-fixture", Path(env["HOME"]) / ".cm")
@@ -68,21 +70,22 @@ async def main():
         )
         await tui.wait_text("NATIVE_NOTIFICATION_OK", 15)
         await asyncio.sleep(0.4)
+        after = tui.snapshot("draft-after")
+        preserved = "UNSENT_DRAFT" in before and "UNSENT_DRAFT" in after
+        submitted = any("UNSENT_DRAFT" in json.dumps(r.get("body")) for r in mock.requests)
         print(
             "RESULT",
             json.dumps(
                 {
                     "latency_s": time.time() - start,
                     "queue": q.snapshot(),
-                    "draft_preserved": "UNSENT_DRAFT" in tui.snapshot("draft-after"),
-                    "draft_in_model": any(
-                        "UNSENT_DRAFT" in json.dumps(r.get("body"))
-                        for r in mock.requests
-                    ),
+                    "draft_preserved": preserved,
+                    "draft_in_model": submitted,
                 }
             ),
             flush=True,
         )
+        assert preserved and not submitted
     finally:
         await tui.close()
         await mock.close()
