@@ -661,8 +661,9 @@ version's binaries and optional extension must already be installed on the box.
 installed for that version, without creating the extension, so a test or setup
 file that runs `CREATE EXTENSION timescaledb` itself works without the flag. Before,
 such a run got `FATAL: extension "timescaledb" must be preloaded`, which clients saw
-only as a dropped connection (`ConnectionDoesNotExistError`). `--no-timescaledb-preload`
-starts a plain server. The helper's first stderr line states the choice:
+only as a dropped connection (`ConnectionDoesNotExistError`). `--no-timescaledb-preload`,
+a direct `cm-lease-pg` option (not a `# PRIVATE_PG` sheet token), starts a plain
+server. The helper's first stderr line states the choice:
 `timescaledb_preload=on|off (<reason>)`.
 For example, append this command to the lease's returned SSH/run prefix:
 
