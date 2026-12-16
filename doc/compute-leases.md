@@ -657,6 +657,13 @@ Use `cm-lease-pg` inside the same lease run as the test command. It creates a
 fresh PostgreSQL 17 cluster by default; `--pg 16` selects PostgreSQL 16 and
 `--timescaledb` preloads and creates the TimescaleDB extension. The selected
 version's binaries and optional extension must already be installed on the box.
+**Since #117 (12-16) TimescaleDB is preloaded by default** whenever its library is
+installed for that version, without creating the extension, so a test or setup
+file that runs `CREATE EXTENSION timescaledb` itself works without the flag. Before,
+such a run got `FATAL: extension "timescaledb" must be preloaded`, which clients saw
+only as a dropped connection (`ConnectionDoesNotExistError`). `--no-timescaledb-preload`
+starts a plain server. The helper's first stderr line states the choice:
+`timescaledb_preload=on|off (<reason>)`.
 For example, append this command to the lease's returned SSH/run prefix:
 
 ```sh

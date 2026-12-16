@@ -87,6 +87,9 @@ def test_socket_path_byte_limit_fallback_and_mode(tmp_path, long):
 def fake_cluster(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pg, 'binaries', lambda *args: Path('/fake/postgresql/bin'))
+    # #117: the default preload depends on the library being installed; tests that
+    # care set this themselves, everything else sees a host without TimescaleDB.
+    monkeypatch.setattr(pg, 'timescaledb_available', lambda version: False)
     calls = []
 
     def checked(command, env, logfile):
@@ -149,6 +152,39 @@ def test_environment_scrub_encoding_setup_and_socket_only_options(fake_cluster, 
     assert [command[-1] for command in sql[1:]] == ['a.sql', 'b.sql']
     assert all('-X' in command and 'ON_ERROR_STOP=1' in command for command in sql)
     assert_removed(calls)
+
+
+def _start_settings(calls):
+    start = next(command for command, _ in calls if command[-1] == 'start')
+    return shlex.split(start[start.index('-o') + 1])
+
+
+@pytest.mark.parametrize('argv,installed,preload,reason', [
+    ([], True, True, 'default (library installed)'),
+    ([], False, False, 'library not installed for this version'),
+    (['--no-timescaledb-preload'], True, False, '--no-timescaledb-preload'),
+    (['--timescaledb'], True, True, '--timescaledb'),
+])
+def test_timescaledb_preload_default_and_opt_out(fake_cluster, monkeypatch, capsys, argv, installed, preload, reason):
+    # #117 (12-16 #6353 follow-up): a sheet without --timescaledb whose setup ran
+    # CREATE EXTENSION timescaledb hit "must be preloaded" and saw a dropped connection.
+    monkeypatch.setattr(pg, 'timescaledb_available', lambda version: installed)
+    assert pg.main([*argv, '--', sys.executable, '-c', 'pass']) == 0
+    calls, _ = fake_cluster
+    settings = _start_settings(calls)
+    assert ('shared_preload_libraries=timescaledb' in settings) is preload
+    assert ('timescaledb.telemetry_level=off' in settings) is preload
+    sql = [command[-1] for command, _ in calls if Path(command[0]).name == 'psql']
+    # Only --timescaledb creates the extension; the default preload never does.
+    assert ('CREATE EXTENSION timescaledb' in sql) is ('--timescaledb' in argv)
+    err = capsys.readouterr().err
+    assert f'timescaledb_preload={"on" if preload else "off"} ({reason})' in err
+
+
+def test_timescaledb_flags_contradict():
+    with pytest.raises(SystemExit) as exc:
+        pg.arguments(['--timescaledb', '--no-timescaledb-preload', '--', 'true'])
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize('exitcode', [0, 1, 42, 97, 255])
@@ -292,6 +328,27 @@ def test_real_round_trip(version, timescaledb, tmp_path, monkeypatch):
     assert not Path(info['data']).exists()
     assert not Path(info['socket']).exists()
     assert not list((cwd / '.cm-lease-pg').glob('*/data'))
+
+
+@pytest.mark.parametrize('optout', [False, True])
+def test_real_default_preload_lets_the_command_create_timescaledb(optout, tmp_path, monkeypatch):
+    # #117, the real #6353 failure: without the flag, CREATE EXTENSION timescaledb in
+    # the command must work by default; with the opt-out it fails as before (FATAL).
+    real_available('17', True)
+    monkeypatch.chdir(tmp_path)
+    create = ('import os, subprocess; subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "--dbname", '
+              'os.environ["POSTGRES_CONNECTION_STRING"], "-c", '
+              '"CREATE EXTENSION IF NOT EXISTS timescaledb"], check=True)')
+    command = [str(SCRIPT), '--pg', '17', *(['--no-timescaledb-preload'] if optout else []),
+               '--', sys.executable, '-c', create]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    if optout:
+        assert result.returncode != 0
+        assert 'must be preloaded' in result.stderr
+        assert 'timescaledb_preload=off (--no-timescaledb-preload)' in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert 'timescaledb_preload=on (default (library installed))' in result.stderr
 
 
 def test_real_short_socket_directory_with_spaces():
