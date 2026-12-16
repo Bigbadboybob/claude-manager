@@ -78,6 +78,9 @@ ORPHAN_MINIMUM_SKIPS = 8
 MAX_RUN_RECORDS = 256
 RUN_RECONCILE_SECONDS = 20
 RUN_LAUNCHER_STOP_SECONDS = 5
+# #110(d): the CM_LEASE_RUN line is written under the node lock; a caller that stops
+# reading (a stalled or cut ssh) may hold it this long at most, then the run is refused.
+RUN_ANNOUNCE_SECONDS = 5
 
 
 class Refused(Exception):
@@ -3084,6 +3087,52 @@ def matching_run(ident, previous, name, expected):
     return row, entry
 
 
+def announce_run_name(name):
+    """#110(d): tell the caller the registered run name before the job starts.
+
+    Called with STATE/.lock held, so the write is bounded: one line (atomic for a
+    pipe) once stderr is writable within RUN_ANNOUNCE_SECONDS, else Refused. A
+    stderr without a usable descriptor is an in-process object and cannot stall."""
+    line = f'CM_LEASE_RUN name={name}\n'
+    stream = sys.stderr
+    if stream is None:
+        raise Refused('cannot announce the run name: stderr is closed')
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        try:
+            stream.write(line)
+            stream.flush()
+        except (OSError, ValueError) as exc:
+            raise Refused(f'cannot announce the run name: {exc}') from exc
+        return
+    try:
+        # No stream.flush(): it could block without bound on a stalled pipe. Earlier
+        # stderr output is complete lines (line-buffered), so the marker starts a line.
+        _, ready, _ = select.select([], [fd], [], RUN_ANNOUNCE_SECONDS)
+        if not ready:
+            raise Refused(f'cannot announce the run name: stderr not writable within {RUN_ANNOUNCE_SECONDS}s')
+        data = line.encode('ascii')
+        if os.write(fd, data) != len(data):
+            raise Refused('cannot announce the run name: short write to stderr')
+    except OSError as exc:
+        raise Refused(f'cannot announce the run name: {exc}') from exc
+
+
+def drop_unlaunched_run(ident, name, expected, error):
+    """Caller holds STATE/.lock: delete the exact reservation that never launched,
+    so neither the registry nor `runs` keeps an unproven entry for it."""
+    if expected is None:
+        return False
+    row, entry = matching_run(ident, expected[0], name, expected[1])
+    if not entry or entry.get('launcher') or not entry.get('launch_pending'):
+        return False
+    del row['run_scopes'][name]
+    save(ident, row)
+    audit('run-not-started', ident, {'run_name': name, 'scope': entry['scope'], 'error': error})
+    return True
+
+
 def run_unsettled(entry):
     return (not entry.get('finished') or entry.get('uncertain')
             or (entry.get('launch_pending') and not entry.get('launcher')))
@@ -4007,12 +4056,18 @@ def main():
                 # the lease and starting a job, letting a late job recreate it.
                 scope = 'cmlease-job-' + uuid.uuid4().hex + '.scope'
                 record_run_scope(args.lease_id, cfg, run_name, scope, lock)
-                # #110(d): announce the registered name before the job starts, so a
-                # caller whose ssh is cut can `run-stop --run <name>` without diffing `runs`.
-                print(f'CM_LEASE_RUN name={run_name}', file=sys.stderr, flush=True)
                 launch_row = load(args.lease_id)
                 launch_entry = (launch_row or {}).get('run_scopes', {}).get(run_name)
                 expected_run = (launch_row, launch_entry) if launch_entry else None
+                # #110(d): announce the registered name before the job starts, so a
+                # caller whose ssh is cut can `run-stop --run <name>` without diffing `runs`.
+                # If the caller cannot take the line (cut or stalled ssh), the job never
+                # starts and its reservation is removed here, still under the lock.
+                try:
+                    announce_run_name(run_name)
+                except Refused as exc:
+                    drop_unlaunched_run(args.lease_id, run_name, expected_run, str(exc))
+                    raise
                 exit_code, launch_error = None, None
                 launched, terminal = False, False
                 launcher = None

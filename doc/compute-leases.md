@@ -578,13 +578,22 @@ is tracked as #46. Expired or partially configured leases refuse these commands;
 their cleanup belongs to reap and the operator.
 
 `run` prints `CM_LEASE_RUN name=<run_name>` (the whole line) on stderr once the run is
-registered and before its job starts (#110). A caller that loses its ssh session
-or hits a local timeout must `run-stop --run <run_name>` and then confirm, in a
-`runs` reply whose `lease_id` matches, that every run reports `finished: true`:
-killing the local ssh does not stop the remote scope. `active` and `finished`
-appear only when the scope check succeeded; a run without them (for example with
-`capture_error`) is unproven, never inactive. If the proof fails, release the
-lease (the fence) and tell the operator.
+registered and before its job starts (#110). Killing the local ssh does not stop the
+remote scope, so a caller that loses its ssh session or hits a local timeout stops
+**that run only**: `run-stop --run <run_name>`, then confirm in a `runs` reply whose
+`lease_id` is this lease that the entry with that `run_name` reports
+`finished: true`, or is absent (a run that never started is removed, see below).
+`active` and `finished` appear only when the scope check succeeded; an entry without
+them (for example with `capture_error`) is unproven, never inactive. Other runs on
+the same lease (another holder's leg, a sibling job) are not part of this proof and
+must not be stopped or released because of it. If the identified run cannot be
+proven finished, or the run cannot be identified unambiguously (no line and more
+than one candidate), stop and escalate to the operator; release the lease only on
+the holder's or operator's decision, since that ends every run on it.
+The line is written under the node lock with a bounded wait (`RUN_ANNOUNCE_SECONDS`,
+5 s): if the caller is already gone or not reading, `run` refuses with
+`cannot announce the run name`, never starts the job, and deletes that run's
+reservation, so `runs` shows nothing for it.
 Older nodes do not print the line; there, take the new name from a `runs` read.
 
 `runs` returns JSON with `run_name`, `scope`, `started`, `active` and any

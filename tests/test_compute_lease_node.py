@@ -3879,36 +3879,86 @@ def test_run_records_scope_failure_when_capture_was_killed(context, monkeypatch,
 FULL = 8589934592
 
 
-def test_run_announces_its_registered_name_before_the_job_starts(context, monkeypatch, capsys):
-    # #110(d): a caller whose ssh is cut must be able to `run-stop --run <name>`
-    # without diffing `runs`, so the name is on stderr before the scope starts.
-    cfg, args, _ = context
-    node.grant(args, cfg)
-    state = node.STATE
-    class RootOwnedState:
-        def mkdir(self, **kwargs): return state.mkdir(**kwargs)
-        def lstat(self): return SimpleNamespace(st_uid=0, st_mode=0o700)
-        def is_symlink(self): return False
-        def __truediv__(self, name): return state / name
-    published, seen_at_launch = [], []
-    monkeypatch.setattr(node, 'record_run_scope', lambda ident, cfg, name, scope, lock:
-                        published.append(name))
-    monkeypatch.setattr(node, 'STATE', RootOwnedState())
-    monkeypatch.setattr(node, 'config', lambda: cfg)
-    monkeypatch.setattr(node.os, 'geteuid', lambda: 0)
+class _StopAtLaunch(Exception):
+    """Raised from the Popen stub: these tests only need the state at launch time."""
+
+
+def _announce_run(run_control_cli, monkeypatch):
+    """#110(d) tests: `cm-lease run` on run_control's real registry and capture I/O
+    (root ownership and systemd mocked); run-A from the fixture stays a live sibling."""
+    registered = []
+    def record(ident, cfg, name, scope, lock):
+        REAL_RECORD_RUN_SCOPE(ident, cfg, name, scope, lock)
+        registered.append(name)
+    monkeypatch.setattr(node, 'record_run_scope', record)
     monkeypatch.setattr(node.os, 'access', lambda *args: True)
     monkeypatch.setattr(node.sys, 'argv', ['cm-lease', 'run', '--lease-id', LEASE, '--', '/bin/true'])
+    return registered
+
+
+def test_run_announces_its_registered_name_before_the_job_starts(run_control_cli, monkeypatch, tmp_path):
+    # #110(d): a caller whose ssh is cut must be able to `run-stop --run <name>`
+    # without diffing `runs`, so the name is on stderr before the scope starts.
+    registered = _announce_run(run_control_cli, monkeypatch)
+    err_path = tmp_path / 'stderr'
+    seen_at_launch = []
     def launch(argv, **kwargs):
-        seen_at_launch.append(capsys.readouterr().err)
-        return object()
+        seen_at_launch.append((err_path.read_text(), dict(node.load(LEASE)['run_scopes'])))
+        raise _StopAtLaunch
     monkeypatch.setattr(node.subprocess, 'Popen', launch)
-    monkeypatch.setattr(node, 'wait_for_scope', lambda p, scope, lock: 0)
-    monkeypatch.setattr(node, 'run_scope_state', lambda *args, **kwargs: {'active': False, 'finished': True})
-    with pytest.raises(SystemExit) as exc:
-        node.main()
-    assert exc.value.code == 0
-    assert len(published) == 1 and node.RUN_NAME_RE.fullmatch(published[0])
-    assert f'CM_LEASE_RUN name={published[0]}\n' in seen_at_launch[0]
+    with err_path.open('w') as err:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(node.sys, 'stderr', err)
+            with pytest.raises(_StopAtLaunch):
+                node.main()
+    assert len(registered) == 1 and node.RUN_NAME_RE.fullmatch(registered[0])
+    text, scopes = seen_at_launch[0]
+    assert f'CM_LEASE_RUN name={registered[0]}\n' in text
+    assert scopes[registered[0]]['launch_pending'] is True  # announced after the reservation exists
+
+
+@pytest.mark.parametrize('caller', ['cut', 'stalled'])
+def test_run_that_cannot_announce_never_starts_and_leaves_no_run(run_control_cli, monkeypatch, caller):
+    # #110(d) review (Swarm-Coord 32c0e412): a cut or stalled caller must not leave a
+    # launch_pending reservation with no launcher (reconcile would keep it uncertain
+    # forever). The run is refused before Popen and its exact entry is removed, under
+    # the lock and within RUN_ANNOUNCE_SECONDS; the sibling run-A is untouched.
+    registered = _announce_run(run_control_cli, monkeypatch)
+    cfg = run_control_cli.cfg
+    monkeypatch.setattr(node.subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('must not start the job'))
+    monkeypatch.setattr(node, 'RUN_ANNOUNCE_SECONDS', 0.2)
+    read_end, write_end = os.pipe()
+    if caller == 'cut':
+        os.close(read_end)  # ssh gone: the write raises EPIPE
+        read_end = None
+    else:  # ssh alive but not reading: fill the pipe so it never becomes writable
+        os.set_blocking(write_end, False)
+        try:
+            while True:
+                os.write(write_end, b'x' * 65536)
+        except BlockingIOError:
+            pass
+        os.set_blocking(write_end, True)
+    err = os.fdopen(write_end, 'w')
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(node.sys, 'stderr', err)
+            started = time.monotonic()
+            with pytest.raises(node.Refused, match='cannot announce the run name'):
+                node.main()
+            assert time.monotonic() - started < 5
+    finally:
+        try:
+            err.close()
+        except OSError:
+            pass
+        if read_end is not None:
+            os.close(read_end)
+    assert len(registered) == 1  # the reservation really was made ...
+    assert set(node.load(LEASE)['run_scopes']) == {'run-A'}  # ... and only it is gone
+    runs = node.lease_runs(LEASE, cfg)['runs']
+    assert [item['run_name'] for item in runs] == ['run-A']  # `runs` shows no entry for it
+    assert runs[0]['active'] is True  # the sibling run was not stopped
 
 
 @pytest.mark.parametrize('before,after,kills,scope,stderr', [
