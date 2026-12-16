@@ -2045,6 +2045,18 @@ def _use_local_workdir_commands(monkeypatch):
     return calls
 
 
+def test_generated_owner_marker_keeps_evidence_out_of_runs(context, monkeypatch):
+    # #114 (#6353): a sheet that created runs/Lv91 for JUnit on our old "keep evidence in
+    # runs/" advice tripped the runner's network audit. runs/ is cm-lease's run record.
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    row = node.grant(args, cfg)
+    text = (node.Path(row['workdir']) / 'OWNER.md').read_text()
+    assert 'keep evidence in <dir>/ (e.g. results/)' in text
+    assert 'runs/ holds cm-lease run records, never create entries there' in text
+    assert 'keep evidence in runs/' not in text
+
+
 def test_release_preserves_generated_marker_and_workdir_even_when_empty(context, monkeypatch):
     cfg, args, _ = context
     calls = _use_local_workdir_commands(monkeypatch)

@@ -1090,8 +1090,17 @@ symlinked candidates are skipped and listed, never followed.
 **A directory named `repo` at the workdir root or one level down is a
 disposable checkout by contract (EP-LEASE-REPO-DISPOSABLE-1209): it is removed
 at release whatever it holds. Never keep evidence under `repo/` or
-`<child>/repo/`; put it in `<child>/` or `runs/`.** The generated `OWNER.md`
-repeats this rule.
+`<child>/repo/`; put it in a `<child>/` of your own, e.g. `results/`.** The
+generated `OWNER.md` and the grant notice repeat this rule.
+
+**`runs/` is cm-lease's own record, not a holder directory (#114).** Each
+`cm-lease run` creates `runs/<run_name>/` (`network`, `memory`, `rc`, `cmd`,
+`lease_id`, `stdout.log`, and `junit`, a copy of the workdir-relative file that
+`--junit` names, e.g. `--junit results/leg1.xml`). Read and copy from it, but never
+create entries directly under `runs/`: tools that audit a
+lease's runs (the predictionTrading sheet runner's exit `LEASE_NETWORK_AUDIT`)
+read every entry there. On 12-16 (#6353) a sheet that made `runs/Lv91` for JUnit,
+following the old "keep evidence in runs/" advice, failed that audit.
 
 Release records each candidate's device/inode and its parent's identity.
 Cleanup stages it at the workdir root as `.cm-checkout-<lease-id>-<index>`
