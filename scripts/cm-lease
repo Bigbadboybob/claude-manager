@@ -3145,9 +3145,39 @@ def announce_run_name(name):
             pass  # a descriptor that vanished needs no mode restored
 
 
-def drop_unlaunched_run(ident, name, expected, error):
+def remove_unlaunched_capture(directory, identities, name, entry):
+    """#110d-g: runs/<name>/ of a run that never launched holds only our root `scope`
+    record. Remove it through pinned fds so audits of runs/ never see a run-shaped
+    entry without a `network` record; if anything else is there (or a step fails),
+    leave a root `not_started` marker instead. Returns 'removed' or 'marked'."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        if os.listdir(directory) == ['scope']:
+            info = os.stat('scope', dir_fd=directory, follow_symlinks=False)
+            if [info.st_dev, info.st_ino] == entry['scope_identity']:
+                os.unlink('scope', dir_fd=directory)
+                parent = os.open('..', flags, dir_fd=directory)
+                try:
+                    runs, here = os.fstat(parent), os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if ([runs.st_dev, runs.st_ino] == identities[-2]
+                            and [here.st_dev, here.st_ino] == identities[-1]):
+                        os.rmdir(name, dir_fd=parent)
+                        return 'removed'
+                finally:
+                    os.close(parent)
+    except OSError:
+        pass
+    try:
+        atomic_run_record(directory, 'not_started', b'run refused before launch\n')
+    except (OSError, Refused):
+        pass  # the registry entry is already gone; the audit trail names the run
+    return 'marked'
+
+
+def drop_unlaunched_run(ident, cfg, name, expected, error):
     """Caller holds STATE/.lock: delete the exact reservation that never launched,
-    so neither the registry nor `runs` keeps an unproven entry for it."""
+    so neither the registry nor `runs` keeps an unproven entry for it, and remove its
+    (still empty) capture directory under runs/ (#110d-g)."""
     if expected is None:
         return False
     row, entry = matching_run(ident, expected[0], name, expected[1])
@@ -3155,7 +3185,21 @@ def drop_unlaunched_run(ident, name, expected, error):
         return False
     del row['run_scopes'][name]
     save(ident, row)
-    audit('run-not-started', ident, {'run_name': name, 'scope': entry['scope'], 'error': error})
+    capture = 'absent'
+    try:
+        directory, identities = open_run_capture(ident, cfg, row, name)
+    except (OSError, Refused):
+        directory = None
+    if directory is not None:
+        try:
+            if identities == entry['directories']:
+                capture = remove_unlaunched_capture(directory, identities, name, entry)
+            else:
+                capture = 'replaced'
+        finally:
+            os.close(directory)
+    audit('run-not-started', ident, {'run_name': name, 'scope': entry['scope'], 'error': error,
+                                     'capture': capture})
     return True
 
 
@@ -4092,7 +4136,7 @@ def main():
                 try:
                     announce_run_name(run_name)
                 except Refused as exc:
-                    drop_unlaunched_run(args.lease_id, run_name, expected_run, str(exc))
+                    drop_unlaunched_run(args.lease_id, cfg, run_name, expected_run, str(exc))
                     raise
                 exit_code, launch_error = None, None
                 launched, terminal = False, False

@@ -595,7 +595,12 @@ until a 5 s deadline (`RUN_ANNOUNCE_SECONDS`); the descriptor's mode is restored
 before the job starts. A written line means the OS accepted it, not that the caller
 read it. If the write fails or times out, `run` refuses with
 `cannot announce the run name`, never starts the job, and deletes that run's
-reservation, so `runs` shows nothing for it. Only the time under the node lock is
+reservation, so `runs` shows nothing for it. Its capture directory
+`runs/<run_name>/`, which then holds only the root `scope` record, is removed
+too (#110d-g), so an audit of `runs/` never meets a run-shaped entry without a
+`network` record. If anything else is in it, nothing is deleted and a root
+`not_started` marker is written there instead; the audit log line
+`run-not-started` records `capture: removed|marked|replaced|absent`. Only the time under the node lock is
 bounded: printing that refusal happens after the lock is released and can itself
 wait on the same full stderr, so the `run` process may not exit promptly.
 Older nodes do not print the line; there, take the new name from a `runs` read.

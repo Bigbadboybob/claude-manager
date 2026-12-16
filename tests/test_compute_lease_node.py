@@ -3994,6 +3994,39 @@ def test_run_that_cannot_announce_never_starts_and_leaves_no_run(run_control_cli
     runs = node.lease_runs(LEASE, cfg)['runs']
     assert [item['run_name'] for item in runs] == ['run-A']  # `runs` shows no entry for it
     assert runs[0]['active'] is True  # the sibling run was not stopped
+    # #110d-g (Swarm-Coord b46b59ec): no run-shaped runs/<name>/ without a `network`
+    # record is left for an audit of runs/ to flag; the sibling's directory stays.
+    assert not (run_control_cli.path / 'runs' / registered[0]).exists()
+    assert (run_control_cli.path / 'runs' / 'run-A').is_dir()
+
+
+def test_unlaunched_capture_keeps_holder_files_and_is_marked(run_control_cli, monkeypatch):
+    # #110d-g: if anything besides our scope record is in runs/<name>/, nothing of the
+    # holder's is deleted; the directory gets a root `not_started` marker instead.
+    registered = _announce_run(run_control_cli, monkeypatch)
+    original_record = node.record_run_scope
+    def record_then_holder_writes(ident, cfg, name, scope, lock):
+        original_record(ident, cfg, name, scope, lock)
+        (run_control_cli.path / 'runs' / name / 'holder.txt').write_text('mine\n')
+    monkeypatch.setattr(node, 'record_run_scope', record_then_holder_writes)
+    monkeypatch.setattr(node.subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('must not start the job'))
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    err = os.fdopen(write_end, 'w')
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(node.sys, 'stderr', err)
+            with pytest.raises(node.Refused, match='cannot announce the run name'):
+                node.main()
+    finally:
+        try:
+            err.close()
+        except OSError:
+            pass
+    run_dir = run_control_cli.path / 'runs' / registered[0]
+    assert (run_dir / 'holder.txt').read_text() == 'mine\n'
+    assert (run_dir / 'not_started').is_file()
+    assert set(node.load(LEASE)['run_scopes']) == {'run-A'}
 
 
 @pytest.mark.parametrize('before,after,kills,scope,stderr', [
