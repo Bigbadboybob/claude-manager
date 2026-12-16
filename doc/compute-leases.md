@@ -209,7 +209,7 @@ shell parses the result, so `ssh lease-dX sudo -n … cm-lease run … -- bash -
 tenant's own shell, outside the cpuset, cgroup and network namespace. Put the
 commands in a script and give the run either the script on stdin
 (`run_prefix bash -s < job.sh`) or one script path as its argument, after
-shipping it into the workdir through stdin (`run_prefix bash runs/job.sh`).
+shipping it into the workdir through stdin (`run_prefix bash jobs/job.sh`).
 `cm-lease run` creates `<workdir>/.tmp/<run_name>` (mode 0700, with a private
 0700 `.tmp` parent) as the lease user before
 the command starts. Inside the run's private mount namespace, that directory
@@ -535,7 +535,7 @@ off. Other XDG caches, including `select_tests`, stay within the lease workdir.
 
 The `OWNER.md` at the root of a one-off lease workdir is the node's ownership
 marker. Do not overwrite or replace it; write your own receipts and notes under
-a subdirectory such as `runs/`. If it was changed anyway, release keeps your
+a subdirectory of your own such as `results/` (never `runs/`, see #114 below). If it was changed anyway, release keeps your
 file as it is (never overwritten) and reports `owner_marker_preserved` with the
 reason, but the `repo/` checkout cleanup still runs (EP-LEASE-PH2-ORDER-1209).
 If the node removed its own marker but could not write it again, the receipt
@@ -937,7 +937,7 @@ box, as the API's `run_prefix` examples do (`run_prefix bash -c "'cd x && pytest
 Under enforce, a quoting slip is refused instead of running half of it on
 the box outside the lease scope (the 12-09 ClockFix case). Bring files in
 through the run's stdin (`git archive HEAD | run_prefix tar -x`) and take
-results out through its stdout (`run_prefix tar -c runs/x > x.tar`), not
+results out through its stdout (`run_prefix tar -c results/x > x.tar`), not
 scp/rsync.
 
 Rollout, one step at a time: install the wrapper in log mode on every box,
@@ -1095,12 +1095,13 @@ generated `OWNER.md` and the grant notice repeat this rule.
 
 **`runs/` is cm-lease's own record, not a holder directory (#114).** Each
 `cm-lease run` creates `runs/<run_name>/` (`network`, `memory`, `rc`, `cmd`,
-`lease_id`, `stdout.log`, and `junit`, a copy of the workdir-relative file that
-`--junit` names, e.g. `--junit results/leg1.xml`). Read and copy from it, but never
-create entries directly under `runs/`: tools that audit a
-lease's runs (the predictionTrading sheet runner's exit `LEASE_NETWORK_AUDIT`)
-read every entry there. On 12-16 (#6353) a sheet that made `runs/Lv91` for JUnit,
-following the old "keep evidence in runs/" advice, failed that audit.
+`lease_id`, `stdout.log`, and, only when `--junit` is given and names an existing
+file inside the workdir when the job ends, `junit`, a copy of that file, e.g.
+`--junit results/leg1.xml`). Read and copy from it, but never create entries
+directly under `runs/`: tools that audit a lease's runs read the entries there
+(the predictionTrading sheet runner's exit `LEASE_NETWORK_AUDIT` checks every
+entry from its anchor run onward). On 12-16 (#6353) a sheet that made `runs/Lv91`
+for JUnit, following the old "keep evidence in runs/" advice, failed that audit.
 
 Release records each candidate's device/inode and its parent's identity.
 Cleanup stages it at the workdir root as `.cm-checkout-<lease-id>-<index>`
