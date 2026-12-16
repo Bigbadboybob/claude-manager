@@ -4000,16 +4000,23 @@ def test_run_that_cannot_announce_never_starts_and_leaves_no_run(run_control_cli
     assert (run_control_cli.path / 'runs' / 'run-A').is_dir()
 
 
-def test_unlaunched_capture_keeps_holder_files_and_is_marked(run_control_cli, monkeypatch):
-    # #110d-g: if anything besides our scope record is in runs/<name>/, nothing of the
-    # holder's is deleted; the directory gets a root `not_started` marker instead.
+def _refused_announcement(run_control_cli, monkeypatch, after_record=None):
+    """#110d-g tests: a real registration whose announcement fails (reader gone);
+    returns (registered names, run-not-started audit details)."""
     registered = _announce_run(run_control_cli, monkeypatch)
     original_record = node.record_run_scope
-    def record_then_holder_writes(ident, cfg, name, scope, lock):
+    def record(ident, cfg, name, scope, lock):
         original_record(ident, cfg, name, scope, lock)
-        (run_control_cli.path / 'runs' / name / 'holder.txt').write_text('mine\n')
-    monkeypatch.setattr(node, 'record_run_scope', record_then_holder_writes)
+        if after_record:
+            after_record(run_control_cli.path / 'runs' / name)
+    monkeypatch.setattr(node, 'record_run_scope', record)
     monkeypatch.setattr(node.subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('must not start the job'))
+    audits, original_audit = [], node.audit
+    def audit(action, ident, detail=None, *args, **kwargs):
+        if action == 'run-not-started':
+            audits.append(detail)
+        return original_audit(action, ident, detail, *args, **kwargs)
+    monkeypatch.setattr(node, 'audit', audit)
     read_end, write_end = os.pipe()
     os.close(read_end)
     err = os.fdopen(write_end, 'w')
@@ -4023,10 +4030,58 @@ def test_unlaunched_capture_keeps_holder_files_and_is_marked(run_control_cli, mo
             err.close()
         except OSError:
             pass
+    assert set(node.load(LEASE)['run_scopes']) == {'run-A'}  # registry entry gone either way
+    return registered, audits
+
+
+def test_unlaunched_capture_is_removed_and_audited_removed(run_control_cli, monkeypatch):
+    registered, audits = _refused_announcement(run_control_cli, monkeypatch)
+    assert not (run_control_cli.path / 'runs' / registered[0]).exists()
+    assert [a['capture'] for a in audits] == ['removed']
+
+
+def test_unlaunched_capture_with_holder_files_is_left_untouched(run_control_cli, monkeypatch):
+    # #110d-g review (Swarm-Coord 0901ddbf): nothing of the holder's is replaced or
+    # deleted, including a pre-existing `not_started`; the audit says retained.
+    def holder_writes(run_dir):
+        (run_dir / 'holder.txt').write_text('mine\n')
+        (run_dir / 'not_started').write_text('holder note\n')
+    registered, audits = _refused_announcement(run_control_cli, monkeypatch, holder_writes)
     run_dir = run_control_cli.path / 'runs' / registered[0]
     assert (run_dir / 'holder.txt').read_text() == 'mine\n'
-    assert (run_dir / 'not_started').is_file()
-    assert set(node.load(LEASE)['run_scopes']) == {'run-A'}
+    assert (run_dir / 'not_started').read_text() == 'holder note\n'
+    assert (run_dir / 'scope').is_file()  # our record is kept with them
+    assert [a['capture'] for a in audits] == ['retained']
+
+
+@pytest.mark.parametrize('failure,expected', [(FileNotFoundError(2, 'gone'), 'absent'),
+                                              (PermissionError(13, 'denied'), 'unverified'),
+                                              (None, 'unverified')])
+def test_unlaunched_capture_open_failure_is_audited_accurately(run_control_cli, monkeypatch, failure, expected):
+    # Only a confirmed missing directory is 'absent'; any other open/verify failure is
+    # 'unverified' and leaves the directory as it is.
+    def fail_open(*args, **kwargs):
+        raise failure if failure is not None else node.Refused('run capture directory was replaced')
+    real_open = node.open_run_capture
+    # Registration itself uses open_run_capture, so fail it only from then on.
+    registered, audits = _refused_announcement(
+        run_control_cli, monkeypatch, lambda run_dir: monkeypatch.setattr(node, 'open_run_capture', fail_open))
+    monkeypatch.setattr(node, 'open_run_capture', real_open)
+    assert [a['capture'] for a in audits] == [expected]
+    assert (run_control_cli.path / 'runs' / registered[0]).is_dir()  # not touched
+
+
+def test_unlaunched_capture_removal_error_is_audited_error(run_control_cli, monkeypatch):
+    real_rmdir = node.os.rmdir
+    def failing_rmdir(path, *args, **kwargs):
+        if kwargs.get('dir_fd') is not None:
+            raise OSError(16, 'busy')
+        return real_rmdir(path, *args, **kwargs)
+    registered, audits = _refused_announcement(
+        run_control_cli, monkeypatch, lambda run_dir: monkeypatch.setattr(node.os, 'rmdir', failing_rmdir))
+    monkeypatch.setattr(node.os, 'rmdir', real_rmdir)
+    assert [a['capture'] for a in audits] == ['error']
+    assert (run_control_cli.path / 'runs' / registered[0]).is_dir()
 
 
 @pytest.mark.parametrize('before,after,kills,scope,stderr', [

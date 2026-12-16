@@ -3147,31 +3147,31 @@ def announce_run_name(name):
 
 def remove_unlaunched_capture(directory, identities, name, entry):
     """#110d-g: runs/<name>/ of a run that never launched holds only our root `scope`
-    record. Remove it through pinned fds so audits of runs/ never see a run-shaped
-    entry without a `network` record; if anything else is there (or a step fails),
-    leave a root `not_started` marker instead. Returns 'removed' or 'marked'."""
+    record. Remove it through pinned fds so audits of runs/ do not meet a run-shaped
+    entry without a `network` record. Never touches anything else: if the directory
+    holds other files, or an identity check fails, it is left exactly as it is.
+    Returns 'removed', 'retained' (left untouched on purpose) or 'error' (a removal
+    step failed; the scope record may already be gone)."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        if os.listdir(directory) == ['scope']:
-            info = os.stat('scope', dir_fd=directory, follow_symlinks=False)
-            if [info.st_dev, info.st_ino] == entry['scope_identity']:
-                os.unlink('scope', dir_fd=directory)
-                parent = os.open('..', flags, dir_fd=directory)
-                try:
-                    runs, here = os.fstat(parent), os.stat(name, dir_fd=parent, follow_symlinks=False)
-                    if ([runs.st_dev, runs.st_ino] == identities[-2]
-                            and [here.st_dev, here.st_ino] == identities[-1]):
-                        os.rmdir(name, dir_fd=parent)
-                        return 'removed'
-                finally:
-                    os.close(parent)
+        if os.listdir(directory) != ['scope']:
+            return 'retained'
+        info = os.stat('scope', dir_fd=directory, follow_symlinks=False)
+        if [info.st_dev, info.st_ino] != entry['scope_identity']:
+            return 'retained'
+        parent = os.open('..', flags, dir_fd=directory)
+        try:
+            runs, here = os.fstat(parent), os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if ([runs.st_dev, runs.st_ino] != identities[-2]
+                    or [here.st_dev, here.st_ino] != identities[-1]):
+                return 'retained'
+            os.unlink('scope', dir_fd=directory)
+            os.rmdir(name, dir_fd=parent)
+            return 'removed'
+        finally:
+            os.close(parent)
     except OSError:
-        pass
-    try:
-        atomic_run_record(directory, 'not_started', b'run refused before launch\n')
-    except (OSError, Refused):
-        pass  # the registry entry is already gone; the audit trail names the run
-    return 'marked'
+        return 'error'
 
 
 def drop_unlaunched_run(ident, cfg, name, expected, error):
@@ -3185,11 +3185,12 @@ def drop_unlaunched_run(ident, cfg, name, expected, error):
         return False
     del row['run_scopes'][name]
     save(ident, row)
-    capture = 'absent'
     try:
         directory, identities = open_run_capture(ident, cfg, row, name)
+    except FileNotFoundError:
+        directory, capture = None, 'absent'  # confirmed: no runs/<name>/ to clean up
     except (OSError, Refused):
-        directory = None
+        directory, capture = None, 'unverified'  # could not open or verify it; left as is
     if directory is not None:
         try:
             if identities == entry['directories']:

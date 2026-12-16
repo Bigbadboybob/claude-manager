@@ -596,11 +596,14 @@ before the job starts. A written line means the OS accepted it, not that the cal
 read it. If the write fails or times out, `run` refuses with
 `cannot announce the run name`, never starts the job, and deletes that run's
 reservation, so `runs` shows nothing for it. Its capture directory
-`runs/<run_name>/`, which then holds only the root `scope` record, is removed
-too (#110d-g), so an audit of `runs/` never meets a run-shaped entry without a
-`network` record. If anything else is in it, nothing is deleted and a root
-`not_started` marker is written there instead; the audit log line
-`run-not-started` records `capture: removed|marked|replaced|absent`. Only the time under the node lock is
+`runs/<run_name>/` normally holds only the root `scope` record; it is then
+removed too (#110d-g), and an audit of `runs/` does not meet it. If anything
+else is in it, or an identity check fails, nothing there is changed: the
+directory stays, still without a `network` record, so a sheet audit that reads
+`runs/` still fails on it (fail closed). The audit log line `run-not-started`
+records `capture`: `removed`, `retained` (left untouched on purpose), `error` (a
+removal step failed), `replaced` (the directory is not the registered one),
+`absent` (confirmed missing) or `unverified` (could not be opened or checked). Only the time under the node lock is
 bounded: printing that refusal happens after the lock is released and can itself
 wait on the same full stderr, so the `run` process may not exit promptly.
 Older nodes do not print the line; there, take the new name from a `runs` read.
