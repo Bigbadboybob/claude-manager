@@ -3346,12 +3346,73 @@ def test_cleanup_settles_skipped_after_an_operator_removed_the_released_workdir(
     assert node.cleanup_checkout(LEASE, cfg) == result
 
 
-def test_du_bytes_still_refuses_empty_output_from_a_successful_du(monkeypatch, tmp_path):
-    # #122 scope: only cleanup_checkout's absent root is 0. du exiting 0 with no
-    # total is malformed and must never count as zero (owner cap, line ~1595).
-    monkeypatch.setattr(node, 'run', lambda *a, **k: '')
-    with pytest.raises(IndexError):
+@pytest.mark.parametrize('stdout,returncode', [('', 0), ('', 1)])
+def test_du_bytes_refuses_a_missing_total(monkeypatch, tmp_path, stdout, returncode):
+    # #122 scope: du_bytes never returns 0 for no total (owner cap ~:1595 too);
+    # it raises a controlled error that only released cleanup may interpret.
+    if returncode:
+        monkeypatch.setattr(node, 'run', _du_failure(
+            1, stdout, "du: cannot access '/w': No such file or directory\n"))
+    else:
+        monkeypatch.setattr(node, 'run', lambda *a, **k: stdout)
+    with pytest.raises(ValueError, match='no total'):
         node.du_bytes('cmlease', tmp_path)
+
+
+def _released_pending_cleanup(context, monkeypatch):
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / '.cache').mkdir()
+    (path / '.cache' / 'payload').write_bytes(b'c' * 8192)
+    repo = path / 'export' / 'repo'
+    (repo / 'readonly').mkdir(parents=True)
+    (repo / 'readonly' / 'payload').write_bytes(b'x' * 16384)
+    (repo / 'readonly').chmod(0o500)
+    released = node.release(LEASE, cfg)
+    assert released['checkout_cleanup_state'] == 'pending'
+    (path / ('.cm-checkout-' + LEASE + '-1') / 'readonly').chmod(0o700)
+    monkeypatch.setattr(node.time, 'time', lambda: 1061)
+    return cfg, path, released
+
+
+def test_cleanup_settles_skipped_when_the_root_vanishes_during_du(context, monkeypatch):
+    # The root exists at the candidate pass and is removed while du runs.
+    cfg, path, released = _released_pending_cleanup(context, monkeypatch)
+    real = node.du_bytes
+    def vanishing(user, target):
+        node.shutil.rmtree(target)
+        return real(user, target)
+    monkeypatch.setattr(node, 'du_bytes', vanishing)
+    result = node.cleanup_checkout(LEASE, cfg)
+    assert result['workdir_bytes'] == 0 and 'no total' not in (result.get('cleanup_skipped') or '')
+    assert node.load_cleanup(LEASE)['result']['workdir_bytes'] == 0
+
+
+def test_cleanup_keeps_malformed_du_output_on_an_existing_root_on_the_error_path(context, monkeypatch):
+    cfg, path, released = _released_pending_cleanup(context, monkeypatch)
+    def malformed(user, target):
+        raise ValueError('du printed no total for %s' % target)
+    monkeypatch.setattr(node, 'du_bytes', malformed)
+    result = node.cleanup_checkout(LEASE, cfg)
+    assert path.is_dir()
+    assert result['checkout_cleanup_state'] == 'skipped' and 'no total' in result['cleanup_skipped']
+    assert result['workdir_bytes'] != 0
+
+
+def test_cleanup_keeps_a_non_enoent_stat_error_on_the_error_path(context, monkeypatch):
+    cfg, path, released = _released_pending_cleanup(context, monkeypatch)
+    node.shutil.rmtree(path)
+    monkeypatch.setattr(node, 'du_bytes', lambda user, target: (_ for _ in ()).throw(ValueError('du printed no total')))
+    real_lstat = node.os.lstat
+    def denied(target, *a, **k):
+        if node.Path(target) == path:
+            raise PermissionError(13, 'Permission denied', str(target))
+        return real_lstat(target, *a, **k)
+    monkeypatch.setattr(node.os, 'lstat', denied)
+    result = node.cleanup_checkout(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'skipped' and 'Permission denied' in result['cleanup_skipped']
+    assert result.get('workdir_bytes') != 0
 
 
 @pytest.mark.parametrize('busy_stage', [False, True])

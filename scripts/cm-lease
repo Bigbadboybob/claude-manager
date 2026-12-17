@@ -1585,7 +1585,12 @@ def du_bytes(user, path):
                 line.endswith(': No such file or directory') for line in complaints):
             raise
         output = (exc.stdout or '').strip()
-    return int(output.split()[0])
+    fields = output.split()
+    if not fields:
+        # #122: a controlled error, never a silent 0. Only released cleanup may
+        # turn this into 0, and only for a root that a fresh lstat finds gone.
+        raise ValueError('du printed no total for %s' % path)
+    return int(fields[0])
 
 
 def check_owner_dir_cap(path, cfg):
@@ -2314,10 +2319,19 @@ def cleanup_checkout(ident, cfg):
             result['cleanup_skipped'] = '; '.join(errors)
         else:
             result.pop('cleanup_skipped', None)
-        # #122: only a released lease's absent root counts as 0 here (an operator
-        # removed it; du would print no total and the IndexError escaped every
-        # retry). du_bytes itself still refuses unreadable or malformed output.
-        result['workdir_bytes'] = du_bytes(row['user'], path) if os.path.lexists(path) else 0
+        # #122: an operator removed this released lease's root (d10 4bc60116).
+        # du then prints no total; that is 0 only when a fresh lstat says the
+        # root is gone (ENOENT). Malformed output on an existing root and any
+        # other stat error stay on the error path below.
+        try:
+            result['workdir_bytes'] = du_bytes(row['user'], path)
+        except ValueError:
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                result['workdir_bytes'] = 0
+            else:
+                raise
     except (Refused, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         if job.get('running'):
             result['checkout_accounting_complete'] = False
