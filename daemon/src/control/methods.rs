@@ -13898,6 +13898,23 @@ pub fn revive_session(
     state_arc: &Arc<Mutex<DaemonState>>,
     params: &Value,
 ) -> MethodResult {
+    // Handoff and automatic recovery also use this path. They preserve an
+    // existing designation but do not create one.
+    revive_session_inner(state_arc, params, false)
+}
+
+pub(super) fn revive_session_for_owner(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    params: &Value,
+) -> MethodResult {
+    revive_session_inner(state_arc, params, true)
+}
+
+fn revive_session_inner(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    params: &Value,
+    owner_request: bool,
+) -> MethodResult {
     let p: ReviveSessionParams = serde_json::from_value(params.clone())
         .map_err(|e| (ErrorCode::InvalidParams, format!("params: {}", e)))?;
     let recovery_gate = crate::claude_recovery::lifecycle_gate(&p.uid);
@@ -14117,6 +14134,9 @@ pub fn revive_session(
         }
         if entry.org.is_none() {
             entry.org = p.org.clone();
+        }
+        if owner_request {
+            crate::lifecycle_guard::mark_owner_revival(&mut entry);
         }
         entry.last_exit = None;
         (ws_id, worktree, entry)
@@ -18619,6 +18639,9 @@ fn resume_picked_session(state_arc: &Arc<Mutex<DaemonState>>, p: &AddSessionPara
     record.entry.transcript_id = Some(id.into());
     record.entry.transcript_path = Some(path.to_string_lossy().into_owned());
     record.entry.last_exit = None;
+    // The transcript picker, like session.revive, is Operator-only. Apply
+    // the marker to the resolved, original UID before publishing the child.
+    crate::lifecycle_guard::mark_owner_revival(&mut record.entry);
     {
         let state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(name) = state.messaging_names.get(&record.entry.uid) {
@@ -31075,11 +31098,13 @@ while True:
             });
         }
 
-        revive_session(&state, &json!({ "uid": uid })).expect("revive ok");
+        revive_session_for_owner(&state, &json!({ "uid": uid })).expect("revive ok");
 
         let mut s = state.lock().unwrap();
         let revived = s.sessions.get(uid).expect("session alive at same uid");
         assert_eq!(revived.task_id.as_deref(), Some("task-rv"));
+        assert_eq!(crate::lifecycle_guard::agent_close_refusal(&s, uid),
+            Some(crate::lifecycle_guard::OWNER_CLOSE_REASON));
         assert!(revived.global_perms, "persisted global_perms re-applied");
         let entry = s.workspaces["ws-rv"]
             .sessions
@@ -31097,6 +31122,7 @@ while True:
         );
         let persisted = s.build_daemon_manifest();
         let restored = &persisted.workspaces["ws-rv"].sessions[0];
+        assert_eq!(restored.org.as_ref().unwrap()["owner_revived_uid"], uid);
         assert!(restored.hidden && restored.notify_on_idle);
         assert_eq!(restored.color.as_deref(), Some("green"));
         assert_eq!(restored.idle_timeout_secs, 17);

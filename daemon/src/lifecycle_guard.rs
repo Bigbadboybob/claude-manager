@@ -48,6 +48,14 @@ pub(crate) fn owner_protected(state: &DaemonState, uid: &str) -> bool {
     close_scope(state, uid) != CloseScope::Ordinary
 }
 
+// This is a session designation, never a change to member, placement or
+// spawner. Use the resolved UID so copied metadata cannot designate a fork.
+const OWNER_REVIVED_UID: &str = "owner_revived_uid";
+
+pub(crate) fn mark_owner_revival(entry: &mut crate::manifest::ManifestEntry) {
+    cm_holder_proto::org::set(&mut entry.org, OWNER_REVIVED_UID, serde_json::json!(entry.uid));
+}
+
 /// The clock enforces the earliest possible close. The caller must also
 /// deliver the notice and honor objections. Elapsed time cannot prove either.
 fn past_notice(done_age: Option<std::time::Duration>, idle_seconds: f64) -> bool {
@@ -126,6 +134,11 @@ fn close_scope(state: &DaemonState, uid: &str) -> CloseScope {
                 return CloseScope::Ordinary;
             }
         };
+        if depth == 0 && org.as_ref().and_then(|o| o.get(OWNER_REVIVED_UID))
+            .and_then(|v| v.as_str()) == Some(uid)
+        {
+            return CloseScope::OwnerOnly;
+        }
         if org.as_ref().is_some_and(|o| o.get("acting_as").and_then(|v| v.as_str()) == Some("main")
             && o.get("member_id").and_then(|v| v.as_str()).is_some_and(reports_to_owner)) {
             return from_root(depth);

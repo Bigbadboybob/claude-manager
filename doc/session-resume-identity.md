@@ -44,8 +44,11 @@ at any depth. The viewer still allows Owner to close it.
 
 Before enabling this policy, put the stable UIDs of special seats on their
 hosts in `daemon.toml`. Use `roots` for X5 seats and `sessions` for individually
-protected sessions, including Owner-requested revivals. Record each new UID
-when a fork replaces a protected session. Retain the previous entry for
+protected sessions, including prior revivals and those performed by an agent
+at Owner's request. The daemon records an explicit Operator `session.revive`
+or picker Resume on the original UID before publishing the session. Automatic
+recovery and handoff preserve existing marks without granting new ones.
+Record each new UID when a fork replaces a protected session. Retain the previous entry for
 resumes. Reload the config after changes. A spawner on a different daemon
 whose ancestry cannot be resolved locally stays protected. The daemon also
 protects sessions with recorded typing through the viewer attach stream.

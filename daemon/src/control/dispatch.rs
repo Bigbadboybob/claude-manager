@@ -2781,7 +2781,7 @@ fn dispatch_session_revive(
     ) {
         return resp;
     }
-    match methods::revive_session(state, &req.params) {
+    match methods::revive_session_for_owner(state, &req.params) {
         Ok(value) => {
             note_owner_spawn(state, req, &value);
             Response::ok(req.id.clone(), value)

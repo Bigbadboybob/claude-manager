@@ -2215,6 +2215,8 @@ mod tests {
             "model":"test-model", "effort":"xhigh"
         })).unwrap();
         assert_eq!(result["session_uid"], uid);
+        let restored = state.lock().unwrap().sessions[uid].org.clone().unwrap();
+        assert_eq!(restored["owner_revived_uid"], uid);
         let _ = state.lock().unwrap().sessions.get_mut(uid).unwrap().kill();
         crate::control::methods::recovery_test_restore_program(false);
         crate::control::methods::recovery_test_transcript(None);
