@@ -139,6 +139,8 @@ extensions or idle reclaims, and is invisible to placement; from then on it
 queues normally. Up to 7 days ahead; a time already past is an ordinary
 request.
 
+**Which box a request lands on (#118, EP e9bafc93, 12-17).** Among the boxes it is allowed on and fits, a request goes to the box with the fewest unfinished node actions (grants, extends, releases, cleanups), counting the grants decided earlier in the same scheduling pass; equal counts fall back to pool order (first fit). The executor runs one node action per box at a time, about 3–7 s per grant, so before this a burst queued behind one box: on 12-17, E143's eight grants put six on d6, 50 s first to last, while d9 and d10 sat idle. Ties stay first fit on purpose, so small leases pack instead of scattering over the big boxes, and a later whole-box request still finds room. `waiting_for` "grantable now on X" in the queue summary is still a first-fit estimate.
+
 **A booking pinned to one box keeps that box (#79, CM 6c0dc9c0, EP 12-12).** If the request names exactly one box (`boxes=["d7"]`, `--box d7`), other leases are placed on that box before the start only if they end by `start_after`, or if the box would still have the booking's slots free at the start with them on it. Otherwise they wait for another box. On 12-12, TV's 6-slot d7 window booked for 19:18Z was delayed when normal leases granted at 19:11 and 19:16Z ran past its start. A booking that allows several boxes, or none, still holds nothing until it starts.
 
 **Box-constrained requests** (Phase 2 #16, EP 12-09). `compute_request(boxes=["d7"])`
