@@ -403,6 +403,17 @@ impl Default for SchedulerConfig {
     }
 }
 
+/// Extra Owner designations, keyed by stable session UID, never a mutable name.
+/// These rules can only keep sessions open. They grant no control authority.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OwnerClose {
+    /// Protect these sessions and their immediate workers (e.g. X5 seats).
+    pub roots: std::collections::BTreeSet<String>,
+    /// Owner-designated or revived sessions at any depth.
+    pub sessions: std::collections::BTreeSet<String>,
+}
+
 /// Parsed `daemon.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DaemonConfig {
@@ -416,6 +427,8 @@ pub struct DaemonConfig {
     /// Session authorization rule; task_tree is the rollback setting.
     #[serde(default)]
     pub session_scope: SessionScope,
+    #[serde(default)]
+    pub owner_close: OwnerClose,
     /// Task-object auth: task_tree rollback, observational shadow, or item.
     #[serde(default)]
     pub task_object_scope: TaskObjectScope,
@@ -693,6 +706,7 @@ impl Default for DaemonConfig {
         Self {
             occupancy_admission: OccupancyAdmission::Off,
             session_scope: SessionScope::default(),
+            owner_close: OwnerClose::default(),
             task_object_scope: TaskObjectScope::default(),
             claude_limit_recovery: true,
             codex_recovery: Default::default(),
@@ -1038,6 +1052,7 @@ mode = "ssh-trust"
         let original = DaemonConfig {
             occupancy_admission: OccupancyAdmission::Off,
             session_scope: SessionScope::TaskTree,
+            owner_close: OwnerClose::default(),
             task_object_scope: Default::default(),
             claude_limit_recovery: true,
             codex_recovery: Default::default(),

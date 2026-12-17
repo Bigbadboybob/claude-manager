@@ -3073,10 +3073,8 @@ pub fn kill_session(
             &p.session_uid,
         );
         return_auth_error_if_denied_with_state(decision, cuid, &p.session_uid, Some(&state))?;
-        if state.sessions.contains_key(&p.session_uid)
-            && crate::lifecycle_guard::owner_protected(&state, &p.session_uid)
-        {
-            return Err((ErrorCode::Unauthorized, crate::lifecycle_guard::OWNER_CLOSE_REASON.into()));
+        if let Some(reason) = crate::lifecycle_guard::agent_close_refusal(&state, &p.session_uid) {
+            return Err((ErrorCode::Unauthorized, reason.into()));
         }
     }
     // O5: an agent's kill of a member's assistant ends it like a close: its
@@ -26065,6 +26063,7 @@ mod tests {
             s.config = crate::config::DaemonConfig {
                 occupancy_admission: crate::config::OccupancyAdmission::Off,
                 session_scope: crate::config::SessionScope::TaskTree,
+                owner_close: Default::default(),
                 task_object_scope: Default::default(),
                 claude_limit_recovery: true,
                 codex_recovery: Default::default(),
@@ -28494,7 +28493,7 @@ while True:
         kill_all_sessions(&state);
     }
 
-    /// Even a global agent leaves Owner sessions and their descendants open.
+    /// A global agent cannot retire a protected seat or skip the notice period.
     #[test]
     fn owner_protected_closes_refuse_agents_and_cleanup_but_allow_operator() {
         use cm_holder_proto::session_scope::{session_key, Member, Role, Session};
@@ -28522,16 +28521,69 @@ while True:
             }
             assert!(task_cleanup_keeps_live(&s, "ws-shared", "done-task", Some("ts-caller")));
         }
-        for uid in ["ts-owner", "ts-report", "ts-child", "ts-grandchild", "ts-worker"] {
+        for uid in ["ts-owner", "ts-report", "ts-child", "ts-worker"] {
             let err = kill_session(&state, &json!({"session_uid":uid}), Some("ts-caller")).unwrap_err();
             assert_eq!(err, (ErrorCode::Unauthorized, crate::lifecycle_guard::OWNER_CLOSE_REASON.into()));
         }
+        let worker = json!({"session_uid":"ts-grandchild"});
+        let too_early = (ErrorCode::Unauthorized, crate::lifecycle_guard::WORKER_CLOSE_REASON.into());
+        state.lock().unwrap().sessions["ts-grandchild"].stamp_reported_done(None);
+        assert_eq!(kill_session(&state, &worker, Some("ts-caller")).unwrap_err(), too_early);
         assert!(sweep_terminal_task_sessions(&state, "done-task", "idle", None, false).is_empty());
         assert_eq!(sweep_task_sessions_scoped(&state, "done-task", "ts-caller", Some("ts-caller")).1.len(), 4);
         assert!(state.lock().unwrap().sessions.values().all(|s| !s.last_exit.operator_kill_requested()));
         kill_session(&state, &json!({"session_uid":"ts-child"}), None).unwrap();
         poll_until_session_removed(&state, "ts-child");
         assert!(crate::lifecycle_guard::owner_protected(&state.lock().unwrap(), "ts-grandchild"));
+        {
+            let s = state.lock().unwrap();
+            let grandchild = &s.sessions["ts-grandchild"];
+            let past = std::time::Instant::now() - std::time::Duration::from_secs(601);
+            grandchild.done_report.lock().unwrap().as_mut().unwrap().at_instant = past;
+            *grandchild.last_turn_end_at.lock().unwrap() = Some(past);
+            assert_eq!(crate::lifecycle_guard::agent_close_refusal(&s, "ts-grandchild"), None);
+            // A follow-up supersedes the done report, even after the parent exited.
+            *grandchild.last_input_at.lock().unwrap() = Some(std::time::Instant::now());
+        }
+        assert_eq!(kill_session(&state, &worker, Some("ts-caller")).unwrap_err(), too_early);
+        kill_all_sessions(&state);
+    }
+
+    #[test]
+    fn owner_close_only_deliberate_retirement_of_eligible_deeper_worker() {
+        let state = make_state_arc();
+        for uid in ["ts-root", "ts-lead", "ts-finished"] {
+            insert_session(&state, uid, "ws-retire");
+        }
+        {
+            let mut s = state.lock().unwrap();
+            s.config.session_scope = crate::config::SessionScope::TaskTree;
+            s.sessions.get_mut("ts-lead").unwrap().managed_by_uid = Some("ts-root".into());
+            let worker = s.sessions.get_mut("ts-finished").unwrap();
+            worker.managed_by_uid = Some("ts-lead".into());
+            worker.task_id = Some("finished-task".into());
+            worker.stamp_reported_done(None);
+            let past = std::time::Instant::now() - std::time::Duration::from_secs(601);
+            worker.done_report.lock().unwrap().as_mut().unwrap().at_instant = past;
+            *worker.last_turn_end_at.lock().unwrap() = Some(past);
+            *worker.last_activity_at.lock().unwrap() = Some(past);
+        }
+        let target = json!({"session_uid":"ts-finished"});
+        assert!(sweep_terminal_task_sessions(&state, "finished-task", "idle", None, false).is_empty());
+        state.lock().unwrap().config.owner_close.sessions.insert("ts-finished".into());
+        assert_eq!(kill_session(&state, &target, Some("ts-lead")).unwrap_err().1,
+            crate::lifecycle_guard::OWNER_CLOSE_REASON);
+        state.lock().unwrap().config.owner_close.sessions.clear();
+        {
+            let s = state.lock().unwrap();
+            let worker = &s.sessions["ts-finished"];
+            *worker.last_operator_input_at.lock().unwrap() = Some(std::time::Instant::now());
+            assert_eq!(crate::lifecycle_guard::agent_close_refusal(&s, "ts-finished"),
+                Some(crate::lifecycle_guard::OWNER_CLOSE_REASON));
+            *worker.last_operator_input_at.lock().unwrap() = None;
+        }
+        kill_session(&state, &target, Some("ts-lead")).unwrap();
+        poll_until_session_removed(&state, "ts-finished");
         kill_all_sessions(&state);
     }
 

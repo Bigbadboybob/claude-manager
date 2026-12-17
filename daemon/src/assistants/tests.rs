@@ -579,6 +579,13 @@ fn protected_assistant_refusal_precedes_central_hold_transfer_and_local_release(
     state.lock().unwrap().sessions.get_mut("ca-main").unwrap().managed_by_uid = None;
     let err = close(&state, Caller::session("ca-main"), "ca-asst").error.unwrap();
     assert_eq!(err.message, lifecycle_guard::OWNER_CLOSE_REASON);
+    {
+        let mut s = state.lock().unwrap();
+        s.sessions.get_mut("ca-main").unwrap().managed_by_uid = Some("ca-plain".into());
+        s.sessions["ca-asst"].stamp_reported_done(None);
+    }
+    let err = close(&state, Caller::session("ca-main"), "ca-asst").error.unwrap();
+    assert_eq!(err.message, lifecycle_guard::WORKER_CLOSE_REASON);
     assert!(seen.lock().unwrap().is_empty());
     let s = state.lock().unwrap();
     assert!(is_assistant(&s.sessions["ca-asst"]));

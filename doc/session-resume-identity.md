@@ -34,10 +34,37 @@ which requires global access. Callers can specify an authorized parent.
 For an item fork the central workspace reservation selects the member.
 When forking someone else's session, a conflicting reservation is refused.
 
-Only Owner may close Owner-created sessions, direct reports and their spawn
-descendants. The check follows retained exit records. Automatic task cleanup
-keeps these sessions and their live checkouts. CM-managed scheduler and workflow
-roots have their own lifecycle. An Owner close in the viewer remains available.
+## Closing a worker
+
+Only Owner may close an Owner-created session, the main session of a direct
+report, an X5 seat, or an immediate worker of any of those sessions. A worker
+can itself be a direct report. The daemon checks each spawner, including
+retained exit records. A session designated or revived by Owner stays protected
+at any depth. The viewer still allows Owner to close it.
+
+Before enabling this policy, put the stable UIDs of special seats on their
+hosts in `daemon.toml`. Use `roots` for X5 seats and `sessions` for individually
+protected sessions, including Owner-requested revivals. Record each new UID
+when a fork replaces a protected session. Retain the previous entry for
+resumes. Reload the config after changes. The daemon also protects a live
+session with recorded operator input. That observation alone cannot identify
+past Owner conversations across every restart. The caller must check for
+direct Owner work and designations before proposing a close.
+
+```toml
+[owner_close]
+roots = ["ts-example-x5"]
+sessions = ["ts-example-revived"]
+```
+
+For a deeper worker, verify there is no live duty, pending handoff or evidence
+at risk. After a current `report_done` or two hours of idle time, DM the lead
+the UIDs and proposed closing time. Allow ten minutes for objections. Stop if
+anyone objects. The daemon checks the earliest eligible time and current idle
+state. The caller is responsible for sending the notice and checking replies.
+Only an already authorized caller can then deliberately close the worker.
+Automatic task cleanup leaves this entire tree and its live checkouts alone.
+CM-managed scheduler and workflow roots retain their own lifecycle.
 
 A transient viewer attach failure leaves the resumed worker running and queues
 another attach. Disconnecting the viewer does not stop the worker. For an explicit

@@ -12110,6 +12110,7 @@ mod tests {
             st.config = crate::config::DaemonConfig {
                 occupancy_admission: crate::config::OccupancyAdmission::Off,
                 session_scope: crate::config::SessionScope::TaskTree,
+                owner_close: Default::default(),
                 task_object_scope: Default::default(),
                 claude_limit_recovery: true,
                 codex_recovery: Default::default(),
@@ -12336,6 +12337,7 @@ mod tests {
         st.config = crate::config::DaemonConfig {
             occupancy_admission: crate::config::OccupancyAdmission::Off,
             session_scope: crate::config::SessionScope::TaskTree,
+            owner_close: Default::default(),
             task_object_scope: Default::default(),
             claude_limit_recovery: true,
             codex_recovery: Default::default(),
