@@ -3358,6 +3358,43 @@ def test_cleanup_settles_skipped_after_an_operator_removed_the_released_workdir(
     assert node.cleanup_checkout(LEASE, cfg) == result
 
 
+def test_cleanup_settles_the_d10_checkpoint_shape_after_manual_removal(context, monkeypatch):
+    # #122, Swarm dd817940: the saved d10 4bc60116 checkpoint. Overall pending,
+    # repo done, .cache ALREADY skipped with a nonzero partial count, and
+    # accounting incomplete. Then the workdir was removed by hand.
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / '.cache').mkdir()
+    (path / 'repo').mkdir()
+    (path / 'repo' / 'payload').write_bytes(b'r' * 4096)
+    cfg['checkout_cleanup_grace_hours'] = 1
+    node.release(LEASE, cfg)
+    job = node.load_cleanup(LEASE)
+    result = job['result']
+    by_path = {c['path']: c for c in result['checkout_candidates']}
+    assert set(by_path) == {'repo', '.cache'}
+    by_path['repo'].update(state='done', bytes_freed=1_813_082_112)
+    by_path['repo'].pop('error', None)
+    by_path['.cache'].update(state='skipped', bytes_freed=799_567_872,
+                             error="[Errno 13] Permission denied: 'yamlprivateh.go'")
+    result.update(checkout_cleanup_state='pending', checkout_bytes_freed=2_612_649_984,
+                  checkout_logical_bytes=6_319_931_294, checkout_accounting_complete=False,
+                  checkout_cleanup_after_epoch=1000)
+    node.save_cleanup(LEASE, job)
+    node.shutil.rmtree(path)  # Ops' 14:24:46Z manual purge
+    monkeypatch.setattr(node.time, 'time', lambda: 4601)
+    settled = node.cleanup_checkout(LEASE, cfg)
+    assert settled['checkout_cleanup_state'] == 'skipped' and settled['workdir_bytes'] == 0
+    assert settled['checkout_bytes_freed'] == 2_612_649_984
+    assert settled['checkout_logical_bytes'] == 6_319_931_294
+    assert settled['checkout_accounting_complete'] is False
+    receipts = {c['path']: c for c in settled['checkout_candidates']}
+    assert receipts['repo']['state'] == 'done' and receipts['repo']['bytes_freed'] == 1_813_082_112
+    assert receipts['.cache']['state'] == 'skipped' and receipts['.cache']['bytes_freed'] == 799_567_872
+    assert node.cleanup_checkout(LEASE, cfg) == settled  # terminal; replay is identical
+
+
 @pytest.mark.parametrize('stdout,returncode', [('', 0), ('', 1)])
 def test_du_bytes_refuses_a_missing_total(monkeypatch, tmp_path, stdout, returncode):
     # #122 scope: du_bytes never returns 0 for no total (owner cap ~:1595 too);
