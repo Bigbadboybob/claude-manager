@@ -3321,25 +3321,37 @@ def test_cleanup_settles_skipped_after_an_operator_removed_the_released_workdir(
     (path / '.cache').mkdir()
     (path / '.cache' / 'payload').write_bytes(b'c' * 8192)
     repo = path / 'export' / 'repo'
-    (repo / 'readonly').mkdir(parents=True)
-    (repo / 'readonly' / 'payload').write_bytes(b'x' * 16384)
-    (repo / 'readonly').chmod(0o500)
+    # Deterministic partial: inner/payload unlinks, then rmdir(inner) fails
+    # EACCES in the read-only 'locked' (as a Go module cache would), so the
+    # repo candidate stays pending with a NONZERO partial count (Swarm 176431b1;
+    # the real 4bc60116 .cache: skipped with 799,567,872 freed).
+    (repo / 'locked' / 'inner').mkdir(parents=True)
+    (repo / 'locked' / 'inner' / 'payload').write_bytes(b'x' * 16384)
+    (repo / 'locked').chmod(0o500)
     released = node.release(LEASE, cfg)
     assert released['checkout_cleanup_state'] == 'pending'
     cache_receipt = dict(next(c for c in released['checkout_candidates'] if c['path'] == '.cache'))
     assert cache_receipt['state'] == 'done' and cache_receipt['bytes_freed'] > 0
+    partial = next(c for c in released['checkout_candidates'] if c['path'] == 'export/repo')
+    assert partial['state'] == 'pending' and partial['bytes_freed'] > 0
+    partial_freed = partial['bytes_freed']
     freed_before = released['checkout_bytes_freed']
+    assert freed_before == cache_receipt['bytes_freed'] + partial_freed
+    logical_before = released['checkout_logical_bytes']
     staged = path / ('.cm-checkout-' + LEASE + '-1')
-    (staged / 'readonly').chmod(0o700)
+    (staged / 'locked').chmod(0o700)
     node.shutil.rmtree(path)  # the operator's manual purge, outside cm-lease
     monkeypatch.setattr(node.time, 'time', lambda: 1061)
     result = node.cleanup_checkout(LEASE, cfg)
     assert result['checkout_cleanup_state'] == 'skipped' and result['workdir_bytes'] == 0
-    # No credit for the manual deletion: only bytes cm-lease itself freed count.
+    # No credit for the manual deletion: only bytes cm-lease itself freed count,
+    # including the skipped candidate's earlier partial count.
     assert result['checkout_bytes_freed'] == freed_before
+    assert result['checkout_logical_bytes'] == logical_before
     assert result['checkout_candidates'][0] == cache_receipt
     repo_receipt = next(c for c in result['checkout_candidates'] if c['path'] == 'export/repo')
     assert repo_receipt['state'] == 'skipped' and repo_receipt.get('error')
+    assert repo_receipt['bytes_freed'] == partial_freed
     # Durable: the saved receipt settled, and a replay (the executor's next
     # claim) returns the same settled result instead of failing again.
     assert node.load_cleanup(LEASE)['result']['checkout_cleanup_state'] == 'skipped'
