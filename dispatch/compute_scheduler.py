@@ -206,10 +206,12 @@ def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
     Without `busy` the first fitting box in `boxes` order wins (first fit).
     #118: with `busy` (unfinished node actions per box name, including grants
     decided earlier in the same scheduling pass), every fitting box is
-    considered and the one with the fewest actions wins, then the most free
-    slots, then `boxes` order. The executor runs one node action per box at a
-    time, so this spreads a burst of grants across boxes instead of queueing
-    them behind one box.
+    considered and the one with the fewest actions wins, then `boxes` order.
+    The executor runs one node action per box at a time, so this spreads a
+    burst of grants across boxes instead of queueing them behind one box.
+    Ties keep first-fit packing on purpose: preferring the emptiest box would
+    scatter small leases over the big boxes and leave no room for a later
+    whole-box request.
     """
     best = None
     for index, box in enumerate(boxes):
@@ -229,7 +231,7 @@ def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
         if len(free) >= count:
             if busy is None:
                 return box, free[:count]
-            key = (busy.get(box.name, 0), -len(free), index)
+            key = (busy.get(box.name, 0), index)
             if best is None or key < best[0]:
                 best = (key, box, free[:count])
     return (best[1], best[2]) if best else None

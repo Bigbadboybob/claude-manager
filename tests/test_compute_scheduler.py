@@ -458,11 +458,11 @@ def test_select_box_with_busy_prefers_the_box_with_fewest_actions():
     assert select_box(lease('r'), [], [first, second], POLICY, busy={'first': 1, 'second': 2}) == (first, ('0,8',))
 
 
-def test_select_box_with_busy_then_prefers_most_free_then_order():
+def test_select_box_with_busy_breaks_ties_by_order_to_keep_packing():
+    """#118: equal action counts keep first fit, so a later whole-box request still finds room."""
     small, big = Box('small', 's', ('0,8', '1,9')), Box('big', 'b', ('2,10', '3,11', '4,12'))
-    assert select_box(lease('r'), [], [small, big], POLICY, busy={}) == (big, ('2,10',))
-    twin = Box('twin', 't', ('5,13', '6,14'))
-    assert select_box(lease('r'), [], [small, twin], POLICY, busy={}) == (small, ('0,8',))
+    assert select_box(lease('r'), [], [small, big], POLICY, busy={}) == (small, ('0,8',))
+    assert select_box(lease('r'), [], [small, big], POLICY, busy={'small': 0, 'big': 0}) == (small, ('0,8',))
 
 
 def test_select_box_with_busy_never_picks_a_box_that_does_not_fit():

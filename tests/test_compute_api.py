@@ -1329,13 +1329,18 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                   {'name': 'two', 'ssh_target': 'two', 'enabled': True, 'slots': ['3,11', '4,12', '5,13']},
                   {'name': 'three', 'ssh_target': 'three', 'enabled': True, 'slots': ['6,14', '7,15', '8,16']}]
         with self.override_config(spread):
+            await self.enable_test_boxes(spread)
+            from datetime import UTC, datetime
+            later = int((datetime.now(UTC) + timedelta(hours=1)).timestamp())
             leases = []
             for uid in ('b1', 'b2', 'b3'):
-                # Queued while no box is enabled yet, so one later pass decides all three.
-                leases.append(await api.request_lease(self.body(uid), self.request))
+                # Queued behind a future start, so one later pass decides all three.
+                leases.append(await api.request_lease(
+                    self.body(uid).model_copy(update={'start_after': later}), self.request))
             self.assertEqual([lease['status'] for lease in leases], ['queued'] * 3)
-            await self.enable_test_boxes(spread)
             async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET start_after=now()-interval '1 second' WHERE id = ANY($1::uuid[])",
+                                   [lease['lease_id'] for lease in leases])
                 async with conn.transaction():
                     await api._lock(conn)
                     p, boxes = api.settings()
