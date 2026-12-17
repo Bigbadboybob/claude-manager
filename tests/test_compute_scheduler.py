@@ -444,3 +444,29 @@ def test_request_eta_skips_a_box_that_still_needs_a_justification():
     assert request_eta(bare, rows, [near, far], policy, NOW) == NOW+timedelta(minutes=50)
     justified = dict(bare, justification="two-slot run, EP ok")
     assert request_eta(justified, rows, [near, far], policy, NOW) == NOW+timedelta(minutes=5)
+
+
+def test_select_box_without_busy_is_first_fit():
+    first, second = Box('first', 'f', ('0,8', '1,9')), Box('second', 's', ('2,10', '3,11', '4,12', '5,13'))
+    assert select_box(lease('r'), [], [first, second], POLICY) == (first, ('0,8',))
+
+
+def test_select_box_with_busy_prefers_the_box_with_fewest_actions():
+    """#118: the executor runs one node action per box, so an idle box starts the grant first."""
+    first, second = Box('first', 'f', ('0,8', '1,9')), Box('second', 's', ('2,10', '3,11'))
+    assert select_box(lease('r'), [], [first, second], POLICY, busy={'first': 1}) == (second, ('2,10',))
+    assert select_box(lease('r'), [], [first, second], POLICY, busy={'first': 1, 'second': 2}) == (first, ('0,8',))
+
+
+def test_select_box_with_busy_then_prefers_most_free_then_order():
+    small, big = Box('small', 's', ('0,8', '1,9')), Box('big', 'b', ('2,10', '3,11', '4,12'))
+    assert select_box(lease('r'), [], [small, big], POLICY, busy={}) == (big, ('2,10',))
+    twin = Box('twin', 't', ('5,13', '6,14'))
+    assert select_box(lease('r'), [], [small, twin], POLICY, busy={}) == (small, ('0,8',))
+
+
+def test_select_box_with_busy_never_picks_a_box_that_does_not_fit():
+    full, idle = Box('full', 'f', ('0,8',)), Box('idle', 'i', ('1,9',))
+    taken = [lease('x', status='active', box='idle', slot_ids=['1,9'])]
+    assert select_box(lease('r'), taken, [full, idle], POLICY, busy={'full': 5}) == (full, ('0,8',))
+    assert select_box(lease('r', cpus=4), taken, [full, idle], POLICY, busy={}) is None

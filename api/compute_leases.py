@@ -694,6 +694,7 @@ async def _schedule(conn, policy_data, boxes):
     deferred_boxes = {}
     now = datetime.now(timezone.utc)
     wait_max = policy_data.get('affinity_wait_max_seconds', 0)
+    busy = await _box_action_counts(conn)
     for row in queue_order(rows):
         if _not_started(row, now):
             continue
@@ -728,7 +729,7 @@ async def _schedule(conn, policy_data, boxes):
             deferred_boxes.setdefault(row['team'], set()).update(b.name for b in capped)
             continue
         choice = select_box(row, rows, [b for b in eligible_boxes if b.name not in held_boxes], policy,
-                            enabled_boxes=boxes, now=now)
+                            enabled_boxes=boxes, now=now, busy=busy)
         if not choice:
             # Hold for it only the box where it fits soonest; the others may
             # still serve later, smaller requests (EP-LEASE-BACKFILL-1208).
@@ -765,8 +766,19 @@ async def _schedule(conn, policy_data, boxes):
                       expires_epoch=int(expires.timestamp()), iteration=row.get('iteration', False),
                       iteration_slug=row.get('iteration_slug')))
         row.update(status='granting', box=box.name, slot_ids=list(selected), expires_at=expires)
+        # #118: this grant queues one more node action on the box for the rest of the pass.
+        busy[box.name] = busy.get(box.name, 0) + 1
         if row.get('iteration'):
             row['iteration_affinity_box'] = box.name
+
+
+async def _box_action_counts(conn):
+    """#118: unfinished node actions per box, read once per scheduling pass."""
+    counts = await conn.fetch("""SELECT l.box, count(*) AS n
+        FROM compute_lease_actions a JOIN compute_leases l ON l.id=a.lease_id
+        WHERE a.status <> 'done' AND a.kind IN ('grant','extend','release','cleanup') AND l.box IS NOT NULL
+        GROUP BY l.box""")
+    return {row['box']: row['n'] for row in counts}
 
 
 START_AFTER_MAX_SECONDS = 7 * 24 * 3600

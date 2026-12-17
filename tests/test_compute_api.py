@@ -1323,6 +1323,43 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
                 await api._schedule(conn, p, boxes)
         return owner, waiting
 
+    async def test_a_burst_in_one_pass_spreads_across_boxes(self):
+        """#118 (CM 6460ba36): E143's eight grants queued six deep on d6 while d9/d10 were idle."""
+        spread = [{'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8', '1,9', '2,10']},
+                  {'name': 'two', 'ssh_target': 'two', 'enabled': True, 'slots': ['3,11', '4,12', '5,13']},
+                  {'name': 'three', 'ssh_target': 'three', 'enabled': True, 'slots': ['6,14', '7,15', '8,16']}]
+        with self.override_config(spread):
+            leases = []
+            for uid in ('b1', 'b2', 'b3'):
+                # Queued while no box is enabled yet, so one later pass decides all three.
+                leases.append(await api.request_lease(self.body(uid), self.request))
+            self.assertEqual([lease['status'] for lease in leases], ['queued'] * 3)
+            await self.enable_test_boxes(spread)
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    await api._lock(conn)
+                    p, boxes = api.settings()
+                    await api._schedule(conn, p, boxes)
+                placed = await conn.fetch('SELECT box FROM compute_leases WHERE id = ANY($1::uuid[])',
+                                          [lease['lease_id'] for lease in leases])
+        # First fit would have put all three on 'one'.
+        self.assertEqual(sorted(row['box'] for row in placed), ['one', 'three', 'two'])
+
+    async def test_a_box_with_a_pending_action_loses_the_tie(self):
+        """#118: a grant already queued on the first box sends the next request to an idle box."""
+        pair = [{'name': 'one', 'ssh_target': 'one', 'enabled': True, 'slots': ['0,8', '1,9']},
+                {'name': 'two', 'ssh_target': 'two', 'enabled': True, 'slots': ['2,10', '3,11']}]
+        with self.override_config(pair):
+            await self.enable_test_boxes(pair)
+            first = await api.request_lease(self.body('p1'), self.request)
+            second = await api.request_lease(self.body('p2'), self.request)
+            async with self.pool.acquire() as conn:
+                boxes = {str(row['id']): row['box'] for row in await conn.fetch(
+                    'SELECT id, box FROM compute_leases WHERE id = ANY($1::uuid[])',
+                    [first['lease_id'], second['lease_id']])}
+        self.assertEqual(boxes[str(first['lease_id'])], 'one')
+        self.assertEqual(boxes[str(second['lease_id'])], 'two')
+
     async def test_a_pinned_request_falls_back_to_any_box_after_the_affinity_wait(self):
         """EP-LEASE-AFFINITY-WAIT-600-1208: 12-08 two requests waited 20+ min pinned to a full d7."""
         with self.override_config([{'name': 'warm', 'ssh_target': 'warm', 'enabled': True, 'slots': ['0,8']},

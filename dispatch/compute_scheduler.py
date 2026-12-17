@@ -199,9 +199,20 @@ def reservation_state(box: Box, leases: Sequence[Mapping], policy: Policy) -> tu
 
 def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
                policy: Policy, *, enabled_boxes: Sequence[Box] | None = None,
-               now: datetime | None = None) -> tuple[Box, tuple[str, ...]] | None:
-    """Find capacity without oversubscription. Slot lists are disjoint CPU sets."""
-    for box in boxes:
+               now: datetime | None = None,
+               busy: Mapping[str, int] | None = None) -> tuple[Box, tuple[str, ...]] | None:
+    """Find capacity without oversubscription. Slot lists are disjoint CPU sets.
+
+    Without `busy` the first fitting box in `boxes` order wins (first fit).
+    #118: with `busy` (unfinished node actions per box name, including grants
+    decided earlier in the same scheduling pass), every fitting box is
+    considered and the one with the fewest actions wins, then the most free
+    slots, then `boxes` order. The executor runs one node action per box at a
+    time, so this spreads a burst of grants across boxes instead of queueing
+    them behind one box.
+    """
+    best = None
+    for index, box in enumerate(boxes):
         if not box_admits(lease, box, policy) or limit_reason(
                 lease, leases, policy, boxes if enabled_boxes is None else enabled_boxes, box=box, now=now):
             continue
@@ -216,8 +227,12 @@ def select_box(lease: Mapping, leases: Sequence[Mapping], boxes: Sequence[Box],
         _logged_quarantines.pop(box.name, None)
         free = tuple(slot for slot in box.grantable_slots if slot not in used)
         if len(free) >= count:
-            return box, free[:count]
-    return None
+            if busy is None:
+                return box, free[:count]
+            key = (busy.get(box.name, 0), -len(free), index)
+            if best is None or key < best[0]:
+                best = (key, box, free[:count])
+    return (best[1], best[2]) if best else None
 
 
 def booking_conflict(lease: Mapping, box: Box, leases: Sequence[Mapping], policy: Policy,
