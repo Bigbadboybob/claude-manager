@@ -881,6 +881,10 @@ pub struct Applied {
 pub type AgentStateCell = Arc<Mutex<StateCell>>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StateCell {
+    /// Non-passive input from the viewer attach stream. Unlike the recovery
+    /// timestamp this excludes keys sent by agents. Retain it across adoption.
+    #[serde(default)]
+    pub(crate) owner_typed: bool,
     /// Rebuilt from recovery policy/receipts each tick, never restored as intent.
     #[serde(skip)]
     pub(crate) codex_recovery_pending: Option<crate::codex_recovery::PendingRecovery>,
@@ -901,6 +905,7 @@ pub struct StateCell {
 impl StateCell {
     pub fn new(now: f64, child_start_time: Option<u64>) -> Self {
         Self {
+            owner_typed: false,
             codex_recovery_pending: None,
             child_start_time,
             antigravity_order: None,

@@ -1276,14 +1276,14 @@ pub struct DaemonSession {
     /// would return early because the daemon never observed
     /// the input as activity.
     pub last_activity_at: SharedLastActivity,
-    /// Last time the OPERATOR (a human typing through the attach
-    /// stream) wrote input to this PTY. Distinct from
+    /// Last non-passive attach input or explicit key (including send_key)
+    /// for recovery and typing-quiet checks. Distinct from
     /// `last_activity_at`, which mixes PTY output and every input
     /// source. Read by the agent-prompt delivery threads to defer
     /// injection while the operator is actively typing — injecting
     /// into a composer mid-keystroke interleaves the paste with the
     /// operator's text (the "mangled prompt" bug). `None` until the
-    /// operator first types; control-plane `send_input` (agent- or
+    /// first such write. Control-plane `send_input` (agent- or
     /// workflow-driven) never stamps it.
     pub last_operator_input_at: SharedLastActivity,
     /// Last time submitted operator input, agent-prompt delivery, or
@@ -3543,7 +3543,12 @@ impl InputHandle {
         }
         // Stamp while holding the same writer lock as explicit prompt delivery.
         // Even a partial/failed human write means the composer may contain text.
-        if !passive_viewer_input(bytes) { stamp_now(&self.last_operator_input_at); }
+        if !passive_viewer_input(bytes) {
+            stamp_now(&self.last_operator_input_at);
+            if !bytes.is_empty() {
+                self.agent_state.lock().unwrap_or_else(|p| p.into_inner()).owner_typed = true;
+            }
+        }
         while *written < bytes.len() {
             match writer.write(&bytes[*written..]) {
                 Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write operator input")),

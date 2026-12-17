@@ -16,8 +16,8 @@
 //!   brain that did not persist it, whose output has not set it since), the
 //!   engine default prompt delivery uses applies: kitty for an agent, legacy
 //!   for bash; the result then says `mode: "assumed"`.
-//! - A key is not new work: the write stamps nothing, so it neither
-//!   supersedes a `reported` status nor re-arms watches.
+//! - A key updates the recovery timestamp, but leaves the attach-stream
+//!   Owner marker, `reported` status and watches alone.
 //! - Lock order: the state lock only to authorize and clone the session's
 //!   input handle, released before the write; the write takes the retirement
 //!   gate, then the writer permit and the session's writer (gate → slot →

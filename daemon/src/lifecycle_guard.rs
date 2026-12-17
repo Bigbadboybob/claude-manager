@@ -79,7 +79,7 @@ pub(crate) fn agent_close_refusal(state: &DaemonState, uid: &str) -> Option<&'st
 fn close_scope(state: &DaemonState, uid: &str) -> CloseScope {
     let policy = &state.config.owner_close;
     if policy.sessions.contains(uid) || state.sessions.get(uid).is_some_and(|s|
-        s.last_operator_input_at.lock().unwrap_or_else(|p| p.into_inner()).is_some())
+        s.agent_state.lock().unwrap_or_else(|p| p.into_inner()).owner_typed)
     {
         return CloseScope::OwnerOnly;
     }

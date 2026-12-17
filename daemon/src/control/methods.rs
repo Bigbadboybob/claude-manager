@@ -28493,6 +28493,22 @@ while True:
         kill_all_sessions(&state);
     }
 
+    /// Age the synthetic process as well as its report. A fresh /bin/sleep
+    /// with no transcript remains Starting for 120s even with a turn end.
+    fn idle_after_close_notice(worker: &crate::session::DaemonSession) {
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(601);
+        worker.agent_state.lock().unwrap().inputs.spawned_at = crate::agent_state::unix_now() - 720.0;
+        {
+            let mut done = worker.done_report.lock().unwrap();
+            let report = done.as_mut().unwrap();
+            report.at_instant = past;
+            report.at_unix = crate::agent_state::unix_now() - 601.0;
+        }
+        *worker.last_turn_end_at.lock().unwrap() = Some(past);
+        *worker.last_activity_at.lock().unwrap() = Some(past);
+        assert_eq!(crate::agent_state::current(worker).state, crate::agent_state::State::Idle);
+    }
+
     /// A global agent cannot retire a protected seat or skip the notice period.
     #[test]
     fn owner_protected_closes_refuse_agents_and_cleanup_but_allow_operator() {
@@ -28538,9 +28554,7 @@ while True:
         {
             let s = state.lock().unwrap();
             let grandchild = &s.sessions["ts-grandchild"];
-            let past = std::time::Instant::now() - std::time::Duration::from_secs(601);
-            grandchild.done_report.lock().unwrap().as_mut().unwrap().at_instant = past;
-            *grandchild.last_turn_end_at.lock().unwrap() = Some(past);
+            idle_after_close_notice(grandchild);
             assert_eq!(crate::lifecycle_guard::agent_close_refusal(&s, "ts-grandchild"), None);
             // A follow-up supersedes the done report, even after the parent exited.
             *grandchild.last_input_at.lock().unwrap() = Some(std::time::Instant::now());
@@ -28563,10 +28577,8 @@ while True:
             worker.managed_by_uid = Some("ts-lead".into());
             worker.task_id = Some("finished-task".into());
             worker.stamp_reported_done(None);
-            let past = std::time::Instant::now() - std::time::Duration::from_secs(601);
-            worker.done_report.lock().unwrap().as_mut().unwrap().at_instant = past;
-            *worker.last_turn_end_at.lock().unwrap() = Some(past);
-            *worker.last_activity_at.lock().unwrap() = Some(past);
+            assert_eq!(crate::agent_state::current(worker).state, crate::agent_state::State::Starting);
+            idle_after_close_notice(worker);
         }
         let target = json!({"session_uid":"ts-finished"});
         assert!(sweep_terminal_task_sessions(&state, "finished-task", "idle", None, false).is_empty());
@@ -28574,16 +28586,40 @@ while True:
         assert_eq!(kill_session(&state, &target, Some("ts-lead")).unwrap_err().1,
             crate::lifecycle_guard::OWNER_CLOSE_REASON);
         state.lock().unwrap().config.owner_close.sessions.clear();
-        {
-            let s = state.lock().unwrap();
-            let worker = &s.sessions["ts-finished"];
-            *worker.last_operator_input_at.lock().unwrap() = Some(std::time::Instant::now());
-            assert_eq!(crate::lifecycle_guard::agent_close_refusal(&s, "ts-finished"),
-                Some(crate::lifecycle_guard::OWNER_CLOSE_REASON));
-            *worker.last_operator_input_at.lock().unwrap() = None;
-        }
+        let sent = crate::control::send_key::send_key(&state,
+            &json!({"session_uids":"ts-finished","key":"enter"}), Some("ts-lead")).unwrap();
+        assert_eq!(sent["sent"], 1);
+        assert!(state.lock().unwrap().sessions["ts-finished"].last_operator_input_at.lock().unwrap().is_some());
         kill_session(&state, &target, Some("ts-lead")).unwrap();
         poll_until_session_removed(&state, "ts-finished");
+        kill_all_sessions(&state);
+    }
+
+    #[test]
+    fn owner_close_attach_input_survives_restore_but_navigation_does_not_designate() {
+        let state = make_state_arc();
+        for uid in ["ts-root", "ts-lead", "ts-finished"] {
+            insert_session(&state, uid, "ws-typed");
+        }
+        {
+            let mut s = state.lock().unwrap();
+            s.sessions.get_mut("ts-lead").unwrap().managed_by_uid = Some("ts-root".into());
+            let worker = s.sessions.get_mut("ts-finished").unwrap();
+            worker.managed_by_uid = Some("ts-lead".into());
+            worker.stamp_reported_done(None);
+            idle_after_close_notice(worker);
+            let handle = worker.input_handle();
+            handle.write_and_stamp_operator(b"\x1b[A").unwrap();
+            assert_eq!(crate::lifecycle_guard::agent_close_refusal(&s, "ts-finished"), None);
+            handle.write_and_stamp_operator(b"draft").unwrap();
+            assert_eq!(crate::lifecycle_guard::agent_close_refusal(&s, "ts-finished"),
+                Some(crate::lifecycle_guard::OWNER_CLOSE_REASON));
+            let cell = s.sessions["ts-finished"].agent_state.lock().unwrap();
+            let mut saved = serde_json::to_value(&*cell).unwrap();
+            assert!(serde_json::from_value::<crate::agent_state::StateCell>(saved.clone()).unwrap().owner_typed);
+            saved.as_object_mut().unwrap().remove("owner_typed");
+            assert!(!serde_json::from_value::<crate::agent_state::StateCell>(saved).unwrap().owner_typed);
+        }
         kill_all_sessions(&state);
     }
 
