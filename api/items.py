@@ -4,7 +4,12 @@ Agents reach these endpoints only through their host daemon, which stamps the
 `actor`; the API trusts it under the shared bearer token.
 """
 
+import asyncio
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 
 from api.auth import verify_token
 from api.items_models import (
@@ -35,7 +40,6 @@ from api.items_models import (
     ItemsPatchBody,
     ItemsTouchBody,
 )
-import logging
 
 from dispatch import epics, gate_db, item_read, items_db, org_db, placement, session_roster
 from dispatch.items_rules import ItemsError
@@ -48,6 +52,7 @@ logger = logging.getLogger("cm.api.items")
 async def session_roster_read(body: RosterBody, request: Request):
     # Within the approved shared-bearer trusted-host boundary the daemon is
     # responsible for stamping these fields and revalidating its caller.
+    deadline = asyncio.get_running_loop().time() + session_roster.WORK_SECONDS
     caller = body.caller.model_dump(by_alias=True)
     if caller["owner"]:
         if caller["pid"] != "owner" or caller["session_uid"] is not None:
@@ -55,8 +60,33 @@ async def session_roster_read(body: RosterBody, request: Request):
     elif not caller["session_uid"] or caller["pid"] != f"agent:{caller['daemon_id']}:{caller['session_uid']}":
         raise HTTPException(status_code=422, detail="invalid session stamp")
     from dispatch.config import API_TOKEN
-    return await _call(session_roster.read(_pool(request), caller, body.filters.model_dump(),
-                                          API_TOKEN.encode() if API_TOKEN else b""))
+
+    # FastAPI has already consumed and validated the POST body. A client
+    # disconnect doesn't otherwise cancel a running ASGI endpoint.
+    async def disconnected():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    work = asyncio.create_task(session_roster.read(
+        _pool(request), caller, body.filters.model_dump(),
+        API_TOKEN.encode() if API_TOKEN else b"", deadline=deadline))
+    watch = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait((work, watch), return_when=asyncio.FIRST_COMPLETED)
+        if watch in done:
+            await watch
+            raise HTTPException(503, detail={"code": "unavailable", "message": "roster client disconnected"})
+        # Encode once here so response construction is charged to the same
+        # deadline. FastAPI skips its normal encoding for a Response.
+        response = JSONResponse(jsonable_encoder(await _call(work)))
+        if asyncio.get_running_loop().time() >= deadline:
+            raise HTTPException(503, detail={"code": "unavailable", "message": "roster snapshot timed out"})
+        return response
+    finally:
+        for task in (work, watch):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(work, watch, return_exceptions=True)
 
 
 def _pool(request: Request):

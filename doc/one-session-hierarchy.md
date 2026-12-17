@@ -212,6 +212,23 @@ In manager-chain mode, finishing a task does not close its sessions; retained
 sessions and their live checkouts remain visible for deliberate cleanup. The
 historical task-status sweep is restored by the `task_tree` rollback setting.
 
+### Roster snapshot deadline
+
+A roster request has six seconds of work inside the daemon's eight-second HTTP
+timeout. This includes waiting for a pool connection, the read-only
+repeatable-read transaction, all audit batches, page construction and JSON
+encoding. Each SQL read uses the remaining time as a transaction-local
+statement timeout. The remaining two seconds allow for rollback, connection
+reset and returning the response. A disconnect cancels the snapshot. A
+timeout returns HTTP 503 with code `unavailable` and no partial page.
+
+The private comparison checks both visibility predicates against each
+eligible PID in the same snapshot. It logs every filtered old-only PID
+before paging, even when the requested page has just one row. A failed
+request may already have written some audit entries. These logs count
+permission differences, so their line count cannot establish how many
+requests were made. No audit identities are exposed in the response.
+
 ## Rollout
 
 Deploy the hub `cm-manager` first, then `cm-sessions`, then `f-sessions`, and finally the laptop daemon and TUI. On each daemon, the default is `session_scope = "manager_chain"`. To roll back session-control checks, set `session_scope = "task_tree"` in `~/.cm/daemon.toml` and call `daemon.reload_config` or send SIGHUP.

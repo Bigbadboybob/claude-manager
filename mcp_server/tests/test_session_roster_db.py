@@ -1,10 +1,11 @@
 """Roster contracts against a disposable scratch Postgres only."""
 
-import os
+import asyncio
 import json
-from pathlib import Path
+import os
 import unittest
-import uuid
+from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("CM_DB_DSN", "postgres://stub")
 os.environ.setdefault("CM_API_TOKEN", "stub")
@@ -252,3 +253,172 @@ class RosterDb(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ItemsError) as exc:
             await self.query()
         self.assertEqual(exc.exception.code, "scope_cycle")
+
+    async def test_audit_all_old_only_including_nulls_across_batches_before_pagination(self):
+        async with self.pool.acquire() as conn:
+            # Duplicate edges, a cycle and a dangling non-UUID filer. UNION
+            # terminates the audit walk, while task-tree reads still refuse.
+            await conn.execute("UPDATE tasks SET metadata=$1 WHERE id=$2",
+                               {"filer": {"task_id": str(self.root)}}, self.direct)
+            await conn.execute("UPDATE tasks SET metadata=$1 WHERE id=$2",
+                               {"filer": {"task_id": str(self.filed2)}}, self.root)
+            await conn.execute("""INSERT INTO tasks(repo_url,name,metadata)
+                VALUES ('r','dangling','{"filer":{"task_id":"invalid"}}')""")
+            await conn.execute("""INSERT INTO session_states
+                (pid,daemon_id,session_uid,task_id,engine,state,reported_at)
+                SELECT 'agent:d2:u'||g,'d2','u'||g,$1,'codex','idle',now()
+                  FROM generate_series(1,215) g""", self.filed2)
+        who = caller(task_id=str(self.root), session_scope="manager_chain")
+        with self.assertLogs("dispatch.session_roster", level="WARNING") as logs:
+            out = await self.query(c=who, f=filters(limit=1, host="d2"))
+        self.assertCountEqual([r.args[1] for r in logs.records],
+                              ["agent:d2:tasked"] + [f"agent:d2:u{i}" for i in range(1, 216)])
+        self.assertTrue(out["more"])
+        self.assertEqual(len(out["rows"]), 1)
+        self.assertNotIn("agent:d2:tasked", str(out))
+        with self.assertRaises(ItemsError) as exc:
+            await self.query()
+        self.assertEqual(exc.exception.code, "scope_cycle")
+
+    async def test_assistant_audit_uses_old_member_only_and_respects_filters(self):
+        who = caller(pid="agent:d2:assistant", daemon_id="d2", session_uid="assistant",
+                     session_scope="manager_chain")
+        with self.assertLogs("dispatch.session_roster", level="WARNING") as logs:
+            out = await self.query(c=who, f=filters(member="child", state="idle"))
+        self.assertEqual([r.args[1] for r in logs.records], ["agent:d2:child"])
+        self.assertEqual(out["rows"], [])
+        with self.assertNoLogs("dispatch.session_roster", level="WARNING"):
+            await self.query(c=who, f=filters(member="other"))
+            await self.query(c={**who, "global": True})
+            await self.query(c={**who, "workspace_uids": ["child"]})
+
+    async def test_pool_queue_counts_against_deadline(self):
+        from contextlib import AsyncExitStack
+        async with AsyncExitStack() as stack:
+            for _ in range(self.pool.get_max_size()):
+                await stack.enter_async_context(self.pool.acquire())
+            with self.assertRaises(ItemsError) as exc:
+                await asyncio.wait_for(session_roster.read(
+                    self.pool, caller(), filters(), b"key",
+                    deadline=asyncio.get_running_loop().time() + 0.1), timeout=2)
+            self.assertEqual((exc.exception.status, exc.exception.code), (503, "unavailable"))
+        await self.query()
+
+    async def test_remaining_deadline_is_local_and_spans_portal_batches(self):
+        import asyncpg
+        # A single-slot pool makes leaked settings or stuck checkout visible.
+        async with asyncpg.create_pool(DSN, min_size=1, max_size=1,
+                                       init=db._init_connection) as pool:
+            async with pool.acquire() as c:
+                initial = await c.fetchval("SHOW statement_timeout")
+            deadline = asyncio.get_running_loop().time() + 0.6
+            samples = []
+            with self.assertRaises((TimeoutError, asyncpg.QueryCanceledError)):
+                async with session_roster._snapshot(pool, deadline) as reader:
+                    self.assertEqual(await reader.fetchval("SHOW transaction_read_only"), "on")
+                    self.assertEqual(await reader.fetchval("SHOW transaction_isolation"), "repeatable read")
+                    async for row in reader.audit("""
+                        SELECT g, (extract(epoch FROM current_setting('statement_timeout')::interval)
+                                     * 1000)::int AS remaining,
+                               pg_sleep(CASE WHEN g > 200 THEN 2 ELSE 0 END)
+                          FROM generate_series(1,201) g"""):
+                        if row["g"] == 1:
+                            await asyncio.sleep(0.05)
+                        samples.append(row["remaining"])
+            self.assertEqual(len(samples), 200)
+            self.assertTrue(0 < samples[100] < samples[0] <= 600)
+            async with pool.acquire(timeout=1) as c:
+                self.assertEqual(await c.fetchval("SHOW statement_timeout"), initial)
+                self.assertFalse(c.is_in_transaction())
+                self.assertEqual(await c.fetchval("SELECT 1"), 1)
+
+    async def test_query_timeout_disconnect_and_cancellation_clean_up(self):
+        from types import SimpleNamespace
+        import asyncpg
+        from fastapi import HTTPException
+        from api.items import session_roster_read
+        from api.items_models import RosterBody
+
+        async with asyncpg.create_pool(DSN, min_size=1, max_size=1,
+                                       init=db._init_connection) as pool:
+            async with pool.acquire() as c:
+                initial = await c.fetchval("SHOW statement_timeout")
+            body = RosterBody(caller=caller(session_scope="manager_chain"), filters=filters())
+            for cause in ("timeout", "disconnect", "cancel"):
+                with self.subTest(cause=cause):
+                    blocked = asyncio.Event()
+                    disconnect = asyncio.Event()
+
+                    async def receive():
+                        await disconnect.wait()
+                        return {"type": "http.disconnect"}
+
+                    async def slow(reader, pid):
+                        blocked.set()
+                        await reader.fetchval("SELECT pg_sleep(10) /* roster_test_blocked */")
+
+                    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(pool=pool)),
+                                          receive=receive)
+                    with patch.object(session_roster, "_caller", slow), patch.object(
+                            session_roster, "WORK_SECONDS", 0.5 if cause == "timeout" else 6):
+                        task = asyncio.create_task(session_roster_read(body, req))
+                        await asyncio.wait_for(blocked.wait(), 1)
+                        async with self.pool.acquire() as observer:
+                            async def active():
+                                return await observer.fetchval("""SELECT count(*) FROM pg_stat_activity
+                                    WHERE datname=current_database() AND pid <> pg_backend_pid()
+                                    AND state='active' AND query LIKE '%roster_test_blocked%'""")
+                            async with asyncio.timeout(1):
+                                while not await active():
+                                    await asyncio.sleep(0.005)
+                            if cause == "cancel":
+                                task.cancel()
+                                with self.assertRaises(asyncio.CancelledError):
+                                    await task
+                            else:
+                                if cause == "disconnect":
+                                    disconnect.set()
+                                with self.assertRaises(HTTPException) as exc:
+                                    await asyncio.wait_for(task, 2)
+                                self.assertEqual(exc.exception.status_code, 503)
+                                self.assertEqual(exc.exception.detail["code"], "unavailable")
+                                self.assertIn("disconnected" if cause == "disconnect" else "timed out",
+                                              exc.exception.detail["message"])
+                            self.assertEqual(await active(), 0)
+                    async with pool.acquire(timeout=1) as c:
+                        self.assertEqual(await c.fetchval("SHOW statement_timeout"), initial)
+                        self.assertFalse(c.is_in_transaction())
+                    disconnect.clear()
+                    response = await asyncio.wait_for(session_roster_read(body, req), 2)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn("rows", json.loads(response.body))
+
+    async def test_roster_http_handles_body_disconnect_watch_and_refusals(self):
+        import httpx
+        from fastapi import FastAPI
+        from api.items import router
+        from dispatch.config import API_TOKEN
+
+        app = FastAPI()
+        app.state.pool = self.pool
+        app.include_router(router)
+        who = caller(session_scope="manager_chain", task_id=str(self.root))
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+                headers={"authorization": f"Bearer {API_TOKEN}"}) as client:
+            async def post(c, **params):
+                return await client.post("/session-roster", json={"caller": c, "filters": params})
+
+            response = await post(who, limit=1)
+            self.assertEqual(response.status_code, 200)
+            data = response.json()
+            self.assertTrue(data["more"])
+            self.assertEqual(data["scope_basis"]["member_id"], "mem_lead")
+            self.assertEqual(len(data["rows"]), 1)
+            self.assertNotIn("agent:d2:tasked", response.text)
+            self.assertEqual((await post({**who, "pid": "owner"})).status_code, 422)
+            self.assertEqual((await post(who, limit=101)).status_code, 422)
+            self.assertEqual((await post(who, host="same")).status_code, 409)
+            changed = await post(who, limit=2, cursor=data["next_cursor"])
+            self.assertEqual(changed.status_code, 409)
+            self.assertEqual(changed.json()["detail"]["code"], "cursor_changed")
