@@ -1552,6 +1552,8 @@ pub fn snapshot(state: &DaemonState) -> BTreeMap<String, AgentState> {
 #[derive(Serialize, Deserialize)]
 struct RestartRecord {
     #[serde(default)]
+    owner_typed: bool,
+    #[serde(default)]
     antigravity_order: Option<crate::antigravity_provenance::Order>,
     #[serde(default)]
     antigravity_executable: Option<crate::antigravity_provenance::Executable>,
@@ -1602,6 +1604,7 @@ impl RestartRecord {
             r.background = Background::default();
         }
         Self {
+            owner_typed: c.owner_typed,
             antigravity_order: c.antigravity_order.clone(),
             antigravity_executable: c.antigravity_executable.clone(),
             child_start_time: c.child_start_time,
@@ -1628,6 +1631,7 @@ impl RestartRecord {
         }
     }
     fn restore(self, cell: &mut StateCell, legacy: LegacyObs, now: f64) {
+        cell.owner_typed |= self.owner_typed;
         cell.antigravity_order = self.antigravity_order;
         cell.antigravity_executable = self.antigravity_executable;
         cell.inputs = Inputs {
@@ -3288,6 +3292,7 @@ mod tests {
         let now = unix_now().floor();
         {
             let mut c = state.sessions[uid].agent_state.lock().unwrap();
+            c.owner_typed = true;
             c.inputs.spawned_at = now - 60.0;
             c.apply(hook(HookEvent::UserPromptSubmit, now - 20.0), now)
                 .unwrap();
@@ -3317,14 +3322,17 @@ mod tests {
             .child_start_time;
         *state.sessions[uid].agent_state.lock().unwrap() = StateCell::new(now, identity);
         assert_eq!(restore(&state).unwrap(), 1);
+        assert!(state.sessions[uid].agent_state.lock().unwrap().owner_typed);
         let after = current(&state.sessions[uid]);
         assert_eq!(before, after);
+        state.sessions[uid].agent_state.lock().unwrap().owner_typed = false;
         state.sessions[uid]
             .agent_state
             .lock()
             .unwrap()
             .child_start_time = Some(u64::MAX);
         assert_eq!(restore(&state).unwrap(), 0);
+        assert!(!state.sessions[uid].agent_state.lock().unwrap().owner_typed);
         state.sessions[uid]
             .agent_state
             .lock()
