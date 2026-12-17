@@ -1365,6 +1365,59 @@ class ComputeApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(boxes[str(first['lease_id'])], 'one')
         self.assertEqual(boxes[str(second['lease_id'])], 'two')
 
+    async def _grant_and_finish(self, lease_id, workdir='/home/cmlease/lease/x'):
+        action = (await api.executor_poll(self.request))['action']
+        self.assertEqual(action['kind'], 'grant')
+        await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+            'lease_id': str(lease_id), 'configured': True, 'workdir': workdir}), self.request)
+        return action
+
+    async def _release_and_finish(self, body, lease_id):
+        await api.release(api.LeaseChange(actor=body.actor, lease_id=lease_id), self.request)
+        action = (await api.executor_poll(self.request))['action']
+        self.assertEqual(action['kind'], 'release')
+        await api.executor_complete(api.ActionReceipt(action_id=action['action_id'], result={
+            'lease_id': str(lease_id), 'released': True}), self.request)
+
+    async def test_an_affinity_fallback_still_takes_the_busier_warm_box_first(self):
+        """#118 review (Swarm-Coord 3aa11b44): past the wait a soft pin tries the warm box first;
+        a pending action there must not send it to a cold box with a fresh workspace."""
+        cold = {'name': 'cold', 'ssh_target': 'cold', 'enabled': True, 'slots': ['1,9']}
+        warm = {'name': 'warm', 'ssh_target': 'warm', 'enabled': True, 'slots': ['0,8', '2,10']}
+        with self.override_config([cold, warm], affinity_wait_max_seconds=600):
+            await self.enable_test_boxes([cold, warm])
+            cblk_body = self.body('cblk')
+            cblk = await api.request_lease(cblk_body, self.request)
+            await self._grant_and_finish(cblk['lease_id'])  # fills cold
+            owner = self.body('owner')
+            owner.actor.name = 'Aff-Owner'
+            owner.iteration = True
+            first = await api.request_lease(owner, self.request)
+            grant = await self._grant_and_finish(first['lease_id'], '/home/cmlease/owners/Aff-Owner')
+            self.assertEqual(grant['payload']['box'], 'warm')
+            await self._release_and_finish(owner, first['lease_id'])
+            wblk_body = self.body('wblk').model_copy(update={'cpus': 4, 'mem_gb': 32})
+            wblk = await api.request_lease(wblk_body, self.request)
+            await self._grant_and_finish(wblk['lease_id'])  # fills warm
+            waiting = await api.request_lease(owner, self.request)
+            self.assertEqual(waiting['status'], 'queued')
+            async with self.pool.acquire() as conn:
+                await conn.execute("UPDATE compute_leases SET created_at=now()-interval '700 seconds' WHERE id=$1",
+                                   waiting['lease_id'])
+                # Free both boxes in one step (no scheduling pass in between), and leave warm
+                # with an unfinished node action while cold has none. Both now fit the owner.
+                await conn.execute("UPDATE compute_leases SET status='released', released_at=now() WHERE id = ANY($1::uuid[])",
+                                   [wblk['lease_id'], cblk['lease_id']])
+                await conn.execute("""INSERT INTO compute_lease_actions (id, lease_id, kind, payload, status)
+                    VALUES (gen_random_uuid(), $1, 'extend', '{}'::jsonb, 'pending')""", wblk['lease_id'])
+                async with conn.transaction():
+                    await api._lock(conn)
+                    p, boxes = api.settings()
+                    await api._schedule(conn, p, boxes)
+                row = await conn.fetchrow('SELECT status, box, affinity_fallback FROM compute_leases WHERE id=$1',
+                                          waiting['lease_id'])
+        self.assertEqual((row['status'], row['box'], row['affinity_fallback']), ('granting', 'warm', None))
+
     async def test_a_pinned_request_falls_back_to_any_box_after_the_affinity_wait(self):
         """EP-LEASE-AFFINITY-WAIT-600-1208: 12-08 two requests waited 20+ min pinned to a full d7."""
         with self.override_config([{'name': 'warm', 'ssh_target': 'warm', 'enabled': True, 'slots': ['0,8']},

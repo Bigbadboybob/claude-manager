@@ -694,7 +694,7 @@ async def _schedule(conn, policy_data, boxes):
     deferred_boxes = {}
     now = datetime.now(timezone.utc)
     wait_max = policy_data.get('affinity_wait_max_seconds', 0)
-    busy = await _box_action_counts(conn)
+    busy = None  # #118: unfinished node actions per box, loaded on the first real choice
     for row in queue_order(rows):
         if _not_started(row, now):
             continue
@@ -728,8 +728,18 @@ async def _schedule(conn, policy_data, boxes):
         if not eligible_boxes:
             deferred_boxes.setdefault(row['team'], set()).update(b.name for b in capped)
             continue
-        choice = select_box(row, rows, [b for b in eligible_boxes if b.name not in held_boxes], policy,
-                            enabled_boxes=boxes, now=now, busy=busy)
+        free_boxes = [b for b in eligible_boxes if b.name not in held_boxes]
+        choice = None
+        if unpinned_from:
+            # Past the affinity wait the warm box is still tried first (Swarm-Coord 3aa11b44):
+            # its pending actions must not send the request to a fresh workspace elsewhere.
+            warm = [b for b in free_boxes if b.name == unpinned_from]
+            if warm:
+                choice = select_box(row, rows, warm, policy, enabled_boxes=boxes, now=now)
+        if choice is None and free_boxes:
+            if busy is None:
+                busy = await _box_action_counts(conn)
+            choice = select_box(row, rows, free_boxes, policy, enabled_boxes=boxes, now=now, busy=busy)
         if not choice:
             # Hold for it only the box where it fits soonest; the others may
             # still serve later, smaller requests (EP-LEASE-BACKFILL-1208).
@@ -767,7 +777,10 @@ async def _schedule(conn, policy_data, boxes):
                       iteration_slug=row.get('iteration_slug')))
         row.update(status='granting', box=box.name, slot_ids=list(selected), expires_at=expires)
         # #118: this grant queues one more node action on the box for the rest of the pass.
-        busy[box.name] = busy.get(box.name, 0) + 1
+        if busy is None:
+            busy = await _box_action_counts(conn)  # already includes the grant action just queued
+        else:
+            busy[box.name] = busy.get(box.name, 0) + 1
         if row.get('iteration'):
             row['iteration_affinity_box'] = box.name
 
