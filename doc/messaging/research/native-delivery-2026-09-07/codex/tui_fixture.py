@@ -8,7 +8,7 @@ class TUI:
  async def start(self):
   self.master,slave=pty.openpty();fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',35,120,0,0))
   def setup():os.setsid();fcntl.ioctl(slave,termios.TIOCSCTTY,0)
-  self.p=await asyncio.create_subprocess_exec(BIN,*self.args,'--no-alt-screen',env=self.env,cwd=self.work,stdin=slave,stdout=slave,stderr=slave,preexec_fn=setup)
+  self.p=await asyncio.create_subprocess_exec(BIN,*self.args,*([] if '--no-alt-screen' in self.args else ['--no-alt-screen']),env=self.env,cwd=self.work,stdin=slave,stdout=slave,stderr=slave,preexec_fn=setup)
   os.close(slave);os.set_blocking(self.master,False)
   self.reader=asyncio.create_task(self.read());return self
  async def read(self):

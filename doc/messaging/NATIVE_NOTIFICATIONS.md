@@ -406,6 +406,30 @@ process and resumes its existing conversation; that documentation alone does
 not establish that every newly installed plugin will load into a resumed
 conversation. Use a fresh Codex session when the new plugin is still absent.
 
+### Codex task forks into another checkout
+
+Codex 0.178's terminal rejects a CLI fork when the requested directory
+differs from the saved directory. On a host with an explicit CM policy,
+the launcher reads the parent metadata on a private connection to the new
+session's app-server. For a different directory it asks that server for
+one durable `thread/fork`, with the destination as its sole runtime root.
+Codex restores the saved permissions. CM checks the returned policy, parent,
+distinct child ID, directory, roots, model and effort before starting the
+terminal with `resume <child>`. The original thread receives no input.
+
+`excludeTurns` bounds the RPC reply only. The fork has no turn cutoff and
+inherits the saved conversation through the fork point. Paginated threads
+can reference history stored in the original rollout. Preserve that file.
+The launcher never automatically retries a failed or uncertain fork, which
+could already have been saved. Inspect the saved threads before retrying.
+Same-directory and unconfigured hosts keep the native CLI path. Interactive
+`/fork` and capacity recovery inside a running session are unchanged.
+
+The loopback regression is `mcp_server/tests/integration_native_codex_fork.py`.
+Run it with a disposable home, the target `CM_CODEX_BIN` and the protocol
+fixture dependencies. It checks both inherited replies in the child's next
+model request and verifies that the original transcript remains unchanged.
+
 ### Conversation identity and recovery
 
 The daemon's `codex_recovery` path also recovers an ordinary Codex session at a

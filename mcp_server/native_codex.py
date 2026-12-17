@@ -1483,6 +1483,84 @@ def split_args(args, permissions=None):
     return backend, frontend
 
 
+async def _bootstrap_rpc(ws, method, params):
+    """One outstanding request on the private, pre-terminal connection."""
+    request_id = "cm-bootstrap-" + method
+    await ws.send(json.dumps({"id": request_id, "method": method, "params": params}))
+    while True:
+        message = json.loads(await ws.recv())
+        if "id" not in message:  # startup notifications
+            continue
+        if message["id"] != request_id or "method" in message:
+            raise RuntimeError(f"unexpected server request during {method}")
+        if "error" in message or not isinstance(message.get("result"), dict):
+            raise RuntimeError(f"Codex rejected {method} during fork startup")
+        return message["result"]
+
+
+async def _worktree_fork(ws, source, cwd, policy, model, effort):
+    await _bootstrap_rpc(ws, "initialize", {
+        "clientInfo": {"name": "cm_fork", "version": "1"},
+        "capabilities": {"experimentalApi": True},
+    })
+    await ws.send(json.dumps({"method": "initialized"}))
+    parent = (await _bootstrap_rpc(ws, "thread/read", {
+        "threadId": source, "includeTurns": False,
+    }))["thread"]
+    if parent.get("id") != source or not parent.get("cwd") or parent.get("ephemeral"):
+        raise RuntimeError("cannot verify saved Codex fork source")
+    if parent["cwd"] == cwd:
+        return None  # ordinary same-directory CLI fork
+
+    # Codex 0.178's remote terminal refuses a directory change before it
+    # sends thread/fork. Ask the owning backend to restore saved permissions,
+    # then verify them against CM's opt-in before a terminal can attach.
+    # excludeTurns only bounds the reply. No cutoff, source resume or turn.
+    params = apply_launch_model({
+        "threadId": source, "cwd": cwd, "runtimeWorkspaceRoots": [cwd],
+        "excludeTurns": True, "deferGoalContinuation": True,
+    }, model, effort)
+    result = await _bootstrap_rpc(ws, "thread/fork", params)
+    child = result["thread"]
+    child_id = child.get("id")
+    if not (isinstance(child_id, str) and child_id != source
+            and str(uuid.UUID(child_id)) == child_id and selectable(child)
+            and child.get("forkedFromId") == source and child.get("path")
+            and child.get("cwd") == result.get("cwd") == cwd
+            and result.get("runtimeWorkspaceRoots") == [cwd]
+            and result.get("approvalPolicy") == policy["approvalPolicy"]
+            and result.get("approvalsReviewer") == policy["approvalsReviewer"]
+            and result.get("sandbox") == {"type": "dangerFullAccess"}
+            and (result.get("activePermissionProfile") or {}).get("id") == policy["permissions"]
+            and result.get("model") == model and result.get("reasoningEffort") == effort):
+        raise RuntimeError("cannot verify Codex fork identity, directory or settings")
+    return child_id
+
+
+async def fork_frontend(socket_path, args, frontend, policy, model, effort):
+    """Resolve a CM task fork once. Every frontend respawn opens that child."""
+    if args[:1] != ["fork"] or policy is None:
+        return frontend
+    # Do not consume or synthesize the real terminal's initialize handshake.
+    # Use a short-lived connection to the same private app-server before the
+    # relay starts. No automatic retry if a fork reply is lost.
+    try:
+        async with asyncio.timeout(INITIALIZE_TIMEOUT_SECS):
+            async with unix_connect(
+                socket_path, uri="ws://localhost", compression=None,
+                max_size=8 << 20, open_timeout=5,
+            ) as ws:
+                child_id = await _worktree_fork(ws, args[-1], os.getcwd(), policy, model, effort)
+    except Exception as exc:
+        raise RuntimeError(
+            "Codex fork startup failed. Check the saved threads before retrying."
+        ) from exc
+    if child_id is None:
+        return frontend
+    _, resume = split_args(["resume", *args[1:-1], child_id], policy)
+    return resume
+
+
 async def terminate(child):
     if child is None or child.returncode is not None:
         return
@@ -1573,6 +1651,9 @@ async def launch(args):
                 raise RuntimeError(
                     f"Codex app-server startup timed out; see {log_path}"
                 )
+            frontend_args = await fork_frontend(
+                backend_socket, args.codex_args, frontend_args, permissions, model, effort,
+            )
             relay = Relay(
                 backend_socket,
                 queue,
