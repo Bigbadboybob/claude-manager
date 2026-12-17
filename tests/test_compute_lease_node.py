@@ -3311,6 +3311,49 @@ def test_partial_multi_candidate_cleanup_preserves_completed_receipts_and_retrie
     assert not staged.exists() and (repo / 'fresh').read_text() == 'keep replacement'
 
 
+def test_cleanup_settles_skipped_after_an_operator_removed_the_released_workdir(context, monkeypatch):
+    # #122 (d10 4bc60116, 12-17): a pending checkout cleanup whose whole workdir
+    # was removed by hand settled nowhere; every retry raised IndexError in
+    # du_bytes (no total for an absent root) and the executor saw rc 1 forever.
+    cfg, args, _ = context
+    _use_local_workdir_commands(monkeypatch)
+    path = node.Path(node.grant(args, cfg)['workdir'])
+    (path / '.cache').mkdir()
+    (path / '.cache' / 'payload').write_bytes(b'c' * 8192)
+    repo = path / 'export' / 'repo'
+    (repo / 'readonly').mkdir(parents=True)
+    (repo / 'readonly' / 'payload').write_bytes(b'x' * 16384)
+    (repo / 'readonly').chmod(0o500)
+    released = node.release(LEASE, cfg)
+    assert released['checkout_cleanup_state'] == 'pending'
+    cache_receipt = dict(next(c for c in released['checkout_candidates'] if c['path'] == '.cache'))
+    assert cache_receipt['state'] == 'done' and cache_receipt['bytes_freed'] > 0
+    freed_before = released['checkout_bytes_freed']
+    staged = path / ('.cm-checkout-' + LEASE + '-1')
+    (staged / 'readonly').chmod(0o700)
+    node.shutil.rmtree(path)  # the operator's manual purge, outside cm-lease
+    monkeypatch.setattr(node.time, 'time', lambda: 1061)
+    result = node.cleanup_checkout(LEASE, cfg)
+    assert result['checkout_cleanup_state'] == 'skipped' and result['workdir_bytes'] == 0
+    # No credit for the manual deletion: only bytes cm-lease itself freed count.
+    assert result['checkout_bytes_freed'] == freed_before
+    assert result['checkout_candidates'][0] == cache_receipt
+    repo_receipt = next(c for c in result['checkout_candidates'] if c['path'] == 'export/repo')
+    assert repo_receipt['state'] == 'skipped' and repo_receipt.get('error')
+    # Durable: the saved receipt settled, and a replay (the executor's next
+    # claim) returns the same settled result instead of failing again.
+    assert node.load_cleanup(LEASE)['result']['checkout_cleanup_state'] == 'skipped'
+    assert node.cleanup_checkout(LEASE, cfg) == result
+
+
+def test_du_bytes_still_refuses_empty_output_from_a_successful_du(monkeypatch, tmp_path):
+    # #122 scope: only cleanup_checkout's absent root is 0. du exiting 0 with no
+    # total is malformed and must never count as zero (owner cap, line ~1595).
+    monkeypatch.setattr(node, 'run', lambda *a, **k: '')
+    with pytest.raises(IndexError):
+        node.du_bytes('cmlease', tmp_path)
+
+
 @pytest.mark.parametrize('busy_stage', [False, True])
 def test_cleanup_defers_only_busy_candidate_and_checks_its_staging_path(context, monkeypatch, busy_stage):
     cfg, args, _ = context

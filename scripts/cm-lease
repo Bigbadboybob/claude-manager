@@ -2314,7 +2314,10 @@ def cleanup_checkout(ident, cfg):
             result['cleanup_skipped'] = '; '.join(errors)
         else:
             result.pop('cleanup_skipped', None)
-        result['workdir_bytes'] = du_bytes(row['user'], path)
+        # #122: only a released lease's absent root counts as 0 here (an operator
+        # removed it; du would print no total and the IndexError escaped every
+        # retry). du_bytes itself still refuses unreadable or malformed output.
+        result['workdir_bytes'] = du_bytes(row['user'], path) if os.path.lexists(path) else 0
     except (Refused, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         if job.get('running'):
             result['checkout_accounting_complete'] = False
