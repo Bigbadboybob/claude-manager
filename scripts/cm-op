@@ -6,7 +6,7 @@
     scripts/cm-op session.handoff_cancel '{"uid": "<session uid>"}'
     scripts/cm-op --ssh cm-manager daemon.health
     scripts/cm-op --ssh cm-manager --batch '[["worktree.cleanup", {...}], ...]'
-    scripts/cm-op --ssh f-sessions host.readiness
+    scripts/cm-op --ssh cm-sessions host.readiness
 
 Auth: the host's own ~/.cm/operator-token (the TUI mints it locally;
 cm-redeploy minted cm-manager's). Socket: $CM_DAEMON_SOCKET or
@@ -488,7 +488,7 @@ def _account_comparison(result, target, params, target_host=None, timeout=5):
               "same_host_skipped": same_host, "target_account_available": target_valid,
               "reason": "unverified (no peers given)" if not peers_supplied else "unverified (no other peers)" if not peers else None}
     result["checks"].append({"name":"claude_account_collision", "status":status, "detail":detail,
-        "hint":None if status == "PASS" else 'Use distinct Claude logins; never copy .credentials.json between live hosts. Supply peer_hosts=["cm-manager","cm-sessions","f-sessions"] and retry unreachable peers.'})
+        "hint":None if status == "PASS" else 'Use distinct Claude logins; never copy .credentials.json between live hosts. Supply peer_hosts=["cm-manager","cm-sessions"] and retry unreachable peers.'})
     result["ok"] = result.get("ok") is True and status != "FAIL"
     result["warnings"] = sum(check.get("status") == "WARN" for check in result["checks"])
     return result

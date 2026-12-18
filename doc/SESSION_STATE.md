@@ -602,7 +602,7 @@ attempt bound.
 Clearing the menu does not resume the session.
 [`claude_limit_recovery`](claude-account-limit-recovery.md) alone decides
 that: it needs presence idle at the failed boundary, which a session with the
-menu open never has. Where recovery is off (f-sessions, per EP 2026-10-29),
+menu open never has. Where recovery is off,
 the session simply waits at its failed turn as `errored` with
 `error_kind=rate_limit`. Set `claude_limit_menu_clear = false` in `daemon.toml`
 and run `daemon.reload_config` (or SIGHUP the brain) to stop new Escapes;

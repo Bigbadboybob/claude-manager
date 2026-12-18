@@ -43,14 +43,14 @@ Layout (wide terminal; degrade sensibly below ~100 columns by hiding the detail 
  │         refills: Mon 11:00Z outlook +98% · Tue 08:00Z bender4 +96% · …                       │
  │ Codex   1.9 left · burning 0.04/h · lasts past next refill                                   │
  └─────────────────────────────────────────────────────────────────────────────────────────────┘
- CLAUDE                                    used │ bender0@kleinatc.com          ● f-sessions
+ CLAUDE                                    used │ bender0@kleinatc.com          ● cm-manager
 ▸ bender0     ██████████░░░░░░░░░░░░░░  35% ▂5h │ Week   ███████████░░░░░░░░░░░░░░░░░░░░░  35% used
   bender2     ███████░░░░░░░░░░░░░░░░░  27%     │        resets Sat 08:00Z (in 4d 12h) · switch at 98%
   bender5     ████████████████████░░░░  70% ▅5h │ 5h     ██████░░░░░░░░░░░░ 30% · resets 21:10Z
   outlook     ████████████████████████  98% ✕   │ Fable  █░░░ 7%
   …                                             │ Resets ⚡ Fable ×1 (until 2027-03-09) · ⟲ Full ×1 (until 12-10)
  CODEX                                          │ Pace   2.1%/h → 98% Wed 04:00Z, before its reset ⚠
-  bender2     ░░░░░░░░░░░░░░░░░░░░░░░░   2%     │ Hosts  active on f-sessions · reserved: —
+  bender2     ░░░░░░░░░░░░░░░░░░░░░░░░   2%     │ Hosts  active on cm-manager · reserved: —
   …                                             │ 7-day  [chart: weekly line + 5h line + 98% switch line]
                                                 │ Tokens 24h 1.2M in / 0.3M out · 7d … · 30d … · all …
 ```

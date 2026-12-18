@@ -4,7 +4,7 @@ Owner asked (11-23 ~04:30Z) for a TUI panel that shows Claude and Codex account 
 
 ## What exists today
 
-- **Claude:** `cm-claude-accounts` (repo `scripts/cm-claude-accounts`, installed `~/.local/bin/cm-claude-accounts` on every host; installed = `origin/main` dcf1bb1). Hosts (cm-manager, cm-sessions, f-sessions, laptop) `checkin` to the hub on cm-manager over ssh every ~2 min. The hub keeps only the **freshest** reading per account (`hub status --json`); there is no usage history and no token counts.
+- **Claude:** `cm-claude-accounts` (repo `scripts/cm-claude-accounts`, installed `~/.local/bin/cm-claude-accounts` on every host; installed = `origin/main` dcf1bb1). Hosts (cm-manager, cm-sessions, laptop) `checkin` to the hub on cm-manager over ssh every ~2 min. The hub keeps only the **freshest** reading per account (`hub status --json`); there is no usage history and no token counts.
 - **Codex:** each cloud host runs codex-lb (Soju06/codex-lb) as `cm-codex-lb.service`, store at `~/.local/share/cm-codex-lb/data/store.db` (SQLite). It already keeps `usage_history` (account, window primary/secondary, used_percent, reset_at, recorded_at) and `request_usage_hourly_rollups` (bucket_epoch, account_id, model, input/output/reasoning/cached_input tokens, request_count, cost_usd) back to 2026-09-07. The `accounts` table has encrypted token columns: **never select them**; select named columns only.
 - **Claude transcripts:** `~/.claude/projects/**/*.jsonl` (incl. `subagents/`). Assistant lines carry `message.usage` (`input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`), `message.id`, `requestId`, `timestamp`, `message.model`. One API response appears on several lines (one per content block) with the same `requestId`/`message.id`: dedupe on that pair, keep the last line's usage.
 
@@ -32,7 +32,7 @@ Hub side:
    {"schema": 1, "generated_at": 1795400000, "since": 1794795200, "granularity": "hour",
     "accounts": [
       {"engine": "claude", "email": "a@example.com", "alias": null, "status": null, "pool_host": null,
-       "active_on": ["cm-sessions"], "reserved_for": ["f-sessions"], "room": true,
+       "active_on": ["cm-sessions"], "reserved_for": [], "room": true,
        "limits": [{"kind": "five_hour", "percent": 38.0, "resets_at": 1795410000, "read_at": 1795399800},
                   {"kind": "weekly_all", "percent": 10.0, "resets_at": 1795580000, "read_at": 1795399800},
                   {"kind": "weekly_fable", "percent": 7.0, "resets_at": 1795580000, "read_at": 1795399800}]},
@@ -66,7 +66,7 @@ Hub side:
 
 ### P4. Rollout
 
-11. Install the tool on cm-manager, cm-sessions and f-sessions from one commit (as in `doc/claude-account-switcher.md`); verify `hub usage --json` fills over a few check-ins. Brain-only restart on cm-manager for P2 (HOWTO_HOLDER_BRAIN_SPLIT.md §3). TUI release via the `cm-tui-release` runbook. Laptop collection after claudelb-local's review. Advance and follow-up notices in `#cm-general`; tell Swarm-Coord that the hub now reads codex-lb stores read-only.
+11. Install the tool on cm-manager and cm-sessions from one commit (as in `doc/claude-account-switcher.md`); verify `hub usage --json` fills over a few check-ins. Brain-only restart on cm-manager for P2 (HOWTO_HOLDER_BRAIN_SPLIT.md §3). TUI release via the `cm-tui-release` runbook. Laptop collection after claudelb-local's review. Advance and follow-up notices in `#cm-general`; tell Swarm-Coord that the hub now reads codex-lb stores read-only.
 
 ## P1 implementation details (2026-11-23)
 

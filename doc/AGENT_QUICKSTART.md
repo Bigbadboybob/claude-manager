@@ -299,7 +299,7 @@ To launch a new task-bound agent on the chosen host, use the strong-operator
 callers, board tokens and tokenless operator mode cannot launch through it:
 
 ```bash
-scripts/cm-op --ssh f-sessions session.launch '{"request_id":"f-build-001","task_id":"<task-id>","engine":"codex","model":"gpt-6.1-terra","effort":"xhigh","label":"F build","repo_path":"/home/lucas/code/project","prompt":"<authorized task>"}'
+scripts/cm-op --ssh cm-sessions session.launch '{"request_id":"build-001","task_id":"<task-id>","engine":"codex","model":"gpt-6.1-terra","effort":"xhigh","label":"build","repo_path":"/home/lucas/code/project","prompt":"<authorized task>"}'
 ```
 
 Required fields are `request_id`, `task_id`, `engine` (`claude` or `codex`),
@@ -331,7 +331,7 @@ the original launch receipt, not a fresh liveness or delivery-status read.
 Before using a new session host, run the read-only preflight from a checkout:
 
 ```sh
-scripts/cm-op --ssh f-sessions host.readiness '{"required_repos":["claude-manager","predictionTrading"],"peer_hosts":["cm-manager","cm-sessions","f-sessions"]}'
+scripts/cm-op --ssh cm-sessions host.readiness '{"required_repos":["claude-manager","predictionTrading"],"peer_hosts":["cm-manager"]}'
 ```
 
 The report gives individual PASS/FAIL checks and repair hints for daemon and

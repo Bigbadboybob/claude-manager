@@ -231,7 +231,7 @@ requests were made. No audit identities are exposed in the response.
 
 ## Rollout
 
-Deploy the hub `cm-manager` first, then `cm-sessions`, then `f-sessions`, and finally the laptop daemon and TUI. On each daemon, the default is `session_scope = "manager_chain"`. To roll back session-control checks, set `session_scope = "task_tree"` in `~/.cm/daemon.toml` and call `daemon.reload_config` or send SIGHUP.
+Deploy the hub `cm-manager` first, then `cm-sessions`, and finally the laptop daemon and TUI. On each daemon, the default is `session_scope = "manager_chain"`. To roll back session-control checks, set `session_scope = "task_tree"` in `~/.cm/daemon.toml` and call `daemon.reload_config` or send SIGHUP.
 
 Review the daemon logs for the one-time `leadless-team migration` list: these sessions need Owner review. The laptop TUI also shows a one-time **Sidebar section assignments needing review** list for migration conflicts and overrides that would split a block.
 

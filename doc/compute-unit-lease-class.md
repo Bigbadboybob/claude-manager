@@ -222,7 +222,7 @@ They route through the lease's `run_prefix` (`ssh lease-<box> sudo -n
 - Refusals are fail-closed with a reason; every action is audited in
   `/var/log/cm-lease.log` with the spec sha.
 
-## Tests (run on a lease, never on cm/f-sessions)
+## Tests (run on a lease, never on cm-sessions)
 
 - **API:** override bounds and placement; unit class and credential
   allow/refuse; the request fields round-trip.
