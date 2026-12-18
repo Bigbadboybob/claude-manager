@@ -31,8 +31,12 @@ stop the workflow first).
    - the exact next step.
 
    CM writes the reply to `~/.cm/handoffs/<uid>/<unix ts>.md` (mode 0600,
-   outside any repo), so a sandboxed engine needs no write access. No
-   document within 10 minutes cancels the handoff, and nothing changes.
+   outside any repo), so a sandboxed engine needs no write access. CM
+   requires both the tagged reply to its request and an idle writer. A
+   Codex relay can confirm the completed request turn even when the idle
+   timestamp predates it. A newer turn or Owner input blocks the switch.
+   After ten minutes CM reports whether the reply was missing or safe
+   completion could not be confirmed. The original session stays up.
 2. CM stops the old engine (`killed_by = "handoff"`). Monitors and the TUI
    treat the stop like a rotation's: the session is coming straight back.
 3. CM spawns the new engine fresh at the same uid. The old engine's model and

@@ -901,11 +901,48 @@ fn live_transcript(state_arc: &Arc<Mutex<DaemonState>>, uid: &str) -> (bool, Opt
     (sess.is_some(), sess.and_then(|s| s.transcript_path.clone()).map(PathBuf::from))
 }
 
-fn idle_since(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, after: f64) -> bool {
+// A relay may report a completed turn while Idle.since still reflects
+// an older presence sample. Only the single turn started for this request
+// may supply an alternate clock. Never infer completion from PTY quiet.
+fn writer_idle(a: &crate::agent_state::AgentState, before: u64, asked: f64) -> bool {
+    use crate::agent_state::{Source, State, TurnStatus};
+    if a.state != State::Idle || a.detail.input_pending == Some(true)
+        || a.detail.confirmed_turn_open == Some(true)
+        || !a.background.jobs.is_empty() || !a.background.crons.is_empty()
+        || matches!(a.last_turn.status, Some(TurnStatus::Failed | TurnStatus::Interrupted))
+    {
+        return false;
+    }
+    if a.source != Source::Relay {
+        return a.since >= asked && a.latest_start_at.is_none_or(|at| at <= a.since);
+    }
+    // Legacy relays may omit the start edge. They must still prove a
+    // fresh idle edge, a fresh completed end, and no intervening input.
+    let Some(start) = a.engine_turn_started_at else {
+        return a.since >= asked && a.last_turn.status == Some(TurnStatus::Completed)
+            && a.last_turn.ended_at.is_some_and(|end|
+                end >= asked && a.latest_start_at.is_none_or(|at| at <= end))
+            && before.checked_add(1) == Some(a.turn_seq);
+    };
+    let Some(end) = a.last_turn.ended_at else { return false };
+    before.checked_add(1) == Some(a.turn_seq)
+        && a.last_turn.status == Some(TurnStatus::Completed)
+        && end >= asked && end >= start && a.latest_start_at == Some(start)
+        // The relay may report whole seconds. Only a fresh idle edge can
+        // accept a rounded-down start in the same second as the request.
+        && (start >= asked || (a.since >= asked && start.floor() == asked.floor()))
+}
+
+fn writer_ready(
+    state_arc: &Arc<Mutex<DaemonState>>, uid: &str, path: &Path, before: u64,
+    asked: f64, requested: Instant,
+) -> bool {
     let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
     st.sessions.get(uid).is_some_and(|s| {
-        let a = crate::agent_state::current(s);
-        a.state == crate::agent_state::State::Idle && a.since >= after
+        s.transcript_path.as_deref().map(Path::new) == Some(path)
+            && writer_idle(&crate::agent_state::current(s), before, asked)
+            && !s.last_operator_input_at.lock().unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|typed| typed >= requested)
     })
 }
 
@@ -1119,29 +1156,47 @@ fn run_switch(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, plan: &Plan, req: 
     //    writes the file, so a sandboxed engine needs no write access).
     update(uid, |r| r.phase = "writing handoff");
     let marker = crate::rotation::nonce();
+    let before = {
+        let st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+        st.sessions.get(uid).map(|s| crate::agent_state::current(s).turn_seq)
+    };
+    let Some(before) = before else {
+        fail(state_arc, uid, "the session vanished before the handoff request".into());
+        return;
+    };
+    let requested = Instant::now();
     let asked_at = now();
     if !crate::rotation::deliver_live(state_arc, uid, write_request(&marker, &to_who, &req.reason)) {
         fail(state_arc, uid, "the session vanished before the handoff request".into());
         return;
     }
     let deadline = Instant::now() + WRITE_DEADLINE;
-    let doc = loop {
+    let mut saw_document = false;
+    let (doc, writer_path) = loop {
         let (live, path) = live_transcript(state_arc, uid);
         if !live {
             fail(state_arc, uid, "the session exited while writing its handoff; nothing was started".into());
             return;
         }
-        let doc = path.as_deref().and_then(|p| extract_document(p, &marker));
-        if let Some(doc) = doc.filter(|_| idle_since(state_arc, uid, asked_at)) {
-            break doc;
+        if let Some(path) = path.as_deref().filter(|p|
+            snap.from_path.as_os_str().is_empty() || *p == snap.from_path.as_path()) {
+            if let Some(doc) = extract_document(path, &marker) {
+                saw_document = true;
+                if writer_ready(state_arc, uid, path, before, asked_at, requested) {
+                    break (doc, path.to_owned());
+                }
+            }
         }
         if Instant::now() >= deadline {
+            let why = if saw_document {
+                "handoff document received but no safe completion confirmed within 10 min"
+            } else {
+                "no handoff document within 10 min"
+            };
             crate::rotation::deliver_live(
-                state_arc,
-                uid,
-                "[cm-handoff] CM cancelled the handoff: no handoff document arrived in time. Nothing changed; carry on.".into(),
+                state_arc, uid, format!("[cm-handoff] CM cancelled the handoff: {why}. Nothing changed. Carry on."),
             );
-            fail(state_arc, uid, "no handoff document within 10 min; nothing changed".into());
+            fail(state_arc, uid, format!("{why}. Nothing changed."));
             return;
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -1168,6 +1223,12 @@ fn run_switch(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, plan: &Plan, req: 
         json!({"kind": "handoff", "file": file}),
     ) {
         eprintln!("cm-daemon: handoff of {uid}: in-flight marker not updated: {e}");
+    }
+    // Persisting the document and recovery marker took time. If the
+    // original writer is no longer idle, do not stop the active process.
+    if !writer_ready(state_arc, uid, &writer_path, before, asked_at, requested) {
+        fail(state_arc, uid, "writer changed after saving the handoff. Original session retained".into());
+        return;
     }
     // 2. Stop the old engine.
     update(uid, |r| r.phase = "stopping");
@@ -1476,6 +1537,111 @@ mod tests {
         for session in state.lock().unwrap().sessions.values_mut() {
             let _ = session.kill();
         }
+    }
+
+    fn completed_writer() -> crate::agent_state::AgentState {
+        serde_json::from_value(json!({
+            "state":"idle", "source":"relay", "turn_seq":20, "since":917.9,
+            "observed_at":1108.0, "detail":{}, "background":{"complete":true},
+            "latest_start_at":1004.2, "engine_turn_started_at":1004.2,
+            "last_turn":{"ended_at":1107.4, "status":"completed"}
+        })).unwrap()
+    }
+
+    #[test]
+    fn writer_checks_the_bound_reply_and_refuses_new_owner_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("writer.jsonl");
+        let user = json!({"type":"response_item","payload":{"role":"user",
+            "content":[{"type":"input_text","text":"[cm-handoff-request test-190] write"}]}});
+        let reply = json!({"type":"response_item","payload":{"role":"assistant","phase":"final_answer",
+            "content":[{"type":"output_text","text":"<cm-handoff>checkpoint</cm-handoff>"}]}});
+        std::fs::write(&path, format!("{user}\n{reply}\n")).unwrap();
+        assert!(extract_document(&path, "other").is_none());
+        assert_eq!(extract_document(&path, "test-190").as_deref(), Some("checkpoint"));
+
+        let uid = "ts-writer-190";
+        let mut sp = crate::session::SpawnParams::new(uid, "writer", "/bin/sleep");
+        sp.args = vec!["30".into()];
+        sp.session_type = "codex".into();
+        let mut session = crate::session::DaemonSession::spawn(sp).unwrap();
+        session.transcript_path = Some(path.to_string_lossy().into_owned());
+        let asked = now() - 110.0;
+        {
+            let mut cell = session.agent_state.lock().unwrap();
+            let mut previous = completed_writer();
+            previous.since = asked - 82.0;
+            previous.turn_seq = 19;
+            cell.inputs.previous = Some(previous);
+            cell.inputs.turn_seq = 20;
+            cell.inputs.latest_start = Some(asked + 4.0);
+            cell.inputs.relay = Some(serde_json::from_value(json!({
+                "backend_connected":true, "foreground":"idle", "observed_at":now(),
+                "transcript_path":path, "turn_seq":20, "turn_started_at":asked + 4.0,
+                "last_turn":{"ended_at":asked + 107.0, "status":"completed"},
+                "background":{"complete":true}
+            })).unwrap());
+        }
+        let mut st = DaemonState::new();
+        st.sessions.insert(uid.into(), session);
+        let state = Arc::new(Mutex::new(st));
+        let requested = Instant::now();
+        assert!(crate::agent_state::current(&state.lock().unwrap().sessions[uid]).since < asked);
+        assert!(writer_ready(&state, uid, &path, 19, asked, requested));
+        assert!(!writer_ready(&state, uid, Path::new("other"), 19, asked, requested));
+        *state.lock().unwrap().sessions[uid].last_operator_input_at.lock().unwrap() = Some(Instant::now());
+        assert!(!writer_ready(&state, uid, &path, 19, asked, requested));
+        let _ = state.lock().unwrap().sessions.get_mut(uid).unwrap().kill();
+    }
+
+    #[test]
+    fn completed_relay_writer_can_have_a_stale_idle_edge() {
+        let a = completed_writer();
+        assert!(a.since < 1000.0);
+        assert!(writer_idle(&a, 19, 1000.0));
+        assert!(!writer_idle(&a, 20, 1000.0), "old turn");
+        assert!(!writer_idle(&a, 18, 1000.0), "intervening turn");
+        assert!(!writer_idle(&a, 19, 1005.0), "started before request");
+        assert!(!writer_idle(&a, 19, 1108.0), "old completion");
+    }
+
+    #[test]
+    fn document_never_substitutes_for_a_completed_safe_turn() {
+        use crate::agent_state::{Source, State, TurnStatus};
+        let good = completed_writer();
+        for state in [State::Working, State::WorkingBackground, State::WaitingOnHuman,
+                      State::Unknown, State::Errored, State::Exited, State::Starting] {
+            let mut a = good.clone();
+            a.state = state;
+            assert!(!writer_idle(&a, 19, 1000.0));
+        }
+        for status in [None, Some(TurnStatus::Interrupted), Some(TurnStatus::Failed)] {
+            let mut a = good.clone();
+            a.last_turn.status = status;
+            a.since = 1107.4;
+            assert!(!writer_idle(&a, 19, 1000.0));
+        }
+        let mut a = good.clone();
+        a.last_turn.ended_at = None;
+        assert!(!writer_idle(&a, 19, 1000.0));
+        a.last_turn.ended_at = Some(1002.0);
+        assert!(!writer_idle(&a, 19, 1000.0));
+        let mut a = good.clone();
+        a.latest_start_at = Some(1109.0);
+        assert!(!writer_idle(&a, 19, 1000.0));
+        let mut a = good.clone();
+        a.detail.input_pending = Some(true);
+        assert!(!writer_idle(&a, 19, 1000.0));
+        let mut a = good.clone();
+        a.engine_turn_started_at = None;
+        assert!(!writer_idle(&a, 19, 1000.0));
+        a.since = 1107.4;
+        assert!(writer_idle(&a, 19, 1000.0));
+        let mut a = good.clone();
+        a.source = Source::Hooks;
+        assert!(!writer_idle(&a, 19, 1000.0));
+        a.since = 1107.4;
+        assert!(writer_idle(&a, 19, 1000.0));
     }
 
     #[test]
