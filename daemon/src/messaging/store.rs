@@ -264,7 +264,7 @@ fn channel_path(s: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Name {
     pub name: String,
     pub revision: u64,
