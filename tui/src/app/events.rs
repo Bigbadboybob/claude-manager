@@ -9457,10 +9457,10 @@ mod send_key_tests {
     }
 
     #[test]
-    fn review_agent_tui_send_key_respects_durable_codex_park() {
+    fn review_agent_tui_send_key_warns_and_delivers_through_durable_codex_park() {
         let (socket, dir, state, stop, _handle) = crate::client_session::tests::start_test_daemon("ws-k");
         let file = dir.join("review-keys");
-        let mut sp = cm_daemon::session::SpawnParams::new("ts-31-0", "ts-31-0", "/bin/sh");
+        let mut sp = cm_daemon::session::SpawnParams::new("ts-31-key-0", "ts-31-key-0", "/bin/sh");
         sp.args = vec!["-c".into(), format!("printf '\\033[>1u'; stty raw -echo; exec cat > '{}'", file.display())];
         sp.workspace_id = "ws-k".into();
         sp.session_type = "codex".into();
@@ -9469,10 +9469,10 @@ mod send_key_tests {
         {
             let mut s = state.lock().unwrap();
             s.messaging_root = dir.join("messaging");
-            let park_dir = cm_daemon::notifications::directory(&s.messaging_root, "ts-31-0");
+            let park_dir = cm_daemon::notifications::directory(&s.messaging_root, "ts-31-key-0");
             std::fs::create_dir_all(&park_dir).unwrap();
             std::fs::write(park_dir.join("codex-park"), "{}").unwrap();
-            s.sessions.insert("ts-31-0".into(), sess);
+            s.sessions.insert("ts-31-key-0".into(), sess);
             s.session_scope_cache.daemon_id = "host".into();
             s.tui_sessions.insert("ts-1-0".into(), serde_json::from_value(serde_json::json!({
                 "uid":"ts-1-0", "type":"codex", "workspace_id":"a"
@@ -9488,21 +9488,22 @@ mod send_key_tests {
         app.host_pool = std::sync::Arc::new(crate::host_pool::HostPool::from_config(&hosts).unwrap());
         app.workspaces = vec![bare_ws("a")];
         row(&mut app, 0, "ts-1-0", None);
-        row(&mut app, 0, "ts-31-0", Some("ts-31-0"));
+        row(&mut app, 0, "ts-31-key-0", Some("ts-31-key-0"));
         let reply = crate::control::methods::send_key(&mut app, "ts-1-0",
-            &serde_json::json!({"session_uids":"ts-31-0", "key":"enter"})).unwrap();
+            &serde_json::json!({"session_uids":"ts-31-key-0", "key":"enter"})).unwrap();
         let bytes = read(&file, 5);
         for (_, mut s) in state.lock().unwrap().sessions.drain() { let _ = s.kill(); }
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(reply["results"][0]["status"], "retry", "agent keys must be fenced while quota park persists");
-        assert!(bytes.is_empty(), "no key may reach the parked PTY");
+        assert_eq!(reply["results"][0]["status"], "ok");
+        assert_eq!(reply["results"][0]["warning"]["code"], "codex_quota_park");
+        assert!(!bytes.is_empty(), "the key should reach the parked PTY");
     }
 
     #[test]
-    fn agent_tui_send_input_respects_durable_codex_park() {
+    fn agent_tui_send_input_warns_and_delivers_through_durable_codex_park() {
         let (socket, dir, state, stop, _handle) = crate::client_session::tests::start_test_daemon("ws-k");
         let file = dir.join("review-input");
-        let mut sp = cm_daemon::session::SpawnParams::new("ts-31-0", "ts-31-0", "/bin/sh");
+        let mut sp = cm_daemon::session::SpawnParams::new("ts-31-input-0", "ts-31-input-0", "/bin/sh");
         sp.args = vec!["-c".into(), format!("printf '\\033[>1u'; stty raw -echo; exec cat > '{}'", file.display())];
         sp.workspace_id = "ws-k".into();
         sp.session_type = "codex".into();
@@ -9511,10 +9512,10 @@ mod send_key_tests {
         {
             let mut s = state.lock().unwrap();
             s.messaging_root = dir.join("messaging");
-            let park_dir = cm_daemon::notifications::directory(&s.messaging_root, "ts-31-0");
+            let park_dir = cm_daemon::notifications::directory(&s.messaging_root, "ts-31-input-0");
             std::fs::create_dir_all(&park_dir).unwrap();
             std::fs::write(park_dir.join("codex-park"), "{}").unwrap();
-            s.sessions.insert("ts-31-0".into(), sess);
+            s.sessions.insert("ts-31-input-0".into(), sess);
             s.session_scope_cache.daemon_id = "host".into();
             s.tui_sessions.insert("ts-1-0".into(), serde_json::from_value(serde_json::json!({
                 "uid":"ts-1-0", "type":"codex", "workspace_id":"a"
@@ -9530,18 +9531,19 @@ mod send_key_tests {
         app.host_pool = std::sync::Arc::new(crate::host_pool::HostPool::from_config(&hosts).unwrap());
         app.workspaces = vec![bare_ws("a")];
         row(&mut app, 0, "ts-1-0", None);
-        row(&mut app, 0, "ts-31-0", Some("ts-31-0"));
+        row(&mut app, 0, "ts-31-input-0", Some("ts-31-input-0"));
         let reply = crate::control::methods::send_input(&mut app, "ts-1-0",
-            &serde_json::json!({"session_uid":"ts-31-0", "text":"wake"}));
+            &serde_json::json!({"session_uid":"ts-31-input-0", "text":"wake"})).unwrap();
         let pending = app.workspaces[0].sessions[1].pending_prompt.is_some();
         let bytes = read(&file, 1);
-        assert_eq!(reply.unwrap_err().0, cm_daemon::control::protocol::ErrorCode::Conflict);
-        assert!(!pending, "the TUI must not queue a prompt into a parked session");
-        assert!(bytes.is_empty(), "no input may reach the parked PTY");
-        let park = cm_daemon::notifications::directory(&dir.join("messaging"), "ts-31-0").join("codex-park");
+        assert_eq!(reply["warning"]["code"], "codex_quota_park");
+        assert_eq!(reply["delivery_status"], "queued");
+        assert!(!pending, "daemon delivery does not queue a second local prompt");
+        assert!(!bytes.is_empty(), "the input should reach the parked PTY");
+        let park = cm_daemon::notifications::directory(&dir.join("messaging"), "ts-31-input-0").join("codex-park");
         std::fs::remove_file(park).unwrap();
         let resumed = crate::control::methods::send_input(&mut app, "ts-1-0",
-            &serde_json::json!({"session_uid":"ts-31-0", "text":"wake"})).unwrap();
+            &serde_json::json!({"session_uid":"ts-31-input-0", "text":"wake"})).unwrap();
         assert_eq!(resumed["delivery_status"], "queued");
         for (_, mut s) in state.lock().unwrap().sessions.drain() { let _ = s.kill(); }
         stop.store(true, std::sync::atomic::Ordering::SeqCst);

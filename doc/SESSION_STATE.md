@@ -460,12 +460,14 @@ also sets an alert deadline at reset plus 15 minutes unless a marked turn has
 succeeded. The unscoped pool probe alone cannot establish thread readiness.
 `resumes_at`, when the provider supplies a parseable reset, is the local-time
 reset converted to Unix seconds. An uncertain input receipt or write stops
-recovery. Agent `send_input` and `send_key`
-receive a retryable conflict while the session is parked; the operator may still
-inspect and act. During a claimed reconciliation, API input and keys wait for
-its receipt so they cannot race the native submission. A marked recovery must
-be observed; a later correlated successful operator turn on the parked thread
-also clears the park and releases held wakes. Receipt history is checked in
+recovery. Explicit agent `send_input` and `send_key` calls are delivered to the
+PTY while the session is parked and return a `codex_quota_park` warning that
+includes the park reason and timing. Delivery is immediate and does not clear
+the durable park or release automatic wakes. During a claimed reconciliation,
+API input and keys still wait for its receipt so they cannot race the native
+submission. A marked recovery must be observed; a later correlated successful
+operator turn on the parked thread also clears the park and releases held wakes.
+Receipt history is checked in
 bounded pages, restarting on changes; a durable input watermark continues to
 fence later input after completed receipt buckets are pruned. A still-pending
 reconciliation is alerted after a minute but remains eligible for admission.

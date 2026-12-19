@@ -18,6 +18,9 @@
 //!   for bash; the result then says `mode: "assumed"`.
 //! - A key updates the recovery timestamp, but leaves the attach-stream
 //!   Owner marker, `reported` status and watches alone.
+//! - An explicit agent-origin key is still delivered while a durable Codex
+//!   quota park is active. Its result carries a `codex_quota_park` warning.
+//!   The warning does not clear the park or release automatic wakes.
 //! - Lock order: the state lock only to authorize and clone the session's
 //!   input handle, released before the write; the write takes the retirement
 //!   gate, then the writer permit and the session's writer (gate → slot →

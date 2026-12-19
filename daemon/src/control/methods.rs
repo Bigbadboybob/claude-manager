@@ -2597,6 +2597,11 @@ fn interrupt_claude(state: &Arc<Mutex<DaemonState>>, uid: &str, note: &str, requ
 /// working-set discipline: agent-aware submission stays TUI-side
 /// until the agent module relocates (planned alongside
 /// `resolve_authorized_session` in a later slice).
+///
+/// Explicit agent-origin input remains deliverable while a durable Codex
+/// quota park is active. The successful response carries a
+/// `codex_quota_park` warning and does not clear the park or release automatic
+/// wakes.
 pub fn send_input(
     state_arc: &Arc<Mutex<DaemonState>>,
     params: &Value,
