@@ -97,7 +97,7 @@ fn outcome(uid: &str, status: &str, message: impl Into<String>) -> Value {
     json!({ "session_uid": uid, "status": status, "message": message.into() })
 }
 
-fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_uid: Option<&str>, tui_agent: bool) -> Value {
+fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_uid: Option<&str>, _tui_agent: bool) -> Value {
     let recovery_gate = crate::claude_recovery::lifecycle_gate(uid);
     let Ok(_recovery_read) = recovery_gate.try_write() else {
         return outcome(uid, "retry", "session lifecycle is reserved for background recovery");
@@ -106,7 +106,7 @@ fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_ui
     if base.as_deref().is_some_and(|base| crate::codex_recovery::reconcile_input_busy(base, uid)) {
         return outcome(uid, "retry", "Codex reconciliation is in flight; wait for its receipt");
     }
-    let (handle, fanout, is_agent) = {
+    let (handle, fanout, is_agent, park_warning) = {
         let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         let gone = |state: &DaemonState| match already_exited_message(state, uid) {
             Some(msg) => outcome(uid, "exited", msg),
@@ -126,15 +126,14 @@ fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_ui
         let Some(session) = state.sessions.get_mut(uid) else {
             return gone(&state);
         };
-        if (caller_uid.is_some() || tui_agent) && session.session_type == "codex"
-            && (crate::agent_state::current(session).detail.parked_reason.is_some()
-                || super::codex_park_exists(&messaging_root, uid)) {
-            return outcome(uid, "retry", "Codex session is parked on a quota or account failure");
-        }
+        let park_warning = if session.session_type == "codex" {
+            let park = super::codex_park_state(&messaging_root, uid, session);
+            park.is_active().then(|| super::codex_park_warning(&park, session))
+        } else { None };
         if session.try_wait().is_some() {
             return outcome(uid, "exited", format!("session '{uid}' has exited; PTY no longer writable"));
         }
-        (session.input_handle(), session.fanout.clone(), session.session_type != "bash")
+        (session.input_handle(), session.fanout.clone(), session.session_type != "bash", park_warning)
     };
     let (mode, source) = keyboard_mode(&fanout, is_agent);
     let bytes = match crate::keys::key_bytes(key, mode) {
@@ -144,12 +143,14 @@ fn send_one(state_arc: &Arc<Mutex<DaemonState>>, uid: &str, key: &str, caller_ui
     if let Err(e) = handle.write_key(&bytes) {
         return outcome(uid, "error", format!("write to PTY: {e}"));
     }
-    json!({
+    let mut result = json!({
         "session_uid": uid,
         "status": "ok",
         "keyboard": if crate::keys::is_kitty(mode) { "kitty" } else { "legacy" },
         "mode": source,
-    })
+    });
+    if let Some(warning) = park_warning { result["warning"] = warning; }
+    result
 }
 
 /// A relay may send Escape only to its own exact process incarnation.

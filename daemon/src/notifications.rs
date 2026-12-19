@@ -47,6 +47,14 @@ fn read(path: &Path) -> io::Result<Option<Value>> {
     read_for_publish(path)
 }
 
+/// Read the durable Codex quota marker using the same bounded, no-follow
+/// reader used by notification publication. Callers that need to distinguish
+/// a missing marker from an unreadable one can preserve the error and fail
+/// closed.
+pub(crate) fn read_codex_park(root: &Path, uid: &str) -> io::Result<Option<Value>> {
+    read(&directory(root, uid).join("codex-park"))
+}
+
 /// Publication inspects untrusted queue entries without ever blocking on a
 /// FIFO/device or following a symlink. Oversized and non-regular files are
 /// ignored; valid JSON notices fit comfortably within this bound.

@@ -2671,7 +2671,7 @@ fn send_input_with_origin(
     // invariant in one place so future input paths can't skip
     // it. Also read the session_type so we can pick the right
     // SUBMIT encoding below (see the agent/bash branch).
-    let (handle, fanout, is_agent, accepted_pid, accepted_incarnation, mut pending, input_root) = {
+    let (handle, fanout, is_agent, accepted_pid, accepted_incarnation, mut pending, input_root, park_warning) = {
         let mut state = state_arc.lock().unwrap_or_else(|p| p.into_inner());
         if state.restarting {
             return Err((ErrorCode::Conflict, "daemon restart in progress; retry input".into()));
@@ -2694,13 +2694,10 @@ fn send_input_with_origin(
                 format!("session '{}' not in daemon registry", p.session_uid),
             )
         })?;
-        if (caller_uid.is_some() || tui_agent_uid.is_some()) && session.session_type == "codex"
-            && (crate::agent_state::current(session).detail.parked_reason.is_some()
-                || super::codex_park_exists(&messaging_root, &p.session_uid))
-        {
-            return Err((ErrorCode::Conflict,
-                "Codex session is parked on a quota or account failure; wait for readiness recovery".into()));
-        }
+        let park_warning = if session.session_type == "codex" {
+            let park = super::codex_park_state(&messaging_root, &p.session_uid, session);
+            park.is_active().then(|| super::codex_park_warning(&park, session))
+        } else { None };
         if p.expected_pid.is_some_and(|pid| session.pid as i64 != pid || session.holder_incarnation != p.expected_incarnation) {
             return Err((ErrorCode::Conflict, "session incarnation changed".into()));
         }
@@ -2723,7 +2720,7 @@ fn send_input_with_origin(
             Some(crate::claude_recovery::reserve_pending_input(&p.session_uid)
                 .map_err(|message| (ErrorCode::Conflict, message.into()))?)
         } else { None };
-        (session.input_handle(), session.fanout.clone(), is_agent, session.pid, session.holder_incarnation, pending, state.messaging_root.clone())
+        (session.input_handle(), session.fanout.clone(), is_agent, session.pid, session.holder_incarnation, pending, state.messaging_root.clone(), park_warning)
     };
     // The target's checkout vanished (an agent removed its own worktree):
     // re-create it before delivering, so the turn's tools have a cwd again.
@@ -2784,7 +2781,9 @@ fn send_input_with_origin(
                 let _ = super::input_receipt::update(&failure_root, &p.session_uid, &mut spawn_failure_receipt, "not_sent");
                 (ErrorCode::Internal, format!("could not queue agent prompt: {e}"))
             })?;
-        Ok(with_heal(json!({ "ok": true, "delivery": "agent-kitty-async", "delivery_id":receipt_id, "delivery_status":"queued" })))
+        let mut reply = json!({ "ok": true, "delivery": "agent-kitty-async", "delivery_id":receipt_id, "delivery_status":"queued" });
+        if let Some(warning) = park_warning { reply["warning"] = warning; }
+        Ok(with_heal(reply))
     } else {
         let mut payload = p.text.into_bytes();
         payload.push(b'\n');
@@ -2794,7 +2793,9 @@ fn send_input_with_origin(
                 format!("send_input write to PTY: {}", e),
             )
         })?;
-        Ok(with_heal(json!({ "ok": true, "kind": "shell", "submitted": p.submit })))
+        let mut reply = json!({ "ok": true, "kind": "shell", "submitted": p.submit });
+        if let Some(warning) = park_warning { reply["warning"] = warning; }
+        Ok(with_heal(reply))
     }
 }
 
@@ -28337,14 +28338,11 @@ while True:
         kill_all_sessions(&state);
     }
 
-    /// Auth-fail on `send_input` must NOT clone the writer or
-    /// attempt the PTY write. Hard to observe "didn't write" on
-    /// a real PTY, but the auth-failure error is the
-    /// short-circuit signal — verify the error code AND that
-    /// the target's writer Arc strong count is unchanged (no
-    /// rogue clone leaked from the method body).
+    /// Explicit agent-origin input remains deliverable through a quota park.
+    /// The response carries the park warning, and the related key path follows
+    /// the same rule. Automatic recovery fences are exercised separately below.
     #[test]
-    fn send_input_from_agent_is_refused_at_codex_quota_park() {
+    fn send_input_from_agent_is_delivered_with_warning_at_codex_quota_park() {
         let dir = TempDir::new().unwrap();
         let state = state_with_workspace("ws-si-park", &dir);
         let uid = spawn_bash(&state, "ws-si-park");
@@ -28358,11 +28356,14 @@ while True:
                 "error_kind":"usageLimitExceeded", "turn_start_observed":true, "background":{"complete":true}
             })).unwrap());
         }
-        let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid));
-        assert_eq!(result.unwrap_err().0, ErrorCode::Conflict);
         let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), Some(&uid)).unwrap();
-        assert_eq!(keys["sent"], 0);
-        assert_eq!(keys["results"][0]["status"], "retry");
+        assert_eq!(keys["sent"], 1);
+        assert_eq!(keys["results"][0]["status"], "ok");
+        assert_eq!(keys["results"][0]["warning"]["code"], "codex_quota_park");
+        let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid))
+            .expect("explicit input is delivered through a quota park");
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["warning"]["code"], "codex_quota_park", "result={result}");
         let base = dir.path().join("sessions.json");
         state.lock().unwrap().daemon_sessions_path = Some(base.clone());
         std::fs::write(base.with_file_name(format!("daemon-codex-extra-recovery-{uid}.json")), json!({
@@ -28394,17 +28395,30 @@ while True:
             };
             let path = crate::notifications::directory(&root, &uid);
             std::fs::create_dir_all(&path).unwrap();
-            std::fs::write(path.join("codex-park"), "{}").unwrap();
+            let parked_since = now_unix_f64() - 5.0;
+            let resumes_at = parked_since + 3600.0;
+            std::fs::write(path.join("codex-park"), json!({
+                "reason": "usageLimitExceeded", "failed_at": parked_since,
+                "resumes_at": resumes_at,
+            }).to_string()).unwrap();
             if key {
                 let keys = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), Some(&uid)).unwrap();
-                assert_eq!(keys["results"][0]["status"], "retry");
+                assert_eq!(keys["results"][0]["status"], "ok");
+                assert_eq!(keys["results"][0]["warning"]["code"], "codex_quota_park");
+                assert_eq!(keys["results"][0]["warning"]["parked_since"], parked_since);
+                assert_eq!(keys["results"][0]["warning"]["resumes_at"], resumes_at);
                 let forwarded = crate::control::send_key::send_key_from_tui_agent(&state, &json!({"session_uids": &uid, "key":"enter"})).unwrap();
-                assert_eq!(forwarded["results"][0]["status"], "retry");
+                assert_eq!(forwarded["results"][0]["status"], "ok");
+                assert_eq!(forwarded["results"][0]["warning"]["code"], "codex_quota_park");
             } else {
-                let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid));
-                assert_eq!(result.unwrap_err().0, ErrorCode::Conflict);
-                let forwarded = send_input_from_tui_agent(&state, &json!({"session_uid": &uid, "text":"wake"}), "remote-agent");
-                assert_eq!(forwarded.unwrap_err().0, ErrorCode::Conflict);
+                let forwarded = send_input_from_tui_agent(&state, &json!({"session_uid": &uid, "text":"wake"}), "remote-agent")
+                    .expect("forwarded explicit input is delivered through a durable quota park");
+                assert_eq!(forwarded["ok"], true);
+                assert_eq!(forwarded["warning"]["code"], "codex_quota_park");
+                let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid))
+                    .expect("explicit input is delivered through a quota park");
+                assert_eq!(result["ok"], true);
+                assert_eq!(result["warning"].is_null(), true, "a later turn start clears the stale warning: {result}");
             }
             let operator = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), None).unwrap();
             assert_eq!(operator["results"][0]["status"], "ok");
@@ -28437,6 +28451,56 @@ while True:
         std::fs::write(path.join("codex-park"), "{}").unwrap();
         let result = send_input(&state, &json!({"session_uid": &uid, "text":"operator input"}), None);
         assert!(result.is_ok(), "operator input must remain available: {result:?}");
+        assert_eq!(result.unwrap()["warning"]["code"], "codex_quota_park");
+        kill_all_sessions(&state);
+    }
+
+    #[test]
+    fn codex_park_state_keeps_restart_fence_until_post_failure_turn() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_workspace("ws-park-state", &dir);
+        let uid = spawn_bash(&state, "ws-park-state");
+        let failed_at = now_unix_f64() - 20.0;
+        let thread_id = "11111111-2222-3333-4444-555555555555";
+        let root = {
+            let mut st = state.lock().unwrap();
+            let session = st.sessions.get_mut(&uid).unwrap();
+            session.session_type = "codex".into();
+            session.transcript_path = Some(format!("/tmp/{thread_id}.jsonl"));
+            session.agent_state.lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
+                "backend_connected": true, "foreground": "active", "observed_at": now_unix_f64(),
+                "turn_seq": 2, "turn_started_at": failed_at + 10.0,
+                "last_turn": {"ended_at": failed_at, "status":"failed"},
+                "error_kind":"usageLimitExceeded", "parked_reason":"usageLimitExceeded",
+                "turn_start_observed":true, "background":{"complete":true}
+            })).unwrap());
+            st.messaging_root.clone()
+        };
+        let path = crate::notifications::directory(&root, &uid);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("codex-park"), json!({
+            "version": 1, "thread_id": thread_id, "turn_id": "failed-turn",
+            "reason": "usageLimitExceeded", "failed_at": failed_at,
+            "resumes_at": failed_at + 3600.0, "turn_start_observed": true,
+        }).to_string()).unwrap();
+        let stale = {
+            let st = state.lock().unwrap();
+            crate::control::codex_park_state(&root, &uid, &st.sessions[&uid])
+        };
+        assert!(matches!(stale, crate::control::CodexParkState::Stale(_)));
+
+        {
+            let mut st = state.lock().unwrap();
+            st.sessions.get_mut(&uid).unwrap().agent_state.lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
+                "backend_connected": true, "foreground": "idle", "observed_at": now_unix_f64(),
+                "turn_seq": 1, "turn_started_at": failed_at - 1.0,
+                "last_turn": {"ended_at": failed_at, "status":"failed"},
+                "error_kind":"usageLimitExceeded", "parked_reason":"usageLimitExceeded",
+                "turn_start_observed":true, "background":{"complete":true}
+            })).unwrap());
+            let active = crate::control::codex_park_state(&root, &uid, &st.sessions[&uid]);
+            assert!(matches!(active, crate::control::CodexParkState::Active(_)));
+        }
         kill_all_sessions(&state);
     }
 
