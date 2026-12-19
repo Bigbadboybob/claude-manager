@@ -268,6 +268,19 @@ class MessagingToolsTests(unittest.TestCase):
                                  expected_revision="r1", request_id="defaults")
             self.assertTrue(call.call_args.args[1]["default_join"])
 
+    def test_reply_leaves_the_parent_author_mention_to_the_daemon(self):
+        sent = {"event_id": "e2", "conversation_id": "c", "replication": "local_only",
+                "notification": [], "mentions_resolved": [
+                    {"id": "agent:h:a", "name": "Lead", "source": "reply", "reply_to": "e1"}]}
+        with patch.object(control_client, "call", return_value=sent) as call:
+            result = server.chat_send("Mine", "reply-1", channel="general", reply_to="e1")
+        params = call.call_args.args[1]
+        self.assertEqual(call.call_args.args[0], "messaging.send")
+        self.assertEqual(params["reply_to"], "e1")
+        self.assertIsNone(params.get("mentions"))
+        self.assertEqual(result["mentions_resolved"], sent["mentions_resolved"])
+        self.assertIn("reply_to=<message id> notifies", server.chat_send.__doc__)
+
     def test_add_member_keeps_target_identity_and_idempotency_through_mcp(self):
         with patch.object(control_client, "call", return_value={"ok": True}) as call:
             params = dict(action="add_member", conversation="channel-id",

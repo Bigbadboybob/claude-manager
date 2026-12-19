@@ -2004,6 +2004,7 @@ impl Store {
             mentions,
             resolved: mentions_resolved,
             warnings: mention_warnings,
+            mut reply_mentions,
         } = self.plan_mentions(actor, &conv, members.as_ref(), p, &body, people)?;
         let mention_here = p["mention_here"] == true;
         if mention_here && members.is_some() {
@@ -2016,6 +2017,9 @@ impl Store {
         let mentions = recipients.clone();
         if mention_here {
             recipients.extend(self.memberships.get(&conv).into_iter().flatten().cloned());
+            // @here reaches its members explicitly; only the rest were
+            // notified solely by the reply.
+            reply_mentions.retain(|id| !self.joined(id, &conv));
         }
         let links = p["links"].as_array().cloned().unwrap_or_default();
         for l in &links {
@@ -2067,6 +2071,7 @@ impl Store {
         data["metadata_seen"]["membership"] = json!(self.membership_revisions.get(&conv));
         data["mention_here"] = json!(mention_here);
         data["mention_recipients"] = json!(recipients);
+        if !reply_mentions.is_empty() { data["reply_mentions"] = json!(reply_mentions); }
         if !redirects.is_empty() { data["redirects"] = json!(redirects); }
         if let Some(c) = create {
             data["conversation_create"] = c;

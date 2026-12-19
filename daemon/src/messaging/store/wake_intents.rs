@@ -163,6 +163,24 @@ impl Store {
         inbox && !muted && !self.is_read_indexed("owner", &e.event)
     }
 
+    /// Owner is a recipient only because the message replies to Owner's
+    /// post (`data.reply_mentions`), not through an explicit mention.
+    fn owner_reply_mention_only(&self, e: &Published) -> bool {
+        e.event.recipients.iter().any(|id| &**id == "owner")
+            && e.event.with_value(|v| {
+                v["data"]["reply_mentions"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|id| id == "owner"))
+            })
+    }
+
+    /// The opt-in bell and Web Push skip an inbox item that is there only
+    /// because it replied to Owner's post: such replies stay a passive badge
+    /// (Owner 2026-12-19). A DM or a follow still alerts as before.
+    fn owner_alert_eligible(&self, e: &Published) -> bool {
+        !self.owner_reply_mention_only(e) || self.preference_for_event_with("owner", e, false).0
+    }
+
     pub(super) fn owner_message_notification(&self, e: &Published) -> Option<crate::owner_notifications::Notification> {
         if self.owner_notifications.is_none() || self.sync_enabled() && !self.is_coordinator()
             || !self.owner_inbox_notification(e) {
@@ -171,7 +189,9 @@ impl Store {
         let cid = strv(&e.event, "conversation_id");
         // B5 pushes direct/group DMs and explicit/frozen @here mentions;
         // following all traffic in another channel is not an implicit push opt-in.
-        if !self.conversations.contains_key(cid) && !mention_recipients(&e.event).contains(&"owner") {
+        if !self.conversations.contains_key(cid)
+            && (!mention_recipients(&e.event).contains(&"owner") || self.owner_reply_mention_only(e))
+        {
             return None;
         }
         let place = self.channel_path_of(cid).map(|p| format!("#{p}")).unwrap_or_else(|| "DM".into());
@@ -409,9 +429,11 @@ impl Store {
         // directly or through @here.
         let dms = counts["dms"].as_u64().unwrap_or(0);
         let mentions = counts["mentions"].as_u64().unwrap_or(0);
-        let mut ring = inbox
-            .iter()
-            .any(|e| e.position > state.bell_position && !self.preference_for_event(actor, e).2);
+        let mut ring = inbox.iter().any(|e| {
+            e.position > state.bell_position
+                && !self.preference_for_event(actor, e).2
+                && self.owner_alert_eligible(e)
+        });
         for m in state
             .monitors
             .values()

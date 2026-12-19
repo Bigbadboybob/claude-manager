@@ -1377,6 +1377,16 @@ impl Store {
                 latest["archived"] == true && latest["revision"] != conversation_revision;
         }
         let mentions: Vec<String> = serde_json::from_value(e["data"]["mentions"].clone())?;
+        // The implicit reply recipient is an ordinary mention (so older
+        // daemons notify it too); the marker may only name mentioned IDs.
+        let reply_mentions: Vec<String> = match e["data"].get("reply_mentions") {
+            None => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|_| err("invalid_mention", "Invalid reply mention marker"))?,
+        };
+        if reply_mentions.iter().any(|m| !mentions.contains(m)) {
+            return Err(err("invalid_mention", "Reply mention is not a mention"));
+        }
         let recipients: BTreeSet<String> =
             serde_json::from_value(e["data"]["mention_recipients"].clone())?;
         let here = e["data"]["mention_here"]
@@ -1900,6 +1910,57 @@ mod tests {
         let replica = Store::open(&root).unwrap();
         assert!(replica.degraded.is_none(),"{:?}",replica.degraded);
         assert_eq!(replica.names[&old].successor.as_deref(),Some(new.as_str()));
+    }
+    /// A reply notifies its parent's author across hosts exactly like an
+    /// explicit mention: offline replica sends upload, hub-executed sends
+    /// reach replica recipients, and a reply to Owner never pushes.
+    #[test]
+    fn reply_mentions_the_parent_author_across_hosts() {
+        let mut p = pair();
+        let feed = std::sync::Arc::new(crate::owner_notifications::Feed::default());
+        p.hub.owner_notifications = Some(feed.clone());
+        let host = p.replica.daemon_id.clone();
+        let (a, b) = (p.people[0].id.clone(), p.people[1].id.clone());
+        let parent = p.hub.coordinate(&host, &a, "messaging.send",
+            &json!({"channel":"general","body":"Who has the parser?","request_id":"parent"})).unwrap();
+        let hub_reply = p.hub.coordinate(&host, &b, "messaging.send",
+            &json!({"channel":"general","body":"Mine","reply_to":parent["event_id"],"request_id":"hub-reply"})).unwrap();
+        assert_eq!(hub_reply["event"]["data"]["mentions"], json!([a]));
+        assert_eq!(hub_reply["mentions_resolved"][0]["source"], "reply");
+        catch_up(&mut p);
+        let offline = p.replica.send(&b, "b", "agent",
+            &json!({"channel":"general","body":"Also this","reply_to":parent["event_id"],"request_id":"offline-reply"}),
+            &p.people).unwrap();
+        assert_eq!(offline["event"]["data"]["reply_mentions"], json!([a]));
+        let wire = p.replica.wire_event(offline["event_id"].as_str().unwrap()).unwrap();
+        p.hub.accept_upload(&host, &wire).unwrap();
+        let intents = p.replica.wake_intents();
+        for id in [&hub_reply["event_id"], &offline["event_id"]] {
+            assert!(intents["a"].iter().any(|w| w.event_id == id.as_str().unwrap()), "{id}");
+        }
+        let inbox = p.hub.read(&a, &json!({"inbox":true,"unread_only":true}), &p.people).unwrap();
+        assert_eq!(inbox["items"].as_array().unwrap().len(), 2, "{inbox}");
+        // A forged marker naming someone who was not mentioned is refused.
+        let forged = p.replica.send(&b, "b", "agent",
+            &json!({"channel":"general","body":"Forged","reply_to":parent["event_id"],"request_id":"forged"}),
+            &p.people).unwrap();
+        let mut wire = p.replica.wire_event(forged["event_id"].as_str().unwrap()).unwrap();
+        let mut event: Value = serde_json::from_str(wire["event"].as_str().unwrap()).unwrap();
+        event["data"]["reply_mentions"] = json!(["owner"]);
+        wire["event"] = json!(serde_json::to_string_pretty(&event).unwrap());
+        assert_eq!(p.hub.accept_upload(&host, &wire).unwrap_err().code, "invalid_mention");
+        // Owner as the parent author: an inbox mention, never a push.
+        let owner_post = p.hub.send("owner", "", "owner",
+            &json!({"channel":"general","body":"Status?","request_id":"owner-post"}), &[]).unwrap();
+        feed.flush();
+        let before = feed.next(p.hub.cm_root(), &json!({"wait_ms":0})).unwrap();
+        let to_owner = p.hub.coordinate(&host, &a, "messaging.send",
+            &json!({"channel":"general","body":"Green","reply_to":owner_post["event_id"],"request_id":"to-owner"})).unwrap();
+        assert_eq!(to_owner["event"]["data"]["mentions"], json!(["owner"]));
+        feed.flush();
+        assert!(feed.next(p.hub.cm_root(), &json!({"wait_ms":0,"cursor":before["cursor"]})).unwrap()["events"]
+            .as_array().unwrap().is_empty());
+        assert_eq!(p.hub.attention("owner", false).unwrap()["mentions"], 1);
     }
     /// The indexed answers equal the full scans they replaced, for every key
     /// the history mentions plus misses, across DMs, channel updates and an

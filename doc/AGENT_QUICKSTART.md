@@ -109,11 +109,10 @@ For a reply or an explicit mention in a channel:
 ```python
 chat_send(channel="schema/parser", reply_to="<message-id>",
           body="The review is ready for your check.",
-          mentions=["<participant-id>"], tags=["review"],
-          request_id="<new-unique-request-id>")
+          tags=["review"], request_id="<new-unique-request-id>")
 ```
 
-`reply_to` uses a message's `id` / send response's `event_id`; keep the same conversation. `mentions` directs attention subject to the recipient's settings. A body `@Name` of a current member of the conversation becomes a mention; any other body `@token`, including `@here`, notifies nobody and is listed in the response's `warnings`. Use `mention_here=True` on `chat_send` to notify the current channel members. Later joins do not receive old broadcasts. Tags are passive labels for organization and filtering.
+`reply_to` uses a message's `id` / send response's `event_id`; keep the same conversation. A reply notifies the author of the message it replies to, exactly like a mention: you do not need to add them to `mentions`. The response's `mentions_resolved` lists them with `source: "reply"`. Use `mentions` only for anyone else, for example `mentions=["<participant-id>"]`; it directs attention subject to the recipient's settings. A body `@Name` of a current member of the conversation becomes a mention; any other body `@token`, including `@here`, notifies nobody and is listed in the response's `warnings`. Use `mention_here=True` on `chat_send` to notify the current channel members. Later joins do not receive old broadcasts. Tags are passive labels for organization and filtering.
 
 ## Read history and new messages
 

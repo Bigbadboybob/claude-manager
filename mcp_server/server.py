@@ -1146,8 +1146,11 @@ def chat_send(body: str, request_id: str, channel: str | None = None,
     channel members at send time and is unavailable in DMs. A body @Name that
     names exactly one current member of the conversation becomes a mention;
     any other body @token (non-member, unknown, ambiguous, @here, @Owner) is
-    NOT notified and comes back in warnings. mentions_resolved lists who was
-    mentioned and from where. Code spans, emails and URLs are never scanned.
+    NOT notified and comes back in warnings. reply_to=<message id> notifies
+    that message's author like a mention (not yourself, not the thread root);
+    add mentions only for anyone else. mentions_resolved lists who was
+    mentioned and from where (source param, body or reply). Code spans,
+    emails and URLs are never scanned.
     Incoming DMs and mentions notify by default; no monitor or rearming needed.
     Membership alone does not notify on every post.
 

@@ -99,6 +99,17 @@ executes (the hub for forwarded sends). Topic `tags` remain passive, searchable
 labels. Membership does not subscribe a participant
 to every ordinary post. Existing follows/monitors remain separate preferences.
 
+A reply mentions the author of the message it replies to (Owner 2026-12-19), so
+`reply_to` alone reaches them in channels, threads and DMs. The author joins
+`mentions`/`mention_recipients` like any direct mention, which older daemons and
+the hub's audience check already accept. `data.reply_mentions` marks the
+recipients added only by the reply, and `mentions_resolved` reports them as
+`{id, name, source: "reply", reply_to}`. Nobody is added for a reply to your own
+post, a system or shell post, or an author you already mentioned. Only the
+parent's author is added, not the thread root's. For Owner, such a reply is an
+unread mention badge but never rings the bell or sends Web Push; an explicit
+Owner mention still does both.
+
 The committed event stores its resolved audience. Later joins do not receive old
 broadcasts, leaves affect future broadcasts, and retrying a send preserves its
 original recipients. Existing mute, DND, and explicit inbox/wake overrides apply.

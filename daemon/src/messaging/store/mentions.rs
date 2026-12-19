@@ -26,6 +26,10 @@ pub(super) struct MentionPlan {
     pub mentions: BTreeSet<String>,
     pub resolved: Vec<Value>,
     pub warnings: Vec<Value>,
+    /// Recipients mentioned only because the message replies to their post
+    /// (stored as `data.reply_mentions`). They are ordinary mentions in
+    /// `mentions`; the marker lets Owner's opt-in bell and push skip them.
+    pub reply_mentions: Vec<String>,
 }
 
 /// `@token`s in a message body, in order of first appearance and without the
@@ -228,11 +232,44 @@ impl Store {
             mentions.insert(id.clone());
             resolved.push(json!({"token":at,"id":id,"name":name,"source":"body"}));
         }
+        let mut reply_mentions = Vec::new();
+        if let Some(id) = self.reply_parent_author(actor, conv, p, people) {
+            let name = self.participant_display_name(&id, people);
+            let parent = p["reply_to"].clone();
+            if mentions.contains(&id) {
+                // Already mentioned explicitly or in the body: report it once.
+            } else if mentions.len() >= 32 {
+                warnings.push(json!({"code":"too_many_mentions","id":id,"name":name,"reply_to":parent,
+                    "hint":"A message can mention at most 32 participants; the replied-to author was not notified"}));
+            } else {
+                mentions.insert(id.clone());
+                resolved.push(json!({"id":id,"name":name,"source":"reply","reply_to":parent}));
+                reply_mentions.push(id);
+            }
+        }
         Ok(MentionPlan {
             mentions,
             resolved,
             warnings,
+            reply_mentions,
         })
+    }
+
+    /// The author a reply implicitly mentions (Owner 2026-12-19: replying to
+    /// someone's message is enough to reach them). None for a non-reply, a
+    /// reply to yourself, or a parent written by the system or a shell.
+    fn reply_parent_author(&self, actor: &str, conv: &str, p: &Value, people: &[Person]) -> Option<String> {
+        let parent = self.published(p["reply_to"].as_str()?)?;
+        if &*parent.event.kind != "message.create" || &*parent.event.conversation != conv {
+            return None;
+        }
+        let author = parent.event.actor.as_deref()?;
+        if author == actor || author == "system"
+            || people.iter().any(|x| x.id == author && (x.kind == "shell" || x.engine.as_deref() == Some("bash")))
+        {
+            return None;
+        }
+        Some(author.to_owned())
     }
 }
 
@@ -394,6 +431,91 @@ mod tests {
         assert_eq!(retry["mentions_resolved"], first["mentions_resolved"]);
         assert_eq!(retry["warnings"], first["warnings"]);
         assert_eq!(retry["created_at"], first["created_at"]);
+    }
+
+    /// Owner 2026-12-19: replying to a message is enough to reach its author;
+    /// no explicit `mentions` on top of `reply_to`.
+    #[test]
+    fn a_reply_notifies_the_parent_author_without_an_explicit_mention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = Store::open(tmp.path()).unwrap();
+        let people = vec![person(&s, "a"), person(&s, "b"), person(&s, "c")];
+        enrolled(&mut s, &people, &["Lead", "lane", "other"]);
+        let (a, b, c) = (&people[0], &people[1], &people[2]);
+        let parent = say(&mut s, a, json!({"channel":"general"}), "who owns the parser?", "q", &people);
+        let pid = parent["event_id"].clone();
+        let reply = say(&mut s, b, json!({"channel":"general","reply_to":pid}), "I do", "r", &people);
+        let rid = reply["event_id"].as_str().unwrap().to_owned();
+        assert_eq!(reply["event"]["data"]["mentions"], json!([a.id]));
+        assert_eq!(reply["event"]["data"]["mention_recipients"], json!([a.id]));
+        assert_eq!(reply["event"]["data"]["reply_mentions"], json!([a.id]));
+        assert_eq!(reply["mentions_resolved"],
+            json!([{"id":a.id,"name":"Lead","source":"reply","reply_to":pid}]));
+        // Same inbox entry and wake eligibility as an explicit mention.
+        assert!(s.wake_intents()["a"].iter().any(|w| w.event_id == rid));
+        let inbox = s.read(&a.id, &json!({"inbox":true,"unread_only":true}), &people).unwrap();
+        assert!(inbox["items"].as_array().unwrap().iter().any(|i| i["id"] == rid.as_str()), "{inbox}");
+        assert!(!s.wake_intents()["c"].iter().any(|w| w.event_id == rid));
+        // A retry reports the same implicit recipient.
+        let retry = say(&mut s, b, json!({"channel":"general","reply_to":pid}), "I do", "r", &people);
+        assert_eq!(retry["event_id"], reply["event_id"]);
+        assert_eq!(retry["mentions_resolved"], reply["mentions_resolved"]);
+        // Replying to yourself notifies nobody.
+        let own = say(&mut s, a, json!({"channel":"general","reply_to":pid}), "self", "own", &people);
+        assert_eq!(own["event"]["data"]["mentions"], json!([]));
+        assert!(own.get("mentions_resolved").is_none());
+        assert!(own["event"]["data"].get("reply_mentions").is_none());
+        // An explicit mention of the author is reported once, as explicit.
+        let both = say(&mut s, b, json!({"channel":"general","reply_to":pid,"mentions":[a.id]}), "both", "both", &people);
+        assert_eq!(both["event"]["data"]["mentions"], json!([a.id]));
+        assert_eq!(both["mentions_resolved"].as_array().unwrap().len(), 1);
+        assert_eq!(both["mentions_resolved"][0]["source"], "param");
+        assert!(both["event"]["data"].get("reply_mentions").is_none());
+        // In a thread the reply reaches the parent's author, not the root's.
+        let nested = say(&mut s, c, json!({"channel":"general","reply_to":rid}), "nested", "n", &people);
+        assert_eq!(nested["event"]["data"]["mentions"], json!([b.id]));
+        assert_eq!(nested["event"]["data"]["thread_root"], pid);
+        // DMs too.
+        let q = say(&mut s, a, json!({"dm":b.id}), "dm question", "dq", &people);
+        let dm = say(&mut s, b, json!({"dm":a.id,"reply_to":q["event_id"]}), "dm answer", "da", &people);
+        assert_eq!(dm["event"]["data"]["mentions"], json!([a.id]));
+        assert_eq!(dm["mentions_resolved"][0]["source"], "reply");
+        // DND still suppresses the wake; the inbox entry stays.
+        s.follow(&a.id, &json!({"action":"set","dnd":true,"request_id":"dnd"}), &people).unwrap();
+        let quiet = say(&mut s, b, json!({"channel":"general","reply_to":pid}), "later", "l", &people);
+        let qid = quiet["event_id"].as_str().unwrap();
+        assert!(!s.wake_intents()["a"].iter().any(|w| w.event_id == qid));
+        let inbox = s.read(&a.id, &json!({"inbox":true,"unread_only":true}), &people).unwrap();
+        assert!(inbox["items"].as_array().unwrap().iter().any(|i| i["id"] == qid));
+    }
+
+    /// Owner's inbox stays passive: a reply to Owner's post is an unread
+    /// mention badge, but it neither rings the bell nor pushes. Explicitly
+    /// mentioning Owner keeps doing both.
+    #[test]
+    fn a_reply_to_owner_is_a_passive_badge_without_bell_or_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = Store::open(tmp.path()).unwrap();
+        s.owner_notifications = Some(std::sync::Arc::new(crate::owner_notifications::Feed::default()));
+        let people = vec![person(&s, "a")];
+        enrolled(&mut s, &people, &["lane"]);
+        let parent = s.send("owner", "", "owner",
+            &json!({"channel":"general","body":"status?","request_id":"o1"}), &people).unwrap();
+        s.follow("owner", &json!({"action":"set","bell":true,"request_id":"bell"}), &people).unwrap();
+        s.attention("owner", true).unwrap();
+        let reply = say(&mut s, &people[0], json!({"channel":"general","reply_to":parent["event_id"]}), "all green", "r1", &people);
+        assert_eq!(reply["mentions_resolved"][0]["id"], "owner");
+        assert_eq!(reply["mentions_resolved"][0]["source"], "reply");
+        let att = s.attention("owner", true).unwrap();
+        assert_eq!((att["mentions"].as_u64(), att["ring"].as_bool()), (Some(1), Some(false)), "{att}");
+        let rid = reply["event_id"].as_str().unwrap();
+        assert!(s.owner_message_notification(s.published(rid).unwrap()).is_none());
+        let explicit = say(&mut s, &people[0],
+            json!({"channel":"general","reply_to":parent["event_id"],"mentions":["owner"]}), "need a call", "r2", &people);
+        let att = s.attention("owner", true).unwrap();
+        assert_eq!((att["mentions"].as_u64(), att["ring"].as_bool()), (Some(2), Some(true)), "{att}");
+        let eid = explicit["event_id"].as_str().unwrap();
+        assert!(s.owner_message_notification(s.published(eid).unwrap()).is_some());
     }
 
     #[test]

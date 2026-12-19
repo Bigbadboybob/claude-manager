@@ -85,12 +85,23 @@ impl Store {
         actor: &str,
         event: &Published,
     ) -> (bool, bool, bool) {
+        self.preference_for_event_with(actor, event, true)
+    }
+
+    /// `count_mention=false` evaluates the event as if it did not mention
+    /// `actor`: whether DMs and follows alone would put it in the inbox.
+    pub(super) fn preference_for_event_with(
+        &self,
+        actor: &str,
+        event: &Published,
+        count_mention: bool,
+    ) -> (bool, bool, bool) {
         let v = &event.event;
         if &*v.kind != "message.create" || !self.visible(actor, &v.conversation) {
             return (false, false, false);
         }
         let dm = self.conversations.contains_key(&*v.conversation);
-        let mention = v.recipients.iter().any(|id| &**id == actor);
+        let mention = count_mention && v.recipients.iter().any(|id| &**id == actor);
         let mut inbox = dm || mention;
         let mut wake = actor != "owner" && inbox;
         let default_wake = wake;
