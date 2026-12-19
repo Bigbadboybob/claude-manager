@@ -582,8 +582,7 @@ pub fn tick(state: &Arc<Mutex<DaemonState>>) {
                     return;
                 }
             };
-            let previews: BTreeMap<_, _> = ids.iter().filter_map(|i| preview(store, &i.event_id)
-                .map(|p| (i.event_id.clone(), p))).collect();
+            let previews = publishable_previews(&queue, &ids, &|id: &str| preview(store, id));
             let store_root = store.root.clone();
             (ids, store_root, queue, authority.take_guards(), previews)
         };
@@ -667,6 +666,39 @@ fn deliver_intents_at(
 ) -> io::Result<()> {
     deliver_intents_previewed(cm_root, store_root, uid, intents, r, now, &no_preview)
 }
+/// Previews for the only messages `deliver_queue` can put in a wake text.
+/// It publishes only a batch that is not released, and its text previews
+/// that batch's newest unread event. Release is one-way, and `collect` never
+/// re-batches a key that a released batch still holds, so a key in a released
+/// batch can never be in the published batch. Previewing every intent read
+/// one message file per unread item on every 2 s tick, under the store lock:
+/// ~25,000 for one session that never read its inbox, which kept the
+/// cm-sessions brain near 100% CPU and chat lock waits up to 1.6 s
+/// (2026-12-19). Across cm-sessions then, only 506 queued keys were outside
+/// released batches; the largest queue alone held 63,109.
+fn publishable_previews(
+    q: &Queue,
+    intents: &[WakeIntent],
+    preview: PreviewFn,
+) -> BTreeMap<String, Preview> {
+    let released: BTreeSet<&str> = q
+        .batches
+        .iter()
+        .filter(|b| b.released)
+        .flat_map(|b| b.ids.iter().map(String::as_str))
+        .collect();
+    let mut out = BTreeMap::new();
+    for intent in intents.iter().filter(|i| !released.contains(i.key.as_str())) {
+        if out.contains_key(&intent.event_id) {
+            continue;
+        }
+        if let Some(p) = preview(&intent.event_id) {
+            out.insert(intent.event_id.clone(), p);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 fn deliver_intents_previewed(
     cm_root: &Path,
@@ -2242,6 +2274,37 @@ mod tests {
         assert!(crate::notifications::get(t.path(), "a", "chat:test")
             .unwrap()
             .is_none());
+    }
+    #[test]
+    fn messaging_tick_previews_only_keys_outside_released_batches() {
+        let (t, mut store, actor, people) = fixture();
+        dm(&mut store, &actor, &people, "old unread");
+        let first = store.wake_intents().remove("b").unwrap();
+        deliver_intents_previewed(t.path(), &store.root, "b", first.clone(), &recipient("claude-code"), 1, &|id: &str| preview(&store, id)).unwrap();
+        let mut q = load(&queue_path(&store.root, "b")).unwrap();
+        // Delivered and never read; its latch has expired, so it is history.
+        q.batches[0].status = "confirmed".into();
+        q.batches[0].released = true;
+        q.batches[0].sealed = true;
+        dm(&mut store, &actor, &people, "fresh arrival");
+        let intents = store.wake_intents().remove("b").unwrap();
+        assert_eq!(intents.len(), 2);
+        let fresh = intents.iter().find(|i| i.key != first[0].key).unwrap();
+        let looked = std::cell::RefCell::new(Vec::new());
+        let previews = publishable_previews(&q, &intents, &|id: &str| {
+            looked.borrow_mut().push(id.to_owned());
+            preview(&store, id)
+        });
+        assert_eq!(*looked.borrow(), vec![fresh.event_id.clone()], "released history is never read");
+        assert!(!previews.contains_key(&first[0].event_id));
+        let lookup = |id: &str| previews.get(id).cloned();
+        deliver_queue(t.path(), &store.root, "b", &intents, &recipient("claude-code"), 2, &lookup, &mut q).unwrap();
+        assert_eq!(q.batches.len(), 2);
+        let batch = &q.batches[1];
+        let text = native_event(t.path(), batch).unwrap()["text"].as_str().unwrap().to_owned();
+        // Same text as previewing every intent.
+        assert_eq!(text, wake_text(batch, &intents, &|id: &str| preview(&store, id)));
+        assert!(text.contains("1 new: DM") && text.contains("fresh arrival"), "{text}");
     }
     #[test]
     fn messaging_wake_text_names_sender_place_excerpt_and_count_within_budget() {
