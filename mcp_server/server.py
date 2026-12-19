@@ -4866,11 +4866,12 @@ async def _send_and_await(
     except control_client.ControlError as e:
         return {"error": e.code, "message": e.message}
 
-    await asyncio.to_thread(
+    delivery = await asyncio.to_thread(
         control_client.call,
         "send_input",
         {"session_uid": session_uid, "text": text, "submit": submit},
     )
+    delivery_warning = delivery.get("warning") if isinstance(delivery, dict) else None
     res = await _await_reply(
         session_uid,
         engine=engine, transcript_path=transcript_path,
@@ -4881,6 +4882,8 @@ async def _send_and_await(
                         if type((engine_state(pre) or {}).get("turn_seq")) is int else None),
     )
     res["delivered"] = True
+    if delivery_warning is not None:
+        res["warning"] = delivery_warning
     return res
 
 

@@ -332,6 +332,29 @@ class EngineWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "errored")
         self.assertIsNone(result["last_message"])
 
+    async def test_send_and_wait_propagates_delivery_warning(self):
+        calls = []
+        warning = {"code": "codex_quota_park", "reason": "usageLimitExceeded"}
+
+        def call(method, params):
+            calls.append(method)
+            if method == "send_input":
+                return {"ok": True, "warning": warning}
+            return observed("idle", seq=4 if len(calls) == 1 else 5)
+
+        with patch.object(control_client, "call", side_effect=call):
+            result = await server._send_and_await(
+                "ts-test",
+                "new work",
+                True,
+                deadline=time.monotonic() + 2,
+                interval=0.5,
+                grace=1,
+            )
+
+        self.assertTrue(result["completed"] and result["delivered"])
+        self.assertEqual(result["warning"], warning)
+
     async def test_send_and_wait_uses_sequence_from_before_send(self):
         calls = []
 

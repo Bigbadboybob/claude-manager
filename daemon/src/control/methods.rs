@@ -28418,7 +28418,7 @@ while True:
                 let result = send_input(&state, &json!({"session_uid": &uid, "text":"wake"}), Some(&uid))
                     .expect("explicit input is delivered through a quota park");
                 assert_eq!(result["ok"], true);
-                assert_eq!(result["warning"].is_null(), true, "a later turn start clears the stale warning: {result}");
+                assert_eq!(result["warning"]["code"], "codex_quota_park", "accepting input does not start a turn: {result}");
             }
             let operator = crate::control::send_key::send_key(&state, &json!({"session_uids": &uid, "key":"enter"}), None).unwrap();
             assert_eq!(operator["results"][0]["status"], "ok");

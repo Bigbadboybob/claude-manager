@@ -92,8 +92,7 @@ pub(crate) fn codex_park_state(
         ))
         .is_some_and(|(park_thread, current_thread)| park_thread != current_thread)
         || value["failed_at"].as_f64().is_some_and(|failed_at| {
-            current.latest_start_at
-                .or(current.engine_turn_started_at)
+            current.engine_turn_started_at
                 .is_some_and(|started_at| started_at > failed_at)
                 || (current.last_turn.status == Some(crate::agent_state::TurnStatus::Completed)
                     && current.last_turn.ended_at.is_some_and(|ended_at| ended_at > failed_at))
