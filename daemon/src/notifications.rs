@@ -326,6 +326,17 @@ pub(crate) fn publish_codex_recovery_if(
     Ok(Some(event))
 }
 
+/// Remove the Codex quota marker only while it still equals `expected`, the
+/// marker a completed post-failure turn superseded. Any rewrite since it was
+/// read (a new failure, an allowed reconcile event) keeps it.
+pub(crate) fn release_codex_park_if(root: &Path, uid: &str, expected: &Value) -> io::Result<bool> {
+    let _guard = lock(root, uid)?;
+    let park_path = directory(root, uid).join("codex-park");
+    if read(&park_path)?.as_ref() != Some(expected) { return Ok(false); }
+    fs::remove_file(&park_path)?;
+    Ok(true)
+}
+
 pub(crate) fn stop_codex_recovery(root: &Path, uid: &str, id: &str) -> io::Result<()> {
     let _guard = lock(root, uid)?;
     let event_path = path(root, uid, id);

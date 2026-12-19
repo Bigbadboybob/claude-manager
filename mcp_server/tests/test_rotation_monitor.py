@@ -42,6 +42,11 @@ class RotationGraceTests(unittest.TestCase):
         with mock.patch.object(monitor.time, "monotonic", return_value=5.0):
             self.assertTrue(monitor._rotating("ts-h", {"killed_by": monitor.HANDOFF_KILLER}, {}))
 
+    def test_a_quota_recovery_restart_gets_the_same_grace(self):
+        with mock.patch.object(monitor.time, "monotonic", return_value=5.0):
+            self.assertTrue(monitor._rotating("ts-q", {"killed_by": monitor.QUOTA_RECOVERY_KILLER}, {}))
+        self.assertFalse(monitor._rotating("ts-q", {"killed_by": "codex-quota-recovery failed"}, {}))
+
     def test_other_exits_are_exits_and_reset_the_clock(self):
         seen = {"ts-a": 1.0}
         self.assertFalse(monitor._rotating("ts-a", {"killed_by": "operator"}, seen))

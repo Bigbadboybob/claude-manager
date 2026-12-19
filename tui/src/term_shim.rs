@@ -818,15 +818,17 @@ impl<W: Write> Write for StreamWriter<W> {
 }
 
 /// `killed_by` values of the stops after which CM brings a session straight
-/// back at the same uid: a transcript rotation (#24) and a handoff (#25).
+/// back at the same uid: a transcript rotation (#24), a handoff (#25) and a
+/// restart that recovers a pooled Codex session from a quota park.
 pub fn is_respawn_killer(killed_by: &str) -> bool {
-    matches!(killed_by, "transcript-rotation" | "handoff")
+    matches!(killed_by, "transcript-rotation" | "handoff" | "codex-quota-recovery")
 }
 
-/// Whether `killed_by` is the daemon saying a rotation or handoff that stopped
-/// the session failed and left it down (it is NOT coming back by itself).
+/// Whether `killed_by` is the daemon saying a rotation, handoff or quota
+/// recovery restart that stopped the session failed and left it down (it is
+/// NOT coming back by itself).
 pub fn is_respawn_failure(killed_by: &str) -> bool {
-    matches!(killed_by, "transcript-rotation failed" | "handoff failed")
+    matches!(killed_by, "transcript-rotation failed" | "handoff failed" | "codex-quota-recovery failed")
 }
 
 #[cfg(test)]
@@ -1148,7 +1150,8 @@ mod tests {
 
     #[test]
     fn a_rotation_or_handoff_stop_reads_as_a_reconnect_not_an_exit() {
-        for (killed_by, respawning) in [("transcript-rotation", true), ("handoff", true), ("operator", false)] {
+        for (killed_by, respawning) in [("transcript-rotation", true), ("handoff", true),
+            ("codex-quota-recovery", true), ("codex-quota-recovery failed", false), ("operator", false)] {
             let wire = frame_bytes(StreamKind::End, serde_json::json!({ "exit_code": 143, "killed_by": killed_by }));
             let mut r = StreamReader::new(Cursor::new(wire));
             assert_eq!(r.read(&mut [0u8; 8]).unwrap(), 0);

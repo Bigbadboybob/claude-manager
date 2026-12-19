@@ -3776,7 +3776,7 @@ mod apply_manifest_diff_tests {
     /// back at the same uid; its row (section, placement) stays.
     #[test]
     fn exited_diff_keeps_a_worker_that_is_being_respawned() {
-        for killer in ["transcript-rotation", "handoff"] {
+        for killer in ["transcript-rotation", "handoff", "codex-quota-recovery"] {
             let mut app = build_app_with_session("ts-agent");
             app.workspaces[0].sessions[0].managed_by_uid = Some("orch".into());
             app.apply_manifest_diff(ManifestDiff::Exited {

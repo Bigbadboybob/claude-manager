@@ -521,9 +521,11 @@ def _monitor_completed_entry(
 # back within seconds; past this grace the exit is treated as real.
 ROTATION_KILLER = "transcript-rotation"
 HANDOFF_KILLER = "handoff"
+QUOTA_RECOVERY_KILLER = "codex-quota-recovery"
 # Stops after which CM brings the session straight back at the same uid:
-# a transcript rotation (#24) or an engine/model handoff (#25).
-RESPAWN_KILLERS = frozenset({ROTATION_KILLER, HANDOFF_KILLER})
+# a transcript rotation (#24), an engine/model handoff (#25), or a restart
+# that recovers a pooled Codex session from a quota park.
+RESPAWN_KILLERS = frozenset({ROTATION_KILLER, HANDOFF_KILLER, QUOTA_RECOVERY_KILLER})
 ROTATION_GRACE_S = 600.0
 
 

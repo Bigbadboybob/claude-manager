@@ -160,7 +160,7 @@ pub(crate) fn reconcile_input_busy(base: &Path, uid: &str) -> bool {
     let Some(path) = extra_receipt_path(base, uid) else { return true; };
     match load(&path) {
         Ok(Some(r)) => matches!(r.reason, Reason::Quota | Reason::Transport)
-            && matches!(r.phase.as_str(), "claimed" | "resume_queued" | "write_failed_or_uncertain"),
+            && matches!(r.phase.as_str(), "claimed" | "resume_queued" | "write_failed_or_uncertain" | "restarting"),
         Ok(None) => false,
         Err(_) => true,
     }
@@ -263,7 +263,22 @@ struct Receipt {
     capacity_window_reset: bool,
     #[serde(default)]
     capacity_final_attempt_downgrade: bool,
+    /// Account-pool quota park: when the pool first showed room after this
+    /// episode's failure (Owner is alerted 30 minutes later if still parked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool_room_at: Option<f64>,
+    /// When CM last restarted the session's process for this quota episode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart_at: Option<f64>,
+    /// The process that restart stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart_pid: Option<i32>,
+    /// Restarts in this quota episode (the backoff counts from these).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    restarts: u32,
 }
+
+fn is_zero(v: &u32) -> bool { *v == 0 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CapacityFailure {
@@ -478,7 +493,7 @@ fn same_extra_failure(target: &Target, receipt: &Receipt) -> bool {
     // time, so the same quota receipt must not become a fresh episode.
     if receipt.reason != Reason::Quota || !failed_boundary(&target.agent)
         || target.agent.detail.turn_start_observed != Some(true)
-        || target.transcript != receipt.source_transcript
+        || !same_thread(&target.transcript, &receipt.source_transcript)
         || target.agent.last_turn.ended_at != receipt.failure_at
         || target.relay_turn_seq.is_none() || target.relay_turn_seq != receipt.relay_turn_seq {
         return false;
@@ -491,6 +506,13 @@ fn same_extra_failure(target: &Target, receipt: &Receipt) -> bool {
             && park["turn_start_observed"] == true
             && park["failed_at"].as_f64() == receipt.failure_at
             && park["relay_turn_seq"].as_u64() == receipt.relay_turn_seq)
+}
+
+/// A resumed Codex process may rebind the session to a different rollout
+/// path for the same thread; the thread id is the conversation's identity.
+fn same_thread(a: &str, b: &str) -> bool {
+    a == b || crate::session::transcript_id_from_path(a)
+        .is_some_and(|id| crate::session::transcript_id_from_path(b).as_deref() == Some(id.as_str()))
 }
 
 fn cancel_retry_at(receipt: &Receipt, config: &Config) -> Option<f64> {
@@ -530,12 +552,33 @@ struct Target {
     incarnation: Option<u64>,
     state: Weak<Mutex<DaemonState>>,
     _permit: Option<Permit>,
+    /// This host's Codex routes through CM's account pool (codex-lb).
+    pool: bool,
+    /// Wall-clock start of the session's current process, when readable.
+    started_at: Option<f64>,
+    /// The latest successful turn end of another Codex session on this host.
+    host_success_at: Option<f64>,
+    /// The host's canary while the pool shows no room.
+    canary: bool,
+    /// A workflow participant or continuous session (A-R refuses these).
+    managed: bool,
+    /// The session's codex-park is active (not left stale by a later turn).
+    park_active: bool,
+    /// Set by `extra_step` when a quota-recovery restart is due: the failure
+    /// it is for. `step_at` hands the target to the restart worker.
+    restart: std::cell::Cell<Option<f64>>,
 }
 
 /// Called by the existing single agent-state ticker. No I/O or writes while
 /// DaemonState is locked. Queued workers hold only handles to that exact process.
 pub(crate) fn tick(state: &Arc<Mutex<DaemonState>>) {
-    let targets: Vec<_> = {
+    // Independent of recovery being enabled: a superseded park only fences wakes.
+    release_superseded_parks(state, crate::agent_state::unix_now());
+    // A config read (one key, cached by mtime), so it stays outside the lock.
+    let pool = pool_provider();
+    let base_dir;
+    let mut successes = Vec::new();
+    let mut targets: Vec<_> = {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         if st.restarting { return; }
         // Clear intent for disabled/excluded/replaced sessions as well as
@@ -545,6 +588,18 @@ pub(crate) fn tick(state: &Arc<Mutex<DaemonState>>) {
         }
         if !st.config.codex_recovery.enabled { return; }
         let Some(base) = &st.daemon_sessions_path else { return; };
+        base_dir = base.parent().map(Path::to_path_buf);
+        if pool {
+            // Every Codex session's latest successful turn: evidence that the
+            // pool routes work again, even from a session not targeted here.
+            successes = st.sessions.iter().filter(|(_, s)| s.session_type == "codex" && !s.last_exit.kernel_set())
+                .filter_map(|(uid, s)| {
+                    let (agent, _) = crate::agent_state::current_recovery_snapshot(s);
+                    (agent.source == Source::Relay && agent.last_turn.status == Some(TurnStatus::Completed))
+                        .then_some(())?;
+                    Some((uid.clone(), agent.last_turn.ended_at?))
+                }).collect();
+        }
         st.sessions.iter().filter_map(|(uid, s)| {
             if s.session_type != "codex" || s.last_exit.kernel_set()
                 || crate::rotation::in_progress(uid) || crate::handoff::pending(uid)
@@ -560,6 +615,10 @@ pub(crate) fn tick(state: &Arc<Mutex<DaemonState>>) {
             // replace this process while the recovery worker types into it.
             let receipt = receipt_path(base, uid)?;
             let transcript = s.transcript_path.clone()?;
+            // One bounded marker read, only for a quota failure on a pool host.
+            let park_active = pool && failed_boundary(&agent)
+                && agent.detail.error_kind.as_deref().is_some_and(|kind| QUOTA_KINDS.contains(&kind))
+                && park_active(&st.messaging_root, uid, s);
             active().lock().unwrap_or_else(|p| p.into_inner()).insert(uid.clone());
             Some(Target {
                 uid: uid.clone(), receipt,
@@ -572,9 +631,15 @@ pub(crate) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 model_source:s.model_source.clone(), owner_locked:s.capacity_downgrade_owner_locked,
                 pid:s.pid, incarnation:s.holder_incarnation,
                 state: Arc::downgrade(state), _permit: Some(Permit { uid: uid.clone(), held: false }),
+                pool, started_at: None, host_success_at: None, canary: false,
+                managed: s.workflow_run_id.is_some() || s.continuous_task_id.is_some(),
+                park_active,
+                restart: std::cell::Cell::new(None),
             })
         }).collect()
     };
+    if pool { pool_evidence(&mut targets, &successes, process_started_at); }
+    if let Some(dir) = base_dir { orphaned_restarts(state, &dir, crate::agent_state::unix_now()); }
     for target in targets {
         if let Err(e) = step(target) {
             eprintln!("cm-daemon: Codex recovery skipped: {e}");
@@ -859,6 +924,416 @@ fn scoped_quota_ready(target: &Target, failure_at: f64, now: f64) -> bool {
     ready
 }
 
+// ---------------------------------------------------------------------------
+// Account-pool quota parks: restart in place once the pool has room.
+//
+// Behind CM's codex-lb pool (`model_provider = "cm_pool"`), a park's
+// `resumes_at` is one exhausted account's reset, and a retry in the process
+// that failed stays bound to that account (the previous response's owner).
+// Only a new process is routed afresh, so CM restarts the session in place
+// (A-R's primitive: same uid, conversation resumed) once the pool shows room,
+// then delivers the reconcile notice. A direct `openai` provider keeps the
+// schedule above. See doc/messaging/NATIVE_NOTIFICATIONS.md.
+// ---------------------------------------------------------------------------
+
+/// `killed_by` for CM's quota-recovery restart. The TUI and session monitors
+/// read it as a stop that comes straight back, like a transcript rotation.
+pub(crate) const QUOTA_RECOVERY_KILLER: &str = "codex-quota-recovery";
+/// `killed_by` announced when that restart could not bring the session back.
+pub(crate) const QUOTA_RECOVERY_FAILED: &str = "codex-quota-recovery failed";
+/// At most this many quota-recovery restarts per host per minute.
+const RESTARTS_PER_MINUTE: usize = 2;
+/// Owner is alerted when a session is still parked this long after CM first
+/// saw the pool with room.
+const ROOM_ALERT_SECS: f64 = 1800.0;
+/// Gaps before restarting the same session again, after its 1st, 2nd and
+/// later restarts in one quota episode.
+const RESTART_BACKOFF_SECS: [f64; 3] = [900.0, 1800.0, 3600.0];
+/// While the pool shows no room, one parked session per host is the canary:
+/// restarted 15 minutes after its failure, then 30 minutes and an hour after
+/// the previous canary, then hourly.
+const CANARY_FIRST_SECS: f64 = 900.0;
+const CANARY_BACKOFF_SECS: [f64; 2] = [1800.0, 3600.0];
+/// How long a restart may take to come back before it counts as lost.
+const RESTART_SETTLE_SECS: f64 = 300.0;
+/// Recent terminal input (Owner typing in the pane) defers a restart.
+const INPUT_QUIET: std::time::Duration = std::time::Duration::from_secs(120);
+
+const QUOTA_KINDS: [&str; 4] = ["usageLimitExceeded", "usage_limit_exceeded", "accounts_unavailable", "owner_account_unavailable"];
+
+/// Whether this host's Codex routes through CM's account pool. Reads only the
+/// top-level `model_provider` key: the line scan stops at the first table, so
+/// provider definitions and auth settings below it are never read.
+fn pool_provider() -> bool {
+    crate::codex_trust::codex_config_path().is_some_and(|path| pool_provider_at(&path))
+}
+
+fn pool_provider_at(path: &Path) -> bool {
+    type Stamp = (PathBuf, Option<std::time::SystemTime>, u64);
+    static CACHE: OnceLock<Mutex<Option<(Stamp, bool)>>> = OnceLock::new();
+    let Ok(meta) = std::fs::metadata(path) else { return false; };
+    let stamp = (path.to_path_buf(), meta.modified().ok(), meta.len());
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((cached, value)) = cache.as_ref() {
+        if *cached == stamp { return *value; }
+    }
+    let value = std::fs::File::open(path).ok()
+        .and_then(|file| top_level_provider(std::io::BufReader::new(file)))
+        .is_some_and(|provider| provider == "cm_pool");
+    *cache = Some((stamp, value));
+    value
+}
+
+/// The top-level `model_provider` of a Codex config.toml, if set before the
+/// first `[table]` header. Reads nothing past that header.
+fn top_level_provider(reader: impl BufRead) -> Option<String> {
+    for line in reader.lines() {
+        let line = line.ok()?;
+        let line = line.trim();
+        if line.starts_with('[') { return None; }
+        let Some(rest) = line.strip_prefix("model_provider") else { continue; };
+        let Some(value) = rest.trim_start().strip_prefix('=') else { continue; };
+        let value = value.trim();
+        let value = match value.chars().next() {
+            Some(quote @ ('"' | '\'')) => value[1..].split(quote).next()?,
+            _ => value.split('#').next()?.trim(),
+        };
+        return Some(value.to_string());
+    }
+    None
+}
+
+/// The session's codex-park still holds its failed boundary (an unreadable
+/// marker counts as active). A park left behind by a later turn is stale.
+fn park_active(root: &Path, uid: &str, session: &crate::session::DaemonSession) -> bool {
+    crate::control::codex_park_state(root, uid, session).is_active()
+}
+
+/// native_codex.py deletes the park when the first post-failure turn
+/// completes. The daemon waits this long before it does the same, so it only
+/// covers completions the relay could not (another thread, a relay restarted
+/// mid-turn) and never races the relay's own release.
+const PARK_RELEASE_GRACE_SECS: f64 = 60.0;
+
+/// The park a completed post-failure turn superseded: after an A-R, or input
+/// that went through, the marker no longer describes the process, and while
+/// the file exists it still holds every automatic wake and continuous redrive.
+fn superseded_park(root: &Path, uid: &str, session: &crate::session::DaemonSession, now: f64) -> Option<serde_json::Value> {
+    let (agent, _) = crate::agent_state::current_recovery_snapshot(session);
+    if agent.source != Source::Relay || agent.last_turn.status != Some(TurnStatus::Completed) { return None; }
+    let ended = agent.last_turn.ended_at.filter(|ended| ended + PARK_RELEASE_GRACE_SECS <= now)?;
+    // One stat for idle sessions; the marker is read only when it exists.
+    if !crate::notifications::directory(root, uid).join("codex-park").try_exists().ok()? { return None; }
+    match crate::control::codex_park_state(root, uid, session) {
+        crate::control::CodexParkState::Stale(park)
+            if park["failed_at"].as_f64().is_some_and(|failed| ended > failed) => Some(park),
+        _ => None,
+    }
+}
+
+/// Release every superseded park, each only while it is unchanged.
+fn release_superseded_parks(state: &Arc<Mutex<DaemonState>>, now: f64) {
+    let (root, parks): (PathBuf, Vec<_>) = {
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.restarting { return; }
+        let parks = st.sessions.iter().filter(|(_, s)| s.session_type == "codex" && !s.last_exit.kernel_set())
+            .filter_map(|(uid, s)| Some((uid.clone(), superseded_park(&st.messaging_root, uid, s, now)?)))
+            .collect();
+        (st.messaging_root.clone(), parks)
+    };
+    for (uid, park) in parks {
+        match crate::notifications::release_codex_park_if(&root, &uid, &park) {
+            Ok(true) => eprintln!("cm-daemon: released the Codex quota park of {uid}: a turn completed after its failure"),
+            Ok(false) => {}
+            Err(e) => eprintln!("cm-daemon: Codex quota park release for {uid} failed: {e}"),
+        }
+    }
+}
+
+/// Wall-clock start of `pid`: now, less the time since boot, plus its start
+/// ticks. `/proc/uptime` keeps this to a clock tick; `btime` is whole seconds,
+/// too coarse to order a restart against the failure it recovers.
+fn process_started_at(pid: libc::pid_t) -> Option<f64> {
+    if pid <= 0 { return None; }
+    // SAFETY: sysconf has no preconditions.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 { return None; }
+    let ticks = crate::adopt::proc_starttime(pid).ok()?;
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+    Some(crate::agent_state::unix_now() - uptime + ticks as f64 / hz as f64)
+}
+
+fn quota_boundary(target: &Target) -> bool {
+    failed_boundary(&target.agent) && target.agent.detail.turn_start_observed == Some(true)
+        && target.agent.detail.error_kind.as_deref().is_some_and(|kind| QUOTA_KINDS.contains(&kind))
+}
+
+/// Whether CM may restart this session for a quota park: pooled, not owned
+/// by a workflow or the continuous scheduler (A-R refuses both), with a
+/// readable process start and an active park.
+fn restart_capable(target: &Target) -> bool {
+    target.pool && !target.managed && target.started_at.is_some() && target.park_active
+}
+
+/// One pass over this tick's targets: process starts for quota-parked
+/// sessions, the latest successful turn of every OTHER Codex session on the
+/// host, and the canary (the longest-parked restartable session that is
+/// still on the process that failed).
+fn pool_evidence(targets: &mut [Target], successes: &[(String, f64)], started: impl Fn(libc::pid_t) -> Option<f64>) {
+    for target in targets.iter_mut() {
+        if quota_boundary(target) { target.started_at = started(target.pid); }
+        target.host_success_at = successes.iter().filter(|(uid, _)| *uid != target.uid)
+            .map(|(_, at)| *at).fold(None, |max: Option<f64>, at| Some(max.map_or(at, |m| m.max(at))));
+    }
+    let canary = targets.iter().enumerate().filter(|(_, t)| restart_capable(t) && quota_boundary(t)
+            && t.agent.last_turn.ended_at.zip(t.started_at).is_some_and(|(failed, started)| started <= failed))
+        .min_by(|(_, a), (_, b)| a.agent.last_turn.ended_at.partial_cmp(&b.agent.last_turn.ended_at)
+            .unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.uid.cmp(&b.uid)))
+        .map(|(i, _)| i);
+    if let Some(i) = canary { targets[i].canary = true; }
+}
+
+/// Room in the pool after `failure_at`: another session here completed a
+/// turn, a scoped probe succeeded, or the provider's reported reset passed.
+fn pool_room(target: &Target, failure_at: f64, now: f64) -> bool {
+    target.host_success_at.is_some_and(|at| at > failure_at)
+        || target.agent.detail.resumes_at.is_some_and(|at| at.is_finite() && now >= at.max(failure_at) + 60.0)
+        || scoped_quota_ready(target, failure_at, now)
+}
+
+/// Per-host restart pacing and canary schedule. In memory: a brain restart
+/// starts it afresh (at most one early canary per brain restart).
+#[derive(Default)]
+struct HostPool {
+    restarts: std::collections::VecDeque<f64>,
+    canary_at: Option<f64>,
+    canaries: u32,
+}
+
+fn hosts() -> &'static Mutex<HashMap<PathBuf, HostPool>> {
+    static HOSTS: OnceLock<Mutex<HashMap<PathBuf, HostPool>>> = OnceLock::new();
+    HOSTS.get_or_init(Default::default)
+}
+
+fn host_key(target: &Target) -> PathBuf {
+    target.receipt.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+fn stagger_admit(host: &Path, now: f64) -> bool {
+    let mut hosts = hosts().lock().unwrap_or_else(|p| p.into_inner());
+    let pool = hosts.entry(host.to_path_buf()).or_default();
+    pool.restarts.retain(|at| *at <= now && now - *at < 60.0);
+    if pool.restarts.len() >= RESTARTS_PER_MINUTE { return false; }
+    pool.restarts.push_back(now);
+    true
+}
+
+fn canary_due(host: &Path, failure_at: f64, now: f64) -> bool {
+    let hosts = hosts().lock().unwrap_or_else(|p| p.into_inner());
+    match hosts.get(host).and_then(|pool| pool.canary_at.map(|at| (at, pool.canaries))) {
+        None => now >= failure_at + CANARY_FIRST_SECS,
+        // Room was seen at `at`: the schedule starts over from then.
+        Some((at, 0)) => now >= at + CANARY_FIRST_SECS,
+        Some((at, n)) => now >= at + CANARY_BACKOFF_SECS[(n as usize - 1).min(1)],
+    }
+}
+
+fn canary_record(host: &Path, now: f64) {
+    let mut hosts = hosts().lock().unwrap_or_else(|p| p.into_inner());
+    let pool = hosts.entry(host.to_path_buf()).or_default();
+    pool.canary_at = Some(now);
+    pool.canaries += 1;
+}
+
+fn canary_reset(host: &Path, now: f64) {
+    let mut hosts = hosts().lock().unwrap_or_else(|p| p.into_inner());
+    let pool = hosts.entry(host.to_path_buf()).or_default();
+    pool.canary_at = Some(now);
+    pool.canaries = 0;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolStep { Wait, Notice, Restart { canary: bool } }
+
+fn quota_alert_reason(receipt: &Receipt) -> &'static str {
+    if receipt.pool_room_at.is_some() {
+        "still quota-parked 30 minutes after the account pool had room; automatic restarts did not recover it"
+    } else {
+        "quota or account pool remains unavailable"
+    }
+}
+
+/// When to act on a pooled quota park. A process that started after the
+/// failure (CM's restart, or Owner's A-R) is never restarted for it again: it
+/// gets the reconcile notice once there is room or the schedule is due.
+fn pool_step(target: &Target, receipt: &mut Receipt, extra_path: &Path, failure_at: f64, attempts: u32, now: f64) -> std::io::Result<PoolStep> {
+    let room = pool_room(target, failure_at, now);
+    if room {
+        canary_reset(&host_key(target), now);
+        if receipt.pool_room_at.is_none() {
+            receipt.pool_room_at = Some(now);
+            let deadline = now + ROOM_ALERT_SECS;
+            receipt.quota_alert_at = Some(receipt.quota_alert_at.map_or(deadline, |at| at.min(deadline)));
+            save(extra_path, receipt)?;
+        }
+    }
+    let due = now >= quota_retry_due(&target.uid, failure_at, target.agent.detail.resumes_at, attempts);
+    let notice = |ready: bool| if ready { PoolStep::Notice } else { PoolStep::Wait };
+    let fresh = target.started_at.is_some_and(|started| started > failure_at);
+    // CM's own restart: notice at once, whatever the park marker says now.
+    if fresh && receipt.phase == "restarted" { return Ok(PoolStep::Notice); }
+    if !restart_capable(target) {
+        return Ok(notice(scoped_quota_ready(target, failure_at, now) || due));
+    }
+    if fresh { return Ok(notice(room || due)); }
+    if room {
+        let next = receipt.restart_at.filter(|_| receipt.restarts > 0)
+            .map(|at| at + RESTART_BACKOFF_SECS[(receipt.restarts as usize - 1).min(2)]);
+        return Ok(if next.is_some_and(|next| now < next) { PoolStep::Wait } else { PoolStep::Restart { canary: false } });
+    }
+    if target.canary && canary_due(&host_key(target), failure_at, now) {
+        return Ok(PoolStep::Restart { canary: true });
+    }
+    Ok(PoolStep::Wait)
+}
+
+/// Claim a restart after every notice fence passed: persist it, then hand
+/// the target to the restart worker (see `step_at`).
+fn queue_restart(target: &Target, receipt: &mut Receipt, extra_path: &Path, failure_at: f64, canary: bool, now: f64) -> std::io::Result<bool> {
+    let lifecycle = crate::claude_recovery::lifecycle_gate(&target.uid);
+    let Ok(_lifecycle) = lifecycle.try_write() else { return Ok(true); };
+    let eligible = target.state.upgrade().is_some_and(|state| {
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        !st.restarting && !st.draining && st.sessions.get(&target.uid).is_some_and(|s| {
+            s.pid == target.pid && s.holder_incarnation == target.incarnation
+                && s.transcript_path.as_deref() == Some(target.transcript.as_str())
+                && s.workflow_run_id.is_none() && s.continuous_task_id.is_none()
+                && !s.last_input_at.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|at| at.elapsed() < INPUT_QUIET)
+        })
+    });
+    let host = host_key(target);
+    if !eligible || !stagger_admit(&host, now) { return Ok(true); }
+    if canary { canary_record(&host, now); }
+    receipt.phase = "restarting".into();
+    receipt.restart_at = Some(now);
+    receipt.restart_pid = Some(target.pid);
+    receipt.restarts = receipt.restarts.saturating_add(1);
+    save(extra_path, receipt)?;
+    target.restart.set(Some(failure_at));
+    Ok(true)
+}
+
+/// Stop exactly the process the restart was claimed for, under the state
+/// lock that also checks its identity.
+fn stop_for_restart(state: &Arc<Mutex<DaemonState>>, target: &Target) -> Result<(), String> {
+    let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+    if st.restarting || st.draining { return Err("the daemon is restarting".into()); }
+    let session = st.sessions.get_mut(&target.uid).ok_or("the session exited before the restart")?;
+    if session.pid != target.pid || session.holder_incarnation != target.incarnation
+        || session.transcript_path.as_deref() != Some(target.transcript.as_str())
+        || session.workflow_run_id.is_some() || session.continuous_task_id.is_some() {
+        return Err("the session changed before the restart".into());
+    }
+    if process_started_at(session.pid).zip(target.started_at).is_none_or(|(now, then)| (now - then).abs() > 0.5) {
+        return Err("the session's process changed before the restart".into());
+    }
+    session.last_exit.mark_operator_kill_requested();
+    session.set_kill_attribution(QUOTA_RECOVERY_KILLER);
+    session.kill().map_err(|e| format!("stop outcome unknown: {e}"))?;
+    st.record_kill_request(&target.uid, QUOTA_RECOVERY_KILLER, crate::agent_state::unix_now());
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAKE_RESTART: std::cell::RefCell<Option<Box<dyn FnMut(&Target) -> Result<(), String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A-R's primitive: stop the process, wait for the reaper, revive the uid
+/// (conversation, task, model, effort and permissions come from the record).
+fn restart_in_place(state: &Arc<Mutex<DaemonState>>, target: &Target) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(result) = FAKE_RESTART.with(|fake| fake.borrow_mut().as_mut().map(|f| f(target))) { return result; }
+    stop_for_restart(state, target)?;
+    if !crate::rotation::wait_gone(state, &target.uid) {
+        return Err("the stopped process did not exit".into());
+    }
+    crate::control::methods::revive_session(state, &serde_json::json!({"uid": target.uid}))
+        .map(|_| ()).map_err(|(_, e)| e)
+}
+
+fn restart_worker(mut target: Target, failure_at: f64) {
+    let _permit = target._permit.take();
+    let Some(state) = target.state.upgrade() else { return; };
+    let outcome = restart_in_place(&state, &target);
+    let Some(extra_path) = extra_receipt_path(&target.receipt, &target.uid) else { return; };
+    let mut receipt = match load(&extra_path) {
+        Ok(Some(r)) if r.phase == "restarting" && r.restart_pid == Some(target.pid) && r.failure_at == Some(failure_at) => r,
+        other => { eprintln!("cm-daemon: Codex quota restart of {}: receipt changed ({:?})", target.uid, other.map(|r| r.map(|r| r.phase))); return; }
+    };
+    let now = crate::agent_state::unix_now();
+    let st = state.lock().unwrap_or_else(|p| p.into_inner());
+    let live_pid = st.sessions.get(&target.uid).map(|s| s.pid);
+    receipt.phase = match (&outcome, live_pid) {
+        (Ok(()), _) => "restarted",
+        // Another restart (Owner's A-R) won the race: a new process is up.
+        (Err(_), Some(pid)) if pid != target.pid => "restarted",
+        // Never stopped: wait for the next opportunity.
+        (Err(_), Some(_)) => "parked",
+        (Err(_), None) => "stopped",
+    }.into();
+    if receipt.phase == "stopped" {
+        let why = outcome.as_ref().err().map(String::as_str).unwrap_or("unknown");
+        receipt.stopped_at = Some(now);
+        receipt.stopped_turn = Some((target.transcript.clone(), target.agent.turn_seq));
+        crate::rotation::announce_not_back(&st, &target.uid, QUOTA_RECOVERY_FAILED);
+        let message = format!("CM stopped Codex session {} (uid {}) to recover it from a quota park, but could not bring it back ({why}). It is NOT running; A-R revives it.", target.label, target.uid);
+        match crate::owner_attention::raise_system(&st, &target.uid, &message) {
+            Ok(Some(id)) => receipt.alert_id = Some(id),
+            Ok(None) => {}
+            Err(e) => eprintln!("cm-daemon: Codex quota restart alert for {}: {e}", target.uid),
+        }
+    }
+    drop(st);
+    match &outcome {
+        Ok(()) => eprintln!("cm-daemon: Codex quota restart of {} (restart {}): restarted in place", target.uid, receipt.restarts),
+        Err(e) => eprintln!("cm-daemon: Codex quota restart of {} (restart {}): {e}; now {}", target.uid, receipt.restarts, receipt.phase),
+    }
+    if let Err(e) = save(&extra_path, &receipt) { eprintln!("cm-daemon: Codex quota restart receipt for {}: {e}", target.uid); }
+}
+
+/// A brain that died between a restart's stop and its revive leaves the
+/// receipt in `restarting` and the uid gone. Within the new brain's first 15
+/// minutes, tell viewers it is not coming back and alert Owner. No automatic
+/// revive: the holder may still be handing the process over.
+fn orphaned_restarts(state: &Arc<Mutex<DaemonState>>, dir: &Path, now: f64) {
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let uptime = STARTED.get_or_init(Instant::now).elapsed().as_secs();
+    if !(120..900).contains(&uptime) { return; }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|at| at.elapsed().as_secs() < 60) { return; }
+        *last = Some(Instant::now());
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return; };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(uid) = name.to_str().and_then(|n| n.strip_prefix("daemon-codex-extra-recovery-")).and_then(|n| n.strip_suffix(".json")) else { continue; };
+        let Ok(Some(mut receipt)) = load(&entry.path()) else { continue; };
+        if receipt.phase != "restarting" || receipt.restart_at.is_none_or(|at| now < at + RESTART_SETTLE_SECS) || in_progress(uid) { continue; }
+        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.restarting || st.sessions.contains_key(uid) { continue; }
+        receipt.phase = "stopped".into();
+        receipt.stopped_at = Some(now);
+        crate::rotation::announce_not_back(&st, uid, QUOTA_RECOVERY_FAILED);
+        let message = format!("CM stopped Codex session {uid} to recover it from a quota park, but the daemon restarted before it came back. It is NOT running; A-R revives it.");
+        if let Ok(Some(id)) = crate::owner_attention::raise_system(&st, uid, &message) { receipt.alert_id = Some(id); }
+        drop(st);
+        if let Err(e) = save(&entry.path(), &receipt) { eprintln!("cm-daemon: Codex quota restart receipt for {uid}: {e}"); }
+    }
+}
+
 /// Handle the non-fork error classes. Return false only for the original fork
 /// handler. Every external submission is fenced by the same failure identity.
 fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
@@ -901,6 +1376,12 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
     let inherited_capacity = existing.as_ref().map_or_else(Vec::new, |r| r.capacity_failures.clone());
     let mut old = existing.filter(special);
     if let Some(r) = old.as_mut() {
+        // A restart's worker holds this uid's permit until it settles the
+        // receipt; seeing `restarting` here means a brain restart cut it off.
+        if r.phase == "restarting" {
+            r.phase = if r.restart_pid == Some(target.pid) { "parked" } else { "restarted" }.into();
+            save(&extra_path, r)?;
+        }
         if r.phase == "resume_queued" && successful_since(&target.agent, r) {
             let id = format!("codex-reconcile-{}-{}", (r.failure_at.unwrap_or(0.0) * 1e6) as u64, r.attempts);
             let event = crate::notifications::get(&target.messaging_root, &target.uid, &id)?;
@@ -908,7 +1389,7 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
             let still_parked = r.reason == Reason::Quota
                 && crate::notifications::directory(&target.messaging_root, &target.uid).join("codex-park").try_exists()?;
             if r.reason == Reason::Quota && !still_parked
-                && target.transcript == r.source_transcript && target.agent.turn_seq > r.turn_seq
+                && same_thread(&target.transcript, &r.source_transcript) && target.agent.turn_seq > r.turn_seq
                 && event.as_ref().is_some_and(|event| event["status"] == "pending") {
                 crate::notifications::stop_codex_recovery(&target.messaging_root, &target.uid, &id)?;
                 r.phase = "rearmed".into();
@@ -932,7 +1413,8 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
             return Ok(true);
         }
         if r.reason == Reason::Quota && r.quota_alert_at.is_some_and(|at| now >= at) {
-            extra_alert(target, r, "quota or account pool remains unavailable")?;
+            let why = quota_alert_reason(r);
+            extra_alert(target, r, why)?;
         }
         if matches!(r.phase.as_str(), "claimed" | "submitted" | "write_failed_or_uncertain") {
             if now >= r.claimed_at + 30.0 {
@@ -946,7 +1428,7 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
         if r.phase == "stopped" {
             let newer = failed_boundary(&target.agent) && target.agent.last_turn.ended_at.zip(r.stopped_at)
                 .is_some_and(|(end, stop)| end > stop)
-                && (target.transcript != r.source_transcript || target.agent.turn_seq != r.turn_seq);
+                && (!same_thread(&target.transcript, &r.source_transcript) || target.agent.turn_seq != r.turn_seq);
             if !newer { extra_alert(target, r, "automatic recovery stopped")?; return Ok(true); }
             clear_extra_alert(target, r)?;
             old = None;
@@ -955,9 +1437,28 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
     let Some(cause) = current else {
         if let Some(r) = old.as_mut() {
             if r.phase == "rearmed" { return Ok(false); }
+            if r.phase == "restarted" {
+                // The resumed process completed a turn (the agent's own or an
+                // Owner prompt) before the notice: it recovered.
+                let restart_at = r.restart_at.unwrap_or(r.claimed_at);
+                if target.agent.last_turn.status == Some(TurnStatus::Completed)
+                    && target.agent.last_turn.ended_at.is_some_and(|at| at > restart_at) {
+                    r.phase = "rearmed".into();
+                    clear_extra_alert(target, r)?;
+                    save(&extra_path, r)?;
+                    return Ok(true);
+                }
+                // Back, but its parked failure never reappeared, so no notice
+                // can be fenced to it: Owner checks the session.
+                if now >= restart_at + RESTART_SETTLE_SECS
+                    && matches!(target.agent.state, State::Idle | State::Errored | State::WaitingOnHuman) {
+                    extra_alert(target, r, "CM restarted it after a quota park, but could not deliver the reconcile notice")?;
+                }
+                return Ok(true);
+            }
             if r.phase == "parked" && successful_since(&target.agent, r) {
                 let park = crate::notifications::directory(&target.messaging_root, &target.uid).join("codex-park");
-                if r.reason == Reason::Quota && target.transcript == r.source_transcript
+                if r.reason == Reason::Quota && same_thread(&target.transcript, &r.source_transcript)
                     && target.agent.turn_seq > r.turn_seq && !park.try_exists()? {
                     r.phase = "rearmed".into();
                     clear_extra_alert(target, r)?;
@@ -972,7 +1473,7 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
             }
             if r.phase == "resume_queued" && failed_boundary(&target.agent)
                 && target.agent.last_turn.ended_at.is_some_and(|at| at > r.claimed_at)
-                && (target.transcript != r.source_transcript || target.agent.turn_seq != r.turn_seq) {
+                && (!same_thread(&target.transcript, &r.source_transcript) || target.agent.turn_seq != r.turn_seq) {
                 r.phase = "rearmed".into(); save(&extra_path, r)?;
                 return Ok(false);
             }
@@ -1002,26 +1503,34 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
         }
         return Ok(true);
     }
-    let attempts = old.as_ref().filter(|r| r.reason == cause && matches!(cause, Reason::Transport | Reason::Quota)
-        && matches!(r.phase.as_str(), "resume_queued" | "waiting" | "parked"))
-        .map_or(0, |r| r.attempts);
-    if let Some(r) = old.as_ref() {
+    let episode = old.as_ref().filter(|r| r.reason == cause && matches!(cause, Reason::Transport | Reason::Quota)
+        && matches!(r.phase.as_str(), "resume_queued" | "waiting" | "parked" | "restarted"));
+    let attempts = episode.map_or(0, |r| r.attempts);
+    // A quota episode's restarts pace the next restart and keep its alert.
+    let carried = episode.filter(|r| r.reason == Reason::Quota)
+        .map(|r| (r.pool_room_at, r.restart_at, r.restart_pid, r.restarts)).unwrap_or_default();
+    if let Some(r) = old.as_mut() {
         if !same && r.phase == "resume_queued"
             && (failure_at <= r.claimed_at
-                || (target.transcript == r.source_transcript && target.agent.turn_seq == r.turn_seq)) {
+                || (same_thread(&target.transcript, &r.source_transcript) && target.agent.turn_seq == r.turn_seq)) {
             return Ok(true);
         }
         if !same && r.phase != "resume_queued" && r.phase != "rearmed" {
-            let newer = matches!(r.phase.as_str(), "waiting" | "parked")
+            let newer = matches!(r.phase.as_str(), "waiting" | "parked" | "restarted")
                 && failure_at > r.failure_at.unwrap_or(f64::INFINITY)
-                && (target.transcript != r.source_transcript || target.agent.turn_seq != r.turn_seq);
-            if !newer { return Ok(true); }
+                && (!same_thread(&target.transcript, &r.source_transcript) || target.agent.turn_seq != r.turn_seq);
+            if !newer {
+                if r.phase == "restarted" && r.restart_at.is_some_and(|at| now >= at + RESTART_SETTLE_SECS) {
+                    extra_alert(target, r, "CM restarted it after a quota park, but could not deliver the reconcile notice")?;
+                }
+                return Ok(true);
+            }
         }
     }
-    let inherited_alert = old.as_ref().filter(|r| r.reason == cause && attempts > 0)
+    let inherited_alert = old.as_ref().filter(|r| r.reason == cause && (attempts > 0 || carried.3 > 0))
         .map(|r| (r.alert_id.clone(), r.alert_reason.clone())).unwrap_or_default();
     let quota_alert_at = if cause == Reason::Quota {
-        let old_deadline = old.as_ref().filter(|r| r.reason == Reason::Quota && attempts > 0).and_then(|r| r.quota_alert_at);
+        let old_deadline = old.as_ref().filter(|r| r.reason == Reason::Quota && (attempts > 0 || carried.3 > 0)).and_then(|r| r.quota_alert_at);
         let new_deadline = target.agent.detail.resumes_at.filter(|v| v.is_finite()).map(|v| v + 900.0);
         match (old_deadline, new_deadline) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
     } else { None };
@@ -1031,17 +1540,36 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
         attempts, reason: cause, error_kind: target.agent.detail.error_kind.clone(),
         failure_at: Some(failure_at), turn_seq: target.agent.turn_seq,
         relay_turn_seq: target.relay_turn_seq, model_changes: inherited_changes,
-        capacity_failures: inherited_capacity, alert_id: inherited_alert.0, alert_reason: inherited_alert.1, quota_alert_at, ..Default::default()
+        capacity_failures: inherited_capacity, alert_id: inherited_alert.0, alert_reason: inherited_alert.1, quota_alert_at,
+        pool_room_at: carried.0, restart_at: carried.1, restart_pid: carried.2, restarts: carried.3, ..Default::default()
     }};
     if !same { save(&extra_path, &receipt)?; }
-    if cause == Reason::Attention || (cause == Reason::Transport && attempts >= 3) || (cause == Reason::Quota && attempts >= 4) {
+    // A pooled session that CM can restart keeps recovering with backoff;
+    // Owner is alerted at the fourth attempt instead.
+    let restartable = cause == Reason::Quota && restart_capable(target);
+    if restartable && attempts >= 4 {
+        extra_alert(target, &mut receipt, "quota recovery failed four attempts; CM keeps restarting it with backoff")?;
+    }
+    if cause == Reason::Attention || (cause == Reason::Transport && attempts >= 3) || (cause == Reason::Quota && attempts >= 4 && !restartable) {
         receipt.phase = "stopped".into(); receipt.stopped_at = Some(now);
         receipt.stopped_turn = Some((target.transcript.clone(), target.agent.turn_seq));
         save(&extra_path, &receipt)?;
         extra_alert(target, &mut receipt, match cause { Reason::Attention => "non-retryable or unknown failure", Reason::Quota => "quota recovery exhausted four attempts", _ => "transport recovery exhausted three attempts" })?;
         return Ok(true);
     }
-    if cause == Reason::Quota {
+    let mut restart = None;
+    if cause == Reason::Quota && target.pool {
+        let step = pool_step(target, &mut receipt, &extra_path, failure_at, attempts, now)?;
+        if receipt.quota_alert_at.is_some_and(|deadline| now >= deadline) {
+            let why = quota_alert_reason(&receipt);
+            extra_alert(target, &mut receipt, why)?;
+        }
+        match step {
+            PoolStep::Wait => return Ok(true),
+            PoolStep::Notice => {}
+            PoolStep::Restart { canary } => restart = Some(canary),
+        }
+    } else if cause == Reason::Quota {
         if receipt.quota_alert_at.is_some_and(|deadline| now >= deadline) {
             extra_alert(target, &mut receipt, "quota or account pool remains unavailable")?;
         }
@@ -1076,11 +1604,18 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
         extra_alert(target, &mut receipt, "an input receipt is uncertain")?;
         return Ok(true);
     }
+    if let Some(canary) = restart {
+        return queue_restart(target, &mut receipt, &extra_path, failure_at, canary, now);
+    }
     let Some(relay_seq) = target.relay_turn_seq else { return Ok(true); };
     let Some(thread_id) = crate::session::transcript_id_from_path(&target.transcript) else { return Ok(true); };
     let id = format!("codex-reconcile-{}-{}", (failure_at * 1e6) as u64, attempts + 1);
     let marker = format!("[cm-codex-recovery {id}]");
-    let text = format!("{marker} CM observed a recoverable Codex failure. Reconcile the retained conversation, board, inbox and in-flight work, and verify prior side effects before continuing the interrupted request.");
+    let text = if receipt.phase == "restarted" {
+        format!("{marker} CM restarted this session to recover it from a Codex quota park. Background terminals from before the restart are gone. Reconcile the retained conversation, board, inbox and in-flight work, and verify prior side effects and any work that was in flight before continuing the interrupted request.")
+    } else {
+        format!("{marker} CM observed a recoverable Codex failure. Reconcile the retained conversation, board, inbox and in-flight work, and verify prior side effects before continuing the interrupted request.")
+    };
     let scope = serde_json::json!({"thread_id":thread_id, "relay_turn_seq":relay_seq, "failed_at":failure_at});
     let park = cause == Reason::Quota;
     let lifecycle = crate::claude_recovery::lifecycle_gate(&target.uid);
@@ -1114,7 +1649,18 @@ fn extra_step(target: &Target, now: f64) -> std::io::Result<bool> {
 fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
     target.input.set_codex_recovery_pending(None);
     if !target.config.enabled { return Ok(()); }
-    if extra_step(&target, now)? { return Ok(()); }
+    if extra_step(&target, now)? {
+        if let Some(failure_at) = target.restart.get() {
+            // The worker keeps this uid's permit until the restart settles,
+            // so no other tick acts on the session meanwhile.
+            let uid = target.uid.clone();
+            if let Err(e) = std::thread::Builder::new().name(format!("cm-codex-restart-{uid}"))
+                .spawn(move || restart_worker(target, failure_at)) {
+                eprintln!("cm-daemon: Codex quota restart thread for {uid}: {e}");
+            }
+        }
+        return Ok(());
+    }
     // Existing native /fork ownership deliberately excludes workflow and
     // continuous sessions. New non-fork handling can guard them, without
     // changing that established capacity/lost-continuation behavior.
@@ -1418,7 +1964,7 @@ fn step_at(mut target: Target, now: f64) -> std::io::Result<()> {
         model_changes, turn_seq:target.agent.turn_seq, relay_turn_seq:target.relay_turn_seq,
         refusal_reason:None, observed_relay_turn_seq:None,
         capacity_failures, capacity_window_counted_failures, capacity_window_reset:false,
-        capacity_final_attempt_downgrade };
+        capacity_final_attempt_downgrade, pool_room_at:None, restart_at:None, restart_pid:None, restarts:0 };
     if let Some(state) = target.state.upgrade() {
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         if st.restarting || !st.config.codex_recovery.enabled || crate::handoff::pending(&target.uid)
@@ -1937,6 +2483,532 @@ mod tests {
         }
     }
 
+    // ---- Pooled quota parks: restart in place once the pool has room ----
+
+    const THREAD: &str = "11111111-2222-3333-4444-555555555555";
+
+    /// A Codex session parked on a quota failure at `failure`, on a pool host:
+    /// relay, daemon and receipt all agree on the failed boundary.
+    fn quota_target(dir: &Path, uid: &str, failure: f64) -> Target {
+        let (mut target, _) = fixture(dir);
+        let now = crate::agent_state::unix_now();
+        let cell = target.input.test_agent_state();
+        cell.lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
+            "backend_connected":true,"foreground":"idle","observed_at":now,
+            "turn_seq":1,"turn_started_at":failure - 10.0,"turn_start_observed":true,
+            "last_turn":{"ended_at":failure,"status":"failed"},
+            "error_kind":"usageLimitExceeded","background":{"complete":true}
+        })).unwrap());
+        target.agent = cell.lock().unwrap().recompute(now);
+        target.uid = uid.into();
+        target.receipt = dir.join(format!("receipt-{uid}.json"));
+        target.transcript = dir.join(format!("{THREAD}.jsonl")).to_string_lossy().into_owned();
+        target.pool = true;
+        target.park_active = true;
+        assert!(quota_boundary(&target));
+        assert_eq!(target.agent.last_turn.ended_at, Some(failure));
+        target
+    }
+
+    fn extra(target: &Target) -> Receipt {
+        load(&extra_receipt_path(&target.receipt, &target.uid).unwrap()).unwrap().unwrap()
+    }
+
+    fn write_park(target: &Target, failure: f64) {
+        let dir = crate::notifications::directory(&target.messaging_root, &target.uid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("codex-park"), json!({"thread_id":THREAD, "turn_id":"turn",
+            "reason":"usageLimitExceeded", "turn_start_observed":true, "failed_at":failure,
+            "relay_turn_seq":target.relay_turn_seq}).to_string()).unwrap();
+        std::fs::write(dir.join("transport.json"), json!({"engine":"codex", "status":"ready",
+            "thread_id":THREAD, "updated_at":crate::agent_state::unix_now() - 1.0}).to_string()).unwrap();
+    }
+
+    /// A daemon with live `/bin/sleep` stand-ins for Codex sessions.
+    struct Host { state: Arc<Mutex<DaemonState>> }
+    impl Host {
+        fn new() -> Self { Host { state: Arc::new(Mutex::new(DaemonState::new())) } }
+        /// (Re)start `target`'s session as a new process and bind the target
+        /// to it; `started_at` stands in for the process's start time.
+        fn attach(&self, target: &mut Target, started_at: f64) {
+            let (pid, incarnation) = respawn(&self.state, target);
+            target.pid = pid;
+            target.incarnation = incarnation;
+            target.started_at = Some(started_at);
+            target.state = Arc::downgrade(&self.state);
+        }
+        fn pid(&self, uid: &str) -> Option<libc::pid_t> {
+            self.state.lock().unwrap().sessions.get(uid).map(|s| s.pid)
+        }
+    }
+    impl Drop for Host {
+        fn drop(&mut self) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            for session in st.sessions.values_mut() { let _ = session.kill(); }
+        }
+    }
+
+    fn respawn(state: &Arc<Mutex<DaemonState>>, target: &Target) -> (libc::pid_t, Option<u64>) {
+        let mut params = crate::session::SpawnParams::new(&target.uid, &target.label, "/bin/sleep");
+        params.args = vec!["120".into()];
+        params.session_type = "codex".into();
+        let mut session = crate::session::DaemonSession::spawn(params).unwrap();
+        session.agent_state = target.input.test_agent_state();
+        session.transcript_path = Some(target.transcript.clone());
+        let ids = (session.pid, session.holder_incarnation);
+        if let Some(mut old) = state.lock().unwrap().sessions.insert(target.uid.clone(), session) { let _ = old.kill(); }
+        ids
+    }
+
+    fn fake_restart(f: impl FnMut(&Target) -> Result<(), String> + 'static) {
+        FAKE_RESTART.with(|fake| *fake.borrow_mut() = Some(Box::new(f)));
+    }
+
+    #[test]
+    fn pool_provider_reads_only_the_top_level_key() {
+        let provider = |text: &str| top_level_provider(std::io::Cursor::new(text.to_string()));
+        assert_eq!(provider("model = \"x\"\nmodel_provider = \"cm_pool\"\n").as_deref(), Some("cm_pool"));
+        assert_eq!(provider("model_provider='openai' # direct\n").as_deref(), Some("openai"));
+        assert_eq!(provider("  model_provider = cm_pool # comment\n").as_deref(), Some("cm_pool"));
+        assert_eq!(provider("model_providers = {}\n"), None);
+        assert_eq!(provider("[model_providers.cm_pool]\nmodel_provider = \"cm_pool\"\n"), None);
+        assert_eq!(provider(""), None);
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        std::fs::write(&path, "model_provider = \"cm_pool\"\n[model_providers.cm_pool]\nbase_url = \"x\"\n").unwrap();
+        assert!(pool_provider_at(&path));
+        std::fs::write(&path, "model_provider = \"openai\"\n").unwrap();
+        assert!(!pool_provider_at(&path), "a changed config is read again");
+        assert!(!pool_provider_at(&d.path().join("missing.toml")));
+    }
+
+    #[test]
+    fn process_start_is_precise_enough_to_order_a_restart_after_its_failure() {
+        let before = crate::agent_state::unix_now();
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let started = process_started_at(child.id() as libc::pid_t).unwrap();
+        let after = crate::agent_state::unix_now();
+        let _ = child.kill(); let _ = child.wait();
+        assert!(started >= before - 0.05 && started <= after + 0.05, "{before} {started} {after}");
+        assert_eq!(process_started_at(0), None);
+    }
+
+    #[test]
+    fn pool_evidence_finds_other_sessions_successes_and_one_canary() {
+        let d = tempfile::tempdir().unwrap();
+        let now = crate::agent_state::unix_now();
+        let mut targets: Vec<Target> = [("a", 500.0), ("b", 900.0), ("c", 1000.0), ("d", 950.0), ("e", 990.0)]
+            .iter().enumerate().map(|(i, (uid, ago))| {
+                let mut t = quota_target(d.path(), uid, now - ago);
+                t.pid = 1000 + i as libc::pid_t;
+                t
+            }).collect();
+        targets[3].managed = true; // a workflow participant
+        targets[4].park_active = false; // a stale park
+        let started = |pid: libc::pid_t| Some(if pid == 1002 { now - 100.0 } else { now - 5000.0 });
+        let successes = vec![("a".to_string(), now - 50.0), ("b".to_string(), now - 40.0)];
+        pool_evidence(&mut targets, &successes, started);
+        // c failed longest ago, but its process started after that failure.
+        let canaries: Vec<&str> = targets.iter().filter(|t| t.canary).map(|t| t.uid.as_str()).collect();
+        assert_eq!(canaries, ["b"]);
+        assert_eq!(targets[0].host_success_at, Some(now - 40.0), "a's own success is not evidence for a");
+        assert_eq!(targets[1].host_success_at, Some(now - 50.0));
+        assert_eq!(targets[2].host_success_at, Some(now - 40.0));
+        assert_eq!(targets[2].started_at, Some(now - 100.0));
+        assert!(!restart_capable(&targets[3]) && !restart_capable(&targets[4]));
+        assert!(restart_capable(&targets[0]));
+    }
+
+    #[test]
+    fn park_then_room_then_restart_in_place_then_restart_notice() {
+        let d = tempfile::tempdir().unwrap();
+        let host = Host::new();
+        let failure = crate::agent_state::unix_now() - 100.0;
+        let mut target = quota_target(d.path(), "pooled", failure);
+        host.attach(&mut target, failure - 3600.0);
+        let old_pid = target.pid;
+        // Parked with the pool dry: nothing happens before the canary is due.
+        assert!(extra_step(&target, failure + 10.0).unwrap());
+        assert_eq!(extra(&target).phase, "parked");
+        assert_eq!(target.restart.get(), None);
+        // Another Codex session on this host completed a turn: room.
+        target.host_success_at = Some(failure + 20.0);
+        assert!(extra_step(&target, failure + 30.0).unwrap());
+        let claimed = extra(&target);
+        assert_eq!(claimed.phase, "restarting");
+        assert_eq!((claimed.restarts, claimed.restart_pid, claimed.restart_at), (1, Some(old_pid), Some(failure + 30.0)));
+        assert_eq!(claimed.pool_room_at, Some(failure + 30.0));
+        assert_eq!(claimed.quota_alert_at, Some(failure + 30.0 + 1800.0));
+        assert_eq!(target.restart.get(), Some(failure));
+        // The worker restarts the uid in place (A-R's primitive, faked here).
+        let state = Arc::clone(&host.state);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        fake_restart(move |t| { seen.lock().unwrap().push(t.pid); respawn(&state, t); Ok(()) });
+        restart_worker(target, failure);
+        assert_eq!(*asked.lock().unwrap(), [old_pid]);
+        let new_pid = host.pid("pooled").unwrap();
+        assert_ne!(new_pid, old_pid);
+        // The resumed process restored the same parked boundary; it gets the
+        // restart notice at once, fenced to that failure, and is never
+        // restarted for it again.
+        let mut fresh = quota_target(d.path(), "pooled", failure);
+        host.attach(&mut fresh, failure + 31.0);
+        fresh.pid = new_pid;
+        {
+            let st = host.state.lock().unwrap();
+            fresh.incarnation = st.sessions["pooled"].holder_incarnation;
+        }
+        assert_eq!(extra(&fresh).phase, "restarted");
+        write_park(&fresh, failure);
+        let fresh_pid = host.pid("pooled").unwrap();
+        fresh.pid = fresh_pid;
+        assert!(extra_step(&fresh, failure + 40.0).unwrap());
+        assert_eq!(fresh.restart.get(), None);
+        let queued = extra(&fresh);
+        assert_eq!(queued.phase, "resume_queued");
+        assert_eq!((queued.attempts, queued.restarts), (1, 1));
+        let id = format!("codex-reconcile-{}-1", (failure * 1e6) as u64);
+        let event = crate::notifications::get(&fresh.messaging_root, "pooled", &id).unwrap().unwrap();
+        let text = event["text"].as_str().unwrap();
+        assert!(text.contains("CM restarted this session to recover it from a Codex quota park"), "{text}");
+        assert!(text.contains("Background terminals from before the restart are gone"), "{text}");
+        assert!(text.contains("verify prior side effects and any work that was in flight"), "{text}");
+        FAKE_RESTART.with(|fake| *fake.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_session_restarted_by_owner_is_never_restarted_again_for_the_same_park() {
+        // 12-19: Owner's A-R resumed a parked lead. The new process restored
+        // the parked boundary, whose marker may still read active or already
+        // read stale. Neither may cause a second restart, however long the
+        // pool shows room.
+        for park_active in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let host = Host::new();
+            let failure = crate::agent_state::unix_now() - 100.0;
+            let mut target = quota_target(d.path(), "owner-revived", failure);
+            host.attach(&mut target, failure - 3600.0);
+            assert!(extra_step(&target, failure + 1.0).unwrap()); // parked by the old process
+            let mut revived = quota_target(d.path(), "owner-revived", failure);
+            host.attach(&mut revived, failure + 60.0); // Owner's A-R
+            revived.park_active = park_active;
+            revived.canary = true;
+            revived.host_success_at = Some(failure + 30.0);
+            for later in [120.0, 900.0, 1800.0, 3600.0, 7200.0, 86400.0] {
+                assert!(extra_step(&revived, failure + later).unwrap());
+                assert_eq!(revived.restart.get(), None, "park_active={park_active} at +{later}");
+                let receipt = extra(&revived);
+                assert_ne!(receipt.phase, "restarting");
+                assert_eq!(receipt.restarts, 0);
+            }
+            let mut receipt = extra(&revived);
+            for phase in ["parked", "restarted"] {
+                receipt.phase = phase.into();
+                for later in [120.0, 7200.0] {
+                    let step = pool_step(&revived, &mut receipt, &d.path().join("probe.json"), failure, 0, failure + later).unwrap();
+                    assert!(!matches!(step, PoolStep::Restart { .. }), "{phase} {step:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_park_superseded_by_a_completed_turn_releases_automatic_wakes() {
+        // After an A-R the marker stays until a later turn completes; the
+        // relay deletes it then. When it could not, the daemon does, once the
+        // turn is a minute old, and only while the marker is the one it read.
+        let d = tempfile::tempdir().unwrap();
+        let host = Host::new();
+        let failure = crate::agent_state::unix_now() - 1000.0;
+        let mut target = quota_target(d.path(), "superseded", failure);
+        host.attach(&mut target, failure + 60.0); // Owner's A-R
+        host.state.lock().unwrap().messaging_root = target.messaging_root.clone();
+        write_park(&target, failure);
+        let park_path = crate::notifications::directory(&target.messaging_root, &target.uid).join("codex-park");
+        let release = |now: f64| release_superseded_parks(&host.state, now);
+        let relay = |started: f64, ended: f64, status: &str| {
+            target.input.test_agent_state().lock().unwrap().inputs.relay = Some(serde_json::from_value(json!({
+                "backend_connected":true,"foreground":"idle","observed_at":crate::agent_state::unix_now(),
+                "turn_seq":2,"turn_started_at":started,"turn_start_observed":true,
+                "last_turn":{"ended_at":ended,"status":status},"background":{"complete":true}
+            })).unwrap());
+        };
+        // Still parked (no turn since the failure): never released.
+        release(failure + 86400.0);
+        assert!(park_path.exists(), "an active park keeps holding wakes");
+        // A post-failure turn is running: wait for it to complete.
+        relay(failure + 120.0, failure + 120.0, "failed");
+        release(failure + 86400.0);
+        assert!(park_path.exists());
+        relay(failure + 120.0, failure + 180.0, "completed");
+        release(failure + 180.0 + PARK_RELEASE_GRACE_SECS - 1.0);
+        assert!(park_path.exists(), "the relay gets the first minute");
+        host.state.lock().unwrap().restarting = true;
+        release(failure + 180.0 + PARK_RELEASE_GRACE_SECS);
+        assert!(park_path.exists(), "nothing moves while the daemon restarts");
+        host.state.lock().unwrap().restarting = false;
+        release(failure + 180.0 + PARK_RELEASE_GRACE_SECS);
+        assert!(!park_path.exists(), "a completed post-failure turn releases the park");
+        // A marker rewritten after it was read (a new failure) stays.
+        write_park(&target, failure);
+        let read = crate::notifications::read_codex_park(&target.messaging_root, &target.uid).unwrap().unwrap();
+        write_park(&target, failure + 500.0);
+        assert!(!crate::notifications::release_codex_park_if(&target.messaging_root, &target.uid, &read).unwrap());
+        assert!(park_path.exists());
+        // A newer failure than the completed turn is an active park.
+        release(failure + 86400.0);
+        assert!(park_path.exists(), "a park newer than the completed turn stays");
+        // A park left on an older thread: the session completed a turn on
+        // its current thread after the failure.
+        let dir = crate::notifications::directory(&target.messaging_root, &target.uid);
+        std::fs::write(dir.join("codex-park"), json!({"thread_id":"old-thread", "turn_id":"turn",
+            "reason":"usageLimitExceeded", "failed_at":failure}).to_string()).unwrap();
+        release(failure + 180.0 + PARK_RELEASE_GRACE_SECS);
+        assert!(!park_path.exists(), "a park from another thread is released after a completed turn");
+        // Other sessions are untouched: a Claude session's queue never is.
+        write_park(&target, failure);
+        host.state.lock().unwrap().sessions.get_mut(&target.uid).unwrap().session_type = "claude".into();
+        release(failure + 86400.0);
+        assert!(park_path.exists());
+    }
+
+    #[test]
+    fn a_dry_pool_restarts_only_the_canary_with_backoff() {
+        let d = tempfile::tempdir().unwrap();
+        let failure = crate::agent_state::unix_now() - 100.0;
+        let mut canary = quota_target(d.path(), "canary", failure);
+        canary.started_at = Some(failure - 3600.0);
+        canary.canary = true;
+        let mut other = quota_target(d.path(), "other", failure);
+        other.started_at = Some(failure - 3600.0);
+        let path = d.path().join("probe.json");
+        let host = host_key(&canary);
+        let step = |target: &Target, at: f64| {
+            let mut receipt = Receipt { reason: Reason::Quota, phase: "parked".into(), failure_at: Some(failure), ..Default::default() };
+            pool_step(target, &mut receipt, &path, failure, 0, failure + at).unwrap()
+        };
+        assert_eq!(step(&canary, 899.0), PoolStep::Wait);
+        assert_eq!(step(&canary, 900.0), PoolStep::Restart { canary: true });
+        canary_record(&host, failure + 900.0);
+        let mut last = 900.0;
+        for gap in [1800.0, 3600.0, 3600.0, 3600.0] {
+            assert_eq!(step(&canary, last + gap - 1.0), PoolStep::Wait, "{gap}");
+            assert_eq!(step(&canary, last + gap), PoolStep::Restart { canary: true }, "{gap}");
+            last += gap;
+            canary_record(&host, failure + last);
+        }
+        for at in [900.0, 3600.0, 86400.0] {
+            assert_eq!(step(&other, at), PoolStep::Wait, "only the canary probes a dry pool");
+        }
+        // Room resets the canary schedule.
+        canary.host_success_at = Some(failure + 1.0);
+        assert_eq!(step(&canary, last + 10.0), PoolStep::Restart { canary: false });
+        canary.host_success_at = None;
+        assert_eq!(step(&canary, last + 20.0), PoolStep::Wait);
+        assert_eq!(step(&canary, last + 10.0 + 899.0), PoolStep::Wait);
+        assert_eq!(step(&canary, last + 10.0 + 900.0), PoolStep::Restart { canary: true });
+    }
+
+    #[test]
+    fn room_restarts_back_off_and_alert_owner_thirty_minutes_after_room() {
+        let d = tempfile::tempdir().unwrap();
+        let failure = crate::agent_state::unix_now() - 100.0;
+        let mut target = quota_target(d.path(), "backoff", failure);
+        target.started_at = Some(failure - 3600.0);
+        target.host_success_at = Some(failure + 5.0);
+        let path = d.path().join("probe.json");
+        let mut receipt = Receipt { reason: Reason::Quota, phase: "parked".into(), failure_at: Some(failure), ..Default::default() };
+        assert_eq!(pool_step(&target, &mut receipt, &path, failure, 0, failure + 10.0).unwrap(), PoolStep::Restart { canary: false });
+        assert_eq!(receipt.pool_room_at, Some(failure + 10.0));
+        assert_eq!(receipt.quota_alert_at, Some(failure + 1810.0));
+        let mut at = failure + 10.0;
+        for (restarts, gap) in [(1, 900.0), (2, 1800.0), (3, 3600.0), (4, 3600.0)] {
+            receipt.restarts = restarts; receipt.restart_at = Some(at);
+            assert_eq!(pool_step(&target, &mut receipt, &path, failure, 0, at + gap - 1.0).unwrap(), PoolStep::Wait);
+            assert_eq!(pool_step(&target, &mut receipt, &path, failure, 0, at + gap).unwrap(), PoolStep::Restart { canary: false });
+            at += gap;
+        }
+        assert_eq!(receipt.pool_room_at, Some(failure + 10.0), "first room is kept");
+        // Through extra_step: no live session, so no restart, and the alert
+        // fires 30 minutes after room was first seen.
+        assert!(extra_step(&target, failure + 10.0).unwrap());
+        assert_eq!(extra(&target).quota_alert_at, Some(failure + 1810.0));
+        assert!(extra_step(&target, failure + 1809.0).unwrap());
+        assert_eq!(extra(&target).alert_reason, None);
+        assert!(extra_step(&target, failure + 1810.0).unwrap());
+        let alerted = extra(&target);
+        assert!(alerted.alert_reason.as_deref().is_some_and(|r| r.contains("30 minutes after the account pool had room")), "{:?}", alerted.alert_reason);
+        assert_eq!(alerted.restarts, 0);
+        // An earlier provider reset deadline still wins.
+        let mut early = Receipt { reason: Reason::Quota, phase: "parked".into(), quota_alert_at: Some(failure + 600.0), ..Default::default() };
+        pool_step(&target, &mut early, &path, failure, 0, failure + 10.0).unwrap();
+        assert_eq!(early.quota_alert_at, Some(failure + 600.0));
+    }
+
+    #[test]
+    fn restarts_are_staggered_to_two_per_minute_per_host() {
+        let d = tempfile::tempdir().unwrap();
+        let host = Host::new();
+        let failure = crate::agent_state::unix_now() - 100.0;
+        let targets: Vec<Target> = ["s1", "s2", "s3"].iter().map(|uid| {
+            let mut t = quota_target(d.path(), uid, failure);
+            host.attach(&mut t, failure - 3600.0);
+            t.host_success_at = Some(failure + 1.0);
+            t
+        }).collect();
+        let now = failure + 10.0;
+        for t in &targets { assert!(extra_step(t, now).unwrap()); }
+        let phases: Vec<String> = targets.iter().map(|t| extra(t).phase).collect();
+        assert_eq!(phases, ["restarting", "restarting", "parked"]);
+        assert_eq!(targets[2].restart.get(), None);
+        assert!(extra_step(&targets[2], now + 59.0).unwrap());
+        assert_eq!(extra(&targets[2]).phase, "parked");
+        assert!(extra_step(&targets[2], now + 60.0).unwrap());
+        assert_eq!(extra(&targets[2]).phase, "restarting");
+        // Another host has its own budget.
+        let e = tempfile::tempdir().unwrap();
+        assert!(stagger_admit(e.path(), now) && stagger_admit(e.path(), now) && !stagger_admit(e.path(), now + 1.0));
+    }
+
+    #[test]
+    fn every_existing_fence_blocks_a_restart() {
+        type Setup = fn(&Host, &mut Target) -> Option<crate::claude_recovery::PendingInput>;
+        let cases: [(&str, Setup); 8] = [
+            ("pending input", |_, t| Some(crate::claude_recovery::reserve_pending_input(&t.uid).unwrap())),
+            ("uncertain input receipt", |_, t| {
+                let mut r = crate::control::input_receipt::create(&t.messaging_root, &t.uid,
+                    &crate::control::input_receipt::allocate_id(), None, t.pid as i64, None).unwrap();
+                crate::control::input_receipt::update(&t.messaging_root, &t.uid, &mut r, "uncertain").unwrap();
+                None
+            }),
+            ("workflow participant", |h, t| {
+                t.managed = true;
+                h.state.lock().unwrap().sessions.get_mut(&t.uid).unwrap().workflow_run_id = Some("run".into());
+                None
+            }),
+            ("continuous session", |h, t| {
+                h.state.lock().unwrap().sessions.get_mut(&t.uid).unwrap().continuous_task_id = Some("ct".into());
+                None
+            }),
+            ("recent terminal input", |h, t| {
+                let st = h.state.lock().unwrap();
+                *st.sessions[&t.uid].last_input_at.lock().unwrap() = Some(Instant::now());
+                None
+            }),
+            ("draining", |h, _| { h.state.lock().unwrap().draining = true; None }),
+            ("daemon restarting", |h, _| { h.state.lock().unwrap().restarting = true; None }),
+            ("another process", |_, t| { t.pid += 1; None }),
+        ];
+        for (name, setup) in cases {
+            let d = tempfile::tempdir().unwrap();
+            let host = Host::new();
+            let failure = crate::agent_state::unix_now() - 100.0;
+            let mut target = quota_target(d.path(), "fenced", failure);
+            host.attach(&mut target, failure - 3600.0);
+            target.host_success_at = Some(failure + 1.0);
+            let _held = setup(&host, &mut target);
+            assert!(extra_step(&target, failure + 10.0).unwrap(), "{name}");
+            assert_eq!(target.restart.get(), None, "{name}");
+            let receipt = extra(&target);
+            assert_ne!(receipt.phase, "restarting", "{name}");
+            assert_eq!(receipt.restarts, 0, "{name}");
+            let mut st = host.state.lock().unwrap();
+            st.draining = false; st.restarting = false;
+        }
+    }
+
+    #[test]
+    fn the_direct_openai_provider_keeps_the_old_schedule() {
+        let d = tempfile::tempdir().unwrap();
+        let host = Host::new();
+        let failure = crate::agent_state::unix_now() - 100.0;
+        let mut target = quota_target(d.path(), "direct", failure);
+        host.attach(&mut target, failure - 3600.0);
+        target.pool = false;
+        target.canary = true;
+        target.host_success_at = Some(failure + 1.0);
+        for later in [10.0, 900.0, 3600.0] {
+            assert!(extra_step(&target, failure + later).unwrap());
+            assert_eq!(target.restart.get(), None);
+            let receipt = extra(&target);
+            assert_eq!(receipt.phase, "parked");
+            assert_eq!((receipt.restarts, receipt.pool_room_at), (0, None));
+        }
+    }
+
+    #[test]
+    fn a_restart_cut_off_by_a_brain_restart_settles_on_the_next_tick() {
+        for (restart_pid_is_current, expected) in [(true, "parked"), (false, "restarted")] {
+            let d = tempfile::tempdir().unwrap();
+            let failure = crate::agent_state::unix_now() - 100.0;
+            let mut target = quota_target(d.path(), "cut-off", failure);
+            target.pid = 4242;
+            target.started_at = Some(if restart_pid_is_current { failure - 3600.0 } else { failure + 60.0 });
+            let receipt = Receipt { version: 6, source_transcript: target.transcript.clone(), claimed_at: failure + 1.0,
+                phase: "restarting".into(), reason: Reason::Quota, failure_at: Some(failure),
+                turn_seq: target.agent.turn_seq, relay_turn_seq: target.relay_turn_seq,
+                restart_at: Some(failure + 30.0), restart_pid: Some(if restart_pid_is_current { 4242 } else { 4241 }),
+                restarts: 1, ..Default::default() };
+            save(&extra_receipt_path(&target.receipt, &target.uid).unwrap(), &receipt).unwrap();
+            assert!(extra_step(&target, failure + 40.0).unwrap());
+            assert_eq!(extra(&target).phase, expected);
+            assert_eq!(target.restart.get(), None);
+        }
+    }
+
+    #[test]
+    fn a_restarted_session_that_never_shows_its_park_again_alerts_or_rearms() {
+        let d = tempfile::tempdir().unwrap();
+        let failure = crate::agent_state::unix_now() - 1000.0;
+        let mut target = quota_target(d.path(), "no-boundary", failure);
+        let restart_at = failure + 30.0;
+        save(&extra_receipt_path(&target.receipt, &target.uid).unwrap(), &Receipt { version: 6,
+            source_transcript: target.transcript.clone(), claimed_at: failure + 1.0, phase: "restarted".into(),
+            reason: Reason::Quota, failure_at: Some(failure), turn_seq: target.agent.turn_seq,
+            restart_at: Some(restart_at), restart_pid: Some(1), restarts: 1, ..Default::default() }).unwrap();
+        target.agent.state = State::Idle;
+        target.agent.last_turn.status = Some(TurnStatus::Completed);
+        target.agent.last_turn.ended_at = Some(failure);
+        assert!(extra_step(&target, restart_at + 299.0).unwrap());
+        assert_eq!(extra(&target).alert_reason, None);
+        assert!(extra_step(&target, restart_at + 300.0).unwrap());
+        assert!(extra(&target).alert_reason.as_deref().is_some_and(|r| r.contains("could not deliver the reconcile notice")));
+        target.agent.last_turn.ended_at = Some(restart_at + 400.0);
+        assert!(extra_step(&target, restart_at + 401.0).unwrap());
+        assert_eq!(extra(&target).phase, "rearmed");
+    }
+
+    #[test]
+    fn the_restart_worker_settles_every_outcome() {
+        // (fake outcome, what happens to the session, expected phase)
+        for (ok, change, expected) in [(true, "respawn", "restarted"), (false, "respawn", "restarted"),
+                                       (false, "none", "parked"), (false, "remove", "stopped")] {
+            let d = tempfile::tempdir().unwrap();
+            let host = Host::new();
+            let failure = crate::agent_state::unix_now() - 100.0;
+            let mut target = quota_target(d.path(), "worker", failure);
+            host.attach(&mut target, failure - 3600.0);
+            target.host_success_at = Some(failure + 1.0);
+            assert!(extra_step(&target, failure + 10.0).unwrap());
+            assert_eq!(target.restart.get(), Some(failure));
+            let state = Arc::clone(&host.state);
+            fake_restart(move |t| {
+                match change {
+                    "respawn" => { respawn(&state, t); }
+                    "remove" => { if let Some(mut s) = state.lock().unwrap().sessions.remove(&t.uid) { let _ = s.kill(); } }
+                    _ => {}
+                }
+                if ok { Ok(()) } else { Err("revive refused".into()) }
+            });
+            restart_worker(target, failure);
+            FAKE_RESTART.with(|fake| *fake.borrow_mut() = None);
+            let receipt = load(&extra_receipt_path(&d.path().join("receipt-worker.json"), "worker").unwrap()).unwrap().unwrap();
+            assert_eq!(receipt.phase, expected, "ok={ok} {change}");
+            assert_eq!(receipt.stopped_at.is_some(), expected == "stopped");
+        }
+    }
+
     fn fixture(dir: &Path) -> (Target, Arc<Mutex<Vec<(Instant, Vec<u8>)>>>) {
         let now = crate::agent_state::unix_now();
         let (input, writes) = crate::session::InputHandle::test_handle_capturing();
@@ -1961,7 +3033,9 @@ mod tests {
             cols:160, rows:24,captured:Instant::now(),messaging_root:dir.into(),
             label:"Capacity test".into(), config:Config { backoff_secs:[0,0,0], ..Config::default() },
             model:None, starting_model:None, model_source:None, owner_locked:false, pid:0, incarnation:None,
-            state:Weak::new(),_permit:None }, writes)
+            state:Weak::new(),_permit:None,
+            pool:false, started_at:None, host_success_at:None, canary:false, managed:false, park_active:false,
+            restart:std::cell::Cell::new(None) }, writes)
     }
 
     #[test]

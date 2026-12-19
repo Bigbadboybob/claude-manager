@@ -64,7 +64,7 @@ use std::path::{Path, PathBuf};
 
 /// Resolve `~/.codex/config.toml` honoring `$CODEX_HOME` (codex's own
 /// override, kept for parity) then `$HOME`. `None` when both are unset.
-fn codex_config_path() -> Option<PathBuf> {
+pub(crate) fn codex_config_path() -> Option<PathBuf> {
     if let Some(ch) = std::env::var_os("CODEX_HOME") {
         if !ch.is_empty() {
             return Some(PathBuf::from(ch).join("config.toml"));

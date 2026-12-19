@@ -486,6 +486,39 @@ not re-alert the same episode. Attempts and phases are logged; `read_last_turn`
 and `read_session_output` expose `codex_recovery.phase` and `.attempts` from the
 durable receipt. This path does not restart or replace the session process.
 
+**Quota parks on a pool host.** A quota refusal (`usageLimitExceeded`,
+`usage_limit_exceeded`, `accounts_unavailable`, `owner_account_unavailable`)
+parks the session; `codex-park` in its notification directory holds automatic
+wakes. Behind codex-lb, the reported `resumes_at` is one exhausted account's
+reset, and a retry in the same process stays tied to that account. So when
+`~/.codex/config.toml` sets `model_provider = "cm_pool"`, the daemon restarts a
+parked session in place once the pool has room. It uses A-R's primitive, so the
+uid, label, task, model, effort and permissions are all kept. "Room" means
+another Codex session on the host completed a turn after the failure. With no
+such turn, one parked session per host is the canary: it is restarted 15
+minutes after the failure, then after 30 minutes, then hourly; the schedule
+starts over when room is seen. At most two restarts a minute per host; a
+session that does not recover is restarted again after 15, 30 and 60 minutes,
+then hourly. Once the resumed process is at its composer, it gets one
+reconcile notice. The notice says CM restarted it after a quota park, that
+background terminals from before the restart are gone, and that in-flight work
+needs verifying. The kill is recorded as `codex-quota-recovery` (viewers and
+monitors treat it as a respawn, not an exit; `codex-quota-recovery failed`
+when the revive fails). A session still parked 30 minutes after room was seen
+raises one Owner alert. Every recovery fence applies: pending or uncertain
+input, recent operator input, draining, daemon restart, a changed process. A
+process that started after the failure (Owner's A-R) is never restarted again
+for the same park. Workflow participants and continuous sessions are never
+restarted, because A-R refuses them and their schedulers hold. The direct
+`openai` provider keeps the `resumes_at` schedule. The pool state, which holds
+the canary schedule and the stagger, is in memory, so a brain restart resets it.
+
+The relay deletes `codex-park` when the first turn after the failure completes.
+If that turn completed but the file is still there a minute later (for example
+on another thread, or after the relay restarted), the daemon deletes it,
+provided the file is unchanged. This releases the automatic wakes and
+continuous redrives held by a park that an A-R or explicit input superseded.
+
 Successful durable `thread/start`, `thread/resume`, and `thread/fork` replies track
 the foreground conversation. Ephemeral title jobs and subagent threads are
 excluded. The daemon validates that the reported publisher is in the session's
